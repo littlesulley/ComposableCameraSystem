@@ -1232,6 +1232,9 @@ void UComposableCameraNodeGraph::RebuildPhase_CreateCameraGraphNodes(TArray<UCom
 	const bool bUseSavedOverrides =
 		OwningTypeAsset->NodePinOverrides.Num() == OwningTypeAsset->NodeTemplates.Num();
 
+	// Serialized endpoints address template indices, including missing templates.
+	OutCreatedGraphNodes.Init(nullptr, OwningTypeAsset->NodeTemplates.Num());
+
 	for (int32 i = 0; i < OwningTypeAsset->NodeTemplates.Num(); ++i)
 	{
 		UComposableCameraCameraNodeBase* NodeTemplate = OwningTypeAsset->NodeTemplates[i];
@@ -1278,7 +1281,7 @@ void UComposableCameraNodeGraph::RebuildPhase_CreateCameraGraphNodes(TArray<UCom
 		GraphNode->AllocateDefaultPins();
 		AddNode(GraphNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
 
-		OutCreatedGraphNodes.Add(GraphNode);
+		OutCreatedGraphNodes[i] = GraphNode;
 	}
 }
 
@@ -1306,6 +1309,7 @@ void UComposableCameraNodeGraph::RebuildPhase_CreateComputeGraphNodes(TArray<UCo
 
 	const bool bUseSavedOverrides =
 		OwningTypeAsset->ComputeNodePinOverrides.Num() == OwningTypeAsset->ComputeNodeTemplates.Num();
+	OutCreatedComputeGraphNodes.Init(nullptr, OwningTypeAsset->ComputeNodeTemplates.Num());
 
 	for (int32 i = 0; i < OwningTypeAsset->ComputeNodeTemplates.Num(); ++i)
 	{
@@ -1347,7 +1351,7 @@ void UComposableCameraNodeGraph::RebuildPhase_CreateComputeGraphNodes(TArray<UCo
 		ComputeGraphNode->AllocateDefaultPins();
 		AddNode(ComputeGraphNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
 
-		OutCreatedComputeGraphNodes.Add(ComputeGraphNode);
+		OutCreatedComputeGraphNodes[i] = ComputeGraphNode;
 	}
 }
 
@@ -1374,6 +1378,7 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreCameraNodePinConnections(co
 
 		UComposableCameraNodeGraphNode* SourceGraphNode = CreatedGraphNodes[Connection.SourceNodeIndex];
 		UComposableCameraNodeGraphNode* TargetGraphNode = CreatedGraphNodes[Connection.TargetNodeIndex];
+		if (!SourceGraphNode || !TargetGraphNode) continue;
 
 		UEdGraphPin* SourcePin = SourceGraphNode->FindPin(Connection.SourcePinName, EGPD_Output);
 		UEdGraphPin* TargetPin = TargetGraphNode->FindPin(Connection.TargetPinName, EGPD_Input);
@@ -1403,6 +1408,7 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeNodePinConnections(c
 
 		UComposableCameraNodeGraphNode* SourceGraphNode = CreatedComputeGraphNodes[Connection.SourceNodeIndex];
 		UComposableCameraNodeGraphNode* TargetGraphNode = CreatedComputeGraphNodes[Connection.TargetNodeIndex];
+		if (!SourceGraphNode || !TargetGraphNode) continue;
 
 		UEdGraphPin* SourcePin = SourceGraphNode->FindPin(Connection.SourcePinName, EGPD_Output);
 		UEdGraphPin* TargetPin = TargetGraphNode->FindPin(Connection.TargetPinName, EGPD_Input);
@@ -1504,6 +1510,7 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreVariableGraphNodes(const TA
 			}
 
 			UComposableCameraNodeGraphNode* EndpointGraphNode = EndpointGraphNodes[Conn.CameraNodeIndex];
+			if (!EndpointGraphNode) continue;
 
 			// Get node -> input pin; Set node -> output pin.
 			const EEdGraphPinDirection PinDir = Record.bIsSetter ? EGPD_Output: EGPD_Input;
@@ -1541,7 +1548,7 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreExecutionChain(UComposableC
 		{
 		case EComposableCameraExecEntryType::CameraNode:
 		{
-			if (CreatedGraphNodes.IsValidIndex(Entry.CameraNodeIndex))
+			if (CreatedGraphNodes.IsValidIndex(Entry.CameraNodeIndex) && CreatedGraphNodes[Entry.CameraNodeIndex])
 			{
 				const FName PinName = (Dir == EGPD_Input)
 					? UComposableCameraNodeGraphNode::PN_ExecIn: UComposableCameraNodeGraphNode::PN_ExecOut;
@@ -1627,7 +1634,7 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreExecutionChain(UComposableC
 
 		// Wire Start -> first node in execution order.
 		const int32 FirstExecIndex = OwningTypeAsset->ExecutionOrder[0];
-		if (CreatedGraphNodes.IsValidIndex(FirstExecIndex))
+		if (CreatedGraphNodes.IsValidIndex(FirstExecIndex) && CreatedGraphNodes[FirstExecIndex])
 		{
 			UEdGraphPin* StartExecOut = StartNode->FindPin(UComposableCameraStartGraphNode::PN_ExecOut, EGPD_Output);
 			UEdGraphPin* FirstExecIn = CreatedGraphNodes[FirstExecIndex]->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input);
@@ -1643,7 +1650,8 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreExecutionChain(UComposableC
 			const int32 CurrentIdx = OwningTypeAsset->ExecutionOrder[i];
 			const int32 NextIdx = OwningTypeAsset->ExecutionOrder[i + 1];
 
-			if (CreatedGraphNodes.IsValidIndex(CurrentIdx) && CreatedGraphNodes.IsValidIndex(NextIdx))
+			if (CreatedGraphNodes.IsValidIndex(CurrentIdx) && CreatedGraphNodes[CurrentIdx]
+				&& CreatedGraphNodes.IsValidIndex(NextIdx) && CreatedGraphNodes[NextIdx])
 			{
 				UEdGraphPin* ExecOut = CreatedGraphNodes[CurrentIdx]->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
 				UEdGraphPin* ExecIn = CreatedGraphNodes[NextIdx]->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input);
@@ -1656,7 +1664,7 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreExecutionChain(UComposableC
 
 		// Wire last node->Output.
 		const int32 LastExecIndex = OwningTypeAsset->ExecutionOrder.Last();
-		if (CreatedGraphNodes.IsValidIndex(LastExecIndex))
+		if (CreatedGraphNodes.IsValidIndex(LastExecIndex) && CreatedGraphNodes[LastExecIndex])
 		{
 			UEdGraphPin* LastExecOut = CreatedGraphNodes[LastExecIndex]->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
 			UEdGraphPin* OutputExecIn = OutputNode->FindPin(UComposableCameraOutputGraphNode::PN_ExecIn, EGPD_Input);
@@ -1699,7 +1707,7 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeExecutionChain(UComp
 			{
 			case EComposableCameraExecEntryType::CameraNode:
 			{
-				if (CreatedComputeGraphNodes.IsValidIndex(Entry.CameraNodeIndex))
+				if (CreatedComputeGraphNodes.IsValidIndex(Entry.CameraNodeIndex) && CreatedComputeGraphNodes[Entry.CameraNodeIndex])
 				{
 					const FName PinName = (Dir == EGPD_Input)
 						? UComposableCameraNodeGraphNode::PN_ExecIn: UComposableCameraNodeGraphNode::PN_ExecOut;
@@ -1769,7 +1777,7 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeExecutionChain(UComp
 		// Legacy fallback: flat int32 array, compute-nodes only.
 		auto FindComputeExecPin = [&](int32 ComputeIdx, EEdGraphPinDirection Dir) ->UEdGraphPin*
 		{
-			if (!CreatedComputeGraphNodes.IsValidIndex(ComputeIdx))
+			if (!CreatedComputeGraphNodes.IsValidIndex(ComputeIdx) || !CreatedComputeGraphNodes[ComputeIdx])
 			{
 				return nullptr;
 			}

@@ -3,7 +3,6 @@
 #include "Nodes/ComposableCameraViewTargetProxyNode.h"
 
 #include "Camera/CameraComponent.h"
-#include "Engine/PostProcessUtils.h"
 
 void UComposableCameraViewTargetProxyNode::SetViewTargetActor(AActor* InActor)
 {
@@ -33,11 +32,31 @@ void UComposableCameraViewTargetProxyNode::OnTickNode_Implementation(float Delta
 	// Projection.
 	OutCameraPose.ProjectionMode = ViewInfo.ProjectionMode;
 	OutCameraPose.ConstrainAspectRatio = ViewInfo.bConstrainAspectRatio;
+	OutCameraPose.OverrideAspectRatioAxisConstraint = ViewInfo.AspectRatioAxisConstraint.IsSet();
+	if (ViewInfo.AspectRatioAxisConstraint.IsSet())
+	{
+		OutCameraPose.AspectRatioAxisConstraint = ViewInfo.AspectRatioAxisConstraint.GetValue();
+	}
 	OutCameraPose.OrthographicWidth = ViewInfo.OrthoWidth;
 	OutCameraPose.OrthoNearClipPlane = ViewInfo.OrthoNearClipPlane;
 	OutCameraPose.OrthoFarClipPlane = ViewInfo.OrthoFarClipPlane;
 
-	// Post-process: CineCameraComponent's GetCameraView already bakes physical
-	// camera settings (DoF, exposure) into PostProcessSettings.
-	FPostProcessUtils::OverridePostProcessSettings(OutCameraPose.PostProcessSettings, ViewInfo.PostProcessSettings);
+	// These view properties are component-owned in CCS. Keep the proxy's
+	// component current, including zero PP weight and a removed axis override.
+	if (OwningCamera)
+	{
+		UCameraComponent* ProxyComponent = OwningCamera->GetCameraComponent();
+		ProxyComponent->AspectRatio = ViewInfo.AspectRatio;
+		ProxyComponent->PostProcessBlendWeight = ViewInfo.PostProcessBlendWeight;
+		ProxyComponent->bOverrideAspectRatioAxisConstraint = ViewInfo.AspectRatioAxisConstraint.IsSet();
+		if (ViewInfo.AspectRatioAxisConstraint.IsSet())
+		{
+			ProxyComponent->AspectRatioAxisConstraint = ViewInfo.AspectRatioAxisConstraint.GetValue();
+		}
+	}
+
+	// This proxy replaces the source view each frame. Assignment also removes
+	// override flags that the source disabled since the previous frame.
+	// CineCameraComponent's GetCameraView already bakes DoF/exposure into PP.
+	OutCameraPose.PostProcessSettings = ViewInfo.PostProcessSettings;
 }

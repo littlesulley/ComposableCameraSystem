@@ -187,7 +187,10 @@ void UComposableCameraMixingCameraNode::BeginDestroy()
 
 	for (AComposableCameraCameraBase* CameraInstance : CameraInstances)
 	{
-		CameraInstance->Destroy();
+		if (IsValid(CameraInstance))
+		{
+			CameraInstance->Destroy();
+		}
 	}
 }
 

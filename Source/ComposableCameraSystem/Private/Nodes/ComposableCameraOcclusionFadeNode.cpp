@@ -16,6 +16,164 @@
 #include "GameFramework/Pawn.h"
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "UObject/GCObject.h"
+
+namespace
+{
+	struct FComposableCameraFadeSlotOwner
+	{
+		TWeakObjectPtr<UComposableCameraOcclusionFadeNode> Node;
+		TObjectPtr<UMaterialInterface> Material;
+	};
+
+	struct FComposableCameraFadeSlotOwnership
+	{
+		TObjectPtr<UMaterialInterface> OriginalMaterial;
+		TObjectPtr<UMaterialInterface> InstalledMaterial;
+		TArray<FComposableCameraFadeSlotOwner> Owners;
+		bool bOwnsInstalledMaterial = false;
+	};
+
+	/** One original per component slot, regardless of acquisition/release order.
+	 *  Nodes/components stay weak; material references are explicitly GC-traced.
+	 *  Registry/owner growth is limited to first acquisition of a component/owner,
+	 *  matching the existing first-hit MID allocation. Stable membership does not
+	 *  enter this registry. No frame callbacks or per-frame registry buffers. */
+	class FComposableCameraFadeMaterialOwnership final : public FGCObject
+	{
+	public:
+		static FComposableCameraFadeMaterialOwnership& Get()
+		{
+			static FComposableCameraFadeMaterialOwnership Instance;
+			return Instance;
+		}
+
+		UMaterialInterface* Acquire(UComposableCameraOcclusionFadeNode* Node,
+			UPrimitiveComponent* Component, int32 SlotIndex, UMaterialInterface* SourceMaterial)
+		{
+			TArray<FComposableCameraFadeSlotOwnership>& Slots = Components.FindOrAdd(Component);
+			if (Slots.Num() <= SlotIndex)
+			{
+				Slots.SetNum(Component->GetNumMaterials());
+			}
+			FComposableCameraFadeSlotOwnership& Slot = Slots[SlotIndex];
+			UMaterialInterface* CurrentMaterial = Component->GetMaterial(SlotIndex);
+			if (Slot.Owners.IsEmpty() || !Slot.bOwnsInstalledMaterial
+				|| CurrentMaterial != Slot.InstalledMaterial)
+			{
+				// An external material write starts a new baseline. A new explicit
+				// acquisition may fade it. Earlier owners lost their claim and must
+				// never be resurrected when the new owner releases; their remaining
+				// node-local records will release harmlessly as no-ops.
+				Slot.Owners.Reset();
+				Slot.OriginalMaterial = CurrentMaterial;
+				Slot.InstalledMaterial = nullptr;
+				Slot.bOwnsInstalledMaterial = false;
+			}
+
+			UMaterialInstanceDynamic* Override = Component->CreateDynamicMaterialInstance(SlotIndex, SourceMaterial);
+			if (!Override)
+			{
+				// A failed MID creation must not leave the source material written
+				// by CreateDynamicMaterialInstance or retain an ownerless GC root.
+				if (Component->GetMaterial(SlotIndex) == SourceMaterial)
+				{
+					Component->SetMaterial(SlotIndex, CurrentMaterial);
+				}
+				if (Slot.Owners.IsEmpty())
+				{
+					Slot.OriginalMaterial = nullptr;
+				}
+				if (!Slots.ContainsByPredicate([](const FComposableCameraFadeSlotOwnership& Entry)
+					{ return !Entry.Owners.IsEmpty(); }))
+				{
+					Components.Remove(Component);
+				}
+				return nullptr;
+			}
+
+			FComposableCameraFadeSlotOwner& Owner = Slot.Owners.AddDefaulted_GetRef();
+			Owner.Node = Node;
+			Owner.Material = Override;
+			Slot.InstalledMaterial = Override;
+			Slot.bOwnsInstalledMaterial = true;
+			return Override;
+		}
+
+		void Release(UComposableCameraOcclusionFadeNode* Node,
+			const TWeakObjectPtr<UPrimitiveComponent>& Component, int32 SlotIndex)
+		{
+			TArray<FComposableCameraFadeSlotOwnership>* Slots = Components.Find(Component);
+			if (!Slots || !Slots->IsValidIndex(SlotIndex))
+			{
+				return;
+			}
+			FComposableCameraFadeSlotOwnership& Slot = (*Slots)[SlotIndex];
+			const TWeakObjectPtr<UComposableCameraOcclusionFadeNode> OwnerKey(Node);
+			const int32 OwnerIndex = Slot.Owners.IndexOfByPredicate(
+				[&OwnerKey](const FComposableCameraFadeSlotOwner& Owner) { return Owner.Node == OwnerKey; });
+			if (OwnerIndex == INDEX_NONE)
+			{
+				return;
+			}
+
+			UPrimitiveComponent* Primitive = Component.Get();
+			const bool bValidSlot = Primitive && SlotIndex < Primitive->GetNumMaterials();
+			if (!bValidSlot || Primitive->GetMaterial(SlotIndex) != Slot.InstalledMaterial)
+			{
+				// Once another system replaces our material, no surviving owner
+				// may write during release. A later acquisition can reclaim it.
+				Slot.bOwnsInstalledMaterial = false;
+			}
+
+			const bool bWasInstalledOwner = OwnerIndex == Slot.Owners.Num() - 1;
+			Slot.Owners.RemoveAt(OwnerIndex, EAllowShrinking::No);
+			if (bWasInstalledOwner && Slot.bOwnsInstalledMaterial)
+			{
+				UMaterialInterface* Replacement = Slot.Owners.IsEmpty()
+					? Slot.OriginalMaterial.Get() : Slot.Owners.Last().Material.Get();
+				Primitive->SetMaterial(SlotIndex, Replacement);
+				Slot.InstalledMaterial = Replacement;
+			}
+
+			if (Slot.Owners.IsEmpty())
+			{
+				Slot.OriginalMaterial = nullptr;
+				Slot.InstalledMaterial = nullptr;
+				Slot.bOwnsInstalledMaterial = false;
+			}
+			if (!Slots->ContainsByPredicate([](const FComposableCameraFadeSlotOwnership& Entry)
+				{ return !Entry.Owners.IsEmpty(); }))
+			{
+				Components.Remove(Component);
+			}
+		}
+
+		virtual void AddReferencedObjects(FReferenceCollector& Collector) override
+		{
+			for (auto& ComponentEntry : Components)
+			{
+				for (FComposableCameraFadeSlotOwnership& Slot : ComponentEntry.Value)
+				{
+					Collector.AddReferencedObject(Slot.OriginalMaterial);
+					Collector.AddReferencedObject(Slot.InstalledMaterial);
+					for (FComposableCameraFadeSlotOwner& Owner : Slot.Owners)
+					{
+						Collector.AddReferencedObject(Owner.Material);
+					}
+				}
+			}
+		}
+
+		virtual FString GetReferencerName() const override
+		{
+			return TEXT("ComposableCameraOcclusionMaterialOwnership");
+		}
+
+	private:
+		TMap<TWeakObjectPtr<UPrimitiveComponent>, TArray<FComposableCameraFadeSlotOwnership>> Components;
+	};
+}
 
 #if !UE_BUILD_SHIPPING
 #include "Cameras/ComposableCameraCameraBase.h"
@@ -43,8 +201,9 @@ void UComposableCameraOcclusionFadeNode::OnInitialize_Implementation()
 	// Clear anything left over from a previous activation. A re-used node
 	// UObject could still hold records to destroyed components, and we want
 	// every activation to start from a clean slate.
-	RestoreAllOverrides();
-	PendingSweepHandle = FTraceHandle{};
+	OnEvaluationStopped();
+	// Register the GC referencer during initialization, outside node evaluation.
+	(void)FComposableCameraFadeMaterialOwnership::Get();
 
 	// One-shot misconfiguration warning: a node without an OcclusionMaterial
 	// silently does nothing at runtime; make the root cause visible to the
@@ -59,11 +218,22 @@ void UComposableCameraOcclusionFadeNode::OnInitialize_Implementation()
 
 void UComposableCameraOcclusionFadeNode::BeginDestroy()
 {
-	// Mandatory cleanup: any object still swapped to OcclusionMaterial when
-	// this node is destroyed would remain transparent forever. Restore now.
-	RestoreAllOverrides();
+	OnEvaluationStopped();
 
 	Super::BeginDestroy();
+}
+
+void UComposableCameraOcclusionFadeNode::OnEvaluationStopped()
+{
+	RestoreAllOverrides();
+	AppliedOcclusionMaterial = nullptr;
+	PendingSweepHandle = FTraceHandle{};
+	DesiredFadedScratch.Reset();
+	ProximityOverlapsScratch.Reset();
+#if !UE_BUILD_SHIPPING
+	bDebugSweepSubmittedThisTick = false;
+#endif
+	Super::OnEvaluationStopped();
 }
 
 void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
@@ -73,11 +243,15 @@ void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 	// with and without a PCM. Important for the Level Sequence authoring
 	// path where PCM is null.
 	UWorld* World = GetOwningCamera() ? GetOwningCamera()->GetWorld() : nullptr;
-	if (!World || !OcclusionMaterial)
+	if (!World || !IsValid(OcclusionMaterial))
 	{
-		// No world or no transparency material. Node is a no-op this tick.
-		// The null-material case was already logged at OnInitialize.
+		OnEvaluationStopped();
 		return;
+	}
+	if (AppliedOcclusionMaterial != OcclusionMaterial)
+	{
+		OnEvaluationStopped();
+		AppliedOcclusionMaterial = OcclusionMaterial;
 	}
 
 	// -- This is a position-agnostic node; OutCameraPose is passed through
@@ -369,20 +543,14 @@ void UComposableCameraOcclusionFadeNode::ApplyOcclusionMaterial(UPrimitiveCompon
 	Record.Component = Component;
 
 	const int32 NumSlots = Component->GetNumMaterials();
-	Record.OriginalMaterials.Reserve(NumSlots);
 	Record.OverrideMaterials.Reserve(NumSlots);
 
 	for (int32 SlotIdx = 0; SlotIdx < NumSlots; ++SlotIdx)
 	{
-		UMaterialInterface* Original = Component->GetMaterial(SlotIdx);
-		Record.OriginalMaterials.Add(Original);
-
-		// CreateDynamicMaterialInstance(slot, source) both creates the MID
-		// wrapping the source (our OcclusionMaterial) AND sets it as the
-		// component's slot material. We just capture the returned MID for
-		// symmetry / GC pinning.
-		UMaterialInstanceDynamic* MID = Component->CreateDynamicMaterialInstance(SlotIdx, OcclusionMaterial);
-		Record.OverrideMaterials.Add(MID);
+		// Explicit owner identity also covers an OcclusionMaterial that is
+		// already a MID: UE returns that shared MID rather than creating one.
+		Record.OverrideMaterials.Add(FComposableCameraFadeMaterialOwnership::Get().Acquire(
+			this, Component, SlotIdx, OcclusionMaterial));
 	}
 
 	AppliedMaterialOverrides.Add(MoveTemp(Record));
@@ -396,17 +564,11 @@ void UComposableCameraOcclusionFadeNode::RestoreAndRemoveOverrideAt(int32 Index)
 	}
 
 	FComposableCameraOcclusionMaterialOverride& Record = AppliedMaterialOverrides[Index];
-	if (UPrimitiveComponent* Comp = Record.Component.Get())
+	for (int32 SlotIdx = 0; SlotIdx < Record.OverrideMaterials.Num(); ++SlotIdx)
 	{
-		// Write originals back in their slot order. Guards against a rare case
-		// where the component grew / shrank its material array while we held
-		// the override. We only restore up to the lesser count, leaving any
-		// newly-added slots with whatever they currently hold.
-		const int32 NumToRestore = FMath::Min(Record.OriginalMaterials.Num(), Comp->GetNumMaterials());
-		for (int32 SlotIdx = 0; SlotIdx < NumToRestore; ++SlotIdx)
-		{
-			Comp->SetMaterial(SlotIdx, Record.OriginalMaterials[SlotIdx]);
-		}
+		// Release by weak identity even after component destruction. This also
+		// drops the registry's strong material references for dead primitives.
+		FComposableCameraFadeMaterialOwnership::Get().Release(this, Record.Component, SlotIdx);
 	}
 
 	AppliedMaterialOverrides.RemoveAtSwap(Index, EAllowShrinking::No);

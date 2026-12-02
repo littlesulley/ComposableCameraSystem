@@ -27,6 +27,7 @@ class UComposableCameraTypeAsset;
 class UComposableCameraComputeNodeBase;
 class AComposableCameraPlayerCameraManager;
 class FComposableCameraDebugDrawSink;
+struct FComposableCameraEvaluationCameraLifetime;
 
 using namespace ComposableCameraModifier;
 
@@ -382,6 +383,7 @@ public:
 public:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void Destroyed() override;
 	
 	void Initialize(AComposableCameraPlayerCameraManager* Manager);
 
@@ -447,6 +449,13 @@ public:
 	 */
 	void BeginPlayCamera();
 	[[nodiscard]] FComposableCameraPose TickCamera(float DeltaTime);
+
+	/** Shared by every evaluation leaf using this instance, including resumed leaves. */
+	TSharedPtr<FComposableCameraEvaluationCameraLifetime> AcquireEvaluationLifetime();
+
+	/** Release node-owned world effects when this camera stops contributing. */
+	void StopEvaluation();
+	bool IsEvaluationActive() const { return bEvaluationActive; }
 
 	/**
 	 * Force the next `TickCamera` (or `TickWithInputPose`) on this camera to walk
@@ -721,6 +730,11 @@ public:
 	FComposableCameraParameterBlock SourceParameterBlock;
 
 protected:
+	bool bEvaluationActive = false;
+
+	// Weak on the actor: tree leaves own the lifetime, so there is no ownership cycle.
+	TWeakPtr<FComposableCameraEvaluationCameraLifetime> EvaluationLifetime;
+
 	UPROPERTY(Transient)
 	TObjectPtr<AComposableCameraPlayerCameraManager> CameraManager;
 

@@ -19,11 +19,14 @@ public:
 	UComposableCameraFieldOfViewNode() { PaletteCategory = TEXT("Optics"); }
 
 public:
+	virtual void OnInitialize_Implementation() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
-protected:
-	
+private:
+	// Node-owned history avoids feedback from later FOV-writing nodes.
+	double SmoothedDynamicFoV { -1.0 };
+
 public:
 	// The default FOV.
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters)
@@ -41,14 +44,15 @@ public:
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (ClampMin = 1.f, ClampMax = 180.f, Units = "deg", EditCondition = "bDynamicFov", EditConditionHides))
 	float MaxFoV { 120.f };
 
-	// FOV damping if bDynamicFoV.
+	// Seconds for dynamic FOV to settle by 99%. Zero applies the solved FOV immediately.
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bDynamicFov", EditConditionHides))
 	float FoVDamping { 0.5f };
 
-	// This sets the object screen size where the camera will stop dynamically zooming.
-	// A value of 100% will fill have the subject fill the frame.
+	// Desired maximum width/height of the tracked group's projected bounds, in percent.
+	// A value of 100% fills the frame along the group's larger projected dimension.
 	// Smaller percentages will provide some overscan and framing room around the subject.
 	// Larger numbers will have the camera push in.
+	// Zero or an invalid value falls back to FieldOfView clamped to MinFoV/MaxFoV.
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (ClampMin = 0.f, ClampMax = 200.f, Units = "%", EditCondition = "bDynamicFov", EditConditionHides))
 	float DesiredTargetViewportSize { 40.f };
 

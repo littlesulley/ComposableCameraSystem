@@ -1,6 +1,6 @@
 # ComposableCameraSystem Editor Design
 
-Updated: 2026-11-22
+Updated: 2026-12-01
 
 This document describes the current editor module. It replaces the old
 phase-by-phase implementation plan. Runtime architecture lives in
@@ -121,6 +121,18 @@ Asset open / rebuild
 ```
 
 `EditorGraph` is transient. Do not rely on it for serialized truth.
+
+Rebuild keeps camera and compute lookup arrays parallel to the serialized
+template arrays, including null holes. Every execution/data/variable endpoint
+requires both a valid index and a non-null graph node. A missing endpoint drops
+that edge; surviving nodes never inherit its index, and missing execution steps
+are not silently bridged. Sync rebuilds dense indices from the surviving graph
+while retaining variable-node GUID identity.
+
+The temporary CR08 review automation and its DataValidation-only dependency
+were removed at the user's request on 2026-12-01. Historical reproduction
+evidence remains in BugLog. The sparse-rebuild repair still needs IDE-side
+save/reload verification.
 
 ## 5. Node Identity
 

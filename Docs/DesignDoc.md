@@ -1,6 +1,6 @@
 # ComposableCameraSystem Design
 
-Updated: 2026-11-21
+Updated: 2026-12-02
 
 This document describes the current runtime architecture of the UE 5.6
 ComposableCameraSystem plugin. It is intentionally compact. Implementation
@@ -52,6 +52,9 @@ PCM::UpdateCamera
                  -> finished transitions collapse
             -> PatchManager::Apply on tree output
        -> auto-pop active transient context if its camera finished
+       -> prune finished transitions in all live Context roots without evaluating them
+       -> prune retired Context observations
+  -> release world effects on cameras no longer evaluated
   -> PCM modifiers
   -> FMinimalViewInfo projection
 ```
@@ -70,13 +73,23 @@ tree snapshot.
 - If the context already exists below the top, `EnsureContext` moves it to the
   top. Position matters.
 - The top entry is active. Base context cannot be popped.
-- Popping an inactive context destroys it immediately.
+- Popping an inactive context removes its logical entry and releases its tree ownership.
 - Popping the active context resumes the previous context in place.
 - Transient contexts auto-pop when their running camera finishes.
-- Popped contexts that still feed a transition move to `PendingDestroyEntries`
-  until the transition finishes.
+- Evaluation may synchronously retire a source and invoke external OnDestroyed
+  handlers. Pose write-back re-finds the original Director identity; auto-pop
+  applies only if that Director is still top. A same-name replacement is a new
+  entry. The already computed frame pose is returned without recursively
+  evaluating a replacement context.
+- Each Director has a unique UObject identity, even when a popped Context name is reused.
+- Popped directors release their roots immediately. Captured subtrees retain camera
+  ownership; pending entries only observe retired roots weakly until all paths release them.
 - Non-top transient contexts can be implicitly demoted to pending destruction
   when an inter-context activation replaces them.
+- Demotion snapshots the initial Director identities, then re-finds each entry
+  before retirement. Candidates removed or moved to top by destruction callbacks
+  are skipped; newly created Directors, including same-name replacements, belong
+  to their own activation operation.
 - `PushTemporaryContext` is the internal exception to configured names. It
   creates a collision-free caller-owned Context only above an existing base
   Context. Scoped systems must retain its returned name and pop it; they must
@@ -107,6 +120,15 @@ Director evaluation order:
 Patch overlays are therefore context-local and happen after all camera
 transition blending inside that context.
 
+Activation can retire an old camera synchronously. Tree activation publishes
+its new target before releasing old ownership, allowing a nested callback's
+activation to remain the latest state. Director mirrors the actual tree after
+callbacks, and PCM mirrors the current Context Stack. A Director activation or
+reactivation returns its newly created instance only if it remains that tree's
+target; creation failure or supersession returns null. PCM activation continues
+to return the actual active camera. A superseded request cannot publish its
+initialization delegate or apply proxy setup to the callback's replacement camera.
+
 ## 6. Evaluation Tree
 
 `UComposableCameraEvaluationTree` is Tier 2: per-context camera blending.
@@ -121,17 +143,41 @@ Important rules:
 
 - Right child is the target / dominant camera.
 - Left child is source while a transition runs.
-- Finished transitions collapse by destroying the left/source subtree and
-  promoting the right/target subtree.
+- Finished transitions collapse by releasing the left/source path and promoting
+  the right/target subtree. Removing a path does not destroy a shared camera.
+- Collapse traverses captured reference subtrees too. A completed transition
+  reached through a snapshot must release its source even when its original
+  Director is suspended or retired. Finished wrappers evaluate only their target.
+- After active evaluation, the stack also normalizes suspended roots. This is
+  structural cleanup only: unfinished transitions remain paused, and frozen
+  reference poses are unchanged. No lower Director or Patch is evaluated.
+- Each cleanup invocation memoizes shared-node replacements using weak pointers.
+  Activation, root release or nested cleanup invalidates an interrupted pass,
+  preventing its remaining writes from overwriting callback-created topology.
+  Later passes finish partial cleanup, including nodes whose source was already
+  released. No memoized result adds an owning path or extends camera lifetime.
 - Reference leaves capture tree topology at creation time. They do not follow
   later root mutations.
 - Reference leaves evaluate the captured subtree directly. They do not call back
   into `Director::Evaluate`.
 - A captured DAG can reference the same camera UObject through more than one
   path. Leaf and wrapper memoization prevents duplicate per-frame node ticks.
+- Evaluation retains the root and each selected child/snapshot edge locally
+  across synchronous callbacks. Replacing an edge cannot free a node while it
+  executes. The captured inputs finish the current frame and remain memoized
+  even if a callback replaces an edge; that replacement is consumed next frame.
+  Evaluation never writes old root/child ownership back into the current tree.
 
 Inter-context blends use reference leaves so the source context can keep
 animating through the blend without creating cycles.
+
+Each camera has one shared evaluation lifetime token. Every leaf, including a
+new leaf for Resume of the same instance, acquires that token before the old
+path is released. The final leaf owner destroys the actor. The actor holds only
+a weak token; tree ARO walks retain the actual UObject references. Canceled or
+overlapping blends therefore need no name-based or single-transition cleanup
+callbacks. Non-tree cameras (Mixing children, Sequencer and Patch evaluators)
+retain their existing explicit owners and teardown paths.
 
 ## 7. Camera Type Assets
 
@@ -225,6 +271,10 @@ input pose
 Compute nodes run in the camera BeginPlay path. They seed data before normal
 per-frame camera nodes run.
 
+Mixing keeps missing child slots aligned with their weights. Angle interpolation
+skips zero contributions before dividing by accumulated weight; no contributing
+rotations resolve to ZeroRotator. Valid positive-weight interpolation is unchanged.
+
 The Math palette supplies per-frame Scalar arithmetic, Clamp, Remap Range,
 Lerp, Sample Curve, Select, Float To Double and Double To Float nodes. They
 derive from camera nodes, run on Start, publish `Result`, and preserve the
@@ -259,6 +309,33 @@ Struct pins use `FInstancedStruct` storage for non-POD structs. Enum pins use
 canonical integer storage. Delegate pins live in the parameter block and bind by
 reflection during activation.
 
+Actor/Object values are owned by GC-visible canonical slots. Raw byte fields
+are write-time snapshots only; reads, copies and parameter application use the
+canonical references. Parameter values retain a serialized migration marker so
+an explicit null cannot be replaced with an older compatibility-map reference.
+
+Camera lifetime and contribution are separate. PCM registers cameras weakly at
+initialization and, after the complete tree plus Patch pass, calls StopEvaluation
+on cameras that no longer tick. Nodes release reversible world effects through
+OnEvaluationStopped without losing their normal runtime state. EndPlay and
+Destroyed also release effects; the latter covers editor-world Sequencer actors
+that never began play. Frozen sources release effects when no live path ticks them.
+Runtime Patch evaluators explicitly join their owning PCM's weak evaluation
+registry after construction, while retaining Initialize(nullptr) and remaining
+outside PCM Action binding. Their world effects therefore stop when the Context
+is suspended, without destroying the evaluator or resetting Patch state.
+
+OcclusionFade maintains a shared owner list per primitive material slot. The
+most recently acquired surviving owner supplies the override; final release
+restores the original material. An external material write invalidates the old
+owners before a later acquisition records a new baseline.
+
+ViewTarget proxies refresh component-owned aspect ratio, post-process blend
+weight and optional axis constraint each frame. Removing the axis override
+restores the LocalPlayer policy. Dynamic FOV changes the lens angle to fit the
+projected union of valid target bounds using this frame's pose; aim remains
+the responsibility of upstream nodes.
+
 ## 9. Transitions
 
 Transitions derive from `UComposableCameraTransitionBase`.
@@ -270,6 +347,13 @@ Transition selection order:
 3. source type asset exit transition.
 4. target type asset enter transition.
 5. hard cut.
+
+PCM loads the configured transition table before Super::InitializeFor can
+activate or update a camera and retains it through a transient TObjectPtr.
+ResolveTransition never loads from disk. A missing asset logs once during
+initialization and falls back through the normal chain. Changing project
+configuration applies to subsequently initialized PCMs; packaged asset
+availability remains subject to the project's cook configuration.
 
 A transition receives source pose, target pose, and delta time. It emits one
 pose. It must not own camera lifecycle. On activation the base transition caches
@@ -465,6 +549,15 @@ Expiration channels:
 Bulk expiration operates on manager-owned Patch instances. Retaining the
 caller-facing handle is never required for context-wide cleanup. Individual and
 bulk expiration share duration-override and idempotent exit-envelope behavior.
+
+An Apply pass uses a GC-tracked snapshot of its initial instances in layer order.
+Callback-added Patches start on the next pass; callback-destroyed instances stop
+contributing immediately. Expired instances leave the active collection and
+publish terminal state before evaluator destruction invokes external handlers.
+The sweep re-finds each instance by identity after earlier callbacks. Recursive
+Apply returns its input pose. DestroyAll rejects additions until it returns and
+ignores recursive teardown, so destruction callbacks cannot refill a retiring
+manager or invalidate a retained iteration index.
 
 Sequencer patch overlays use a component-local path with stateless section
 envelopes. They still tick patch evaluators and blend in layer order.
@@ -1168,6 +1261,9 @@ the index. Constrained simplification remains a replaceable bake optimization.
 - Base context is never popped.
 - Inter-context blends use captured tree snapshots, not live director recursion.
 - Evaluation tree transition nodes are pose-only.
+- Context names never identify deferred destruction; camera retirement follows
+  the final evaluation-leaf owner, including captured and resumed paths.
+- Actor/Object reads never reconstruct references from raw byte snapshots.
 - Modifier value transitions never create Evaluation Tree nodes or own camera
   lifecycle.
 - In-place Modifier binding state cannot be discarded until exit restores the
@@ -1185,8 +1281,12 @@ the index. Constrained simplification remains a replaceable bake optimization.
   explicit opt-in.
 - Patch overlays run after tree evaluation.
 - Bulk Patch cleanup does not depend on public handle lifetime.
+- Synchronous callbacks cannot invalidate an evaluation pass's owned objects or
+  make its cleanup operate on a different instance through a stale index.
 - Graph assets are durable source. `EditorGraph` is transient.
 - Runtime data-block slot shape and byte bounds must both be valid.
+- Generic POD Struct parameters retain their source UScriptStruct and require an
+  exact match with the destination type. Equal byte sizes are not compatibility.
 - Hot paths must not allocate without a clear reason.
 - UObject member fields / UPROPERTY references use `TObjectPtr`.
 - New runtime logs use `LogComposableCameraSystem`.

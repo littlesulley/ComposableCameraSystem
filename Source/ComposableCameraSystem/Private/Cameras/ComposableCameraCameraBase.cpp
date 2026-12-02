@@ -6,6 +6,7 @@
 #include "Camera/CameraComponent.h"
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraDebugSnapshot.h"
+#include "Core/ComposableCameraEvaluationTree.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Debug/ComposableCameraDebugDrawSink.h"
@@ -293,6 +294,7 @@ void AComposableCameraCameraBase::BeginPlay()
 
 void AComposableCameraCameraBase::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	StopEvaluation();
 	Super::EndPlay(EndPlayReason);
 
 	OnPreTick.Clear();
@@ -304,6 +306,43 @@ void AComposableCameraCameraBase::EndPlay(const EEndPlayReason::Type EndPlayReas
 	PostCameraTickActions.Reset();
 	PreNodeTickActions.Reset();
 	PostNodeTickActions.Reset();
+}
+
+void AComposableCameraCameraBase::Destroyed()
+{
+	// Editor-world Sequencer cameras may never receive BeginPlay/EndPlay.
+	StopEvaluation();
+	Super::Destroyed();
+}
+
+void AComposableCameraCameraBase::StopEvaluation()
+{
+	bEvaluationActive = false;
+	for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+	{
+		if (IsValid(Node))
+		{
+			Node->OnEvaluationStopped();
+		}
+	}
+	for (UComposableCameraComputeNodeBase* Node : ComputeNodes)
+	{
+		if (IsValid(Node))
+		{
+			Node->OnEvaluationStopped();
+		}
+	}
+}
+
+TSharedPtr<FComposableCameraEvaluationCameraLifetime> AComposableCameraCameraBase::AcquireEvaluationLifetime()
+{
+	TSharedPtr<FComposableCameraEvaluationCameraLifetime> Lifetime = EvaluationLifetime.Pin();
+	if (!Lifetime)
+	{
+		Lifetime = MakeShared<FComposableCameraEvaluationCameraLifetime>(this);
+		EvaluationLifetime = Lifetime;
+	}
+	return Lifetime;
 }
 
 void AComposableCameraCameraBase::Initialize(AComposableCameraPlayerCameraManager* Manager)
@@ -322,6 +361,7 @@ void AComposableCameraCameraBase::Initialize(AComposableCameraPlayerCameraManage
 	// there is no PCM to hook into.
 	if (Manager)
 	{
+		Manager->RegisterCameraForEvaluation(this);
 		Manager->BindCameraActionsForNewCamera(this);
 	}
 }
@@ -770,6 +810,7 @@ FComposableCameraPose AComposableCameraCameraBase::TickWithInputPose(
 
 FComposableCameraPose AComposableCameraCameraBase::TickCamera(float DeltaTime)
 {
+	bEvaluationActive = true;
 	SCOPE_CYCLE_COUNTER(STAT_CCS_Camera_TickCamera);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_Camera_TickCamera);
 	// Read the cached trace name from Initialize. Never allocate a fresh

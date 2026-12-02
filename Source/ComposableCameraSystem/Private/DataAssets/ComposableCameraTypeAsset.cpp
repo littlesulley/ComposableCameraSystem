@@ -15,6 +15,36 @@
 
 namespace ComposableCameraTypeAssetPrivate
 {
+	/** Import complete values through canonical object slots; raw copies are POD-only. */
+	static bool CopyParameterIntoByteSlot(const FComposableCameraParameterBlock& Parameters,
+		FName Name, FComposableCameraRuntimeDataBlock& DataBlock, int32 Offset,
+		int32 Size, EComposableCameraPinType PinType, const UScriptStruct* StructType)
+	{
+		const auto* Shape = DataBlock.SlotShapes.Find(Offset);
+		if (!Shape || Shape->PinType != PinType || Shape->Size != Size
+			|| Size <= 0 || Offset < 0 || Offset > DataBlock.Storage.Num() - Size) return false;
+		if (PinType == EComposableCameraPinType::Struct
+			&& (!StructType || Shape->StructType != StructType)) return false;
+		if (PinType == EComposableCameraPinType::Actor)
+		{
+			AActor* Value = nullptr;
+			if (Size != sizeof(Value) || !DataBlock.ActorReferenceSlots.Contains(Offset)
+				|| !Parameters.Get<AActor*>(Name, Value)) return false;
+			DataBlock.WriteValue<AActor*>(Offset, Value);
+			return true;
+		}
+		if (PinType == EComposableCameraPinType::Object)
+		{
+			UObject* Value = nullptr;
+			if (Size != sizeof(Value) || !DataBlock.ObjectReferenceSlots.Contains(Offset)
+				|| !Parameters.Get<UObject*>(Name, Value)) return false;
+			DataBlock.WriteValue<UObject*>(Offset, Value);
+			return true;
+		}
+		return Parameters.CopyRawTo(Name, DataBlock.Storage.GetData() + Offset,
+			Size, PinType, StructType) == Size;
+	}
+
 	/**
 	 * Parse a variable's InitialValueString into a destination byte span using
 	 * the same parser the DataTable row activation path uses.
@@ -30,11 +60,12 @@ namespace ComposableCameraTypeAssetPrivate
 	 */
 	static void ApplyInitialValueToSlot(
 		const FComposableCameraInternalVariable& Var,
-		uint8* Dest,
+		FComposableCameraRuntimeDataBlock& DataBlock,
+		int32 Offset,
 		int32 DestSize,
 		const TCHAR* OwnerName)
 	{
-		if (Var.InitialValueString.IsEmpty() || Dest == nullptr || DestSize <= 0)
+		if (Var.InitialValueString.IsEmpty() || DestSize <= 0)
 		{
 			return;
 		}
@@ -64,7 +95,8 @@ namespace ComposableCameraTypeAssetPrivate
 		// authored value was the right SIZE but the wrong TYPE (e.g., Int32
 		// 4 B serialized into what is now a Float 4 B slot) also gets rejected
 		// instead of silently delivering wrong-shape bytes.
-		Scratch.CopyRawTo(Var.VariableName, Dest, DestSize, Var.VariableType);
+		CopyParameterIntoByteSlot(Scratch, Var.VariableName, DataBlock, Offset,
+			DestSize, Var.VariableType, Var.StructType);
 	}
 }
 
@@ -538,8 +570,8 @@ FComposableCameraRuntimeDataBlock UComposableCameraTypeAsset::BuildRuntimeDataLa
 		{
 			return;
 		}
-		Scratch.CopyRawTo(Name, DataBlock.Storage.GetData() + Offset, Size, PinType);
-		DataBlock.RefreshReferenceSlot(Offset);
+		ComposableCameraTypeAssetPrivate::CopyParameterIntoByteSlot(Scratch, Name, DataBlock,
+			Offset, Size, PinType, StructType);
 	};
 
 	// --- Seed per-instance default override slots ---
@@ -1219,17 +1251,11 @@ void UComposableCameraTypeAsset::ApplyParameterBlock(
 			return false;
 		}
 		// Strict CopyRawTo: only succeeds when caller's parameter PinType
-		// matches the slot's PinType AND Data.Num() == Size exactly. Stale
+		// matches the slot's PinType, exact Struct identity and byte size. Stale
 		// caller values that have the right name but the wrong shape are
 		// rejected. Runtime falls back to whatever the slot already holds
 		// (zero-init or initial-value seed).
-		const int32 Copied = Parameters.CopyRawTo(Name, DataBlock.Storage.GetData() + Offset, Size, PinType);
-		if (Copied > 0)
-		{
-			DataBlock.RefreshReferenceSlot(Offset);
-			return true;
-		}
-		return false;
+		return CopyParameterIntoByteSlot(Parameters, Name, DataBlock, Offset, Size, PinType, StructType);
 	};
 
 	auto SeedFromInitialValue = [&DataBlock, this](
@@ -1267,8 +1293,7 @@ void UComposableCameraTypeAsset::ApplyParameterBlock(
 		{
 			return;
 		}
-		ApplyInitialValueToSlot(Var, DataBlock.Storage.GetData() + Offset, Size, *GetName());
-		DataBlock.RefreshReferenceSlot(Offset);
+		ApplyInitialValueToSlot(Var, DataBlock, Offset, Size, *GetName());
 	};
 
 	// --- Exposed parameters ---

@@ -161,6 +161,10 @@ public:
 
 	void Initialize(AComposableCameraCameraBase* InOwningCamera, AComposableCameraPlayerCameraManager* InPlayerCameraManager);
 	void TickNode(float DeltaTime, const FComposableCameraPose CurrentCameraPose, FComposableCameraPose& OutCameraPose);
+
+	/** Release reversible world effects when this camera stops evaluating or
+	 *  ends play. Must be idempotent; resuming evaluation reuses node state. */
+	virtual void OnEvaluationStopped() {}
 	
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Node",
 		meta = (DeprecatedFunction, DeprecationMessage = "Use GetOwningCameraTags instead."))

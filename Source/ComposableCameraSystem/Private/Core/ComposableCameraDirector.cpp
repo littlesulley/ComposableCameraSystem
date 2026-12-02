@@ -164,7 +164,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ResumeCamera(AComposable
 	}
 
 	EvaluationTree->OnActivateNewCamera(InResumeCamera, Transition);
-	RunningCamera = InResumeCamera;
+	RunningCamera = EvaluationTree->GetRunningCamera();
 
 	return RunningCamera;
 }
@@ -253,7 +253,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCamera(
 			World, CameraClass, InitialTransform, TEXT("Director::ActivateNewCamera (DataAsset)"));
 		if (!NewCamera)
 		{
-			return RunningCamera;
+			return nullptr;
 		}
 
 		if (bIsTransient)
@@ -301,10 +301,13 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCamera(
 		}
 
 		EvaluationTree->OnActivateNewCamera(NewCamera, Transition, ActivationParams.bFreezeSourceCamera);
-		RunningCamera = NewCamera;
+		RunningCamera = EvaluationTree->GetRunningCamera();
+		// Retirement callbacks may supersede this activation. Returning their
+		// camera would let the caller apply this request's setup to another actor.
+		return IsValid(NewCamera) && RunningCamera == NewCamera ? NewCamera : nullptr;
 	}
 
-	return RunningCamera;
+	return nullptr;
 }
 
 AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCamera(
@@ -337,7 +340,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCamera(
 			World, CameraClass, InitialTransform, TEXT("Director::ActivateNewCamera (Instance)"));
 		if (!NewCamera)
 		{
-			return RunningCamera;
+			return nullptr;
 		}
 
 		if (bIsTransient)
@@ -378,10 +381,11 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCamera(
 		}
 
 		EvaluationTree->OnActivateNewCamera(NewCamera, Transition, ActivationParams.bFreezeSourceCamera);
-		RunningCamera = NewCamera;
+		RunningCamera = EvaluationTree->GetRunningCamera();
+		return IsValid(NewCamera) && RunningCamera == NewCamera ? NewCamera : nullptr;
 	}
 
-	return RunningCamera;
+	return nullptr;
 }
 
 AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCameraWithReferenceSource(
@@ -397,7 +401,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCameraWithRef
 		"Director::ActivateNewCameraWithReferenceSource (DataAsset): SourceDirector is null. "
 		"Inter-context activation requires a valid source director.")))
 	{
-		return RunningCamera;
+		return nullptr;
 	}
 
 	bool bPreserveCameraPose = ActivationParams.bPreserveCameraPose;
@@ -424,7 +428,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCameraWithRef
 			World, CameraClass, InitialTransform, TEXT("Director::ActivateNewCameraWithReferenceSource (DataAsset)"));
 		if (!NewCamera)
 		{
-			return RunningCamera;
+			return nullptr;
 		}
 
 		if (bIsTransient)
@@ -473,10 +477,11 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCameraWithRef
 
 		// Wire up the reference leaf: source Director is referenced live (or frozen) in the evaluation tree.
 		EvaluationTree->OnActivateNewCameraWithReferenceSource(NewCamera, Transition, SourceDirector, ActivationParams.bFreezeSourceCamera);
-		RunningCamera = NewCamera;
+		RunningCamera = EvaluationTree->GetRunningCamera();
+		return IsValid(NewCamera) && RunningCamera == NewCamera ? NewCamera : nullptr;
 	}
 
-	return RunningCamera;
+	return nullptr;
 }
 
 AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCameraWithReferenceSource(
@@ -492,7 +497,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCameraWithRef
 		"Director::ActivateNewCameraWithReferenceSource (Instance): SourceDirector is null. "
 		"Inter-context activation requires a valid source director.")))
 	{
-		return RunningCamera;
+		return nullptr;
 	}
 
 	bool bPreserveCameraPose = ActivationParams.bPreserveCameraPose;
@@ -518,7 +523,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCameraWithRef
 			World, CameraClass, InitialTransform, TEXT("Director::ActivateNewCameraWithReferenceSource (Instance)"));
 		if (!NewCamera)
 		{
-			return RunningCamera;
+			return nullptr;
 		}
 
 		if (bIsTransient)
@@ -564,10 +569,11 @@ AComposableCameraCameraBase* UComposableCameraDirector::ActivateNewCameraWithRef
 		}
 
 		EvaluationTree->OnActivateNewCameraWithReferenceSource(NewCamera, Transition, SourceDirector, ActivationParams.bFreezeSourceCamera);
-		RunningCamera = NewCamera;
+		RunningCamera = EvaluationTree->GetRunningCamera();
+		return IsValid(NewCamera) && RunningCamera == NewCamera ? NewCamera : nullptr;
 	}
 
-	return RunningCamera;
+	return nullptr;
 }
 
 AComposableCameraCameraBase* UComposableCameraDirector::ReactivateCurrentCamera(
@@ -578,7 +584,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ReactivateCurrentCamera(
 	if (!RunningCamera || !PlayerCameraManager)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT("ReactivateCurrentCamera: no running camera or no PlayerCameraManager."));
-		return RunningCamera;
+		return nullptr;
 	}
 
 	FTransform InitialTransform {
@@ -592,7 +598,7 @@ AComposableCameraCameraBase* UComposableCameraDirector::ReactivateCurrentCamera(
 			World, CameraClass, InitialTransform, TEXT("Director::ReactivateCurrentCamera"));
 		if (!NewCamera)
 		{
-			return RunningCamera;
+			return nullptr;
 		}
 
 		NewCamera->bIsTransient = false;
@@ -622,10 +628,11 @@ AComposableCameraCameraBase* UComposableCameraDirector::ReactivateCurrentCamera(
 		}
 
 		EvaluationTree->OnActivateNewCamera(NewCamera, Transition);
-		RunningCamera = NewCamera;
+		RunningCamera = EvaluationTree->GetRunningCamera();
+		return IsValid(NewCamera) && RunningCamera == NewCamera ? NewCamera : nullptr;
 	}
 
-	return RunningCamera;
+	return nullptr;
 }
 
 AComposableCameraCameraBase* UComposableCameraDirector::ResumeCurrentCameraWithReferenceSource(
@@ -668,8 +675,9 @@ AComposableCameraCameraBase* UComposableCameraDirector::ResumeCurrentCameraWithR
 	EvaluationTree->OnResumeCurrentTreeWithReferenceSource(
 		TransitionInstance, SourceDirector, bFreezeSourceCamera);
 
-	// RunningCamera unchanged. It was already the correct camera before
-	// this call and remains so after the tree is rewrapped.
+	// Transition setup can invoke user callbacks. The tree is authoritative
+	// if one of those callbacks changed the camera while resuming.
+	RunningCamera = EvaluationTree->GetRunningCamera();
 	return RunningCamera;
 }
 
@@ -719,7 +727,8 @@ void UComposableCameraDirector::DestroyAllCameras()
 	{
 		PatchManager->DestroyAll();
 	}
-	RunningCamera = nullptr;
+	// Destruction callbacks can install a replacement tree on this director.
+	RunningCamera = EvaluationTree ? EvaluationTree->GetRunningCamera() : nullptr;
 }
 
 void UComposableCameraDirector::BuildDebugSnapshot(FComposableCameraContextSnapshot& OutSnapshot) const

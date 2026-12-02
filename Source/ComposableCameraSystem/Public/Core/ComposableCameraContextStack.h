@@ -12,6 +12,7 @@ class UComposableCameraDirector;
 class UComposableCameraTransitionBase;
 class UComposableCameraTransitionDataAsset;
 class AComposableCameraPlayerCameraManager;
+struct FComposableCameraEvaluationTreeNode;
 
 /**
  * A single entry in the camera context stack.
@@ -32,6 +33,9 @@ struct FComposableCameraContextEntry
 
 	/** Last evaluated pose from this context. Used for inter-context blending on pop. */
 	FComposableCameraPose LastPose;
+
+	/** Non-owning retirement observation; active snapshots own the actual tree. */
+	TWeakPtr<FComposableCameraEvaluationTreeNode> RetiredRoot;
 };
 
 /**
@@ -53,9 +57,8 @@ struct FComposableCameraContextEntry
  * the new context's tree gets a reference leaf that evaluates the previous context's Director live,
  * enabling smooth blending between contexts.
  *
- * Popped contexts with transitions enter a "pending destruction" state: their Director stays alive
- * and is evaluated through the reference leaf during the transition. Once the transition finishes,
- * the pending context's cameras are destroyed and the entry is removed.
+ * Popped directors release their tree ownership. Captured subtrees retain camera lifetimes;
+ * pending entries only observe those roots until the final snapshot is released.
  */
 UCLASS(ClassGroup = ComposableCameraSystem)
 class COMPOSABLECAMERASYSTEM_API UComposableCameraContextStack : public UObject
@@ -149,47 +152,10 @@ public:
 	[[nodiscard]] FComposableCameraPose Evaluate(float DeltaTime);
 
 	/**
-	 * After an inter-context activation, demote every non-top entry whose
-	 * running camera is transient into `PendingDestroyEntries`, treating each
-	 * one as an implicit pop whose cleanup is bound to `ActivatingTransition`.
-	 *
-	 * Motivating scenario (the reason this exists):
-	 *   1. Gameplay runs camera A.
-	 *   2. Push Transient context with transient camera B (LifeTime 4s,
-	 *      transition 5s).
-	 *   3. Mid-push-transition, the caller invokes ActivateCamera(A, Gameplay)
-	 *      to flip back to Gameplay. `EnsureContext(Gameplay)` rearranges the
-	 *      stack to `[Transient, Gameplay]`; Transient drops off the top.
-	 *   4. With only-top-scans-for-auto-pop semantics, Transient is now
-	 *      permanently stuck on the stack: its camera B is no longer at the
-	 *      top so the auto-pop loop in `Evaluate` never inspects it, and its
-	 *      LifeTime expiring does not trigger any cleanup.
-	 *
-	 * Fix: at the end of the inter-context activation that caused the
-	 * demotion, call this method with the activation's blend transition.
-	 * Each non-top entry with a transient `RunningCamera` is removed from
-	 * `Entries`, inserted into `PendingDestroyEntries`, and a lambda is
-	 * registered on `ActivatingTransition->OnTransitionFinishesDelegate` so
-	 * its director is destroyed + the pending entry removed exactly when the
-	 * blend resolves. Matches the semantics of an explicit `PopContext` for
-	 * that context.
-	 *
-	 * Why the delegate (instead of immediate destruction): the activation's
-	 * new tree captures the Transient director's tree root as a RefLeaf
-	 * snapshot. Destroying the transient camera immediately would leave the
-	 * RefLeaf chain walking into `PendingKill` leaves during the blend. The
-	 * same class of bug the `PendingDestroyOldRoots` defer fix addresses on
-	 * the target-director side. The blend finish is the earliest moment the
-	 * transient camera is reachable from no live tree.
-	 *
-	 * Non-transient entries that happen to be below the top are left alone;
-	 * they are the caller's responsibility (e.g. a UI context temporarily
-	 * suspended behind gameplay stays suspended).
-	 *
-	 * No-op if `ActivatingTransition` is null (camera-cut inter-context
-	 * activation); in that case nothing is blending so any transient entry
-	 * pushed below the top is destroyed immediately to match the single-
-	 * frame semantics of a cut.
+	 * Remove non-top transient contexts after inter-context activation.
+	 * Their directors release owned trees immediately; any captured subtree
+	 * keeps its cameras alive until the final reference path is released.
+	 * ActivatingTransition is retained for source compatibility.
 	 */
 	void DemoteNonTopTransientContextsToPending(UComposableCameraTransitionBase* ActivatingTransition);
 
@@ -211,10 +177,14 @@ private:
 	TArray<FComposableCameraContextEntry> Entries;
 
 	/** Contexts that have been popped but are kept alive during their pop transition.
-	 * Their Directors are still evaluated via reference leaves in the resume context's tree.
-	 * Cleaned up when the transition finishes. */
+	 * Their retired roots are observed weakly while captured snapshots retain camera ownership.
+	 * Pruned after the final snapshot releases the retired root. */
 	UPROPERTY(Transient)
 	TArray<FComposableCameraContextEntry> PendingDestroyEntries;
+
+	/** Release one exact Director instance; names never identify deferred cleanup. */
+	void RetireContext(FComposableCameraContextEntry Entry);
+	void PruneRetiredContexts();
 
 	/** Find the index of a context by name. Returns INDEX_NONE if not found. */
 	int32 FindContextIndex(FName ContextName) const;

@@ -159,10 +159,10 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 	/** Lookup: InternalVariableName ->byte offset in Storage. */
 	TMap<FName, int32> InternalVariableOffsets;
 
-	/** Object-reference slots mirrored from raw storage for explicit GC collection. */
+	/** Authoritative Actor references. Storage bytes are only a write-time snapshot. */
 	TMap<int32, TObjectPtr<AActor>> ActorReferenceSlots;
 
-	/** Object-reference slots mirrored from raw storage for explicit GC collection. */
+	/** Authoritative Object references. Collectors may rewrite these entries later. */
 	TMap<int32, TObjectPtr<UObject>> ObjectReferenceSlots;
 
 	/** Per-slot shape metadata: pin type + size in bytes. Populated at
@@ -277,8 +277,8 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 	 *  CopyScriptStruct out of the typed slot in StructSlots.
 	 *
 	 *  UObject-derived pointer T (e.g. `UCurveFloat*`, `AActor*`,
-	 *  `UComposableCameraTypeAsset*`): after the byte-storage memcpy, the
-	 *  resolved pointer is checked against `T::StaticClass()` via `IsA`.
+	 *  `UComposableCameraTypeAsset*`): reads the GC-visible reference map,
+	 *  then checks the resolved pointer against `T::StaticClass()` via `IsA`.
 	 *  Mismatch -> returns nullptr. The data block stores object/actor
 	 *  pointers class-erased (every Object/Actor pin collapses to a single
 	 *  `EComposableCameraPinType::Object` or `Actor`), so a stale asset, a
@@ -388,27 +388,30 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 		{
 			return T{};
 		}
-		T Result;
-		FMemory::Memcpy(&Result, Storage.GetData() + Offset, sizeof(T));
-
-		// Class-constraint guard for UObject-derived pointer reads. The
-		// shape guard above already ensured we're reading from a real
-		// Object/Actor slot, so `Result` is either nullptr or a properly-
-		// stored UObject pointer (written via the matching WriteValue
-		// shape guard). The remaining attack: the slot legitimately holds
-		// a UObject of the wrong subclass (e.g., a `UCurveVector` in a
-		// slot the consumer reads as `UCurveFloat*`). IsA filters that
-		// without risking a deref on a random pointer.
 		if constexpr (std::is_pointer_v<T>
 			&& std::is_base_of_v<UObject, std::remove_pointer_t<T>>)
 		{
-			if (Result && !Result->IsA(std::remove_pointer_t<T>::StaticClass()))
+			UObject* Object = nullptr;
+			if constexpr (std::is_base_of_v<AActor, std::remove_pointer_t<T>>)
+			{
+				if (const auto* Slot = ActorReferenceSlots.Find(Offset)) Object = Slot->Get();
+			}
+			else
+			{
+				if (const auto* Slot = ObjectReferenceSlots.Find(Offset)) Object = Slot->Get();
+			}
+			if (!::IsValid(Object) || !Object->IsA(std::remove_pointer_t<T>::StaticClass()))
 			{
 				return nullptr;
 			}
+			return static_cast<T>(Object);
 		}
-
-		return Result;
+		else
+		{
+			T Result;
+			FMemory::Memcpy(&Result, Storage.GetData() + Offset, sizeof(T));
+			return Result;
+		}
 	}
 
 	/** Write a typed value to the storage at the given byte offset.
@@ -451,11 +454,7 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 			}
 		}
 
-		// Strict shape validation. See ReadValue for the same rationale.
-		// Refuse: (1) unknown offset, (2) PinType mismatch (would either
-		// misinterpret bytes or pollute the GC mirror through
-		// RefreshReferenceSlot), (3) size mismatch (would memcpy past the
-		// slot and clobber adjacent storage).
+		// Validate the recorded shape before updating either storage class.
 		{
 			const FSlotShape* Shape = SlotShapes.Find(Offset);
 			constexpr EComposableCameraPinType ExpectedType =
@@ -475,20 +474,26 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 			}
 		}
 
-		// Hard byte-bounds check before the memcpy. Same rationale as
-		// `ReadValue`. The trailing `RefreshReferenceSlot` is the real
-		// hazard on this side: an out-of-range memcpy could clobber
-		// adjacent ref slots' bytes, and `RefreshReferenceSlot` would
-		// then re-read those polluted bytes as `AActor*` / `UObject*`
-		// and register garbage with the GC mirror. Same crash class
-		// the eleventh-pass review fixed for cross-shape access. No-op
-		// silently rather than poison the GC mirror.
+		// Guard the byte snapshot as well as the authoritative typed slot.
 		if (Offset < 0 || Offset + static_cast<int32>(sizeof(T)) > Storage.Num())
 		{
 			return;
 		}
+		if constexpr (std::is_pointer_v<T>
+			&& std::is_base_of_v<AActor, std::remove_pointer_t<T>>)
+		{
+			auto* Slot = ActorReferenceSlots.Find(Offset);
+			if (!Slot) return;
+			*Slot = Value;
+		}
+		else if constexpr (std::is_pointer_v<T>
+			&& std::is_base_of_v<UObject, std::remove_pointer_t<T>>)
+		{
+			auto* Slot = ObjectReferenceSlots.Find(Offset);
+			if (!Slot) return;
+			*Slot = Value;
+		}
 		FMemory::Memcpy(Storage.GetData() + Offset, &Value, sizeof(T));
-		RefreshReferenceSlot(Offset);
 	}
 
 	/** Read a value for a specific output pin.
@@ -705,12 +710,9 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 			return true;
 		}
 
-		// POD path. Verify shape (PinType + Size) matches and the
-		// declared NumBytes does not exceed the recorded slot size on
-		// either endpoint. A stale exec entry whose `VariableSlotSize`
-		// outsizes the actual slots would otherwise stomp adjacent
-		// storage and corrupt the GC mirror via the trailing
-		// RefreshReferenceSlot.
+		// Validate both byte-slot shapes. Object slots then copy through the
+		// canonical maps; copying their byte snapshots could resurrect a
+		// reference that GC has already eliminated.
 		if (SrcShape->PinType != DstShape->PinType
 			|| SrcShape->Size != DstShape->Size)
 		{
@@ -736,8 +738,22 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 			return false;
 		}
 
-		FMemory::Memcpy(Storage.GetData() + TargetOffset, Storage.GetData() + SourceOffset, NumBytes);
-		RefreshReferenceSlot(TargetOffset);
+		if (SrcShape->PinType == EComposableCameraPinType::Actor)
+		{
+			if (NumBytes != sizeof(AActor*) || !ActorReferenceSlots.Contains(SourceOffset)
+				|| !ActorReferenceSlots.Contains(TargetOffset)) return false;
+			WriteValue<AActor*>(TargetOffset, ReadValue<AActor*>(SourceOffset));
+		}
+		else if (SrcShape->PinType == EComposableCameraPinType::Object)
+		{
+			if (NumBytes != sizeof(UObject*) || !ObjectReferenceSlots.Contains(SourceOffset)
+				|| !ObjectReferenceSlots.Contains(TargetOffset)) return false;
+			WriteValue<UObject*>(TargetOffset, ReadValue<UObject*>(SourceOffset));
+		}
+		else
+		{
+			FMemory::Memcpy(Storage.GetData() + TargetOffset, Storage.GetData() + SourceOffset, NumBytes);
+		}
 		return true;
 	}
 
@@ -848,6 +864,7 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 	}
 
 	void RegisterReferenceSlot(EComposableCameraPinType PinType, int32 Offset);
+	/** Export current canonical references to byte snapshots. Never import stale bytes. */
 	void RefreshReferenceSlot(int32 Offset);
 	void RefreshAllReferenceSlots();
 	void AddReferencedObjects(FReferenceCollector& Collector);
@@ -881,6 +898,8 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 	 *  callers would observe stale heap-owned state from the previous use. */
 	void ZeroInitialize()
 	{
+		for (auto& Pair : ActorReferenceSlots) Pair.Value = nullptr;
+		for (auto& Pair : ObjectReferenceSlots) Pair.Value = nullptr;
 		if (Storage.Num() > 0)
 		{
 			FMemory::Memzero(Storage.GetData(), Storage.Num());

@@ -16,6 +16,7 @@
 
 class UComposableCameraActionBase;
 class UComposableCameraTransitionDataAsset;
+class UComposableCameraTransitionTableDataAsset;
 class UComposableCameraTypeAsset;
 class UComposableCameraNodeModifierDataAsset;
 class UComposableCameraModifierManager;
@@ -38,7 +39,11 @@ public:
 	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
 
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void InitializeFor(APlayerController* PlayerController) override;
+
+	/** Called once during camera initialization, outside steady-state evaluation. */
+	void RegisterCameraForEvaluation(AComposableCameraCameraBase* Camera);
 	virtual void SetViewTarget(AActor* NewViewTarget, FViewTargetTransitionParams TransitionParams = FViewTargetTransitionParams()) override;
 	virtual void ProcessViewRotation(float DeltaTime, FRotator& OutViewRotation, FRotator& OutDeltaRot) override;
 	virtual void DisplayDebug(class UCanvas* Canvas, const class FDebugDisplayInfo& DebugDisplay, float& YL, float& YPos) override;
@@ -348,6 +353,13 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UComposableCameraTypeAsset> PendingTypeAsset;
 
+	/** Preloaded before PCM initialization callbacks; strong for this PCM's lifetime. */
+	UPROPERTY(Transient)
+	TObjectPtr<UComposableCameraTransitionTableDataAsset> LoadedTransitionTable;
+
+	TArray<TWeakObjectPtr<AComposableCameraCameraBase>> RegisteredEvaluationCameras;
+	void ReconcileCameraEvaluation();
+
 	/** Pending parameter block for the type-asset activation callback. Not a UPROPERTY. Plain struct. */
 	FComposableCameraParameterBlock PendingParameterBlock;
 
@@ -372,7 +384,7 @@ public:
 
 	// Current running camera.
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category = "Camera Manager")
-	AComposableCameraCameraBase* RunningCamera;
+	TObjectPtr<AComposableCameraCameraBase> RunningCamera;
 
 	// Current camera pose. 
 	UPROPERTY(Transient, VisibleAnywhere, BlueprintReadOnly, Category = "Camera Manager")

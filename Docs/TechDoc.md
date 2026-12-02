@@ -1,6 +1,6 @@
 # ComposableCameraSystem Tech Notes
 
-Updated: 2026-11-22
+Updated: 2026-12-02
 
 Purpose: compact implementation reference. Keep this file current when code
 patterns, public APIs, hot-path rules, node catalogs, or gotchas change.
@@ -54,7 +54,7 @@ Storage shape:
 - offset maps for node input pins, output pins, internal variables, and exposed
   values.
 - shape descriptors that must match before read/write.
-- actor/object mirrors for GC-visible references.
+- canonical actor/object reference maps, writable by GC.
 
 Read/write rules:
 
@@ -63,6 +63,13 @@ Read/write rules:
 - Verify object class compatibility for object/actor reads and writes.
 - Use `Try*` accessors where offset validity is not guaranteed.
 - Do not trust `check()` as a shipping guard.
+- Object reads and TryCopySlot consult the canonical maps. RefreshReferenceSlot
+  exports map values to byte snapshots; it never imports possibly stale bytes.
+- TypeAsset object/default/parameter imports use typed Get -> WriteValue.
+  Direct Storage access is reserved for shape-checked POD/Struct data.
+- Hand-built layouts, including test fixtures, must RegisterReferenceSlot before
+  typed Actor/Object WriteValue. Copying a pointer into Storage does not populate
+  its canonical reference slot.
 
 ## 3. Pin Types
 
@@ -88,7 +95,7 @@ Storage conventions:
 - Name values store as `FName`.
 - Delegate values live in `FComposableCameraParameterBlock::DelegateValues`.
 - Struct values use POD byte storage when safe, otherwise `FInstancedStruct`.
-- Actor and Object values are mirrored for GC and class-checked.
+- Actor and Object values live in GC-visible canonical slots and are class-checked.
 
 String conversion:
 
@@ -104,7 +111,8 @@ values.
 
 Maps:
 
-- `Values`: scalar / POD byte values.
+- `Values`: POD bytes or a canonical ObjectReference plus serialized format marker.
+- Generic POD entries additionally retain a reflected `StructType` identity.
 - `ActorValues`.
 - `ObjectValues`.
 - `StructValues`.
@@ -112,6 +120,29 @@ Maps:
 
 The struct opts into manual reference collection. Keep that trait if maps or
 delegate targets change.
+
+Values.ObjectReference is authoritative for pointer Get, CopyRawTo and StoreValue.
+The old ActorValues/ObjectValues maps remain serialized compatibility mirrors.
+PostSerialize migrates only entries lacking bHasObjectReference, then rebuilds
+the transient pointer-sized Data shape. Explicit new-format null stays null.
+ARO submits persistent ObjectReference fields, so deferred collector rewrites
+are observed by subsequent reads. Copying a raw pointer snapshot after ARO is
+not a synchronization mechanism.
+
+Generic POD Struct identity is supplied by all production entry paths: typed
+Set<T> through TBaseStructure, ApplyStringValue, the Blueprint wildcard thunk,
+and the Sequencer property bag. TBaseStructure also handles native engine types
+without StaticStruct, such as FGuid and FLinearColor. The manual ParameterBlock
+ARO reports StructType alongside ObjectReference for native block owners.
+
+CopyRawTo accepts an optional expected UScriptStruct; it is mandatory when the
+pin kind is Struct. A missing identity or different type returns zero without
+copying, even when both payloads occupy 16 bytes. TypeAsset imports also compare
+the actual target SlotShape, and Action imports supply the reflected field type.
+Existing fallback behavior remains: exposed variables use their initial value,
+exposed parameters retain their slot value, Actions retain their template value.
+Hand-built generic byte entries must now supply StructType. Non-POD InstancedStruct
+storage, POD classification and enum handling are unchanged.
 
 Blueprint wildcard setter caveat:
 
@@ -415,11 +446,65 @@ not add an execution step. BeginPlay compute semantics remain unchanged.
 Memoization exists at camera and wrapper level. Reference leaf snapshots are
 `TSharedPtr` tree roots. They do not recurse through the source director.
 
+Tree Evaluate retains RootToEvaluate; inner evaluation retains selected target
+and source nodes; reference evaluation retains SnapshotToEvaluate. These local
+shared owners cover every recursive production call and allocate no new nodes.
+The inner also uses the transition selected before evaluating its children.
+Completion callbacks may replace the root or an inter-context target edge, but
+the executing wrapper survives through its return. Its computed pose is still
+memoized for that frame, preventing another DAG path from advancing its transition
+again. New topology is consumed on the next frame. The cleanup operation serial
+below is not used to abort ordinary evaluation: mutation of an unrelated tree
+must not turn a still-running blend into a one-frame target cut.
+
+Activation and destruction also publish state before releasing an owner. Tree
+OnActivate paths assign RunningCamera before the root/target edge assignment;
+DestroyAll clears it before root reset. There is no late write that can overwrite
+a nested activation from OnDestroyed. Director completion reads the current tree
+instead of assigning the previously created camera; its five spawning activation
+paths return only the still-valid instance belonging to that request, otherwise
+nullptr. This matters to SetViewTarget, which initializes the returned actor's
+nodes and must never receive a nested activation's different actor. PCM completes
+activation/reactivation/resume/proxy flows from the current Context Stack, and
+only publishes an activation callback when its own result remains the active
+target. Pop during transient demotion therefore cannot reinstall a destroyed
+NewCamera or overwrite a nested activation's construction callback.
+
 Transition collapse:
 
 - finished inner transition promotes its right child.
-- left source subtree is destroyed or moved to pending destroy as needed.
+- left source ownership is released; shared snapshot or Resume leaves retain actors.
 - right target remains dominant.
+
+`PruneFinishedTransitions` performs cleanup without a DeltaTime or Evaluate call.
+It walks `ReferenceLeaf.SnapshotRoot` as well as ordinary children; treating a
+reference as terminal leaves completed transitions ticking inside captured DAGs.
+The stack invokes cleanup on its live roots after evaluation/auto-pop, before
+pruning retired Context observations. A suspended Director can own a completed
+root even after all active references have promoted that root's target.
+Unfinished suspended transitions do not advance; frozen reference CachedPose
+does not change. Traversal copies shared pointers but allocates no containers
+or tree nodes. Each node caches a completed operation ID and a weak replacement
+(including weak self-results); repeated DAG paths reuse that result. Each root's
+cleanup is O(V + E), and the stack pass is O(sum of reachable nodes and edges
+across its roots), rather than exponential in overlapping Push/Pop paths.
+
+A game-thread operation serial advances at cleanup start and at each activation,
+resume-wrap or DestroyAll. It is separate from GFrameCounter, so a new operation
+in the same frame never reuses stale cleanup. Recursion retains nodes by value;
+child writes and cache publication require the serial to remain unchanged.
+Installing the root additionally requires its original identity. This detects
+callbacks that change children in place as well as callbacks that replace roots.
+An interrupted pass stops writing; a later pass resumes cleanup, with a missing
+source treated as a collapse condition even if the transition is unfinished.
+The inner-wrapper finished guard also skips source evaluation and transition
+evaluation on later frames, preventing repeated OnFinished and timer overrun.
+
+Every production leaf acquires the camera's shared retirement token before
+replacing a previous path. Its final owner destroys the actor. CameraBase holds
+a weak token and every live tree recursively reports leaf UObject references
+to GC. Token allocation happens at activation, never on a steady-state tick.
+There is no PendingDestroyOldRoots list or transition-finish retirement lambda.
 
 When adding a new variant alternative, update every manual branch and debug
 builder, not only `Visit()`.
@@ -427,6 +512,12 @@ builder, not only `Visit()`.
 ## 9. Transitions
 
 Transition duplication must be null-checked. Null means hard cut fallback.
+
+The PCM synchronously preloads the configured transition table before
+Super::InitializeFor (which can call SetViewTarget and UpdateCamera). A transient
+TObjectPtr retains the table and its instanced transitions. Resolution is
+resident-only and preserves override -> table -> source exit -> target enter ->
+cut precedence. Load failures log at initialization, outside steady-state tick.
 
 Transition init uses:
 
@@ -481,13 +572,30 @@ local player.
 Pop rules:
 
 - base cannot pop.
-- inactive pop destroys immediately.
+- inactive pop releases its Director root; captured paths retain their cameras.
 - active pop resumes previous camera in place.
-- transition pop holds popped context in pending destroy.
+- transition pop observes the retired root weakly for pending diagnostics.
 - transient camera finish triggers auto-pop.
 
-`PendingDestroyEntries` directors may still be reachable through captured
-reference subtrees. Do not destroy them before the owning transition finishes.
+PendingDestroyEntries holds Director identities and weak retired-root observations,
+not another owning tree path. RetireContext releases the exact Director root and
+PatchManager; PruneRetiredContexts removes expired observations after evaluation
+and finished-transition cleanup of the live roots.
+MakeUniqueObjectName prevents same-name reentry from replacing a living Director.
+No transition callback selects pending entries by ContextName.
+
+ContextStack::Evaluate re-finds its evaluated entry by Director identity after
+Director::Evaluate returns. OnDestroyed can remove or reorder entries during
+tree cleanup. Only that surviving entry receives LastPose; auto-pop also checks
+that it remains top. Callback-added/reordered roots can finish cleanup on a later
+pass. The stack does not recursively evaluate a new top in the same call.
+
+DemoteNonTopTransientContextsToPending snapshots weak Director identities in
+reverse order, then re-finds each candidate and rechecks its current position and
+transient camera. It never carries an Entries index across RetireContext. Added
+or same-name replacement Directors are outside that batch. The worklist uses
+TInlineAllocator<8>; overflow may allocate only on the activation path, never
+during steady-state tree evaluation.
 
 ## 11. Camera Patches
 
@@ -514,6 +622,12 @@ Director::Evaluate
 Activation params use paired override booleans. Unchecked means asset default.
 Checked means caller value wins, including literal zero.
 
+Runtime PatchManager keeps Initialize(nullptr), then registers the constructed
+evaluator with GetTypedOuter<PCM> for evaluation-stop coordination. Registration
+is cold-path and independent of Action binding. The existing post-evaluation
+PCM reconciliation releases effects when the Director is suspended. A manager
+with no PCM outer skips registration and retains its owner's lifecycle contract.
+
 Expiration:
 
 - Duration after Active phase starts.
@@ -526,6 +640,23 @@ Expiration:
 Already Exiting/Expired instances retain their current duration and clock;
 non-negative overrides apply only when starting an exit. Removal and evaluator
 destruction remain in `Apply`'s sweep.
+
+`ApplyingPatches` is a reflected, reusable snapshot of the initial sorted batch.
+Its capacity is reserved in the constructor and grown by cold `AddPatch`, never
+by ordinary `Apply`. Callback insertion can relocate its backing storage, so
+both evaluation and sweep use a fixed count and copy each instance pointer by
+index; no iterator or element reference crosses a callback. New instances wait
+for the next pass. DestroyAll leaves the in-flight snapshot intact and marks
+removed instances Expired, allowing the pass to skip them safely.
+
+The sweep finds the current active index by instance identity, removes without
+shrinking, then clears the evaluator and expires the instance before Destroy.
+DestroyAll similarly pops before invoking callbacks, rejects AddPatch while
+teardown is active, and ignores recursive teardown. Recursive Apply returns its
+input unchanged. CanRemain cannot restart an exit already requested by its
+callback. These rules cover both Pop-from-OnDestroyed and lower-layer insertion
+without per-frame temporary allocations. Identity lookup adds linear work per
+expired instance, not per active instance on the normal evaluation path.
 
 Sequencer patch sections use a separate overlay map on
 `UComposableCameraLevelSequenceComponent`. They sort by effective layer index,
@@ -612,6 +743,12 @@ Any new editor-side state needs both directions:
 
 - Graph -> TypeAsset.
 - TypeAsset -> Graph.
+
+Rebuild lookup arrays have exactly the serialized template count, including
+nullptr holes. Execution, data and variable endpoints validate index AND node
+presence. Missing endpoints drop edges; they never alias a surviving node or
+automatically bridge a missing execution step. Sync may compact survivors while
+rebuilding every saved index and preserving variable GUIDs.
 
 GUID stability matters. Never regenerate node identity unless the node truly is
 new.
@@ -1648,6 +1785,30 @@ Current node classes:
 
 Node notes:
 
+- FieldOfView dynamic mode projects the union of target AABB corner slopes using
+  a native 90-degree projection from the current input pose. It solves the
+  horizontal FOV for the larger normalized width/height and requested percent.
+  The sorted range is clamped to [1,179] degrees; SimpleExpDamp uses 99% settling
+  seconds. Zero damping snaps. Invalid/no usable targets, zero fill or orthographic
+  input use clamped static FOV; bounds crossing the eye request maximum FOV.
+  Behind-eye bounds are ignored. No per-frame target/component arrays are allocated.
+- ViewTargetProxy updates component-owned aspect, PP weight and axis optional on
+  every tick, including zero/false removal. PCM resets the prior view optional
+  before resolving pose/component overrides. Source PP assignment clears removed
+  override bits instead of retaining last frame's flags.
+- Mixing teardown skips invalid child instances. AngleInterpRotation skips exact
+  zero weights before accumulating/dividing, including zeros generated internally
+  for missing child slots. Empty/all-zero input returns ZeroRotator; positive
+  weights retain the existing angle-wrap behavior and other mix methods are unchanged.
+- OcclusionFade releases on OnEvaluationStopped, runtime null/source change and
+  node teardown. Camera EndPlay/Destroyed and PCM post-evaluation reconciliation
+  invoke stop; live reference paths remain active. Its shared FGCObject registry
+  keys component + slot, retains original/MID references, and tracks weak node
+  owners. Last-acquired surviving owner wins; FIFO/LIFO both restore correctly.
+  External writes invalidate old ownership before a new baseline is acquired.
+  First acquisition may grow records/create MIDs (the existing allocation
+  exception); stable membership adds no material allocations.
+
 - `UComposableCameraCameraOffsetNode` applies `CameraOffset` in camera-local
   space (`X=forward, Y=right, Z=up`). Its inline
   `ForwardOffsetDeltaByPitchCurve` samples X as current pitch in degrees and
@@ -1940,8 +2101,9 @@ Rules:
   effective FOV.
 - Focus distance uses sentinel behavior. Do not blend invalid focus distance as
   a real distance.
-- UE automation `UTEST_EQUAL` has no `FName` overload in UE 5.6. Use
-  `UTEST_TRUE(NameA == NameB)` or compare strings when testing `FName`.
+- The installed UE5.6.1 `AutomationTest.h` provides a `TestEqual` overload
+  for `FName`. Verify overloads against the intended engine headers before
+  replacing assertions based on compatibility notes from another revision.
 - UE5.6 LWC math aliases such as `FVector`, `FVector2D`, `FVector4`,
   `FRotator`, and `FTransform` do not expose a member `T::StaticStruct()`.
   Generic reflection code for built-in structs must use
@@ -2007,6 +2169,13 @@ Rules:
   recreates a mode manager during teardown.
 
 ## 22. Build and Verification
+
+The temporary Review20261122 suite, CR04 Blueprint helpers and default-enabled
+CR05 real-GC probe were removed on 2026-12-01 at the user's request. Their old
+execution evidence remains in BugLog and the dated review reports. No substitute
+test code was added for this repair batch; unrelated existing tests remain.
+CR02–05 and CR07–12 production changes require a full IDE build and Editor restart
+because headers/reflection changed. Static review is not runtime verification.
 
 For this project:
 

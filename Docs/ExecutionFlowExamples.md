@@ -1,8 +1,29 @@
 # Execution Flow Examples
 
-Updated: 2026-11-22
+Updated: 2026-12-02
 
 This file gives compact end-to-end flows. Keep examples current with source.
+
+## Callback-safe Patch expiration (2026-12-02; IDE verification pending)
+
+```text
+Apply snapshots [P, R] in layer order
+  -> P and R advance/evaluate; callbacks may add Q, but Q waits until next pass
+  -> sweep finds expired R by identity in the current active collection
+  -> remove R; mark Expired; clear evaluator ownership
+  -> Destroy evaluator -> external OnDestroyed
+       -> Pop owning Context: DestroyAll removes and expires remaining P
+       -> or add a lower-layer Q: Q remains managed
+  -> next snapshot candidate P is looked up again by identity
+       -> already removed: skip
+       -> still present and expired: detach, then destroy
+  -> release the reusable snapshot
+```
+
+DestroyAll callbacks cannot add to that manager until teardown returns. A nested
+DestroyAll is a no-op; a nested Apply returns its input. No old array index is
+used after an external callback, and each evaluator is destroyed at most once
+by manager cleanup. Snapshot instances remain GC-tracked during the pass.
 
 ## 1. Gameplay Type Asset Activation
 
@@ -91,11 +112,103 @@ PopActiveContext(Cutscene)
        -> keep existing Gameplay running camera and tree
        -> RefLeaf captures popped Cutscene tree snapshot
        -> pop transition blends Cutscene snapshot -> Gameplay tree
-  -> Cutscene entry moves to PendingDestroyEntries
-  -> transition finish destroys popped director/cameras
+  -> popped Director releases its root and Patch ownership
+  -> PendingDestroyEntries observes the retired root weakly
+  -> captured leaves continue holding shared camera lifetime tokens
+  -> final snapshot path release retires Cutscene cameras
+  -> next stack evaluation prunes expired pending observations
 ```
 
-Key invariant: resumed Gameplay camera is not respawned.
+Key invariant: resumed Gameplay camera is not respawned. Removing a buried
+Context or completing one of several overlapping blends only releases that
+path's ownership. Another snapshot or Resume leaf keeps the same actor alive.
+Reusing the Cutscene name creates a uniquely named Director instance and cannot
+redirect old cleanup to the new context.
+
+After the complete tree and Patch pass, PCM reconciles its weak camera registry.
+Cameras that stopped ticking release node-owned world effects. This also covers
+a suspended gameplay camera whose actor remains alive below the active context.
+
+Interrupted pop example (ReviewA / Gameplay):
+
+```text
+t=0:  Activate Test_1 in ReviewA above Gameplay's CCCC
+t=5:  Pop ReviewA using a 2-second transition
+        Gameplay root = Pop(Ref(old ReviewA leaf), CCCC)
+t=6:  Activate a new Test_1 in ReviewA using a 10-second transition
+        new ReviewA root = Push(Ref(Gameplay's captured Pop root), new Test_1)
+t=7:  The captured Pop finishes while Gameplay's Director is suspended
+        active-tree cleanup enters the Ref snapshot and promotes CCCC
+        stack cleanup also replaces Gameplay's finished Pop root with CCCC
+        old Test_1 loses its final leaf owner; old pending ReviewA expires
+t=16: Push finishes; new ReviewA root = new Test_1, Gameplay root = CCCC
+```
+
+If the new Push freezes its source, the unfinished Pop remains paused at its
+captured time. Likewise, a cut or a Push that finishes before Pop does leaves
+the unfinished Gameplay transition suspended. Cleanup never advances that
+transition just to remove a pending entry; normal evaluation resumes it later.
+
+External destruction callback during cleanup:
+
+```text
+Stack [Gameplay, ReviewA], ReviewA blends A -> B
+  -> source A retires -> external A.OnDestroyed handler pops ReviewA
+  -> tree operation serial changes; interrupted cleanup stops writing
+  -> Director evaluation returns the already computed pose
+  -> stack re-finds the original Director, finds it absent, skips LastPose write
+  -> auto-pop does not act on the replacement top
+```
+
+For repeated overlapping Push/Pop, each cleanup operation caches weak node
+replacements. Fifteen unfinished pairs contain 76 unique nodes; the control-flow
+model now processes those once per pass (91 calls including 15 cache hits),
+rather than 196603 recursive calls per pass. These are model counts, not UE
+profiling measurements. Nested cleanup or callback activation cancels the old
+operation, including when an inter-context root keeps its address but changes
+its target child.
+
+External transition-completion callback during evaluation:
+
+```text
+Tree evaluates a locally retained root; each recursive call retains its selected edge
+  -> inner transition A -> B completes
+  -> external OnTransitionFinishes handler cuts the Context to C
+  -> RootNode now owns C; the executing old wrapper is still locally owned
+  -> old wrapper completes and memoizes its captured frame pose
+  -> cleanup operates on the current RootNode, never reinstalls the old root
+  -> local owners release after the corresponding evaluation returns
+```
+
+The same ownership rule covers in-place replacement of an inter-context target
+and replacement of a reference snapshot edge. Another DAG path reaching the same
+wrapper in that frame uses its cached pose; the transition clock cannot advance
+twice just because a callback changed an edge. A completion callback changing an
+unrelated tree does not abort an otherwise valid outer blend.
+
+Transient demotion also operates on identities. Starting from [Gameplay, A, B,
+C], retiring transient B can synchronously invoke an external handler that pops
+C and A. The next candidate is re-found in the current stack rather than read
+from the old index. A removed candidate, same-name new Director, or candidate now
+at the top is skipped. Callback-created entries are outside the initial batch.
+
+When demotion returns, PCM reads the camera from the current stack; it does not
+reinstall the removed C returned before retirement. The same publication rule
+also covers synchronous cut teardown:
+
+```text
+Outer request cuts A -> B
+  -> Tree publishes B before releasing A's last leaf
+  -> external A.OnDestroyed requests C
+  -> nested activation publishes C
+  -> outer Tree returns without writing B again
+  -> Director mirrors actual Tree C, but returns null for superseded request B
+  -> PCM mirrors current Stack C and preserves C's construction callback
+```
+
+SetViewTarget likewise receives null for a superseded proxy request and cannot
+clear the replacement C's nodes. Later local-owner destruction that activates E
+also remains authoritative; outer completion re-reads current state.
 
 ## 3. Runtime Camera Patch
 
@@ -109,6 +222,7 @@ BP AddCameraPatch
        -> spawn transient evaluator camera
        -> Initialize(nullptr)
        -> ConstructCameraFromTypeAsset(patch asset)
+       -> register with owning PCM for evaluation-stop coordination only
        -> sorted insert by LayerIndex
        -> return handle
 ```
@@ -126,6 +240,12 @@ Director.Evaluate
             -> upstream.BlendBy(evaluated pose, alpha)
        -> sweep expired patches
 ```
+
+If the owning Context is suspended, its Patch pass stops. PCM still observes the
+registered evaluator and calls StopEvaluation, releasing effects such as
+OcclusionFade materials. Resume uses the same evaluator and node state. Its
+CameraManager remains null and it does not bind PCM Actions; independent owners
+without a PCM continue to manage their own evaluator lifecycle.
 
 Manual expiry:
 

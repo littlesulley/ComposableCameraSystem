@@ -9,9 +9,39 @@
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 
+namespace ComposableCameraEvaluationTreePrivate
+{
+	// Evaluation and tree mutation run on the game thread. A fresh operation
+	// also invalidates any outer cleanup interrupted by a synchronous callback.
+	// Frame numbers cannot identify passes: activation and multiple cleanups
+	// can happen in the same frame, including across shared context roots.
+	uint64 OperationSerial = 0;
+
+	uint64 BeginOperation()
+	{
+		return ++OperationSerial;
+	}
+}
+
 // -------------------------------------------------------
 // FComposableCameraEvaluationTreeLeafNodeWrapper
 // -------------------------------------------------------
+
+FComposableCameraEvaluationCameraLifetime::~FComposableCameraEvaluationCameraLifetime()
+{
+	if (AComposableCameraCameraBase* LiveCamera = Camera.Get())
+	{
+		LiveCamera->Destroy();
+	}
+}
+
+FComposableCameraEvaluationTreeLeafNodeWrapper::FComposableCameraEvaluationTreeLeafNodeWrapper(
+	AComposableCameraCameraBase* InCamera, bool bInFrozen)
+	: RunningCamera(InCamera)
+	, CameraLifetime(IsValid(InCamera) ? InCamera->AcquireEvaluationLifetime() : nullptr)
+	, bFrozen(bInFrozen)
+{
+}
 
 FComposableCameraPose FComposableCameraEvaluationTreeLeafNodeWrapper::Evaluate(float DeltaTime)
 {
@@ -77,9 +107,15 @@ FComposableCameraPose FComposableCameraEvaluationTreeReferenceLeafNodeWrapper::E
 		return CachedPose;
 	}
 
-	CachedPose = SnapshotRoot->Evaluate(DeltaTime);
+	// A completion callback can replace this edge or the entire owning tree.
+	// Keep every recursively evaluated node alive, not only the outer root.
+	const TSharedPtr<FComposableCameraEvaluationTreeNode> SnapshotToEvaluate = SnapshotRoot;
+	const FComposableCameraPose ResultPose = SnapshotToEvaluate->Evaluate(DeltaTime);
+	// Memoization belongs to this wrapper's frame. A changed snapshot edge is
+	// consumed next frame; publishing this result never reinstalls the old edge.
+	CachedPose = ResultPose;
 	LastEvaluatedFrameCounter = CurrentFrame;
-	return CachedPose;
+	return ResultPose;
 }
 
 // -------------------------------------------------------
@@ -111,24 +147,24 @@ FComposableCameraPose FComposableCameraEvaluationTreeInnerNodeWrapper::Evaluate(
 		return CachedBlendedPose;
 	}
 
-	// Always evaluate the target (right) subtree.
-	const FComposableCameraPose TargetPose = RightNode->Evaluate(DeltaTime);
+	// User callbacks can replace child edges in place while keeping this root.
+	// Finish this frame from the selected children, retaining both for the call.
+	// A change elsewhere must not turn an unaffected blend into a target cut.
+	const TSharedPtr<FComposableCameraEvaluationTreeNode> TargetNode = RightNode;
+	const TSharedPtr<FComposableCameraEvaluationTreeNode> SourceNode = LeftNode;
+	UComposableCameraTransitionBase* EvaluatedTransition = Transition.Get();
+	const FComposableCameraPose TargetPose = TargetNode->Evaluate(DeltaTime);
 
-	// Evaluate the source (left) subtree.
-	if (!LeftNode)
+	// A shared snapshot can outlive the transition that produced it. Once
+	// finished, only the target contributes: do not tick the old source or
+	// advance the transition again while waiting for structural cleanup.
+	if (!SourceNode || !EvaluatedTransition || EvaluatedTransition->IsFinished())
 	{
 		CachedBlendedPose = TargetPose;
 		LastEvaluatedFrameCounter = CurrentFrame;
 		return TargetPose;
 	}
-	const FComposableCameraPose SourcePose = LeftNode->Evaluate(DeltaTime);
-
-	if (!Transition)
-	{
-		CachedBlendedPose = TargetPose;
-		LastEvaluatedFrameCounter = CurrentFrame;
-		return TargetPose;
-	}
+	const FComposableCameraPose SourcePose = SourceNode->Evaluate(DeltaTime);
 
 #if !UE_BUILD_SHIPPING
 	// Snapshot source / target for DrawTransitionDebug. We capture only the
@@ -136,12 +172,12 @@ FComposableCameraPose FComposableCameraEvaluationTreeInnerNodeWrapper::Evaluate(
 	//. Because pose.PostProcessSettings embeds TObjectPtr members that
 	// wouldn't be GC-tracked through our (non-UPROPERTY) cache. See the
 	// FTransitionDebugSnapshot comment in ComposableCameraTransitionBase.h.
-	Transition->LastDebugSource = {
+	EvaluatedTransition->LastDebugSource = {
 		SourcePose.Position,
 		SourcePose.Rotation,
 		static_cast<float>(SourcePose.GetEffectiveFieldOfView())
 	};
-	Transition->LastDebugTarget = {
+	EvaluatedTransition->LastDebugTarget = {
 		TargetPose.Position,
 		TargetPose.Rotation,
 		static_cast<float>(TargetPose.GetEffectiveFieldOfView())
@@ -149,16 +185,19 @@ FComposableCameraPose FComposableCameraEvaluationTreeInnerNodeWrapper::Evaluate(
 #endif
 
 	// Blend source and target using the transition.
-	const FComposableCameraPose BlendedPose = Transition->Evaluate(DeltaTime, SourcePose, TargetPose);
+	const FComposableCameraPose BlendedPose = EvaluatedTransition->Evaluate(DeltaTime, SourcePose, TargetPose);
 
 #if !UE_BUILD_SHIPPING
-	Transition->LastDebugBlended = {
+	EvaluatedTransition->LastDebugBlended = {
 		BlendedPose.Position,
 		BlendedPose.Rotation,
 		static_cast<float>(BlendedPose.GetEffectiveFieldOfView())
 	};
 #endif
 
+	// Always memoize the captured frame, even if a callback changed an edge.
+	// Otherwise a second DAG path would advance this transition twice. New
+	// topology is consumed next frame; no root or child edge is written here.
 	CachedBlendedPose = BlendedPose;
 	LastEvaluatedFrameCounter = CurrentFrame;
 	return BlendedPose;
@@ -241,12 +280,14 @@ FComposableCameraPose UComposableCameraEvaluationTree::Evaluate(float DeltaTime)
 		return FComposableCameraPose{};
 	}
 
-	// Evaluate the tree to get the final blended pose.
-	FComposableCameraPose ResultPose = RootNode->Evaluate(DeltaTime);
+	// An external transition-finished callback may cut to another camera.
+	// Root replacement must not delete the wrapper whose Evaluate is on-stack.
+	const TSharedPtr<FComposableCameraEvaluationTreeNode> RootToEvaluate = RootNode;
+	FComposableCameraPose ResultPose = RootToEvaluate->Evaluate(DeltaTime);
 
 	// Post-evaluation: collapse any finished transitions.
 	// This replaces inner nodes whose transition has finished with their right (target) subtree.
-	RootNode = CollapseFinishedTransitions(RootNode);
+	PruneFinishedTransitions();
 
 	return ResultPose;
 }
@@ -264,9 +305,14 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 	}
 
 	// Create a leaf node for the new camera.
+	ComposableCameraEvaluationTreePrivate::BeginOperation();
 	TSharedPtr<FComposableCameraEvaluationTreeNode> NewLeaf = MakeShared<FComposableCameraEvaluationTreeNode>();
 	NewLeaf->Wrapper.Set<FComposableCameraEvaluationTreeLeafNodeWrapper>(
 		FComposableCameraEvaluationTreeLeafNodeWrapper{ NewCamera });
+	// Replacing an edge can release its last camera lifetime and synchronously
+	// activate another camera from OnDestroyed. Publish before that callback;
+	// an outer activation must never overwrite the callback's newer choice.
+	RunningCamera = NewCamera;
 
 	if (!RootNode)
 	{
@@ -277,23 +323,20 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 	{
 		// Camera cut (no transition). If the root is an inter-context transition
 		// (left child is a reference leaf), replace only the RIGHT subtree to
-		// preserve the inter-context blend. Otherwise destroy the whole tree.
+		// preserve the inter-context blend. Otherwise replace the whole tree.
 		if (RootNode->IsInner())
 		{
 			FComposableCameraEvaluationTreeInnerNodeWrapper& RootInner = RootNode->AsInner();
 			if (RootInner.LeftNode && RootInner.LeftNode->IsReferenceLeaf())
 			{
-				// Hard cut within an inter-context blend: destroy the right
-				// subtree's cameras and replace with the new leaf.
-				DestroySubtreeCameras(RootInner.RightNode);
+				// Hard cut within an inter-context blend: release the right
+				// subtree and replace it with the new leaf.
 				RootInner.RightNode = NewLeaf;
-				RunningCamera = NewCamera;
 				return;
 			}
 		}
 
 		// No inter-context root: full tree replacement (standard hard cut).
-		DestroySubtreeCameras(RootNode);
 		RootNode = NewLeaf;
 	}
 	else
@@ -332,7 +375,6 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 				// Replace the right subtree with the new intra-context blend.
 				RootInner.RightNode = NewIntraNode;
 
-				RunningCamera = NewCamera;
 				return;
 			}
 		}
@@ -356,7 +398,6 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 		RootNode = NewRoot;
 	}
 
-	RunningCamera = NewCamera;
 }
 
 void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
@@ -375,14 +416,17 @@ void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 	}
 
 	// Create a leaf node for the new camera.
+	ComposableCameraEvaluationTreePrivate::BeginOperation();
 	TSharedPtr<FComposableCameraEvaluationTreeNode> NewLeaf = MakeShared<FComposableCameraEvaluationTreeNode>();
 	NewLeaf->Wrapper.Set<FComposableCameraEvaluationTreeLeafNodeWrapper>(
 		FComposableCameraEvaluationTreeLeafNodeWrapper{ NewCamera });
+	// The previous target can retire during root replacement. Any activation
+	// from its destruction callback must retain the final RunningCamera value.
+	RunningCamera = NewCamera;
 
 	if (!InTransition)
 	{
 		// Camera cut. No blending needed. Just replace with the new leaf.
-		DestroySubtreeCameras(RootNode);
 		RootNode = NewLeaf;
 	}
 	else
@@ -417,35 +461,10 @@ void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 		TSharedPtr<FComposableCameraEvaluationTreeNode> NewRoot = MakeShared<FComposableCameraEvaluationTreeNode>();
 		NewRoot->Wrapper.Set<FComposableCameraEvaluationTreeInnerNodeWrapper>(MoveTemp(InnerWrapper));
 
-		// Defer destruction of the old root. Scenario the deferral addresses:
-		// SourceDirector was previously PUSHED on top of us via
-		// `SourceDirector->ActivateNewCameraWithReferenceSource(- this)`. At
-		// that moment, SourceDirector's RefLeaf snapshotted OUR then-current
-		// root (= `OldRoot` here) as a TSharedPtr. Destroying OldRoot's
-		// cameras NOW would make SourceDirector's still-live Tick walk into
-		// destroyed `Leaf.RunningCamera` actors during the T_ba blend. See
-		// the `PendingDestroyOldRoots` comment for the full symptom list.
-		//
-		// Instead: stash OldRoot and destroy only once `InTransition`
-		// finishes. At that point `CollapseFinishedTransitions` drops the
-		// RefLeaf branch of our new root and OldRoot becomes unreachable
-		// from this tree.
-		TSharedPtr<FComposableCameraEvaluationTreeNode> OldRoot = RootNode;
+		// Captured subtrees retain their camera lifetimes independently of this root.
 		RootNode = NewRoot;
-
-		if (OldRoot)
-		{
-			PendingDestroyOldRoots.Add(OldRoot);
-			InTransition->OnTransitionFinishesDelegate.AddWeakLambda(this,
-				[this, OldRoot]()
-				{
-					DestroySubtreeCameras(OldRoot);
-					PendingDestroyOldRoots.Remove(OldRoot);
-				});
-		}
 	}
 
-	RunningCamera = NewCamera;
 }
 
 void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
@@ -468,6 +487,7 @@ void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
 			TEXT("OnResumeCurrentTreeWithReferenceSource called with empty RootNode. Nothing to resume. Did you mean OnActivateNewCameraWithReferenceSource?"));
 		return;
 	}
+	ComposableCameraEvaluationTreePrivate::BeginOperation();
 
 	if (!InTransition)
 	{
@@ -535,120 +555,117 @@ bool UComposableCameraEvaluationTree::HasActiveCamera() const
 
 void UComposableCameraEvaluationTree::DestroyAll()
 {
-	// Flush any deferred subtrees whose wrapping transition never fired its
-	// finish delegate (e.g. context torn down mid-blend, or the transition
-	// replaced by another activation before it could complete).
-	for (TSharedPtr<FComposableCameraEvaluationTreeNode>& Pending : PendingDestroyOldRoots)
-	{
-		DestroySubtreeCameras(Pending);
-	}
-	PendingDestroyOldRoots.Reset();
-
-	DestroySubtreeCameras(RootNode);
-	RootNode.Reset();
+	ComposableCameraEvaluationTreePrivate::BeginOperation();
+	// Snapshots and resumed leaves may still own these cameras.
 	RunningCamera = nullptr;
+	RootNode.Reset();
+}
+
+void UComposableCameraEvaluationTree::PruneFinishedTransitions()
+{
+	const uint64 PruneOperation = ComposableCameraEvaluationTreePrivate::BeginOperation();
+	// Releasing a source may invoke Actor::OnDestroyed. Keep the traversed
+	// root alive. A callback can also change a child without replacing the root,
+	// so both operation and root identity must still match before installation.
+	const TSharedPtr<FComposableCameraEvaluationTreeNode> RootToPrune = RootNode;
+	TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedRoot = CollapseFinishedTransitions(RootToPrune, PruneOperation);
+	if (ComposableCameraEvaluationTreePrivate::OperationSerial == PruneOperation && RootNode == RootToPrune)
+	{
+		RootNode = MoveTemp(PrunedRoot);
+	}
 }
 
 TSharedPtr<FComposableCameraEvaluationTreeNode> UComposableCameraEvaluationTree::CollapseFinishedTransitions(
-	const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node)
+	TSharedPtr<FComposableCameraEvaluationTreeNode> Node, uint64 PruneOperation)
 {
-	if (!Node)
-	{
-		return nullptr;
-	}
-
-	// Leaf and reference leaf nodes need no collapsing.
-	if (Node->IsLeaf() || Node->IsReferenceLeaf())
+	if (!Node || ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
 	{
 		return Node;
 	}
 
-	// Transient cameras are only activated in separate contexts (managed by the context stack).
-	// Within a single context, all camera transitions are explicit replacements.
-	// So the evaluation tree only needs to handle the normal collapse case:
-	// transition finished ->promote target, destroy source.
-	FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Node->AsInner();
-
-	// Check if the transition is finished or missing, or the source was destroyed externally.
-	bool bTransitionDone = !Inner.Transition || Inner.Transition->IsFinished();
-	bool bSourceDestroyed = false;
-	if (!bTransitionDone && Inner.LeftNode)
+	if (Node->LastPrunedOperation == PruneOperation)
 	{
-		if (Inner.LeftNode->IsLeaf())
+		return Node->PrunedReplacement.Pin();
+	}
+
+	TSharedPtr<FComposableCameraEvaluationTreeNode> Replacement = Node;
+	// Reference leaves evaluate their captured roots directly, bypassing the
+	// source tree's Evaluate/cleanup pair. Traverse that captured topology,
+	// never the source Director's current root. Frozen cached poses stay intact;
+	// this pass neither evaluates nodes nor finishes paused transitions.
+	if (Node->IsReferenceLeaf())
+	{
+		FComposableCameraEvaluationTreeReferenceLeafNodeWrapper& Reference = Node->AsReferenceLeaf();
+		TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedSnapshot =
+			CollapseFinishedTransitions(Reference.SnapshotRoot, PruneOperation);
+		if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
 		{
-			bSourceDestroyed = !IsValid(Inner.LeftNode->AsLeaf().RunningCamera.Get());
+			return Node;
 		}
-		else if (Inner.LeftNode->IsReferenceLeaf())
-		{
-			// RefLeaf holds a TSharedPtr snapshot. Null means nothing to
-			// blend from. "Source destroyed" isn't a thing for a snapshot
-			// in the live-director sense; the snapshot's owning directors
-			// may still be alive. We only force-collapse when the capture
-			// itself is empty (caller failed to seed the snapshot, or
-			// passed a director that had no tree yet).
-			bSourceDestroyed = !Inner.LeftNode->AsReferenceLeaf().SnapshotRoot.IsValid();
-		}
-	}
-
-	// Transition finished or source destroyed: destroy the entire source subtree
-	// and promote the target (right) subtree.
-	if (bTransitionDone || bSourceDestroyed)
-	{
-		DestroySubtreeCameras(Inner.LeftNode);
-		Inner.LeftNode.Reset();
-
-		return CollapseFinishedTransitions(Inner.RightNode);
-	}
-
-	// Transition still active. Collapse finished sub-transitions in both subtrees
-	// so they don't linger while we keep this node alive.
-	//
-	// Left subtree collapse: e.g., D->B, E->B, B->A, C->A: when B finishes,
-	// B collapses to E even while A is still blending.
-	//
-	// Right subtree collapse: with nested activation, the right child can be an
-	// intra-context inner node (e.g., inter-ctx root's right child is CamB1->CamB2).
-	// When CamB1->CamB2 finishes, it should collapse to CamB2 while the inter-ctx
-	// transition is still active.
-	Inner.LeftNode = CollapseFinishedTransitions(Inner.LeftNode);
-	Inner.RightNode = CollapseFinishedTransitions(Inner.RightNode);
-
-	return Node;
-}
-
-void UComposableCameraEvaluationTree::DestroySubtreeCameras(
-	const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node)
-{
-	if (!Node)
-	{
-		return;
-	}
-
-	if (Node->IsLeaf())
-	{
-		AComposableCameraCameraBase* Camera = Node->AsLeaf().RunningCamera.Get();
-		if (IsValid(Camera))
-		{
-			Camera->Destroy();
-		}
-	}
-	else if (Node->IsReferenceLeaf())
-	{
-		// Reference leaves don't own the cameras reachable through their
-		// SnapshotRoot. Those are owned by the source director that the
-		// snapshot was captured from. Recursing here would destroy cameras
-		// that still belong to a live director. Ownership is deliberately
-		// asymmetric: RefLeaf keeps the SUBTREE struct alive via TSharedPtr,
-		// but camera UObjects inside are destroyed only by their home
-		// director's own DestroyAllCameras (typically fired from the
-		// post-transition pending-destroy cleanup).
+		Reference.SnapshotRoot = MoveTemp(PrunedSnapshot);
 	}
 	else if (Node->IsInner())
 	{
 		FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Node->AsInner();
-		DestroySubtreeCameras(Inner.LeftNode);
-		DestroySubtreeCameras(Inner.RightNode);
+		// A canceled cleanup may already have released the source. Match the
+		// target-only Evaluate path and finish collapsing it on the next pass.
+		const bool bNeedsCollapse = !Inner.LeftNode || !Inner.Transition || Inner.Transition->IsFinished();
+		bool bSourceDestroyed = false;
+		if (!bNeedsCollapse)
+		{
+			if (Inner.LeftNode->IsLeaf())
+			{
+				bSourceDestroyed = !IsValid(Inner.LeftNode->AsLeaf().RunningCamera.Get());
+			}
+			else if (Inner.LeftNode->IsReferenceLeaf())
+			{
+				// Source Director lifetime is irrelevant; the captured root owns its leaves.
+				bSourceDestroyed = !Inner.LeftNode->AsReferenceLeaf().SnapshotRoot.IsValid();
+			}
+		}
+
+		if (bNeedsCollapse || bSourceDestroyed)
+		{
+			// Release only this source path. Other leaves retain shared camera lifetimes.
+			Inner.LeftNode.Reset();
+			if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+			{
+				return Node;
+			}
+			Replacement = CollapseFinishedTransitions(Inner.RightNode, PruneOperation);
+		}
+		else
+		{
+			TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedLeft =
+				CollapseFinishedTransitions(Inner.LeftNode, PruneOperation);
+			if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+			{
+				return Node;
+			}
+			Inner.LeftNode = MoveTemp(PrunedLeft);
+			if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+			{
+				return Node;
+			}
+
+			TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedRight =
+				CollapseFinishedTransitions(Inner.RightNode, PruneOperation);
+			if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+			{
+				return Node;
+			}
+			Inner.RightNode = MoveTemp(PrunedRight);
+		}
 	}
+
+	// Assignments above can release a final leaf and invoke user callbacks too.
+	if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+	{
+		return Node;
+	}
+	Node->PrunedReplacement = Replacement;
+	Node->LastPrunedOperation = PruneOperation;
+	return Replacement;
 }
 
 void UComposableCameraEvaluationTree::FreezeSubtree(
@@ -925,14 +942,6 @@ void UComposableCameraEvaluationTree::AddReferencedObjects(UObject* InThis, FRef
 {
 	UComposableCameraEvaluationTree* This = CastChecked<UComposableCameraEvaluationTree>(InThis);
 	AddTreeReferencedObjects(This->RootNode, Collector);
-	// Deferred-destruction subtrees must stay GC-alive until we explicitly
-	// destroy them. Otherwise the actor gets collected out from under the
-	// `TObjectPtr` in the Leaf wrapper and our `DestroySubtreeCameras` call
-	// at transition finish becomes a no-op on an already-collected pointer.
-	for (const TSharedPtr<FComposableCameraEvaluationTreeNode>& Pending : This->PendingDestroyOldRoots)
-	{
-		AddTreeReferencedObjects(Pending, Collector);
-	}
 	Super::AddReferencedObjects(InThis, Collector);
 }
 

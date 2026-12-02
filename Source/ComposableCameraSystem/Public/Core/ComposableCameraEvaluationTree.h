@@ -16,6 +16,17 @@ class FComposableCameraDebugDrawSink;
 // Forward declaration: inner nodes hold TSharedPtr to tree nodes.
 struct FComposableCameraEvaluationTreeNode;
 
+/** One shared retirement token per camera, held by all of its evaluation leaves. */
+struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationCameraLifetime
+{
+	explicit FComposableCameraEvaluationCameraLifetime(AComposableCameraCameraBase* InCamera)
+		: Camera(InCamera) {}
+	~FComposableCameraEvaluationCameraLifetime();
+
+private:
+	TWeakObjectPtr<AComposableCameraCameraBase> Camera;
+};
+
 /**
  * Leaf node wrapper: wraps a single running camera.
  *
@@ -27,9 +38,13 @@ struct FComposableCameraEvaluationTreeNode;
  * the cached pose without re-walking the node chain. Caching at that
  * layer is authoritative for any caller.
  */
-struct FComposableCameraEvaluationTreeLeafNodeWrapper
+struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationTreeLeafNodeWrapper
 {
+	FComposableCameraEvaluationTreeLeafNodeWrapper() = default;
+	explicit FComposableCameraEvaluationTreeLeafNodeWrapper(AComposableCameraCameraBase* InCamera, bool bInFrozen = false);
+
 	TObjectPtr<AComposableCameraCameraBase> RunningCamera { nullptr };
+	TSharedPtr<FComposableCameraEvaluationCameraLifetime> CameraLifetime;
 
 	/** When true, Evaluate returns the camera's cached pose without ticking it. */
 	bool bFrozen { false };
@@ -56,11 +71,10 @@ struct FComposableCameraEvaluationTreeLeafNodeWrapper
  *   topology becomes a DAG with no cycles.
  *
  * Ownership:
- *   Does NOT own cameras. Shared `TSharedPtr<Node>` means the subtree
- *   stays alive as long as any RefLeaf references it. Cameras inside the
- *   snapshot are owned by their original Director and destroyed on that
- *   Director's DestroyAllCameras (usually fired from the transition-
- *   finished delegate after this RefLeaf has already been collapsed).
+ *   Captured subtrees retain the same leaf lifetime tokens as the original
+ *   tree. Releasing a director root never destroys cameras still reachable
+ *   from a snapshot or another resumed leaf. The last token owner retires
+ *   the actor. UObject references are separately tracked by the tree's ARO.
  *
  * Debug-only Director pointer:
  *   `DebugSourceDirector` is kept purely for label display
@@ -78,8 +92,8 @@ struct FComposableCameraEvaluationTreeReferenceLeafNodeWrapper
 	TWeakObjectPtr<UComposableCameraDirector> DebugSourceDirector;
 
 	/** When true, Evaluate returns the last cached pose from the snapshot
-	 *  without re-evaluating it. The whole captured subtree is held
-	 *  frozen for the duration of this RefLeaf's life. */
+	 *  without re-evaluating it. Structural pruning may still remove transitions
+	 *  completed through another live path; CachedPose remains unchanged. */
 	bool bFrozen { false };
 
 	/** Cached pose from the last live evaluation. Used both for the
@@ -152,6 +166,13 @@ public:
 	/** Access the inner wrapper. Only valid when IsInner() is true. */
 	FComposableCameraEvaluationTreeInnerNodeWrapper& AsInner();
 	const FComposableCameraEvaluationTreeInnerNodeWrapper& AsInner() const;
+
+private:
+	friend class UComposableCameraEvaluationTree;
+
+	/** Per-operation DAG cleanup cache. Weak even for self-results: never owns a tree path. */
+	uint64 LastPrunedOperation { 0 };
+	TWeakPtr<FComposableCameraEvaluationTreeNode> PrunedReplacement;
 };
 
 /**
@@ -272,8 +293,11 @@ public:
 	 *  Returns null if no camera has been activated yet. */
 	const TSharedPtr<FComposableCameraEvaluationTreeNode>& GetRootNode() const { return RootNode; }
 
-	/** Destroy all cameras in the tree and reset to empty. */
+	/** Release this tree. Cameras retire when their final leaf owner is released. */
 	void DestroyAll();
+
+	/** Release completed source paths, including captured snapshots, without evaluating cameras or advancing time. */
+	void PruneFinishedTransitions();
 
 	/** Build a flat DFS pre-order snapshot of the tree for every debug consumer
 	 *  (2D panel, `showdebug camera`, dump commands. All render from the
@@ -324,47 +348,12 @@ private:
 	TObjectPtr<AComposableCameraCameraBase> RunningCamera;
 
 	/**
-	 * Subtrees detached from `RootNode` by a previous activation but whose
-	 * camera actors must stay alive until the activation's transition
-	 * finishes.
-	 *
-	 * Why defer: `OnActivateNewCameraWithReferenceSource` replaces the root
-	 * with `Inner(T, RefLeaf->source director snapshot, NewLeaf)`. If the
-	 * source director had been PUSHED onto us earlier, its snapshot was
-	 * captured FROM our old root. So the source director's RefLeaf holds a
-	 * TSharedPtr to our pre-replacement RootNode. Destroying that subtree's
-	 * cameras immediately would leave the source director's Tick path
-	 * walking into `Leaf.RunningCamera` actors that were marked PendingKill
-	 * mid-blend. Symptom (before fix): `[leaf] (destroyed)` rows in both
-	 * context trees in the Debug Panel + `"RunningCamera is null or
-	 * destroyed when evaluating leaf node."` spam from
-	 * `FComposableCameraEvaluationTreeLeafNodeWrapper::Evaluate` while T is
-	 * still in flight.
-	 *
-	 * When it is safe to destroy: once T finishes, `CollapseFinishedTransitions`
-	 * drops the RefLeaf branch from our new root. At that moment the old
-	 * subtree is no longer reachable from *our* tree, so its actors can be
-	 * destroyed without affecting anything this director walks.
-	 *
-	 * Cleanup triggers (in priority order):
-	 *   1. `InTransition->OnTransitionFinishesDelegate`. Normal completion.
-	 *   2. `DestroyAll()`. Shutdown / context pop.
-	 * Edge case: if the transition is replaced (another activation fires
-	 * before T completes), the pending subtree lingers here until (2)
-	 * eventually fires. That's a memory cost, not a correctness bug.
-	 *
-	 * GC: the entries here are registered with the reference collector via
-	 * `AddReferencedObjects` so the cameras/transitions inside stay alive
-	 * until we explicitly destroy them below.
-	 */
-	TArray<TSharedPtr<FComposableCameraEvaluationTreeNode>> PendingDestroyOldRoots;
-
-	/**
 	 * Collapse finished transitions in the tree.
 	 *
 	 * When an inner node's transition is finished (or its source is destroyed),
 	 * the node is replaced by its right (target) subtree and the left (source)
-	 * subtree's cameras are destroyed.
+	 * subtree ownership is released. Captured reference subtrees are traversed
+	 * without evaluating them or following their source Director's current root.
 	 *
 	 * Transient cameras are not managed here. They live in separate contexts
 	 * and their lifecycle is handled by the context stack's auto-pop mechanism.
@@ -372,12 +361,7 @@ private:
 	 * @return The node that should replace the input node in the tree.
 	 */
 	TSharedPtr<FComposableCameraEvaluationTreeNode> CollapseFinishedTransitions(
-		const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node);
-
-	/**
-	 * Recursively destroy all camera actors referenced by a subtree.
-	 */
-	void DestroySubtreeCameras(const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node);
+		TSharedPtr<FComposableCameraEvaluationTreeNode> Node, uint64 PruneOperation);
 
 	/**
 	 * Recursively set bFrozen on all leaf and reference-leaf nodes in a subtree.
@@ -404,7 +388,7 @@ private:
 	 *  boundary). `bInReferencedSubtree` is propagated through recursive calls
 	 *  via the extra argument; callers from a regular tree pass the default
 	 *  false. Dominant-leaf tagging is skipped inside referenced subtrees - the frozen source snapshot does not participate in the active tree's
-	 *  collapse chain. */
+	 *  target chain. */
 	static void BuildNodeDebugSnapshot(
 		const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node,
 		int32 Depth,

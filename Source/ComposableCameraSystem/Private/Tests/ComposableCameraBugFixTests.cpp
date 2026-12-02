@@ -797,7 +797,8 @@ bool FSetRotationFromActorTest::RunTest(const FString& Parameters)
 		static_cast<int32>(sizeof(AActor*)),
 		nullptr
 	});
-	FMemory::Memcpy(RuntimeData.Storage.GetData(), &ReferenceActor, sizeof(AActor*));
+	RuntimeData.RegisterReferenceSlot(EComposableCameraPinType::Actor, 0);
+	RuntimeData.WriteValue<AActor*>(0, ReferenceActor);
 	RuntimeData.DefaultValueOffsets.Add(FComposableCameraPinKey{0, TEXT("RotationActor")}, 0);
 
 	UComposableCameraSetRotationNode* Node = NewObject<UComposableCameraSetRotationNode>();
@@ -805,6 +806,9 @@ bool FSetRotationFromActorTest::RunTest(const FString& Parameters)
 	Node->RotationActorSource = EComposableCameraActorInputSource::ExplicitActor;
 	Node->SetRuntimeDataBlock(&RuntimeData, 0);
 	Node->Initialize(nullptr, nullptr);
+
+	TestTrue(TEXT("ResolveAllInputPins initializes the rotation actor"),
+		IsValid(ReferenceActor) && Node->RotationActor.Get() == ReferenceActor);
 
 	FComposableCameraPose InPose;
 	InPose.Rotation = FRotator::ZeroRotator;
@@ -995,7 +999,6 @@ bool FBeginPlaySetRotationFeedsFirstRuntimeTickTest::RunTest(const FString& Para
 	UComposableCameraBeginPlaySetRotationNode* InitialRotationNode = NewObject<UComposableCameraBeginPlaySetRotationNode>();
 	InitialRotationNode->RotationSource = EComposableCameraSetRotationSource::FromActor;
 	InitialRotationNode->RotationActorSource = EComposableCameraActorInputSource::ExplicitActor;
-	InitialRotationNode->RotationActor = PivotActor;
 
 	UComposableCameraRotationConstraints* ConstraintNode = NewObject<UComposableCameraRotationConstraints>();
 	ConstraintNode->bConstrainYaw = true;
@@ -1018,10 +1021,9 @@ bool FBeginPlaySetRotationFeedsFirstRuntimeTickTest::RunTest(const FString& Para
 		static_cast<int32>(sizeof(AActor*)),
 		nullptr
 	});
-	FMemory::Memcpy(
-		Camera->OwnedRuntimeDataBlock->Storage.GetData() + ComputeRotationActorOffset,
-		&PivotActor,
-		sizeof(AActor*));
+	Camera->OwnedRuntimeDataBlock->RegisterReferenceSlot(
+		EComposableCameraPinType::Actor, ComputeRotationActorOffset);
+	Camera->OwnedRuntimeDataBlock->WriteValue<AActor*>(ComputeRotationActorOffset, PivotActor);
 	Camera->OwnedRuntimeDataBlock->DefaultValueOffsets.Add(
 		FComposableCameraPinKey{Camera->TypeAssetNodeTemplateCount, TEXT("RotationActor")},
 		ComputeRotationActorOffset);
@@ -1039,6 +1041,8 @@ bool FBeginPlaySetRotationFeedsFirstRuntimeTickTest::RunTest(const FString& Para
 	InitialRotationNode->SetRuntimeDataBlock(Camera->OwnedRuntimeDataBlock.Get(), Camera->TypeAssetNodeTemplateCount);
 	ConstraintNode->SetRuntimeDataBlock(Camera->OwnedRuntimeDataBlock.Get(), 0);
 	Camera->InitializeNodes();
+	TestTrue(TEXT("Compute initialization resolves the rotation actor from its runtime slot"),
+		IsValid(PivotActor) && InitialRotationNode->RotationActor.Get() == PivotActor);
 	Camera->BeginPlayCamera();
 
 	const FRotator BeginPlayRotation = Camera->CameraPose.Rotation;
@@ -1126,8 +1130,10 @@ bool FRotationConstraintsActorSpaceUsesExplicitActorPinDefaultsTest::RunTest(con
 		nullptr
 	});
 
-	FMemory::Memcpy(RuntimeData.Storage.GetData() + YawActorOffset, &ReferenceActor, sizeof(AActor*));
-	FMemory::Memcpy(RuntimeData.Storage.GetData() + PitchActorOffset, &ReferenceActor, sizeof(AActor*));
+	RuntimeData.RegisterReferenceSlot(EComposableCameraPinType::Actor, YawActorOffset);
+	RuntimeData.RegisterReferenceSlot(EComposableCameraPinType::Actor, PitchActorOffset);
+	RuntimeData.WriteValue<AActor*>(YawActorOffset, ReferenceActor);
+	RuntimeData.WriteValue<AActor*>(PitchActorOffset, ReferenceActor);
 	RuntimeData.DefaultValueOffsets.Add(FComposableCameraPinKey{0, TEXT("ActorForYawConstrain")}, YawActorOffset);
 	RuntimeData.DefaultValueOffsets.Add(FComposableCameraPinKey{0, TEXT("ActorForPitchConstrain")}, PitchActorOffset);
 

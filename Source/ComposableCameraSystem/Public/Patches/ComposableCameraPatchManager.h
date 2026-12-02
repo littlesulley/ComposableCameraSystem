@@ -67,7 +67,9 @@ public:
 	 *
 	 * Iterates sorted ActivePatches. Each non-expired patch sees the pose
 	 * produced by the tree plus all lower-layer patches, then blends its
-	 * evaluator output by CurrentAlpha.
+	 * evaluator output by CurrentAlpha. The pass snapshots instance identities;
+	 * patches added by callbacks start on the next pass. Recursive Apply returns
+	 * its input unchanged.
 	 */
 	[[nodiscard]] FComposableCameraPose Apply(
 		float DeltaTime, const FComposableCameraPose& InputPose);
@@ -76,6 +78,7 @@ public:
 	 * Synchronous teardown of every active Patch. Called when the owning context
 	 * is popped immediately (non-top context) or the Director itself is being
 	 * destroyed. Patches in flight do NOT get an exit blend through this path - matching how EvaluationTree is dropped synchronously in the same situations.
+	 * AddPatch is rejected until teardown returns; recursive DestroyAll is a no-op.
 	 */
 	void DestroyAll();
 
@@ -134,6 +137,13 @@ private:
 	/** Sorted by (LayerIndex ascending, PushSequence ascending). */
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UComposableCameraPatchInstance>> ActivePatches;
+
+	/** Reused, GC-tracked Apply snapshot. Capacity grows only in AddPatch. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UComposableCameraPatchInstance>> ApplyingPatches;
+
+	bool bApplyingPatches = false;
+	bool bDestroyingAllPatches = false;
 
 	/** Monotonic counter. Assigned to each new instance's PushSequence on insert. */
 	UPROPERTY(Transient)

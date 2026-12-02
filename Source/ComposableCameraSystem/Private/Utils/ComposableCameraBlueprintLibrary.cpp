@@ -109,14 +109,6 @@ AComposableCameraCameraBase* UComposableCameraBlueprintLibrary::ActivateComposab
 	{
 		Params.StoreValue(Entry.Key, MoveTemp(Entry.Value));
 	}
-	for (auto& Entry : OverrideParameters.ActorValues)
-	{
-		Params.ActorValues.Add(Entry.Key, Entry.Value);
-	}
-	for (auto& Entry : OverrideParameters.ObjectValues)
-	{
-		Params.ObjectValues.Add(Entry.Key, Entry.Value);
-	}
 	for (TPair<FName, FInstancedStruct>& Entry : OverrideParameters.StructValues)
 	{
 		// SetStruct clears any same-name entry in Params.{Values, ActorValues,

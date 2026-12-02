@@ -31,9 +31,8 @@ void FComposableCameraRuntimeDataBlock::RegisterReferenceSlot(EComposableCameraP
 
 void FComposableCameraRuntimeDataBlock::RefreshReferenceSlot(int32 Offset)
 {
-	// Struct slot writes don't need mirror refresh -- the FInstancedStruct
-	// itself is the GC-visible owner. Cheap early-out keeps the per-write
-	// hot path tight.
+	// Only export canonical references. Importing this snapshot after GC would
+	// resurrect an eliminated pointer. All reference writes use WriteValue.
 	if (IsStructSlotOffset(Offset))
 	{
 		return;
@@ -46,39 +45,32 @@ void FComposableCameraRuntimeDataBlock::RefreshReferenceSlot(int32 Offset)
 
 	if (TObjectPtr<AActor>* ActorSlot = ActorReferenceSlots.Find(Offset))
 	{
-		AActor* ActorValue = nullptr;
+		AActor* ActorValue = ActorSlot->Get();
 		if (Offset >= 0 && Offset + static_cast<int32>(sizeof(AActor*)) <= Storage.Num())
 		{
-			FMemory::Memcpy(&ActorValue, Storage.GetData() + Offset, sizeof(AActor*));
+			FMemory::Memcpy(Storage.GetData() + Offset, &ActorValue, sizeof(AActor*));
 		}
-		*ActorSlot = ActorValue;
 	}
 
 	if (TObjectPtr<UObject>* ObjectSlot = ObjectReferenceSlots.Find(Offset))
 	{
-		UObject* ObjectValue = nullptr;
+		UObject* ObjectValue = ObjectSlot->Get();
 		if (Offset >= 0 && Offset + static_cast<int32>(sizeof(UObject*)) <= Storage.Num())
 		{
-			FMemory::Memcpy(&ObjectValue, Storage.GetData() + Offset, sizeof(UObject*));
+			FMemory::Memcpy(Storage.GetData() + Offset, &ObjectValue, sizeof(UObject*));
 		}
-		*ObjectSlot = ObjectValue;
 	}
 }
 
 void FComposableCameraRuntimeDataBlock::RefreshAllReferenceSlots()
 {
-	TArray<int32> Offsets;
-	ActorReferenceSlots.GetKeys(Offsets);
-	for (const int32 Offset : Offsets)
+	for (const auto& Pair : ActorReferenceSlots)
 	{
-		RefreshReferenceSlot(Offset);
+		RefreshReferenceSlot(Pair.Key);
 	}
-
-	Offsets.Reset();
-	ObjectReferenceSlots.GetKeys(Offsets);
-	for (const int32 Offset : Offsets)
+	for (const auto& Pair : ObjectReferenceSlots)
 	{
-		RefreshReferenceSlot(Offset);
+		RefreshReferenceSlot(Pair.Key);
 	}
 }
 

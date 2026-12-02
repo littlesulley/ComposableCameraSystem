@@ -49,7 +49,10 @@ UComposableCameraDirector* UComposableCameraContextStack::EnsureContext(
 	}
 
 	// Create a new Director for this context.
-	FName DirectorName = *FString::Printf(TEXT("Director_%s"), *ContextName.ToString());
+	const FName DirectorName = MakeUniqueObjectName(
+		PlayerCameraManager ? static_cast<UObject*>(PlayerCameraManager) : GetTransientPackage(),
+		UComposableCameraDirector::StaticClass(),
+		*FString::Printf(TEXT("Director_%s"), *ContextName.ToString()));
 	UComposableCameraDirector* NewDirector = NewObject<UComposableCameraDirector>(
 		PlayerCameraManager, UComposableCameraDirector::StaticClass(), DirectorName);
 
@@ -153,13 +156,10 @@ void UComposableCameraContextStack::PopContext(
 		return;
 	}
 
-	// Non-active context: remove immediately (no transition needed).
-	FComposableCameraContextEntry& Entry = Entries[Index];
-	if (Entry.Director)
-	{
-		Entry.Director->DestroyAllCameras();
-	}
-	Entries.RemoveAt(Index);
+	// Remove the logical entry now; captured subtrees keep their leaf owners.
+	FComposableCameraContextEntry Entry = MoveTemp(Entries[Index]);
+	Entries.RemoveAt(Index, 1, EAllowShrinking::No);
+	RetireContext(MoveTemp(Entry));
 
 	UE_LOG(LogComposableCameraSystem, Log, TEXT("Popped non-active camera context '%s'. Stack depth: %d."),
 		*ContextName.ToString(), Entries.Num());
@@ -201,10 +201,7 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 	if (!ResumingCamera || !PlayerCameraManager)
 	{
 		// No running camera in resume context or no PCM. Instant cut, destroy popped context.
-		if (PoppedEntry.Director)
-		{
-			PoppedEntry.Director->DestroyAllCameras();
-		}
+		RetireContext(MoveTemp(PoppedEntry));
 		return;
 	}
 
@@ -220,14 +217,9 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 
 	if (!ResolvedTransition)
 	{
-		// No transition. Instant cut. Destroy popped context immediately.
-		if (PoppedEntry.Director)
-		{
-			PoppedEntry.Director->DestroyAllCameras();
-		}
-
 		UE_LOG(LogComposableCameraSystem, Log, TEXT("Context '%s' popped with camera cut (no transition)."),
 			*PoppedEntry.ContextName.ToString());
+		RetireContext(MoveTemp(PoppedEntry));
 		return;
 	}
 
@@ -272,44 +264,37 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 	// this flow.
 	(void)ActivationParams;
 
-	if (PopTransition)
+	RetireContext(MoveTemp(PoppedEntry));
+}
+
+void UComposableCameraContextStack::RetireContext(FComposableCameraContextEntry Entry)
+{
+	if (!Entry.Director)
 	{
-		// Hold B in pending destruction until the transition finishes.
-		PendingDestroyEntries.Add(PoppedEntry);
-
-		PopTransition->OnTransitionFinishesDelegate.AddWeakLambda(
-			this,
-			[this, PoppedContextName = PoppedEntry.ContextName]()
-			{
-				// Find and destroy the pending entry.
-				for (int32 i = PendingDestroyEntries.Num() - 1; i >= 0; --i)
-				{
-					if (PendingDestroyEntries[i].ContextName == PoppedContextName)
-					{
-						if (PendingDestroyEntries[i].Director)
-						{
-							PendingDestroyEntries[i].Director->DestroyAllCameras();
-						}
-						PendingDestroyEntries.RemoveAt(i);
-
-						UE_LOG(LogComposableCameraSystem, Log, TEXT("Pending context '%s' destroyed after pop transition finished."),
-							*PoppedContextName.ToString());
-						break;
-					}
-				}
-			});
-
-		UE_LOG(LogComposableCameraSystem, Log, TEXT("Context '%s' popping with transition. Held in pending destruction."),
-			*PoppedEntry.ContextName.ToString());
+		return;
 	}
-	else
+
+	if (UComposableCameraEvaluationTree* Tree = Entry.Director->GetEvaluationTree())
 	{
-		// DuplicateObject returned nullptr (shouldn't happen in practice
-		// since ResolvedTransition was already non-null above, but guard
-		// anyway). Instant cut path, destroy popped director immediately.
-		if (PoppedEntry.Director)
+		Entry.RetiredRoot = Tree->GetRootNode();
+	}
+	// Only the director's ownership is released. Captured trees retain actors
+	// until their final path disappears, including overlapping pop transitions.
+	Entry.Director->DestroyAllCameras();
+	if (Entry.RetiredRoot.IsValid())
+	{
+		PendingDestroyEntries.Add(MoveTemp(Entry));
+	}
+	PruneRetiredContexts();
+}
+
+void UComposableCameraContextStack::PruneRetiredContexts()
+{
+	for (int32 Index = PendingDestroyEntries.Num() - 1; Index >= 0; --Index)
+	{
+		if (!PendingDestroyEntries[Index].RetiredRoot.IsValid())
 		{
-			PoppedEntry.Director->DestroyAllCameras();
+			PendingDestroyEntries.RemoveAt(Index, 1, EAllowShrinking::No);
 		}
 	}
 }
@@ -317,77 +302,41 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 void UComposableCameraContextStack::DemoteNonTopTransientContextsToPending(
 	UComposableCameraTransitionBase* ActivatingTransition)
 {
-	if (Entries.Num() <= 1)
+	// Lifetime follows actual snapshot ownership, not one transition's finish.
+	(void)ActivatingTransition;
+	// This is an activation operation, not steady-state evaluation. Snapshot
+	// only identities so retirement callbacks cannot invalidate the worklist.
+	// The usual small stack stays inline; deeper activation stacks may allocate.
+	TArray<TWeakObjectPtr<UComposableCameraDirector>, TInlineAllocator<8>> Candidates;
+	Candidates.Reserve(FMath::Max(Entries.Num() - 1, 0));
+	for (int32 Index = Entries.Num() - 2; Index >= 0; --Index)
 	{
-		return;
+		Candidates.Add(Entries[Index].Director.Get());
 	}
-
-	// Walk non-top entries from bottom up and move any whose running camera is
-	// transient. `Entries.Num() - 1` is the new active context. Never touched.
-	// Reverse iteration (top-side-first among the non-top range) keeps the
-	// indices of not-yet-visited entries stable across RemoveAt.
-	for (int32 i = Entries.Num() - 2; i >= 0; --i)
+	for (const TWeakObjectPtr<UComposableCameraDirector>& Candidate : Candidates)
 	{
-		FComposableCameraContextEntry& Entry = Entries[i];
-		AComposableCameraCameraBase* Camera = Entry.Director
-			? Entry.Director->GetRunningCamera()
-			: nullptr;
-
-		if (!Camera || !Camera->IsTransient())
+		UComposableCameraDirector* Director = Candidate.Get();
+		if (!Director)
 		{
 			continue;
 		}
-
-		const FName DemotedName = Entry.ContextName;
-
-		if (ActivatingTransition)
-		{
-			// Mirror the explicit-pop path: move the entry into the pending
-			// bucket; its director stays GC-alive and tickable via the
-			// activating tree's RefLeaf snapshot until the blend resolves.
-			PendingDestroyEntries.Add(Entry);
-			Entries.RemoveAt(i);
-
-			ActivatingTransition->OnTransitionFinishesDelegate.AddWeakLambda(
-				this,
-				[this, DemotedName]()
-				{
-					for (int32 j = PendingDestroyEntries.Num() - 1; j >= 0; --j)
-					{
-						if (PendingDestroyEntries[j].ContextName == DemotedName)
-						{
-							if (PendingDestroyEntries[j].Director)
-							{
-								PendingDestroyEntries[j].Director->DestroyAllCameras();
-							}
-							PendingDestroyEntries.RemoveAt(j);
-
-							UE_LOG(LogComposableCameraSystem, Log, TEXT(
-								"Demoted transient context '%s' destroyed after activation transition finished."),
-								*DemotedName.ToString());
-							break;
-						}
-					}
-				});
-
-			UE_LOG(LogComposableCameraSystem, Log, TEXT(
-				"Context '%s' implicitly popped (transient camera + demoted from top by inter-context activation). Held in pending destruction."),
-				*DemotedName.ToString());
-		}
-		else
-		{
-			// No blend. There is no RefLeaf path keeping the camera alive,
-			// so nothing is reading from it after this frame. Destroy now to
-			// match the single-frame semantics of a cut.
-			if (Entry.Director)
+		const int32 Index = Entries.IndexOfByPredicate(
+			[Director](const FComposableCameraContextEntry& Entry)
 			{
-				Entry.Director->DestroyAllCameras();
-			}
-			Entries.RemoveAt(i);
-
-			UE_LOG(LogComposableCameraSystem, Log, TEXT(
-				"Context '%s' implicitly popped (transient camera, inter-context cut)."),
-				*DemotedName.ToString());
+				return Entry.Director == Director;
+			});
+		// A callback may have removed/recreated this Context or made it active.
+		// Newly added Directors are left to their own activation operation.
+		if (Index == INDEX_NONE || Index == Entries.Num() - 1)
+		{
+			continue;
+		}
+		AComposableCameraCameraBase* Camera = Director->GetRunningCamera();
+		if (IsValid(Camera) && Camera->IsTransient())
+		{
+			FComposableCameraContextEntry Entry = MoveTemp(Entries[Index]);
+			Entries.RemoveAt(Index, 1, EAllowShrinking::No);
+			RetireContext(MoveTemp(Entry));
 		}
 	}
 }
@@ -442,32 +391,40 @@ FComposableCameraPose UComposableCameraContextStack::Evaluate(float DeltaTime)
 		return FComposableCameraPose{};
 	}
 
-	// Copy the active entry index rather than holding a reference. PopActiveContextInternal
-	// mutates the Entries array, which would invalidate any reference to Entries.Last().
-	const int32 ActiveIndex = Entries.Num() - 1;
-
-	if (!Entries[ActiveIndex].Director)
+	UComposableCameraDirector* ActiveDirector = GetActiveDirector();
+	if (!ActiveDirector)
 	{
 		UE_LOG(LogComposableCameraSystem, Error, TEXT("Active context '%s' has no Director."),
-			*Entries[ActiveIndex].ContextName.ToString());
+			*Entries.Last().ContextName.ToString());
 		return FComposableCameraPose{};
 	}
 
 	// Evaluate only the active (top) context.
 	// Lower contexts may still tick if the active context's tree contains a reference leaf
-	// pointing to them. The reference leaf calls Director->Evaluate() on the source context.
-	UComposableCameraDirector* ActiveDirector = Entries[ActiveIndex].Director;
+	// pointing to them. Reference leaves evaluate captured subtrees directly.
 	FComposableCameraPose ResultPose = ActiveDirector->Evaluate(DeltaTime);
-	Entries[ActiveIndex].LastPose = ResultPose;
+
+	// Source retirement broadcasts OnDestroyed inside Evaluate. An external
+	// controller can pop, reorder, or recreate a context in that callback, so
+	// neither the old index nor the context name identifies the evaluated entry.
+	const int32 EvaluatedIndex = Entries.IndexOfByPredicate(
+		[ActiveDirector](const FComposableCameraContextEntry& Entry)
+		{
+			return Entry.Director == ActiveDirector;
+		});
+	if (EvaluatedIndex != INDEX_NONE)
+	{
+		Entries[EvaluatedIndex].LastPose = ResultPose;
+	}
 
 	// Auto-pop: if the active context's running camera is transient and finished,
 	// pop the context with a transition. The camera drives lifecycle, not the context.
-	if (Entries.Num() > 1)
+	if (Entries.Num() > 1 && GetActiveDirector() == ActiveDirector)
 	{
 		AComposableCameraCameraBase* RunningCamera = ActiveDirector->GetRunningCamera();
-		if (RunningCamera && RunningCamera->IsTransient() && RunningCamera->IsFinished())
+		if (IsValid(RunningCamera) && RunningCamera->IsTransient() && RunningCamera->IsFinished())
 		{
-			FName PoppedName = Entries[ActiveIndex].ContextName;
+			FName PoppedName = Entries.Last().ContextName;
 			UE_LOG(LogComposableCameraSystem, Log, TEXT("Context '%s' auto-popping (camera finished)."),
 				*PoppedName.ToString());
 
@@ -484,6 +441,27 @@ FComposableCameraPose UComposableCameraContextStack::Evaluate(float DeltaTime)
 		}
 	}
 
+	// A lower context's transition may finish through a live snapshot while
+	// its Director is suspended. Normalize every remaining root without ticking
+	// it, then prune pending observations after those source paths are released.
+	// Cleanup can broadcast OnDestroyed; keep no entry references across it.
+	for (int32 Index = Entries.Num() - 1; Index >= 0; --Index)
+	{
+		if (!Entries.IsValidIndex(Index))
+		{
+			continue;
+		}
+		UComposableCameraDirector* Director = Entries[Index].Director;
+		if (Director)
+		{
+			if (UComposableCameraEvaluationTree* Tree = Director->GetEvaluationTree())
+			{
+				Tree->PruneFinishedTransitions();
+			}
+		}
+	}
+
+	PruneRetiredContexts();
 	return ResultPose;
 }
 

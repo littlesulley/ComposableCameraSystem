@@ -24,6 +24,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraDirector : public UObject
 public:
 	UComposableCameraDirector(const FObjectInitializer& ObjectInitializer);
 
+	/** Resume an existing camera; returns this tree's current camera after any callbacks. */
 	AComposableCameraCameraBase* ResumeCamera(
 		AComposableCameraCameraBase* ResumeCamera,
 		UComposableCameraTransitionBase* Transition,
@@ -34,6 +35,10 @@ public:
 		TSubclassOf<AComposableCameraCameraBase> CameraClass,
 		const FComposableCameraActivateParams& ActivationParams);
 
+	/**
+	 * Create and activate a camera. Returns this request's new camera only while
+	 * it remains this tree's target; failure or a superseding callback returns nullptr.
+	 */
 	AComposableCameraCameraBase* ActivateNewCamera(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
 		TSubclassOf<AComposableCameraCameraBase> CameraClass,
@@ -46,6 +51,8 @@ public:
 	 * Used by ActivateNewCameraFromTypeAsset when the type asset provides its own
 	 * DefaultTransition as an instanced UComposableCameraTransitionBase*.
 	 * The transition is duplicated into the Director's context before use.
+	 * Returns this request's new camera only while it remains this tree's target;
+	 * failure or a superseding callback returns nullptr.
 	 */
 	AComposableCameraCameraBase* ActivateNewCamera(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
@@ -57,6 +64,8 @@ public:
 	/**
 	 * Activate a new camera with a reference to another Director as the transition source.
 	 * Used for inter-context transitions: the reference leaf evaluates the source Director live.
+	 * Returns this request's new camera only while it remains this tree's target;
+	 * failure or a superseding callback returns nullptr.
 	 */
 	AComposableCameraCameraBase* ActivateNewCameraWithReferenceSource(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
@@ -70,12 +79,13 @@ public:
 	/**
 	 * Inter-context activation using a raw transition instance.
 	 * Used by ActivateNewCameraFromTypeAsset when the type asset provides a DefaultTransition.
+	 * Returns this request's new camera only while it remains this tree's target;
+	 * failure or a superseding callback returns nullptr.
 	 *
 	 * `OutTransition` (optional): the duplicated transition instance installed in
-	 * the tree's new Inner. Callers that need to bind cleanup to the activation's
-	 * lifecycle (e.g. the context stack, which demotes non-top transient contexts
-	 * to PendingDestroyEntries and clears them from this transition's
-	 * `OnTransitionFinishesDelegate`) read it via this out-parameter.
+	 * the tree's new Inner. Retirement follows shared subtree ownership, not
+	 * this transition's completion delegate. A superseding callback can replace
+	 * the installed topology before this function returns.
 	 */
 	AComposableCameraCameraBase* ActivateNewCameraWithReferenceSource(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
@@ -112,7 +122,7 @@ public:
 	 *                             of re-evaluating. Use when the source context
 	 *                             is about to be destroyed and its live evaluation
 	 *                             would be wasted work.
-	 * @return The resumed (unchanged) camera, or nullptr if the tree had no camera to resume.
+	 * @return This tree's current camera after callbacks, or nullptr if it had no camera to resume.
 	 */
 	AComposableCameraCameraBase* ResumeCurrentCameraWithReferenceSource(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
@@ -120,6 +130,7 @@ public:
 		UComposableCameraDirector* SourceDirector,
 		bool bFreezeSourceCamera = false);
 
+	/** Recreate the current camera; returns the new instance only if it remains the tree's target. */
 	AComposableCameraCameraBase* ReactivateCurrentCamera(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
 		TSubclassOf<AComposableCameraCameraBase> CameraClass,

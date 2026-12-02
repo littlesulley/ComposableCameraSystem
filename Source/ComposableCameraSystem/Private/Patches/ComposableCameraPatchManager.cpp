@@ -5,10 +5,12 @@
 #include "ComposableCameraSystemModule.h"
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "Core/ComposableCameraDirector.h"
+#include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraTypeAssetInstantiator.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "Debug/ComposableCameraDebugPanelData.h"
 #include "Engine/World.h"
+#include "Misc/GuardValue.h"
 #include "Patches/ComposableCameraPatchEnvelope.h"
 #include "Patches/ComposableCameraPatchHandle.h"
 #include "Patches/ComposableCameraPatchInstance.h"
@@ -127,6 +129,24 @@ namespace
 		TransitionPatchToExiting(Instance);
 	}
 
+	// The caller detaches the instance from ActivePatches before invoking this.
+	// Publish terminal state and clear ownership before Destroy broadcasts callbacks.
+	void DestroyPatchEvaluator(UComposableCameraPatchInstance* Instance)
+	{
+		if (!Instance)
+		{
+			return;
+		}
+		AComposableCameraCameraBase* Evaluator = Instance->Evaluator.Get();
+		Instance->Phase = EComposableCameraPatchPhase::Expired;
+		Instance->CurrentAlpha = 0.f;
+		Instance->Evaluator = nullptr;
+		if (IsValid(Evaluator))
+		{
+			Evaluator->Destroy();
+		}
+	}
+
 	/**
 	 * Check the Active-phase schedule for a Patch and flip to Exiting if any
 	 * enabled channel fires. No-op if the Patch is not in Active phase.
@@ -182,7 +202,8 @@ namespace
 			}
 		}
 
-		if (bShouldExit)
+		// CanRemain may already expire or destroy this instance through its manager.
+		if (bShouldExit && Instance->Phase == EComposableCameraPatchPhase::Active)
 		{
 			TransitionPatchToExiting(Instance);
 		}
@@ -195,6 +216,7 @@ UComposableCameraPatchManager::UComposableCameraPatchManager()
 	// 0- active patches; reserving 8 keeps AddPatch alloc-free for the
 	// overwhelming majority of usages.
 	ActivePatches.Reserve(8);
+	ApplyingPatches.Reserve(8);
 }
 
 UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
@@ -202,6 +224,10 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 	const FComposableCameraPatchActivateParams& Params,
 	const FComposableCameraParameterBlock& ParameterBlock)
 {
+	if (bDestroyingAllPatches)
+	{
+		return nullptr;
+	}
 	if (!PatchAsset)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
@@ -287,6 +313,13 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Evaluator, PatchAsset, ParameterBlock);
 
+	// Keep node/action initialization PCM-independent, but release world effects
+	// when the owning context stops evaluating this Patch (for example, on suspend).
+	if (AComposableCameraPlayerCameraManager* OwningPCM = GetTypedOuter<AComposableCameraPlayerCameraManager>())
+	{
+		OwningPCM->RegisterCameraForEvaluation(Evaluator);
+	}
+
 	// Build the runtime instance.
 	UComposableCameraPatchInstance* Instance = NewObject<UComposableCameraPatchInstance>(this);
 	Instance->SourcePatchAsset = PatchAsset;
@@ -336,6 +369,9 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 		}
 	}
 	ActivePatches.Insert(Instance, InsertIndex);
+	// Cold activation owns capacity growth, including additions made by callbacks
+	// during Apply. Apply only retains copied instance pointers across callbacks.
+	ApplyingPatches.Reserve(ActivePatches.Num());
 
 	// Hand out the user-facing handle.
 	UComposableCameraPatchHandle* Handle = NewObject<UComposableCameraPatchHandle>(this);
@@ -385,10 +421,13 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 	SCOPE_CYCLE_COUNTER(STAT_CCS_PatchManager_Apply);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_PatchManager_Apply);
 
-	if (ActivePatches.Num() == 0)
+	if (bApplyingPatches || bDestroyingAllPatches || ActivePatches.Num() == 0)
 	{
 		return InputPose;
 	}
+	TGuardValue<bool> ApplyingGuard(bApplyingPatches, true);
+	ApplyingPatches.Reset();
+	ApplyingPatches.Append(ActivePatches);
 
 	// Resolve the owning Director's RunningCamera once per Apply. The schedule
 	// check needs it for the bExpireOnCameraChange flag. A null Director (test
@@ -410,9 +449,13 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 	//      its result by BlendBy at the new CurrentAlpha. The chain semantics let
 	//      higher-layer patches see lower-layer patches' output as their upstream.
 	FComposableCameraPose Result = InputPose;
-	for (UComposableCameraPatchInstance* Instance : ActivePatches)
+	const int32 ApplyCount = ApplyingPatches.Num();
+	for (int32 Index = 0; Index < ApplyCount; ++Index)
 	{
-		if (!Instance)
+		// Do not keep an array iterator/reference across callbacks: AddPatch may
+		// reserve more snapshot capacity, while DestroyAll may clear ActivePatches.
+		UComposableCameraPatchInstance* Instance = ApplyingPatches[Index];
+		if (!Instance || Instance->Phase == EComposableCameraPatchPhase::Expired)
 		{
 			continue;
 		}
@@ -424,7 +467,8 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 		{
 			continue;
 		}
-		if (!Instance->Evaluator || !IsValid(Instance->Evaluator))
+		AComposableCameraCameraBase* Evaluator = Instance->Evaluator.Get();
+		if (!IsValid(Evaluator))
 		{
 			continue;
 		}
@@ -441,29 +485,31 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE_STR(*Instance->PatchAssetTraceName);
 			}
-			Evaluated = Instance->Evaluator->TickWithInputPose(DeltaTime, Result);
+			Evaluated = Evaluator->TickWithInputPose(DeltaTime, Result);
 		}
-		Result.BlendBy(Evaluated, Instance->CurrentAlpha);
+		if (Instance->Phase != EComposableCameraPatchPhase::Expired
+			&& Instance->Evaluator == Evaluator && IsValid(Evaluator))
+		{
+			Result.BlendBy(Evaluated, Instance->CurrentAlpha);
+		}
 	}
 
-	// End-of-pass sweep: destroy evaluators for and remove every Expired entry.
-	// Reverse iteration is the standard safe pattern for in-place RemoveAt.
-	// Doing this AFTER the iteration (rather than mid-loop) means we never
-	// invalidate the loop's traversal even if multiple entries expire on the
-	// same frame.
-	for (int32 i = ActivePatches.Num() - 1; i >= 0; --i)
+	// Sweep the same batch by identity, never by an index retained across Destroy.
+	// OnDestroyed can remove every remaining instance or insert a lower-layer one.
+	for (int32 Index = ApplyCount - 1; Index >= 0; --Index)
 	{
-		UComposableCameraPatchInstance* Instance = ActivePatches[i];
+		UComposableCameraPatchInstance* Instance = ApplyingPatches[Index];
 		if (!Instance || Instance->Phase == EComposableCameraPatchPhase::Expired)
 		{
-			if (Instance && Instance->Evaluator && IsValid(Instance->Evaluator))
+			const int32 ActiveIndex = ActivePatches.IndexOfByKey(Instance);
+			if (ActiveIndex != INDEX_NONE)
 			{
-				Instance->Evaluator->Destroy();
-				Instance->Evaluator = nullptr;
+				ActivePatches.RemoveAt(ActiveIndex, 1, EAllowShrinking::No);
+				DestroyPatchEvaluator(Instance);
 			}
-			ActivePatches.RemoveAt(i);
 		}
 	}
+	ApplyingPatches.Reset();
 
 	return Result;
 }
@@ -528,15 +574,16 @@ void UComposableCameraPatchManager::ExpireAll(float ExitDurationOverride)
 
 void UComposableCameraPatchManager::DestroyAll()
 {
-	for (UComposableCameraPatchInstance* Instance : ActivePatches)
+	if (bDestroyingAllPatches)
 	{
-		if (Instance && Instance->Evaluator && IsValid(Instance->Evaluator))
-		{
-			Instance->Evaluator->Destroy();
-			Instance->Evaluator = nullptr;
-		}
+		return;
 	}
-	ActivePatches.Reset();
+	TGuardValue<bool> DestroyingGuard(bDestroyingAllPatches, true);
+	while (!ActivePatches.IsEmpty())
+	{
+		UComposableCameraPatchInstance* Instance = ActivePatches.Pop(EAllowShrinking::No);
+		DestroyPatchEvaluator(Instance);
+	}
 }
 
 void UComposableCameraPatchManager::BuildDebugSnapshot(

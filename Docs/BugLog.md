@@ -9393,3 +9393,620 @@
   API gotchas when adding another consumer.
 - **Possible conflicts:** None expected; local pointer qualifier correction only.
   Recent formatting, persistence, liveness checks and runtime evaluation stay intact.
+
+
+## 2026-11-22 - Whole-codebase static review: open findings
+
+Review baseline: plugin commit `1080050`, UE5.6.1. Full evidence and class/layer assessment: [CodeReview-2026-11-22.md](CodeReview-2026-11-22.md). All entries below remain **Open / unfixed**. Production implementation was not edited. Static reasoning is not an IDE reproduction or compile pass. Six regression tests were added; expected to expose current behavior, not asserted to have run.
+
+History/blast-radius pass: reviewed ContextStack/EvaluationTree tests, typed-storage and GC patterns, Patch handle lifetime fixes (2026-09-29 / 2026-10-05), LiveEdit resource-node refresh (2026-10-02), and recent graph/Float-Double/TransitionTable validation work. Existing empty-exec-chain fallback and EnsureContext move-to-top semantics were excluded from definite defects. Source paths and affected consumers are listed per entry.
+
+### CR-01 节点内同步退出归为误用，Patch 遍历另行核对
+
+- 2026-11-22 初评把节点内 Pop 与 Patch 回调插入数组一并列为 P1。2026-11-27 按项目负责人明确的节点职责修订。
+- 节点只负责求值，外部控制器管理退出。Manual.CR01.ReentrantContextPop 在节点 Tick 直接终止当前 Context，超出使用约定。ContextStack.cpp:460 调用求值、:461 写回旧索引，代码前提仍在。内置节点实现未找到直接退出调用。如有受支持的外部同步调用链，再以该入口重评。
+- PatchManager.cpp:413 遍历 ActivePatches，CanRemain 回调中若调用同一 Manager 的 AddPatch，会在 :338 修改集合。Manual.CR01.ReentrantPatchInsert 独立待核，尚无运行验证。
+- 此次修订仅调整审查文档与 BugLog。机制、范围及原测试说明见 CodeReview-2026-11-22.md 的 CR-01。
+- 2026-12-02 整体复查发现外部蓝图 `OnDestroyed -> PopCameraContext` 也可同步触发相同旧索引写回；此入口不依赖节点内部退出，详见末尾 CR-R1。原有节点职责约定保持。
+
+### CR-02 [P1] Context 名称被当作实例身份，重入期间替换仍存活 Director
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 同 Outer+Name 的 NewObject 可能原址替换旧对象，旧 snapshot / callback 引用被重新解释；旧完成事件还可能清理新一代实例。出现状态重置、提前销毁、黑屏/无相机。
+- **Exact trigger / repro:** Gameplay → UI；以 2 秒 Transition pop UI；2 秒内再激活 UI。继续重复 pop/re-enter，使多个同名退出过程重叠。
+- **Why / root cause:** EnsureContext 只查 Entries，以固定 Director_<ContextName> + PCM Outer 调用 NewObject。PendingDestroyEntries 中仍可能有同名 Director。Pop 完成回调 :282–293 和 demotion 回调 :353–363 也只按 ContextName 查 pending 实例。临时 Context 分支已用 MakeUniqueObjectName，命名 Context 分支没有。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Core/ComposableCameraContextStack.cpp:52`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: None: manual regression specification only; concrete blocker below.
+- **Fix:** Not implemented. Proposed direction: ContextName 仅作逻辑键；Director 使用唯一 UObject 名，ContextEntry 持有独立 generation/handle。退出回调捕获确切 entry 身份，不能只匹配 FName。
+- **Regression test/spec name:** `Manual.CR02.ReenterPendingContext`.
+- **Test blocker / IDE verification:** 重构同名存活 UObject 及其子对象可能直接触发引擎断言，不能安全放进本轮普通 suite。IDE 同时监视两代 Director 指针、对象名与 pending 条目，运行上述步骤。引擎行为已对照本机 UE5.6 UObjectGlobals.cpp 的同名替换分支；未运行复现。
+- **Prevention:** 逻辑名称、UObject 名称、运行时实例身份分离；测试至少两代同名对象重叠。
+- **Possible conflicts / blast radius:** ContextStack 延迟销毁、Mesh temporary contexts、Async cutscene、Transition delegates。
+
+### CR-03 [P1] 删除非顶层 Context，仍在混合的快照源相机被销毁
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 过渡源突然变默认 Pose，镜头位置/FOV跳变并报错。共享 snapshot 的结构寿命与资源寿命不一致。
+- **Exact trigger / repro:** [Base, A, B]，B 正在从 A 做长时间 live blend。过渡完成前 PopContext(A)。B 的 ReferenceLeaf 仍指向 A 的 snapshot，但 A 的 Actor 已被标记销毁。
+- **Why / root cause:** PopContext 非顶层分支立即 DestroyAllCameras。ReferenceLeaf 只共享 SnapshotRoot，明确不拥有 Actor 生命周期；EvaluationTree.cpp:17 检测相机失效后返回默认 Pose。TSharedPtr<Node> 存活不等于 Actor 未被 Destroy。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Core/ComposableCameraContextStack.cpp:158`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: Source/ComposableCameraSystem/Private/Tests/ComposableCameraReview20261122Tests.cpp.
+- **Fix:** Not implemented. Proposed direction: 给共享求值源明确的资源拥有权/lease；最后读者释放后再销毁相机。只延迟到某一个 Transition 完成，也不足以覆盖多个 snapshot 读者。
+- **Regression test/spec name:** `ComposableCameraSystem.Review20261122.ReferencedSourceSurvivesNonTopPop`.
+- **Test blocker / IDE verification:** 已添加非崩溃自动化：只检查源 Actor 生存，不继续访问失效叶子。未编译/运行。
+- **Prevention:** 跨 Context 测试必须覆盖删除中间层、反向切换、多个快照持有同一叶子。
+- **Possible conflicts / blast radius:** EvaluationTree.DestroyAll / DestroySubtreeCameras / PendingDestroyOldRoots、所有 Context 销毁入口。
+
+### CR-04 [P2] Resume 当前相机，会销毁自己并重新安装失效叶子
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 合法重复请求导致当前镜头失效；接口没有表达“只能移交全新且未被树拥有实例”的前置条件。
+- **Exact trigger / repro:** D.ResumeCamera(Camera, nullptr, Identity) 连续调用两次；第二次调用前 Camera 仍有效，之后已被 Destroy。也可对 D.GetRunningCamera() 调 Resume。
+- **Why / root cause:** ResumeCamera 只校验输入 IsValid，随后无条件 OnActivateNewCamera。EvaluationTree.cpp:295 的 cut 路径销毁旧子树，再安装指向同一 Actor 的 NewLeaf；有 Transition 时，完成后销毁左分支也能销毁右分支共用 Actor。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Core/ComposableCameraDirector.cpp:166`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: Source/ComposableCameraSystem/Private/Tests/ComposableCameraReview20261122Tests.cpp.
+- **Fix:** Not implemented. Proposed direction: 定义 Resume 的幂等/所有权语义。相同实例短路或更新现有叶子；销毁时排除仍被目标分支拥有的 Actor。跨 Director 移交也需显式协议。
+- **Regression test/spec name:** `ComposableCameraSystem.Review20261122.ResumeSameCamera`.
+- **Test blocker / IDE verification:** 已添加自动化；未编译/运行。
+- **Prevention:** 所有接受现有 Actor 的 API 都测试 same instance、already-owned、invalid 三种输入。
+- **Possible conflicts / blast radius:** PCM.ResumeCamera、Director、EvaluationTree 的 cut 与 collapse 路径。
+
+### CR-05 [P1] GC 清除引用镜像后，字节存储仍返回旧 UObject 指针
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 已销毁引用重新出现；RuntimeDataBlock 的 IsA 或后续节点访问可产生 use-after-free。强引用保活解决普通回收，不解决强制销毁/引用消除。
+- **Exact trigger / repro:** 写入 Actor/Object 参数或 slot；被引用 Actor 被 Destroy，GC/引用收集器清除引用。再次 ReadValue/Get，仍取得原字节中的指针。新增测试用合法 FReferenceCollector rewrite 模拟清除，避免实际解引用已释放内存。
+- **Why / root cause:** RuntimeDataBlock::AddReferencedObjects 只遍历 ActorReferenceSlots/ObjectReferenceSlots。ReadValue 在头文件 :391 从 Storage memcpy 后调用 Result->IsA，没有读取被 GC 更新的镜像。ParameterBlock.cpp:56 / ParameterBlock.h:429 同样只更新引用 map、Get 仍读 Values 字节。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Core/ComposableCameraRuntimeDataBlock.cpp:85`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: Source/ComposableCameraSystem/Private/Tests/ComposableCameraReview20261122Tests.cpp.
+- **Fix:** Not implemented. Proposed direction: 引用只保留一个可写权威存储；读 Actor/Object 时使用 GC 可见 slot，或严格同步收集器写回。审计所有 memcpy、复制参数块、ApplyParameterBlock、RefreshAllReferenceSlots 路径。
+- **Regression test/spec name:** `ComposableCameraSystem.Review20261122.RuntimeReferenceElimination；ComposableCameraSystem.Review20261122.ParameterReferenceElimination`.
+- **Test blocker / IDE verification:** 两个安全自动化已添加；未编译/运行。它们验证收集器写回契约，不等价于已完成真实 GC / Actor destruction 集成测试。
+- **Prevention:** GC 测试同时覆盖“引用保持活跃”和“引用被清除”；镜像存储必须说明双向同步规则。
+- **Possible conflicts / blast radius:** RuntimeDataBlock、ParameterBlock、TypeAsset 参数应用、Modifier/Patch 参数、Blueprint 动态 pin。
+
+### CR-06 [设计待定] 跨 Context 的 live 与 freeze 使用不同的源输出
+
+- **Date / status:** 2026-11-22; Open, static finding, not yet fixed or IDE-verified.
+- **Symptom / impact:** 过渡起始即跳变，Patch 的位置/旋转修改也会丢失。源 Patch 在退出混合期间不再推进。
+- **Exact trigger / repro:** A 原始 FOV=90，Context Patch 改到30；A→B 长时间过渡，bFreezeSourceCamera=false。过渡源取90而不是前一帧可见的30；切换 freeze=true 时现象不同。
+- **Why / root cause:** Director.cpp:697 在树求值后才 Apply Patch。ReferenceLeaf 直接 SnapshotRoot->Evaluate，只取树输出。freeze=true 分支却从 SourceDirector.LastEvaluatedPose 缓存已加 Patch 的结果；两条路径的源 Pose 不一致。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Core/ComposableCameraEvaluationTree.cpp:80`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: Source/ComposableCameraSystem/Private/Tests/ComposableCameraReview20261122Tests.cpp.
+- **Fix:** Not implemented. Proposed direction: 定义被引用的是整个 Context 输出快照，而不仅是基础树；保留 overlay 层状态且仍保持 DAG，不能简单恢复为调用 live Director::Evaluate。
+- **Regression test/spec name:** `ComposableCameraSystem.Review20261122.LiveAndFrozenSourcePatch`.
+- **Test blocker / IDE verification:** 2026-11-27 改用真实创建跨 Context 树的函数，以 25% 权重分别断言当前 live 82.5°、freeze 37.5°。待 IDE 运行。输出差异可静态确定，是否要求连续切出、进入过渡后是否推进源 Patch 需设计确认。
+- **Prevention:** 每增加一层后处理，都测试它是否参与 push/pop 过渡与 frozen/live 两种 source。
+- **Possible conflicts / blast radius:** PatchManager、Context transition、snapshot DAG、每帧 memoization。
+
+### CR-07 [P2] 项目 TransitionTable 只 Get，不加载；冷启动忽略配置
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 表规则无声跳过，退回 exit/enter transition 或 cut；PIE 与冷启动结果不同。Cook 是否包含该资产还需要独立验证。
+- **Exact trigger / repro:** 仅在项目设置配置 TransitionTable，不通过关卡/其他对象强引用；关闭编辑器后冷启动 Standalone/打包程序，触发只存在于表中的规则。
+- **Why / root cause:** ProjectSettings 持有 TSoftObjectPtr TransitionTable。ResolveTransition 只调用 Get()；Runtime 对该配置项没有预加载/持有路径。编辑器曾打开资产时可能碰巧成功，Get 不会请求加载。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Core/ComposableCameraPlayerCameraManager.cpp:1081`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: None: manual regression specification only; concrete blocker below.
+- **Fix:** Not implemented. Proposed direction: PCM/Subsystem 初始化时预加载并强持有表；显式定义未就绪行为与 cook 依赖。避免首次镜头切换才同步读盘。
+- **Regression test/spec name:** `Manual.CR07.TransitionTableColdStart`.
+- **Test blocker / IDE verification:** 需要真实保存且只由 ini 引用的资产、冷启动/cook fixture；临时 NewObject 无法覆盖。项目禁止 shell 启动编辑器/打包/测试。本轮只核对代码；IDE 冷启动时对 ResolveTransition 断点检查 IsPending/Get。
+- **Prevention:** SoftObjectPtr 配置项审计四件事：加载时机、强引用、错误回退、cook 可达性。
+- **Possible conflicts / blast radius:** ProjectSettings、ResolveTransition、AssetManager/cooking；与已有表内容验证问题不同。
+
+### CR-08 [P1] 图重建跳过空模板后压缩索引，恢复连线指向错误节点
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 缺失类、损坏/迁移资产中的一个空槽，会影响其他完整节点；打开再保存可能扩大资产损坏。
+- **Exact trigger / repro:** NodeTemplates=[null,A,B]，FullExecChain 或数据线保存为1→2。RebuildFromTypeAsset 后创建数组只有[A,B]，原 index2 越界、index1 指向B；继续 Sync/save 可持久化丢线/错线。
+- **Why / root cause:** RebuildPhase_CreateCameraGraphNodes :1240 遇 null continue，:1281 用 Add 写紧凑数组；NodeIndex 保留原始 i。随后 :1369 的 pin 恢复及 :1544 的 exec 恢复却用原始序列化索引直接访问紧凑数组。Compute 分支有相同结构。
+- **Affected source (not edited):** `Source/ComposableCameraSystemEditor/Private/Editors/ComposableCameraNodeGraph.cpp:1240`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: Source/ComposableCameraSystemEditor/Private/Tests/ComposableCameraReview20261122GraphTests.cpp.
+- **Fix:** Not implemented. Proposed direction: 恢复阶段保持原索引槽位（SetNum + 按 i 赋值）或显式 old-index→node map；null endpoint 单独报诊断。camera/compute/data/exec/variable wires 一起覆盖。
+- **Regression test/spec name:** `ComposableCameraSystem.Review20261122.GraphPreservesIndicesAcrossNullTemplates`.
+- **Test blocker / IDE verification:** 已添加 exec edge 用例；未编译/运行。修复时需扩展 compute/data/variable wires 和 save/reload identity 用例。
+- **Prevention:** 序列化索引不能在恢复中隐式压缩；缺失条目不能破坏其他条目。
+- **Possible conflicts / blast radius:** NodeGraph round-trip、TypeAsset、变量连接、compute chain、资产迁移。
+
+### CR-09 [P1] MixingCamera 空子相机条目在 BeginDestroy 空指针崩溃
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 正常编辑配置错误可以导致编辑器 teardown 崩溃；错误延迟到 GC 才出现，很难定位原始配置。
+- **Exact trigger / repro:** MixingCameraNode.Cameras 添加条目，CameraClass 留空；通过 PCM 激活后退出 PIE/触发节点 GC。或运行中外部销毁子 Actor 后回收节点。
+- **Why / root cause:** OnInitialize 将 CreateNewCamera 返回值无条件 Add 到 CameraInstances；空 CameraClass 或 spawn 失败可返回 null。BeginDestroy 对每个条目直接 CameraInstance->Destroy。TickCameras 与 OnLiveEditRefresh 反而有空/有效性检查。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Nodes/ComposableCameraMixingCameraNode.cpp:188`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: None: manual regression specification only; concrete blocker below.
+- **Fix:** Not implemented. Proposed direction: 初始化报告无效条目；销毁只访问 IsValid 子 Actor，且统一进入显式节点 teardown 生命周期。不要随意删数组元素，需保持与权重槽位一一对应。
+- **Regression test/spec name:** `Manual.CR09.MixingNullChildTeardown`.
+- **Test blocker / IDE verification:** 当前 BeginDestroy 无保护，直接调用会杀死默认同进程运行器；本轮未增加进程隔离。IDE 保存工作后按上述步骤复现，断点放 :190 检查 null。修复后补自动化销毁用例。
+- **Prevention:** 构造失败路径与销毁路径成对测试；BeginDestroy 不能假设所有子资源都创建成功。
+- **Possible conflicts / blast radius:** Mixing 的权重索引、PCM.CreateNewCamera、LiveEdit refresh、World teardown。
+
+### CR-10 [P2] OcclusionFade 世界材质修改没有与相机停用同步释放
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 切镜头后残留透明效果；多个节点相互覆盖恢复结果。运行时直接把 OcclusionMaterial 改为空后继续 Tick，也会留下已有 override。2026-11-28 更正：编辑器 Live Edit 走 RefreshLiveEditState → OnInitialize，会先恢复材质；该操作不能当作此 Bug 的复现。
+- **Exact trigger / repro:** A 开启 OcclusionFade，遮挡物已透明；切到不再求值 A 的 B（或销毁 A，但暂不 GC）。材质仍透明。另一路：A/B 同时 override 同一组件，A 先恢复，B 后恢复自己记录的 A 的 MID。
+- **Why / root cause:** RestoreAllOverrides 只在重新初始化/BeginDestroy 等路径调用；CameraBase::EndPlay :294 只清 Action delegates，未通知节点释放世界资源。被悬停 Context 的节点甚至未销毁。:408 直接写回原材质，也不检查当前 slot 是否仍由本节点拥有。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Nodes/ComposableCameraOcclusionFadeNode.cpp:60`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: None: manual regression specification only; concrete blocker below.
+- **Fix:** Not implemented. Proposed direction: 提供明确 OnDeactivate/Shutdown 资源释放，挂到相机销毁与 Context suspend/resume 生命周期；共享材质 override 采用 owner/token 协调，避免盲写旧材质。
+- **Regression test/spec name:** `Manual.CR10.OcclusionOverrideReleaseAndOverlap`.
+- **Test blocker / IDE verification:** 需要带可见 material slot 的真实 mesh/occlusion 材质与重叠相机 fixture，现有测试无此集成场景；本轮未创建二进制资产。IDE 分别检查不 GC 的切镜头、两相机重叠、清空材质三条路径。
+- **Prevention:** GC 负责回收内存，不能代替 gameplay 资源释放；所有修改外部组件的节点都要定义撤销权。
+- **Possible conflicts / blast radius:** CameraBase lifecycle、Context suspend、Mixing/Impulse 同类资源节点、其他材质修改系统。
+
+### CR-11 [P2] ViewTarget 代理丢失 AspectRatio 与 PostProcessBlendWeight
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 切换到标准代理后源画幅 2.39 变为约 1.7778，已生效的手动后处理权重从 0.25 变为 1.0。
+- **Exact trigger / repro:** SetViewTarget 指向普通 CameraActor，constrain=true，比例 2.39，启用一项明显的 PP override 并设权重 0.25。在没有其他修改时比较源组件与 PCM 最终 POV。
+- **Why / root cause:** 代理读取完整 FMinimalViewInfo，只复制部分字段；未传 AspectRatio、AspectRatioAxisConstraint、PostProcessBlendWeight。PCM.cpp:1528–1535 从代理相机自己的 CameraComponent 取这些值，并非源相机。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Nodes/ComposableCameraViewTargetProxyNode.cpp:34`.
+- **Touched files:** this BugLog, `Docs/CodeReview-2026-11-22.md`, shared review-test note in `Docs/TechDoc.md`. Regression source: None: manual regression specification only; concrete blocker below.
+- **Fix:** Not implemented. Proposed direction: 定义 Pose 与最终 View metadata 的完整传递契约。Proxy 路径同步源 component 的非 Pose 元数据，或使用独立 view-state 载体；检查切换结束后的恢复。
+- **Regression test/spec name:** `Manual.CR11.ProxyViewMetadata`.
+- **Test blocker / IDE verification:** 需真实 PlayerController/PCM camera update 与视口输出 fixture；仅测 Node 无法覆盖 PCM 从 RunningCamera component 取值的下游路径。本轮未引入该集成 fixture。IDE 对比普通 PCM 与 CCS 的 final POV 字段。
+- **Prevention:** FMinimalViewInfo adapter 做字段对照表；每个未复制字段必须说明所有权与默认行为。
+- **Possible conflicts / blast radius:** SetViewTarget、LevelSequence camera cuts、projection、PostProcess 层合成。
+
+### CR-12 [P2] Dynamic FOV 对外可配置，运行实现完全未消费
+
+- **Date / status:** 2026-11-22 opened; production fix implemented 2026-12-01, IDE compile/runtime verification pending. Original proposal and test limitations below are historical; see the 2026-12-01 repair entry.
+- **Symptom / impact:** 节点 Details、pin tooltip 明确承诺的功能不生效；现有 LiveEdit/参数测试只证明值可编辑，不证明功能存在。
+- **Exact trigger / repro:** 设置 bDynamicFov=true，指定不同距离/尺寸的目标并改变 DesiredTargetViewportSize 或 Min/MaxFoV；镜头始终输出静态 FieldOfView。
+- **Why / root cause:** OnTickNode 仅 SetFieldOfViewDegrees(FieldOfView)。bDynamicFov、ActorsForDynamicFoV、Min/MaxFoV、FoVDamping、DesiredTargetViewportSize 仅用于声明/展示/测试参数，不参与任何运行时动态 FOV 计算。
+- **Affected source (not edited):** `Source/ComposableCameraSystem/Private/Nodes/ComposableCameraFieldOfViewNode.cpp:7`.
+- **Touched files:** this BugLog, the two dated review reports, `Docs/TechDoc.md`, and `Source/ComposableCameraSystem/Private/Tests/ComposableCameraReview20261122Tests.cpp`.
+- **Fix:** Not implemented. Proposed direction: 确认此功能应实现还是废弃。实现则定义目标 bounds、多目标 framing、视口比例、阻尼与无效目标策略；废弃则显式隐藏/迁移参数并更新提示。
+- **Regression test/spec name:** `ComposableCameraSystem.Review20261122.DynamicFovHonorsConfiguredRange`.
+- **Test blocker / IDE verification:** 2026-11-27 增加有体积目标、缩放 1 与 2 的节点行为测试。输入 Pose 为 35°，动态范围 30°～40°，静态值 79°。断言公开上下限，无需指定多目标构图公式。待 IDE 编译与运行。
+- **Prevention:** 为每个对外功能至少增加行为级断言；反射、pin 与序列化测试不能代替行为测试。
+- **Possible conflicts / blast radius:** FieldOfViewNode、LiveEdit、CompositionFraming、HitchcockZoom 的职责划分。
+
+**2026-11-27 复核。** 逐项条件和流程见 [CodeReview-2026-11-27.md](CodeReview-2026-11-27.md)。CR-02 的身份冲突与退出回调能否继续推进分别判断。CR-03 自动化改为有效 PCM Outer、三层真实激活并从外部按名 Pop。CR-04 限定原生 Resume 入口。CR-07 的实际资产对为 C_BasicThirdPerson → C_Fixed，表命中时 5 秒，未驻留时按当前资产回退为 0.5 秒。CR-08 只有后续同步并保存才会持久化错线。CR-09 可检查实例数组，无须运行到空槽销毁。CR-10 补充了 A、B 两种释放次序。CR-01 的 Patch 风险目前只确认同管理器插入时的遍历前提，无内置违规调用实证。
+
+### 2026-11-28 · CR02～CR12 自动化覆盖更新
+
+上述条目原先记录的手工 fixture 阻碍已补自动化契约覆盖。两轮自审后共 32 个叶测试，统一命令为 `Automation RunTests ComposableCameraSystem.Review20261122`。当前生产源码推演为 26 项缺陷测试失败、6 项行为对照通过；这是预测，尚无 IDE 编译或 UE 执行结果。生产缺陷状态继续 Open。真实 GC、完整 PIE 调度、项目冷启动/cook 和最终渲染仍在覆盖边界之外。
+
+| ID | 前缀下的测试后缀 |
+|---|---|
+| CR02 | `CR02.PendingContextReentry.LiveCameraSurvivesOldFinish`、`CR02.PendingContextReentry.OverlappingPopsCleanTheirOwnCameras`、`CR02.PendingContextReentry.OverlappingTransientDemotions` |
+| CR03 | `CR03.ReferencedSourceSurvivesNonTopPop`、`CR03.FrozenSourceKeepsCapturedPoseAfterNonTopPop`、`CR03.SharedSourceOutlivesFirstBlend` |
+| CR04 | `CR04.ResumeSameCamera`、`CR04.ResumeSameCameraWithBlend`、`CR04.ResumeDifferentCameraStillCutsAndBlends`、`CR04.ResumeCurrentDuringContextBlend.Cut`、`CR04.ResumeCurrentDuringContextBlend.Blend`、`CR04.ResumeOutgoingCamera.Cut`、`CR04.ResumeOutgoingCamera.Blend` |
+| CR05 | `CR05.RuntimeReferenceElimination`、`CR05.ParameterReferenceElimination`、`CR05.ActorReferenceElimination` |
+| CR06 | `CR06.LiveAndFrozenSourcePatch` |
+| CR07 | `CR07.FirstResolutionUsesConfiguredTable` |
+| CR08 | `CR08.GraphPreservesIndicesAcrossNullTemplates`、`CR08.SurvivingExecAndDataEdgesKeepTheirEndpoints`、`CR08.PackageRoundTrip.DenseControl`、`CR08.PackageRoundTrip.MiddleHole`、`CR08.PackageRoundTrip.MiddleHoleLegacyOrder` |
+| CR09 | `CR09.MixingSkipsEmptyChildDuringTeardown` |
+| CR10 | `CR10.SuspendingContextRestoresMaterial`、`CR10.OverlappingFadeOwnersReleaseInAcquisitionOrder`、`CR10.OverlappingFadeOwnersReleaseInReverseOrder`、`CR10.DestroyingCameraRestoresMaterialBeforeNodeGC`、`CR10.ClearingRuntimeMaterialRestoresPreviousOverride`、`CR10.ProximityAcquiresAndReleasesFromRealCameraTicks` |
+| CR11 | `CR11.ViewTargetProxyMatchesSourceInFinalCache` |
+| CR12 | `CR12.DynamicFovHonorsConfiguredRange` |
+
+测试位于 Runtime Private/Tests 的 `ComposableCameraReview20261122Tests.cpp`、`ComposableCameraReviewContextTests.cpp`、`ComposableCameraReviewTransitionTableTests.cpp`、`ComposableCameraReviewNodeTests.cpp`，共用 `ComposableCameraReviewTestFixture.h`。Editor Private/Tests 的 `ComposableCameraReview20261122GraphTests.cpp` 覆盖图重建及磁盘 round-trip。Mixing/Occlusion 两个 header 增加开发测试 friend；Mixing 的实际 BeginDestroy 在最终 Destroy 调用处增加仅开发测试编译的 per-instance 观察入口，测试只拦截无效对象，正常子 Actor 仍实际 Destroy。未修复生产缺陷或改变运行时公共 API。
+
+测试约束包括临时设置及帧号按作用域恢复、独立世界显式派发 Actor BeginPlay/EndPlay、合成磁盘包使用唯一挂载点且结束自动删除。GC 测试使用仍存活的目标；空子相机测试保留原坏槽进入真实 BeginDestroy，以观察入口阻止空指针解引用。CR07 从隔离 ini 导入路径并检查真实激活的过渡；CR10 注入确定命中，检查实际材质槽；CR11 通过代理独有位移证明最终 POV 来自 CCS。
+
+### 2026-11-28 · 测试自审发现与修正
+
+- **状态与范围：** 以下为测试实现缺陷及覆盖缺口，已修改源码，待 IDE 验证。生产 CR02～CR12 未修复。回归前缀统一为 `ComposableCameraSystem.Review20261122`。
+- **生命周期前提错误：** 原世界没有 GameMode，只调用 World::BeginPlay；Actor 未进入 Play，EndPlay 相关断言缺少真实前提。共享 `ComposableCameraReviewTestFixture.h` 改为 NotifyBeginPlay，并由真实 PlayerController 创建 PCM；CR02/03/04/09/10/11/12 断言 HasActorBegunPlay。避免方式：先验证生命周期状态，再判断退役行为。影响范围：所有共享此世界的测试；不覆盖 GameMode、网络、定时器或完整 PIE 调度。
+- **CR02/04 断言过度约束：** 以 Director 身份变化/必须存在自混合树为修复要求，可能拒绝有效的复用/幂等实现。ContextTests 和基础 Tests 改为观察相机存活、下一帧输出、完成后的选中状态；补 transient 退出、跨 Context 树内 Cut/Blend、不同相机对照。回归为表中 CR02/04 全组。危险终帧回调在遍历外派发，先证明真实 PCM 会推进它们。避免方式：验证公开行为；将防崩观察方式的局限写明。影响范围：同名 pending、树收敛及引用寿命。
+- **CR03/05/06/12 输出覆盖不足：** 仅看共享树/单次读取/单帧数值，可能漏掉静止快照、raw copy 复活已清除引用、未执行节点或固定 FOV 假实现。基础 Tests 增加最终 PCM 多帧位置、冻结对照、GC 无关槽保留、CopyRawTo/TryCopySlot/真实输入解析、live/frozen 第二帧、FOV 大小/距离/视口占比响应。回归为表中对应组。避免方式：前置正控＋真实消费者＋下一次操作。影响范围：上述测试；GC collector 仍为 Mock，FOV 未指定完整公式或阻尼曲线。
+- **CR07/08 缺少持久化入口：** 原过渡表测试直接赋配置，原图测试只有 Camera 链瞬态对象，无法证明 ini 导入及 Compute/变量线保存重载。TransitionTableTests 增加隔离 ini 和真实 A→B 激活；GraphTests 增加输入/输出包各一次保存加载、双链 exec/data/Get/Set、legacy、dense 对照。回归为 CR07 与 CR08.PackageRoundTrip 三项。避免方式：检查独立加载对象与端点身份，允许 Sync 合法重排索引。影响范围：临时挂载/配置缓存；按作用域清理，未改项目资产或 ini。
+- **CR09 Mock 观察点错误：** 原测试用另一回调检查提取循环，然后移除坏槽才 BeginDestroy；在生产回调里增加有效性检查的正确修复仍可能报错。NodeTests 与 Mixing 节点头/源改为原数组进入真实 ConditionalBeginDestroy，最终 Destroy 前观察并只拦截无效对象。回归 CR09.MixingSkipsEmptyChildDuringTeardown，正常子 Actor 必须真实销毁。避免方式：Mock 只替代危险的最终副作用，观察点必须位于有效性判断之后。影响范围：开发测试编译下的私有成员和分支，无测试绑定时继续原销毁路径。
+- **CR10 触发路径与断言不足：** 原用例只有一种重叠释放顺序、一个材质槽，遗漏 Actor EndPlay 与运行时清空；“Live Edit 清空也残留”的报告还忽略了刷新会重新初始化。NodeTests 增加两种顺序/三槽、销毁前后、运行时 null Tick 与真实 RefreshLiveEditState 对照；回归为表中 CR10 五项。报告已更正 Live Edit 结论。避免方式：外观相同的字段编辑必须沿实际刷新路径核对；多拥有者同时存在不规定材质优先级，仅剩一位时验证该位的效果。影响范围：生命周期、材质所有权、Live Edit；命中检测和 GPU 渲染未覆盖。
+- **CR11 可绕过待测代理：** 引擎 Super::DoUpdateCamera 也直接采样目标 CameraActor；仅比较源/最终 metadata，可能在 CCS 被绕过时假通过。NodeTests 增加代理 OnPostTick 特有位移、两帧 Tick 次数和源字段变化，检查最终 cache 确实带有 CCS 标记。回归 CR11.ViewTargetProxyMatchesSourceInFinalCache。避免方式：建立待测路径独有的可观察输出。影响范围：观察委托按作用域解绑，检查到最终 POV，不声称验证渲染像素。
+
+### 2026-11-28 · 第二轮测试 CR
+
+- **状态：** 测试源码已加固，待 IDE 编译及 UE 运行。生产缺陷未修复。涉及基础 Review20261122Tests.cpp、NodeTests.cpp、GraphTests.cpp、Mixing 节点头/源，以及 TechDoc、EditorDesignDoc、审查报告和本日志。
+- **CR09 误报：** 旧观察点位于裸 Destroy 前；若在两者间加有效性检查，正常修复仍报 InvalidDispatches。根因为观察点记录“进入循环”，未封装最终操作。本轮将两者合为私有 DispatchChildDestroy，选择/判空在其调用点；同名回归仍进真实 BeginDestroy，合法子 Actor 真正 Destroy。预防：观察点和被替代副作用保持单一终端操作。影响：开发测试私有 seam 与销毁内部结构，无公共 API 变化。
+- **CR03/04 漏测与失败安全：** 共享源多路径只结束第一段，以及 A→B 中恢复旧源 A，原用例未覆盖；仅保护 RunningCamera 的部分修复会漏掉后者。新增 `CR03.SharedSourceOutlivesFirstBlend`、`CR04.ResumeOutgoingCamera.Cut`、`.Blend`，公开 PCM 构造，验证多帧输出、单帧只 Tick 一次与最终退役。另三条危险混合路径在真实树收敛后先查存活再进 PCM，防止旧版销毁目标后继续写 Actor。预防：区分相机身份、树内所有路径和最终释放时刻。影响：测试调度分段；并不宣称完整 PCM 结束帧集成已验证。
+- **CR08 漏测：** 只有幸存端点，无法检出保留 null 槽后遗漏判空；无实际编辑的 round-trip 又可能放过 Sync 空实现。PackageRoundTrip 两个中间洞用例加入六条指向空源/空目标/Getter 空槽的旧线，三种包用例均真实断开一条 Camera 数据线后 Sync/save/reload。断言坏线丢弃、编辑持久化、其他拓扑和 GUID 保持。当前压缩数组实现不会因这些输入解引用空槽；部分保留槽位修复可能暴露真实空指针缺陷。预防：同时测试无效端点与可观察编辑，不能只比较预置输入。影响：仅隔离资产与测试代码，未改 Graph 实现。
+- **CR10/11 漏测：** 注入命中可能绕过断开的真实发现路径；Proxy 首帧 metadata 正确不能证明可动态变化。新增 `CR10.ProximityAcquiresAndReleasesFromRealCameraTicks`，真实 Pawn 查询及 PCM 远/近/远；CR11 同名测试增加第三帧 aspect 改变、PP weight 清零、axis override 清空。预防：给隔离测试配一条真实进入路径，Optional 既测赋值也测撤销。影响：同步物理查询和最终 POV；异步 sweep、渲染像素仍未覆盖。
+- **CR07 适用边界：** 当前用例在模块启动后导入 ini 再创建 PCM。只在模块启动预载表的有效策略不会被此夹具公平覆盖；选该策略时需要替换/新增真实进程启动测试。此为覆盖边界，未虚构模块启动，也未改变生产加载策略。
+- **验证：** 本机 UE5.6.1 头文件、引擎调用时序、唯一测试名和静态 diff 检查；无编译/运行通过声明。每条新增用例均在既有 Review20261122 前缀下。
+
+### 2026-11-28 · 持续 CR：修正现有测试的四类问题
+
+- **状态 / 范围：** 测试源码修正，32 个叶名不变。无生产 Bug 修复，无 IDE 编译或 UE 运行结果。涉及基础 Review20261122Tests.cpp、NodeTests.cpp、Editor GraphTests.cpp 及 TechDoc、EditorDesignDoc、审查报告、本日志。
+- **CR05 症状 / 触发 / 根因：** 回收后引用 mirror 缺项时，测试 FindChecked 直接触发 check；既无法安全报告，也过度要求保留 null 项。**修正：** 改用 Find，容许 null 或已移除；collector 统计每个块确实上报并消除了目标，防止漏报 GC 引用也假绿。回归为 CR05 三项。**预防：** 在被测数据上使用能记录失败的检查，先证实刺激被消费，再断言业务结果。**影响：** 仅测试 collector 与断言，真实 GC 仍未执行。
+- **CR08 症状 / 触发 / 根因：** 空槽错映 Receiver 时，stale target/getter 与合法连线重合，UE MakeLinkTo 去重掩盖误连；compute 空 source 若别名 Receiver，其 Distance 输出不存在，FindPin 静默跳过，测试也假绿。**修正：** stale target/getter 使用不同输入，增加已有 BeginPlaySetRotation 的 RotationVector 空接收端，让错误 Position 输出可以真实连线并触发断言。回归为 CR08.PackageRoundTrip 中间洞两项，Dense 正控仍同夹具。**预防：** 反例必须产生与正确状态不同且类型可成立的拓扑。**影响：** 仅隔离图输入；六种单点错误的内存推演可被断言捕获，未声称执行 UE。
+- **CR11 症状 / 触发 / 根因：** 源关闭 constrain 后，缓存若仍保留 true，axis 字段即使正确也不参与投影；原二、三帧没有检查此 flag。**修正：** 同名 ViewTargetProxyMatchesSourceInFinalCache 测试补两帧标志同步撤销断言。**预防：** 元数据依赖的控制标志必须与值一起检查。**影响：** 仍只测最终 POV，未测像素。
+- **CR12 症状 / 触发 / 根因：** 原夹具独立 Camera Tick、无有效 LocalPlayer/Viewport，标准 ProjectWorldToScreen 会失败，正常的投影算法可能被误判。**修正：** 同名 DynamicFovHonorsConfiguredRange 用真实 PCM 激活相机，独立固定尺寸 FDummyViewport/LocalPlayer，先证明 viewport尺寸、projection rect和目标屏幕投影成立。避免 Init 触发音频；测试所有 field绑定/预览设置按作用域恢复，构造全局回调及时解除。**预防：** 屏幕空间契约必须有有效投影前提，不能默认要求算法支持无视口运行。**影响：** 仅 Editor 开发测试的头文件/普通 C++ 夹具，无新增模块、反射类或窗口；真实渲染和完整算法仍为明确边界。
+
+- **CR12 后续交叉检查：** 仅改变 GFrameCounter 不会推进 World.TimeSeconds；UE5.6.1 PlayerController.cpp:972 只在 PCM CacheTime>0 时使用相机缓存，原相机/控制器同在原点使错误旁路仍能通过投影正控。同一 DynamicFov 用例改为推进独立世界 TimeSeconds、使用不同位置，并断言正缓存时间及 Projection.ViewOrigin 精确匹配最终 PCM 位置。未启动 World Tick 或改共享世界夹具。预防：路径正控要使用能区分两条路径的输入，并核对引擎缓存有效条件。
+
+**2026-11-28 终轮状态：** 修正后交叉复核全部 32 项、共享夹具和私有观察入口，未发现新增确定的测试代码错误。CR05/12、CR08、CR09～11 的新改动均经过独立复核；CR02～04、CR06/07 重新检查亦无新问题。静态注册/路径/空白检查通过，尚无 IDE 编译或 UE Automation 结果。生产缺陷继续 Open。
+
+### 2026-11-28 · 首跑日志复核及测试夹具修正
+
+- **Date / status:** 2026-11-28，用户在 UE5.6.1 Editor 完成首跑，更新上面的“尚未执行”状态。32 个叶全部完成，4 Success、28 Fail。26 个叶命中预期生产缺陷断言，另外两个控制因夹具失败。生产 Bug 仍 Open；本节夹具修正待 IDE 重新编译/执行。
+- **Evidence:** 首轮日志已轮转至宿主 `Saved/Logs/UE5_6-backup-2026.11.28-08.11.31.log`，2026-11-28 15:57（UTC+8）。命令第9969行；结果13548～14699；队列结束第14701行。不能把失败叶数当独立 Bug 数，或把早退之后的断言算作已执行。完整表见 `CodeReview-2026-11-27.md` 的“首次实际运行复核”。
+
+| 原发现 | 首跑观察 / 原日志行 |
+|---|---|
+| CR02 | 三项均复现身份/清理错误，13552、13592～93、13633～34 |
+| CR03 | live、共享源在 Pop 后已失效，13705、13744；frozen 控制通过，后续共享源数值断言未到达 |
+| CR04 | 六项恢复已有相机的目标存活断言失败；不同相机控制通过，13776～13962 |
+| CR05 | 三项原始存储/镜像写回分歧均复现，13990～93、14032～33、14044～46；同时发现抽象对象夹具 Ensure |
+| CR06 | 现有 live/frozen 输出策略通过；设计契约尚未变更 |
+| CR07 | 未加载时真实过渡与直接 resolver 均0.50s而非5s，14122、14124；显式加载正控通过，未证明新进程/cook |
+| CR08 | 四个空槽用例实际错线/丢线；Dense 所有图断言通过，但整项因延后资产验证失败，14197～14455 |
+| CR09 | 无效 Destroy 派发1次，14471；测试拦截了危险解引用，未实际崩溃 |
+| CR10 | 运行时置空、EndPlay、挂起、FIFO共享释放均复现；LIFO通过。Proximity 只到材质前提，未进入查询与相机帧，14496～14623 |
+| CR11 | aspect实际1.777778、PP weight实际1、axis设置/撤销错误，14653～58；代理标记/姿态/FOV正控通过 |
+| CR12 | 真实投影前提通过，尺度1和2均79°，范围/三项动态响应失败，14689～93；原生 Tick 只有静态赋值，与日志一致 |
+
+#### 测试 Bug A：CR05 用抽象 UObject 作普通实例
+
+- **Symptom / exact trigger:** ParameterReferenceElimination / RuntimeReferenceElimination 用 NewObject<UObject>() 创建 Value/Survivor；首跑14008～14018出现抽象类 Warning 和 Ensure，混入与引用契约无关的失败及停顿。
+- **Why / root cause:** UE5.6 的 UObject 带 CLASS_Abstract；C++ 模板可编译不代表 UE 允许运行时构造。静态复核漏查类标志。
+- **Touched files / fix:** `Private/Tests/ComposableCameraReview20261122Tests.cpp`，四处改用已有具体类 UComposableCameraTestTransition；变量仍为 UObject*，collector/存储路径不变，增加有效且不同身份前提。相关文档：TechDoc、审查报告、本日志。
+- **Regression:** `ComposableCameraSystem.Review20261122.CR05.ParameterReferenceElimination` / `.RuntimeReferenceElimination`。原业务断言应保留红色，重跑应无抽象对象 Ensure；未用期望错误抑制日志。
+- **Prevention / blast radius:** 检查测试对象反射类标志与构造副作用。本类无注册副作用；仅两叶夹具，Actor用例及真实GC策略不变。交叉复核完成，未复跑。
+
+#### 测试 Bug B：CR07/08 保存临时包触发延后一帧的资产验证
+
+- **Symptom / exact trigger:** Editor开启ValidateOnSave；测试SavePackage后同帧清理临时文件/挂载。下一帧仍验证内存资产。Dense无业务失败，却因Seed/Input的ActorA/ActorB未连报四条Error；CR07另有Localization validator的NotValidated Ensure。
+- **Why / root cause:** SavePackage保存委托同步入队，EditorValidatorSubsystem下帧读资产。清理磁盘不撤销队列；用于拓扑测试的不完整资产不满足所有游戏资产校验。
+- **Touched files / fix:** Runtime `Private/Tests/ComposableCameraReviewTransitionTableTests.cpp`、Editor `Private/Tests/ComposableCameraReview20261122GraphTests.cpp`，每次SavePackage用窄作用域FScopedDisableValidateOnSave防止入队，返回即恢复；SAVE_Async及WaitForAsyncFileWrites保留。两模块Build.cs添加Editor测试DataValidation依赖，uplugin声明Editor-only插件依赖。更新TechDoc、EditorDesignDoc、审查报告、本日志。
+- **Regression:** `ComposableCameraSystem.Review20261122.CR07.FirstResolutionUsesConfiguredTable` 与 `CR08.PackageRoundTrip.DenseControl` / `.MiddleHole` / `.MiddleHoleLegacyOrder`。Dense应转绿，其他业务失败应保留；不忽略Error，不改变包的普通序列化语义。
+- **Prevention / blast radius:** 隔离测试考虑下一帧委托。Guard在入队前生效，只围绕保存调用，不跨其他资产操作，不写持久化Editor设置。依赖不进入游戏target，完整IDE构建/重启后复跑。此组仍不覆盖资产有效性验证。
+
+#### 测试 Bug C：CR10 proximity 未建立确定的材质身份对照
+
+- **Symptom / exact trigger:** `ProximityAcquiresAndReleasesFromRealCameraTicks` 在14589行的Original/Fade存在且不同前提失败，直接返回，查询和三帧流程未执行。日志没输出具体指针，不能单由该行区分三个子条件。
+- **Why / root cause:** 从Cube读取默认材质，却假定它与引擎默认表面fade不同；未显式建立身份对照。
+- **Touched files / fix:** `Private/Tests/ComposableCameraReviewNodeTests.cpp` 显式加载BasicShapeMaterial并赋到原槽，分别检查加载、fade存在、身份不同、赋值生效；保留远→近→远真实PCM/物理查询及MID/原身份检查。更新TechDoc、审查报告、本日志。
+- **Regression:** `ComposableCameraSystem.Review20261122.CR10.ProximityAcquiresAndReleasesFromRealCameraTicks`。首跑未到实质流程，修正后尚不能提前宣布绿。
+- **Prevention / blast radius:** 控制用例使用确定、不同的输入身份；复合前提拆开便于诊断。仅修改本叶新建网格，未改引擎资产、共享MakeMesh或其他淡出用例。
+
+**复核与交接：** 这些夹具错误是运行前多轮静态CR漏掉的问题。本轮完成日志分组、引擎保存/验证时序核对和交叉复核。新增依赖要求关闭Editor，在Rider/Visual Studio完整编译，再执行 `Automation RunTests ComposableCameraSystem.Review20261122`。未从shell编译或运行UE。修正后26红/6绿仍是待验证目标，不能用旧日志宣布修正通过。
+
+### 2026-11-28 · 第二次实跑：夹具修正已验证
+
+- **Date / evidence:** 2026-11-28 16:14（UTC+8），用户再次运行。最新 `Saved/Logs/UE5_6.log` 第7011行命令，第14133行队列结束；32项全部完成，**6 Success、26 Fail**。
+- **测试Bug A验证：** CR05 Parameter/Runtime仍分别命中2/3条原业务失败（13507～08、13530～32），抽象对象Warning/Ensure消失。具体测试类型修正已验证。
+- **测试Bug B验证：** DenseControl在13639行Success，图/磁盘往返断言通过；CR07仍保留两条0.50s对5s的业务失败（13603、13605）。从命令至本次读取末尾29357行，无原AssetCheck、临时挂载点错误或Localization Ensure，队列结束后无迟发夹具消息。保存隔离修正已验证。
+- **测试Bug C验证：** Proximity在14019行Success；执行了真实Pawn命中前提，以及PCM远2000→近0→远2000三帧、原材质→淡出MID→同一原材质恢复。未成功早退，身份对照修正已验证。
+- **业务结果一致性：** 剩余26叶共有112条业务Error，与首轮备份逐叶比较文字和次数完全一致，没有非断言Error。六项绿为CR03 frozen、CR04 different-camera、CR06 source-patch、CR08 dense、CR10 reverse-order、CR10 proximity。CR02～05、CR07～12的生产缺陷仍Open，CR06契约仍待设计决策。
+- **范围 / 限制：** 本轮只改文档，无新增代码改动。存活前提早退后的断言、真实GC、新进程/cook、GPU渲染等仍未覆盖；26红不等于26个独立Bug。保留的项目缺失CVar、主动cut/空类警告未导致新增失败。无需再次重复同一版本测试；后续生产修复再验证相应回归与控制。
+
+### 2026-12-01 · CR02 用户手测复现补证
+
+- **Status:** Open。用户按同名Context退出后重入步骤手测，提交Runtime Debug截图。此条补充真实PIE证据，不是新Bug或新增自动化结果。
+- **Symptom:** 截图中ReviewA仍为活动栈顶，但其树为空、Running Camera为none，Current Pose位置为(0,0,0)，持续提示EvaluationTree没有根节点（截图计数627）。Gameplay旧树中仍显示引用Director_ReviewA的2秒CompositionPreserving过渡，读数2.01/2.00秒。该残留树显示本身不单独认定为另一项收敛Bug。
+- **Exact trigger / evidence:** 宿主Saved/Logs/UE5_6.log，2026-12-01，UTC+8：10:09:49.069弹出ReviewA并进入pending（944539～944540行）；10:09:50.070重新Push同名ReviewA（945921行）；10:09:51.062旧Pop过渡完成并打印pending销毁（947333行）；紧接下一帧10:09:51.072开始无根节点警告（947349行）。未观察到本次Fatal或Ensure；表现为空活动相机与连续Warning。
+- **Root cause correlation:** 当前EnsureContext只查活动Entries，以相同PCM Outer和Director_ReviewA名字NewObject；旧条目仍在PendingDestroyEntries。完成回调按ContextName选条目并DestroyAllCameras；该函数清树并置RunningCamera=nullptr，后续Evaluate空树返回默认Pose。截图与日志时序吻合此前源码/自动化定位。普通日志没有打印新旧Director地址，不能将本次记录表述为已现场读取地址别名或捕获A2的OnDestroyed。
+- **Touched files / fix:** 仅更新本BugLog，未修复生产实现。既有回归ComposableCameraSystem.Review20261122.CR02.PendingContextReentry.LiveCameraSurvivesOldFinish仍适用；两种重叠退出回归继续保留。
+- **Prevention / blast radius:** Context逻辑名称不能充当跨代生命周期身份；未来修复需同时检查同名重入、重叠Pop、transient降级及捕获引用树。修复方案尚未实施。
+
+### 2026-12-01 · CR03 用户手测确认
+
+- **Status / evidence:** Open，用户明确反馈“CR03问题也确认了”。按此前提供的主复现步骤记录为用户手测确认；本次未提供额外截图、时间点或断点数据，不新增日志取证声明。
+- **Trigger / symptom:** Base→ReviewA的A→ReviewB的B；B以非冻结过渡引用A，过渡未完成时从外部Pop非栈顶ReviewA。A在混合仍需使用它时提前销毁。
+- **Root cause:** 既有源码与回归已定位：非栈顶Pop立即销毁该Director的相机，捕获的共享树只保留树结构，不能阻止Actor被显式Destroy。
+- **Scope:** 本次确认对应主场景ReferencedSourceSurvivesNonTopPop；不据此推定用户也已手测FrozenSourceKeepsCapturedPoseAfterNonTopPop或SharedSourceOutlivesFirstBlend。两者保留此前各自的自动化结果和覆盖边界。
+- **Touched files / fix / regression:** 仅更新本BugLog，生产修复未实施。回归ComposableCameraSystem.Review20261122.CR03.ReferencedSourceSurvivesNonTopPop继续适用。
+- **Prevention / blast radius:** Context离栈与相机退役需区分；修复时应检查live/frozen引用、共享源多条贡献路径及最终销毁时机，避免提前销毁或永久保活。
+
+### 2026-12-01 · CR04 增加蓝图手测入口
+
+- **Status / request:** CR04仍Open。用户要求实现调用代码，再由用户在蓝图里手测；前次“暂不测”已由该请求更新。尚无本入口的IDE编译或手测结果。
+- **Trigger / root cause retained:** 原生Resume当前/正在退出的相机时，旧树销毁流程可能同时销毁目标。新增入口直接调用原接口，不修改该行为，也不把自动化结论替代用户手测。
+- **Touched files / implementation:** 新增Runtime `Private/Tests/ComposableCameraManualReviewLibrary.h/.cpp`。`CR04 Resume Camera (Manual Test)`传入指定Actor，零秒真cut、正秒新建线性过渡，保留目标Pose；bool仅表示请求转发。`CR04 Create Unactivated Camera (Manual Test)`通过PCM创建未加入求值树的相机，用于不同实例正控。两者限已开始的PIE，验证PCM/目标同世界同归属，拒绝无效参数；无Timer、自动Tick、目标保活/修复。更新DesignDoc、TechDoc、本日志。
+- **Review finding / correction:** 初拟UncookedOnly位置会被UE5.6 BlueprintActionFilter从普通关卡蓝图菜单隐藏；实现阶段改放Runtime测试目录，反射声明不受WITH_EDITOR包裹，操作函数体受WITH_EDITOR和PIE条件限制，非Editor仅false/null stub。DevelopmentOnly元数据标识测试调用。避免为修复菜单问题给玩家开启AllowUnsafeBlueprintCalls或增加自定义K2复杂度。
+- **Regression / manual cases:** 对应既有`ComposableCameraSystem.Review20261122.CR04`七叶：当前目标cut/blend、退出目标cut/blend、跨Context当前目标cut/blend、不同目标正控。蓝图按键/延迟一帧后调用；保存激活返回值并绑定OnDestroyed、检查IsValid和RunningCamera身份。详细步骤见TechDoc的CR04 Blueprint manual probes。本桥的菜单、UHT编译和PIE执行需IDE验证，未新增镜像实现的自动断言。
+- **Prevention / blast radius:** 区分逻辑名称/实例身份、请求被接收/行为正确；测试桥不得拦截自恢复，否则掩盖待测Bug。不要同步在LevelBP BeginPlay调用（World.HasBegunPlay尚未设置）；不要从相机Tick调用。桥不跨Context寻找目标，恢复作用于当前Context。开发调用不应进入正式游戏蓝图；反射类新增要求完整IDE编译及Editor重启。现有CR04混合完成时可能继续触发失效Actor写回，应先保存测试地图，必要时在Destroy前断点观察。
+
+### 2026-12-01 · CR05 自动真实 GC 取证探针
+
+- **Status / request:** CR05仍Open，生产修复未实施。用户要求自动写代码、打印日志，不再手动断点。先前截图中的两个ActorReferenceSlots均非空，不能据此确认GC清空后字节滞留。新增真实引擎GC探针；本条初始状态为等待IDE编译/执行证据。
+- **IDE build / real-GC evidence:** 本轮已通过Rider界面构建UE5_6Editor Win64 DebugGame（22:33:27 UTC+8，Result: Succeeded，5项构建动作，15.79秒，无编译错误/警告），并由Rider启动Editor。原DefaultLevel在PIE前因已有Spawn Transform未接线报蓝图编译错，故取消该次运行，使用未保存的Empty Level进行隔离验证；未修改或保存原关卡。12月1日22:45:01.273→.375，Saved/Logs/UE5_6.log第80306～80333行：真实GC开启GarbageElimination=1，目标原地址0x26401054600；四项Runtime/Parameter × Actor/Object均在AFTER_REAL_GC变为Tracked=0、Raw仍为该地址，八项live/null对照CONTROL_OK。结论RESULT=CONFIRMED StaleCases=4/4 CoherentCases=0/4 Controls=PASS CollectorCalls=1。22:46:24.582→.625再次PIE，独立目标0x263bf0f6e00，同样4/4复现（第92044～92071行）。两次之间正常WorldCleanup、各会话仅一个BEGIN/RESULT；本次日志无Fatal/Assertion/Ensure。已确认真实引擎消除引用会触发CR05，而非仅Mock契约失配；没有执行失效指针解引用，也不据此推断一定崩溃。
+- **Symptom / root cause:** RuntimeDataBlock和ParameterBlock分别将对象地址保存在原始字节与GC可见映射中。当前AddReferencedObjects只提交映射；Collector清空映射时未同步字节。既有Mock测试覆盖该写回契约，本次验证真实Destroy+GC是否触发。
+- **Exact trigger:** Editor开发构建加载模块，开始PIE；首个已BeginPlay世界的PostActorTick自动创建两个隔离Actor，将待销毁/存活/null三类值分别写入两种块的Actor/Object槽。验证初值后Destroy目标、请求一次引擎全GC；PostGarbageCollect自动打印十二组前后数据与结论，无蓝图接线、控制台命令或断点操作。
+- **Touched files / implementation:** 新增Runtime Private/Tests/ComposableCameraCR05Probe.h/.cpp，模块Startup/Shutdown注册/注销；更新DesignDoc、TechDoc、本日志。仅WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS生效，CVar CCS.Review.CR05.AutoProbe默认1。无新反射类型、无生产GC写回修复。FGCObject转发真实块的引用遍历；不模拟清空、不更改引擎GC策略、不读取失效UObject。
+- **Regression / result contract:** 保留ComposableCameraSystem.Review20261122.CR05的RuntimeReferenceElimination、ParameterReferenceElimination、ActorReferenceElimination；新增CR05 Auto真实GC运行探针。CONFIRMED必须观察到真实GC、对照通过、至少一项Tracked=null且Raw=原地址。NOT_REPRODUCED要求四项都一致归零；缺失前提、GC未观察到、超时或提早退出为INCONCLUSIVE。不能将日志ARMED或编译通过记为复现通过。
+- **Prevention / conflicts:** 原始地址只Memcpy到整数打印，禁止调用失效地址的ReadValue/Get/IsA。销毁的仅为测试Actor，真实相机不消费探针存储；全局GC仍会影响同场景其它对象。一次性诊断允许分配和格式化，常规求值热路径不变；下个WorldTick释放FGCObject/存活对照，世界清理与模块卸载注销。后续修复还需覆盖引用复制、Patch、参数应用，不能仅修日志可见映射。诊断完成后可将CVar设0或移除临时自动探针。
+
+### 2026-12-01 · CR07 用户手测确认
+
+- **Status / evidence:** Open，用户明确反馈“CR07 BUG确认存在”。记录为用户手测确认；本次未提供额外日志、截图或具体执行步骤，不新增现场数值、新进程冷启动或cook验证声明。
+- **Trigger / symptom:** 既有复现条件为项目设置已配置TransitionTable，但表资产尚未驻留；首次解析跳过表规则，落到相机类型默认过渡。此前自动化记录中实际为0.5秒而非表规则5秒；显式加载表后的正控通过，此数值属于既有自动化证据。
+- **Root cause:** Settings使用TSoftObjectPtr，ResolveTransition只调用TransitionTable.Get()，该调用不加载资产；当前运行时缺少该配置表的预加载和强持有路径。
+- **Touched files / fix:** 本次仅更新Docs/BugLog.md，生产修复未实施。CR07原条目的状态同步为自动化复现加用户手测确认。
+- **Regression:** 保留既有ComposableCameraSystem.Review20261122.CR07.FirstResolutionUsesConfiguredTable；对应测试源为Runtime Private/Tests/ComposableCameraReviewTransitionTableTests.cpp。本次没有新增测试运行。若修复采用模块启动预加载，需要另行覆盖真实启动时序，不能仅依赖模块启动后导入ini的现有夹具。
+- **Prevention / blast radius:** 修复需同时考虑加载时机、GC强持有、失败回退及cook可达性；检查ProjectSettings、PCM过渡优先级、AssetManager/cooking。用户本次确认不等于打包资产遗漏已经证实。
+
+## 2026-12-01 · CR 取证代码移除与生产修复
+
+- **授权 / 状态：** 用户要求“把所有测试用的代码都删除。依次修复这些BUG”。按本轮审查范围删除十个临时测试/探针/蓝图桥接文件，移除CR05模块注册、Mixing/Occlusion测试friend与拦截器、仅为临时包测试加入的DataValidation模块/插件依赖。既有其他业务测试保留。
+- **回归约束：** 用户本轮明确要求删除取证测试，因此不新增替代测试代码。下列历史自动化名称仅标识已移除的复现契约，不再是可执行命令；逐项验证步骤保留于本条。旧日志证明修复前缺陷，不证明新实现通过。
+- **验证状态：** 已完成源码消费者审计、UE5.6本地API核对、交叉审查与静态diff检查；尚无本批修复的IDE编译/运行结果。涉及反射、头文件及依赖移除，必须关闭Editor，在Rider/Visual Studio完整编译后重新打开。CR01继续按误用排除，CR06契约不变。
+- **共同文档：** DesignDoc、TechDoc、EditorDesignDoc、ExecutionFlowExamples已同步。当前文档移除已删除探针的运行说明；历史复现记录保留。
+
+### CR02 · 同名 Context 重入身份冲突
+
+- **症状 / 触发：** A退出且源快照仍被混合使用时，再Push同名A；旧清理可能替换或销毁新Director/相机。
+- **根因：** UObject固定名称复用；延后清理按ContextName定位，未区分实例代次。
+- **修复 / 文件：** ContextStack.cpp/.h使用MakeUniqueObjectName，RetireContext直接释放传入的确切Director；取消按名称查找的完成回调。Pending条目仅弱观察旧根，不决定相机销毁。
+- **回归 / 验证：** 历史CR02.PendingContextReentry三项已移除。IDE验证同名退出→重入、连续两次退出、transient降级；旧路径消失后新相机仍有效并继续输出。
+- **预防 / 影响面：** 逻辑名称与实例身份分离；覆盖显式Pop、隐式demote、Mesh临时Context。没有改变EnsureContext的移至栈顶语义。
+
+### CR03 · 非顶层 Pop 提前销毁共享源
+
+- **症状 / 触发：** B仍通过live RefLeaf混合A时Pop非顶层A，A提前Destroy；多个路径时第一条释放也可能过早清理。
+- **根因：** TSharedPtr只保留树结构，DestroySubtreeCameras仍直接销毁树内Actor。
+- **修复 / 文件：** EvaluationTree.cpp/.h、CameraBase.cpp/.h与ContextStack.cpp/.h引入每相机共享生命周期token。所有叶子持有同一个token，Camera仅弱持有；最后一个叶子释放时Destroy。移除递归强制销毁和PendingDestroyOldRoots完成回调。树ARO继续递归跟踪Actor；token不替代GC引用。
+- **回归 / 验证：** 历史CR03 live/frozen/shared-source三项已移除。IDE核对非顶层Pop后live源继续变化、frozen保持捕获Pose、首段结束后其他路径继续有效、最后路径释放后Actor退役。
+- **预防 / 影响面：** 退役取决于所有权而非单个过渡事件；检查Pop中断Push、重新激活、取消混合、GC与独立拥有的Sequencer/Patch/Mixing相机。分配仅在激活时创建token，稳态Tick无新增分配。
+
+### CR04 · Resume 当前或退出中相机销毁目标
+
+- **症状 / 触发：** 同一实例作为旧源和新目标出现，cut或blend清源时销毁应继续使用的目标。
+- **根因：** 清理以路径而非相机的共享所有权判断生命周期。
+- **修复 / 文件：** 与CR03共用EvaluationTree/CameraBase修复；新叶先取得同一token，再替换旧路径。当前实例和退出中实例均保留真实Actor及节点状态，无需仅针对RunningCamera早退。
+- **回归 / 验证：** 历史CR04七项与蓝图测试桥已移除。IDE原生调用验证同一/退出中实例cut、blend、跨Context混合中Resume，并保留不同实例对照；终帧后目标有效、后续输出持续、最终退役一次。
+- **预防 / 影响面：** 同一Actor可存在多个叶子；memoization仍按相机每帧去重。显式外部Destroy仍能销毁Actor，不由token阻止。
+
+### CR05 · GC 后对象引用读取与复制失同步
+
+- **症状 / 触发：** Destroy目标→真实GC清除跟踪引用→Raw仍有旧地址；读值/复制可能重新使用旧指针。
+- **根因：** 字节与GC map双份存储，却把不可被Collector更新的字节当真值；ARO返回也不保证所有延后引用改写已结束。
+- **修复 / 文件：** RuntimeDataBlock.cpp/.h以GC map作为Actor/Object读写与TryCopySlot真值；Refresh只向字节导出。ParameterBlock.cpp/.h增加ObjectReference及格式marker，Get/CopyRawTo/StoreValue使用该字段；PostSerialize只迁移旧格式引用，显式null不回灌。TypeAsset.cpp统一类型化导入；BlueprintLibrary.cpp合并、ActionTypeAsset.cpp应用不再回读旧镜像；CameraNodeBase.cpp三条POD-Struct路径补shape/type/size门禁。CameraBase的对应debug出口已有同类检查。
+- **回归 / 验证：** 历史CR05三项及真实GC探针已移除。IDE验证Actor/Object的Destroy→GC→Get/ReadValue/CopyRawTo/TryCopySlot/参数应用均返回null，存活/null对照保持正确；旧序列化参数迁移和新格式显式null均应保留语义。
+- **预防 / 影响面：** Raw Storage/Data保留写入时快照，禁止将其作为对象读取API；不通过reinterpret_cast将字节注册给Collector。影响Pin、变量、Action、Patch、Sequencer参数及序列化；兼容map字段保留，新增字段需要完整UHT编译。
+
+### CR07 · TransitionTable 未驻留时忽略规则
+
+- **症状 / 触发：** 项目配置软引用表但尚未加载，第一次A→B绕过5秒表规则，使用0.5秒默认过渡。
+- **根因：** ResolveTransition仅Get，缺少加载/保活路径。
+- **修复 / 文件：** PlayerCameraManager.cpp/.h在Super::InitializeFor之前LoadSynchronous，并由Transient TObjectPtr保活；Resolve只读缓存。加载失败在初始化警告一次，保持正常回退优先级。
+- **回归 / 验证：** 历史CR07.FirstResolutionUsesConfiguredTable已移除。IDE新进程不预先打开表，首次切换应命中表；GC后再次切换仍命中；空配置/无效路径正常回退。项目配置变化作用于后续初始化的PCM。
+- **预防 / 影响面：** 初始化先于Super内部SetViewTarget/UpdateCamera；求值不加载磁盘。Cook资产可达性仍属项目打包配置，本轮未声称验证打包结果。
+
+### CR08 · 空模板压缩索引导致恢复错线
+
+- **症状 / 触发：** 模板数组含前部/中间null，恢复图后连线指向其他存活节点，保存进一步持久化错误。
+- **根因：** 创建图节点时压缩查找数组，恢复端点时却沿用原模板索引。
+- **修复 / 文件：** Editor ComposableCameraNodeGraph.cpp按模板数预置nullptr并按原索引赋值；camera/compute数据线、变量端点、FullExecChain及legacy链所有查找同时检查索引和节点存在性。
+- **回归 / 验证：** 历史CR08五项已移除。IDE稀疏模板图恢复→修改合法连线→保存重载：合法端点/GUID保持，缺失端点丢弃，无重定向；dense对照不变。不自动跨缺失exec步骤接线。
+- **预防 / 影响面：** 恢复查找表与序列化数组保持并行；Sync可压缩但必须重建所有索引。覆盖变量Getter/Setter与双执行链，不改变资产格式。
+
+### CR09 · Mixing 空子相机销毁崩溃
+
+- **症状 / 触发：** 子相机列表含None或创建失败，BeginDestroy对空槽调用Destroy。
+- **根因：** teardown未验证创建结果和Actor有效性。
+- **修复 / 文件：** MixingCameraNode.cpp销毁循环加入IsValid；删除.cpp/.h测试专用派发与拦截器。
+- **回归 / 验证：** 历史CR09.MixingSkipsEmptyChildDuringTeardown已移除。IDE用None+有效子相机初始化后销毁父相机/GC：不解引用空槽，有效child仍销毁。
+- **预防 / 影响面：** 创建失败必须由所有生命周期出口处理；保留数组位置和权重对应关系。
+
+### CR10 · 遮挡淡出释放时机与共享所有权
+
+- **症状 / 触发：** Context挂起、相机销毁但未GC、运行时材质清空留下MID；A/B按FIFO释放最终恢复错误材质。
+- **根因：** 清理只依赖下次Tick/节点GC；每节点独立记原材质，无法表达共享slot拥有者。
+- **修复 / 文件：** CameraNodeBase.h新增幂等OnEvaluationStopped；CameraBase.cpp/.h在StopEvaluation、EndPlay、Destroyed释放，覆盖未BeginPlay编辑器相机。PCM.cpp/.h弱注册并在完整tree+Patch求值后清理不再Tick的相机。OcclusionFadeNode.cpp/.h增加按primitive/slot的共享FGCObject所有权表；最后加入且存活的owner优先，最后释放还原原材质；外部写入作废旧owner，null/更换source立即释放。
+- **回归 / 验证：** 历史CR10六项已移除。IDE核对挂起/恢复、freeze、Destroy且不GC、runtime null、更换source、FIFO/LIFO、共享MID、多材质槽、外部改写→新增owner→释放、Sequencer编辑器停用。
+- **预防 / 影响面：** 生命周期与实际求值贡献分离，live快照不能因Context不在栈顶而停用。共享表GC跟踪材质、弱引用节点/组件。保留首次获取MID/记录允许分配的既有例外；稳定集合无新增材质分配。停用协调发生于PCM求值；Actor显式销毁立即释放。
+
+### CR11 · ViewTarget代理丢失投影与PP元数据
+
+- **症状 / 触发：** 源CameraActor设置2.39画幅、0.25 PP权重/轴覆盖，代理最终POV沿用默认值；之后清除覆盖也不生效。
+- **根因：** 代理未更新component拥有的元数据，PCM复用旧optional且未检查component的override标志。
+- **修复 / 文件：** ViewTargetProxyNode.cpp逐帧同步component aspect、PP weight与axis标志，清除源已撤销的Pose/PP override；PCM GetCameraViewFromCameraPose先Reset optional再按Pose/component明确覆盖解析。
+- **回归 / 验证：** 历史CR11.ViewTargetProxyMatchesSourceInFinalCache已移除。IDE三帧比较源/最终POV：2.39/0.25/Y → 改比例权重/X → constrain=false、weight=0、无axis覆盖；姿态与FOV仍通过代理输出。
+- **预防 / 影响面：** optional既测设置也测撤销。保留组件拥有画幅/PP权重及混合时采用目标组件的既有语义，无新增Pose字段或Sequencer格式。
+
+### CR12 · Dynamic FOV 配置未参与求值
+
+- **症状 / 触发：** 开启dynamic并设置范围/目标，改变尺寸距离或占屏比例，输出仍固定FieldOfView。
+- **根因：** Tick仅写静态FOV，动态参数完全未消费。
+- **修复 / 文件：** FieldOfViewNode.cpp/.h使用当前输入Pose和原生90度投影缩放计算目标AABB合集占屏，解算FOV，排序/限制范围至[1,179]，按FoVDamping秒数平滑；无目标/非法参数/正交回退到受范围限制的静态值，眼平面相交使用上限，完全背后目标忽略。
+- **回归 / 验证：** 历史CR12.DynamicFovHonorsConfiguredRange已移除。IDE核对目标变大→角度增大、距离增大→角度减小、期望占比减小→角度增大；范围/阻尼/视口比例/无效目标行为；static模式保持原输出。
+- **预防 / 影响面：** 用本帧Pose避免上一帧缓存反馈；节点只改变镜头角度，不改变aim。无每帧目标/组件数组分配；记录独立平滑状态，初始化及模式/回退切换重置。
+
+## 2026-12-02 — CR02/CR03 补充：快照内完成的过渡未清理
+
+- **状态：** 用户蓝图导出与截图提供运行时复现；生产修复已写入，IDE 编译与修复后 PIE 验证待完成。上一轮生命周期修复遗漏此路径。
+- **症状：** 新 ReviewA 已只剩 Test_1；挂起的 Gameplay 仍显示 `CompositionPreservingTransition 100% (11.01/2.00s)`，来源仍指向旧 Director_ReviewA_0，旧 ReviewA 长期 pending。旧来源相机额外 Tick，Transition::OnFinished 可反复触发。
+- **精确触发：** Gameplay 已有 CCCC。按 NumPadOne 激活 Test_1 到 ReviewA；Delay 5 秒；PopCameraContext(ReviewA, CameraTransaition_Preservation_TwoSeconds, bFreezeSourceCamera=false)；Delay 1 秒；再次激活 Test_1 到 ReviewA，使用 TestTransition_10Seconds；等待该过渡结束。两次返回的相机均绑定 OnDestroyed，便于区分实例。
+- **根因 / 调用顺序：** Pop 在 Gameplay 根上创建 2 秒 Inner。1 秒后 Push 捕获此根，Gameplay Director 挂起。ReferenceLeaf 直接调用 SnapshotRoot->Evaluate，绕过来源 UObject tree 的 Evaluate/cleanup；活动树的 CollapseFinishedTransitions 又把 ReferenceLeaf 当终点。2 秒 Inner 因此继续经快照推进，持续累计到约 11 秒。10 秒 Push 释放快照后，Gameplay 自己仍拥有旧 Inner 及其来源，旧相机和 pending 观察均无法释放。仅处理共享 Actor 生命周期不足以清理已结束的树边。
+- **修复：** CollapseFinishedTransitions 递归进入捕获的 SnapshotRoot；新增不求值的 PruneFinishedTransitions，ContextStack 在活动求值/auto-pop 后清理所有存活 Context 根，再裁剪 pending。Inner 已完成/缺失 Transition 时只求值 target，禁止后续 source Tick 和重复 Transition::Evaluate。清理保留被遍历节点的 shared ownership，安装根之前核对身份，避免 OnDestroyed 安装的新根被覆盖。此保护不宣称解决任意蓝图回调重入（CR01 仍不在本次范围）。
+- **修改文件：** `Source/ComposableCameraSystem/Public/Core/ComposableCameraEvaluationTree.h`、`Private/Core/ComposableCameraEvaluationTree.cpp`、`Private/Core/ComposableCameraContextStack.cpp`；文档 `DesignDoc.md`、`TechDoc.md`、`ExecutionFlowExamples.md`、本 BugLog。
+- **历史 / 影响面：** 已核对 CR02 同名 Director 身份、CR03 共享源生命周期、CR04 同一实例 Resume、CR06 live/frozen Patch 语义。保留 snapshot DAG，不回调来源 Director、不改变 Patch 顺序、不按 ContextName 销毁、不强制销毁仍由其他叶子拥有的相机。GC 遍历和 frozen CachedPose 保持；缺失来源强制 collapse 的既有规则保持。
+- **回归规范名：** `Manual.ContextSnapshotCompletedTransitionCleanup`。依用户此前“删除所有测试用代码”的明确要求，本轮未新增仓库测试、蓝图测试桥或运行时探针。执行过一次不落盘 Python 控制流模型：原时序复现 11 秒 / 2 秒；修复后 2 秒完成一次、旧来源停止、两根最终为叶子；另检查无来源 Director 的快照、冻结、cut、短外层过渡、共享叶子、同帧 memoization、完成后只求值 target。该模型没有编译或执行 UE C++，不是引擎自动化通过的证据。
+- **IDE 验证：** 关闭 Editor，在 Rider/VS 完整编译并重开，沿用上述现有蓝图一次触发。约第 7 秒旧 Test_1 应触发一次 OnDestroyed，旧 pending ReviewA 消失；Gameplay 只剩 CCCC；新 ReviewA 的 10 秒 Push 继续到约第 16 秒，其后只剩新 Test_1，新实例不应被销毁。额外对照：冻结来源或外层在内层完成前结束时，未完成的 Gameplay 过渡应保持原剩余时间，直到恢复求值；不可为了清 pending 而后台 Tick。
+- **预防：** 分开审计求值入口、结构清理入口、共享所有权；任何可独立推进的快照都需要清理完成的内部过渡，同时处理仍持有原根的挂起 Context。模型/手测必须包含内层先结束、外层先结束、来源 Director 已退役三种顺序。
+
+## 2026-12-02 — 批量修复整体 CR：四项初评及后续修复
+
+初评范围：当时 UE5.6 插件全部 24 个修改源文件及直接消费者，包含快照清理补丁。以下复现与根因记录来自源码及不落盘模型；初评阶段只修改 BugLog。用户随后授权四项全部修改，实施与验证记录见下方修复小节。未构建、启动 Editor 或运行 UE 自动化；依用户要求，未新增临时测试或探针。
+
+### CR-R1 [P1] 外部 OnDestroyed 回调 Pop 后仍写入旧栈索引
+
+- **日期 / 状态：** 2026-12-02；确认代码路径，未做引擎运行复现。CR01 的既有索引前提，通过新的受支持外部入口重新评估，不把节点内退出认作合法用法。
+- **症状 / 触发：** 栈为 `[Gameplay, ReviewA]`，在 ReviewA 内令 A→B 进行过渡。外部 Controller/关卡蓝图绑定旧相机 A 的 OnDestroyed，回调调用 PopCameraContext(ReviewA)。A 在过渡完成的结构清理中销毁，回调移除栈顶；ContextStack 返回后写 Entries[1]，此时仅有 Entries[0]，触发越界检查，Shipping 存在越界写风险。
+- **根因 / 先后关系：** ContextStack.cpp:372 保存 ActiveIndex；:385 Director::Evaluate→EvaluationTree::PruneFinishedTransitions→共享 lifetime 析构→Actor::Destroy。UE5.6.1 LevelActor.cpp:925 同步调用 Destroyed，Actor.cpp:3266 同步 Broadcast OnDestroyed。回调修改 Entries 后，ContextStack.cpp:386 无身份/存活重查即写回；后续 auto-pop 也沿用原活动对象。Prune 的 RootToPrune 身份保护只保护树根，不能保护外层数组。
+- **历史 / 影响面：** 复查 CR01 2026-11-27 约定、CR02/03/04 生命周期、2026-12-02 根身份保护。Blueprint 控制器管理退出符合节点职责分离。相同问题可影响结束回调触发的 Context 重排，不能仅做索引范围检查而忽略 Director 身份。
+- **相关文件 / 本次修改：** `Private/Core/ComposableCameraContextStack.cpp`、`Private/Core/ComposableCameraEvaluationTree.cpp`；本轮仅记录 BugLog。
+- **修复状态 / 方向：** 已实施，IDE 编译/运行验证待完成。求值返回后按原 Director 身份重新定位写回对象；auto-pop 必须确认它仍为活动 Context。具体行为见下方修复小节。
+- **回归规范 / 验证：** `Manual.ExternalOnDestroyedPopsActiveContext`。IDE 执行上述外部绑定；Debug 在 ContextStack.cpp:386 查看 Entries.Num() 与 ActiveIndex。已执行不落盘数组时序模型，证明 2→1 项后索引 1 失效；未执行危险 UE 路径。用户当前不保留测试代码，未新增自动化。
+- **预防：** 审计求值和资源释放过程中的外部同步委托，不能用“节点禁止调用 Manager”替代所有回调入口的集合有效性检查。
+
+### CR-R2 [P2] 快照清理对共享 DAG 指数级重复遍历
+
+- **日期 / 状态：** 2026-12-02；由本轮快照清理补丁引入，控制流模型已确认，未测 UE 实际耗时。
+- **症状 / 触发：** Gameplay 先有相机；使用足够长（例如 60 秒）的 Push/Pop 过渡，在完成前连续激活 ReviewA 并 Pop，重复 N 轮。每轮恢复根 `G_n = Pop(Ref(Push(Ref(G_(n-1)), B_n)), G_(n-1))`，同一旧根通过 source/target 两路共享。复杂切换时出现每帧大量重复清理，可能严重卡顿。
+- **根因：** EvaluationTree.cpp:559 新增 RefLeaf 递归，:609–610 又遍历两侧；没有按节点身份去重或缓存折叠结果。Evaluate 的 LastEvaluatedFrameCounter 不作用于清理。活动 Tree::Evaluate 清理一次，ContextStack.cpp:427 再对同一根清理一次。
+- **证据：** 未结束过渡模型：15 轮只有 76 个独立节点；原跳过 Ref 的单次遍历 31 次，新增完整递归 196603 次，两轮合计 393206 次。递推单次访问数为 `6 * 2^N - 5`；20 轮为 6291451 次。实际 UObject/Actor 创建和帧耗时未运行，模型只计递归访问。
+- **历史 / 影响面：** 修复已完成快照泄漏是必要的，不能退回跳过 RefLeaf。影响 Pop 中断 Push、快速 Context 切换、多根共享以及稳态热路径；GC/debug 遍历的历史开销不作为本次新增缺陷的证据。
+- **相关文件 / 本次修改：** `Private/Core/ComposableCameraEvaluationTree.cpp`、`Private/Core/ComposableCameraContextStack.cpp`；本轮仅记录 BugLog。
+- **修复状态 / 方向：** 已实施，IDE 编译/运行验证待完成。每次根清理按独立操作号去重并弱缓存替换结果；回调改树或嵌套清理取消旧操作。保持无稳态分配、同帧新激活可清理、冻结 Pose 不变及共享生命周期。
+- **回归规范 / 验证：** `Manual.SharedSnapshotPruneVisitsEachNodeOnce`。IDE 用长过渡执行上述 Push/Pop 序列，观测 EvalTree/ContextStack Insights 和采样调用栈；修复后工作量应随独立节点数增长。用户当前不保留测试代码，未新增计数探针；已执行不落盘访问计数模型。
+- **预防：** 新增引用边遍历时同时审查 DAG 共享与复杂度，不能只验证无环或无分配。
+
+### CR-R3 [P2] CR10 停用协调遗漏 PCM 独立的 Patch evaluator
+
+- **日期 / 状态：** 2026-12-02；原有行为仍未修复，属于 CR10 覆盖缺口，不是新引入的材质回退。
+- **症状 / 触发：** Gameplay 上添加手动生命周期 Patch，内含 OcclusionFade，使用 ExplicitActor pivot 及淡出材质；墙体已淡出后推入 UI/Cutscene Context。Gameplay Patch 停止求值但相机仍存活，墙体会持续透明，直到该 Patch 恢复求值或销毁。
+- **根因：** CameraBase.cpp:362–365 仅在 Manager 非空时注册停用协调。PatchManager.cpp:286 明确 Initialize(nullptr)，因此该 evaluator 不在 PCM::RegisteredEvaluationCameras 中；Patch 仅由活动 Director 的 Apply 求值，Context 挂起后既无 Tick、无 StopEvaluation，也无 Destroy。TickWithInputPose 虽设置活动状态和帧号，ReconcileCameraEvaluation 无法访问它。
+- **支持性 / 历史：** OcclusionFade 继承默认 Compatible，ExplicitActor 分支不要求 PCM，World 可经所属相机取得。已对照 CR10 的共享材质所有权和停用约定。Mixing 子相机注册了 PCM，Sequencer SetEvaluationEnabled(false) 会销毁内部相机，不能把此缺口泛化为它们也失败。
+- **相关文件 / 本次修改：** `Private/Cameras/ComposableCameraCameraBase.cpp`、`Private/Core/ComposableCameraPlayerCameraManager.cpp`、`Private/Patches/ComposableCameraPatchManager.cpp`；本轮仅记录 BugLog。
+- **修复状态 / 方向：** 已实施，IDE 编译/运行验证待完成。runtime Patch evaluator 显式加入所属 PCM 的停用协调；保留 Initialize(nullptr) 的 PCM Action 隔离语义。
+- **回归规范 / 验证：** `Manual.SuspendedPatchReleasesOcclusionFade`。IDE 按上述步骤观察墙体，挂起后应恢复原材质，恢复 Gameplay 后可重新淡出；另测普通相机与 Patch 共用同一材质槽时的释放顺序。无新增仓库测试，未执行 UE 运行验证。
+- **预防 / 冲突面：** 生命周期协调必须覆盖全部 evaluator 创建路径，不能把 PCM Action 注册与世界副作用拥有者等同。调整需兼容 Patch 保持节点状态、手动到期、Sequencer 编辑器停用。
+
+### CR-R4 [P2] CR05 更改读值契约后，三个既有测试仍直接填充原始 Actor 字节
+
+- **日期 / 状态：** 2026-12-02；本轮 API 契约变更导致测试夹具不兼容，静态确定，尚未运行自动化。生产引用读写链未发现同样漏迁移。
+- **症状 / 触发：** 运行保留的 `ComposableCameraBugFixTests.cpp` 三项旋转测试。:794–800、:1016–1024、:1118–1130 只填写 SlotShapes/Storage 和 Actor 地址，不注册或写入 ActorReferenceSlots。新的 RuntimeDataBlock.h:397 仅读取权威 map，故节点 Actor 输入变 null，旋转断言失败。
+- **根因：** 生产 TypeAsset 构建已迁移到注册槽与 typed WriteValue，手写测试夹具仍遵守原来的原始字节读取契约。HEAD 读取 Storage，因而这些夹具此前可工作。
+- **相关文件 / 本次修改：** `Public/Core/ComposableCameraRuntimeDataBlock.h`、`Private/Tests/ComposableCameraBugFixTests.cpp`；本轮仅记录 BugLog。它们是此前保留的业务测试，不是已删除的 CR 临时探针。
+- **修复状态 / 方向：** 已实施，IDE 编译/自动化验证待完成。既有夹具注册 Actor slot，再用 WriteValue<AActor*> 初始化；未恢复从原始字节读取对象指针。
+- **回归测试名 / IDE 验证：** `System.Engine.ComposableCameraSystem.Nodes.SetRotation.FromActor`、`System.Engine.ComposableCameraSystem.Nodes.SetRotation.BeginPlayFeedsFirstRuntimeTick`、`System.Engine.ComposableCameraSystem.Nodes.RotationConstraints.ActorSpaceUsesExplicitActorPinDefaults`。可在 IDE 编译后由 Editor 自动化窗口运行这三项；本轮未新增测试代码。
+- **预防 / 影响面：** 存储真值迁移必须审计生产消费者与保留测试的手工数据构造。避免把不合法夹具导致的失败误判成旋转节点算法回归。
+
+### 2026-12-02 — CR-R1～R4 修复实施与复核
+
+- **CR-R1 文件 / 修复：** `Private/Core/ComposableCameraContextStack.cpp` 在 Director::Evaluate 返回后，用 Director 指针重新查找存活 entry，仅给该 entry 写 LastPose；仅当同一 Director 仍在栈顶时 auto-pop，并检查 RunningCamera 有效性。不按名称认领同名新实例。本帧返回已计算的 Pose，保持既有 auto-pop 的帧输出策略，不递归求值新的栈顶。
+- **CR-R2 文件 / 修复：** `Public/Core/ComposableCameraEvaluationTree.h`、`Private/Core/ComposableCameraEvaluationTree.cpp` 新增每节点操作号及弱 replacement 缓存。每次 Prune 分配独立 game-thread serial；激活、Resume 包根、DestroyAll、嵌套 Prune 推进 serial，使旧遍历停止后续子边写回、缓存发布和根安装。根安装还检查原根身份；非自 owning weak 缓存不会延长相机生命或形成自引用。每根为 O(V+E)，全部 Context 为 O(各根可达图之和)，未声称全栈只访问每节点一次。
+- **复核追加边界：** 强制清源（如空 RefLeaf）后，右子树销毁回调可能取消操作。若外层 Transition 尚未完成，原逻辑会留下 Left=null 且永远不再推进的 Inner。已将来源缺失也作为折叠条件，下一次清理收敛；对应不落盘控制用例 `InterruptedForcedCollapseConverges` 已通过。无需后台 Tick 挂起过渡。
+- **CR-R3 文件 / 修复：** `Private/Patches/ComposableCameraPatchManager.cpp` 显式包含 PCM 声明，在 ConstructCameraFromTypeAsset 后按 Outer 链取得 PCM 并注册 evaluator。无 PCM 的独立所有者跳过。挂起由既有 reconciliation 调用 StopEvaluation；恢复复用原 evaluator。没有给 Patch 绑定 PCM Actions 或更换节点 Manager。
+- **CR-R4 文件 / 修复：** `Private/Tests/ComposableCameraBugFixTests.cpp` 将三项测试内四处 Actor 字节写入改为 RegisterReferenceSlot→WriteValue。前两项增加初始化解析断言；BeginPlay 测试移除直接给 RotationActor 赋值的后备路径，避免掩盖 slot 接线错误。保留既有 constraint 断言；该文件测试注册数量仍为 28。未新增测试用例、测试桥或探针。
+- **历史与冲突面复查：** 再查 CR01 的节点职责限制、CR02 同名身份、CR03/04 共享所有权、CR05 权威引用槽、CR10 世界材质释放和 2026-12-02 快照清理。弱缓存不注册 UObject 引用，实际树 ARO 不变；不引入热路径容器/节点分配，不改变 live/frozen Pose、Patch 输出顺序或蓝图接口。
+- **验证结果：** 两次独立代码复核与 `git diff --check` 通过。不落盘模型覆盖 Director 保持/Pop/重排/同名替换/移除下层/清空、共享 target 提升、frozen Pose、同帧多次清理、空 replacement、弱 self 释放、原地替换右子树、换根、DestroyAll、嵌套清理和中断后收敛。15 轮 Push/Pop：每轮处理 76 独立节点，含缓存命中共 91 次调用；两轮从 393206 降至 182 次模型调用。此计数不是 UE 性能测量，也不证明 C++/GC/材质运行通过。
+- **回归与 IDE 交接：** 沿用 CR-R1～R3 上述手工规范和 CR-R4 三项既有自动化。因用户明确清除临时测试代码，本轮只迁移已有测试，运行时场景用不落盘模型核对。关闭 Editor，在 Rider/VS 完整编译后重开；不能仅用 Live Coding（EvaluationTree USTRUCT 的原生布局/头文件已变）。重点验证外部 OnDestroyed Pop、原 5/2/1/10 秒蓝图、快速交叠 Push/Pop、Patch 挂起/恢复材质和三项旋转自动化。当前尚无本轮 IDE 编译或 UE 执行结果。
+
+## 2026-12-02 — Editor 启动访问冲突：引擎映像代码页与文件内容不一致
+
+- **状态：** IDE 已显示 DebugGame Editor 构建成功；启动异常已在 Rider Debug 与不附加调试器的 Run 中复现。已确认直接出错机制及独立映像映射异常；底层成因与恢复结果待确认。本条不代表 CR-R1～R4 的 PIE/自动化验证通过。
+- **症状 / 精确触发：** UE5_6.uproject 的 EngineAssociation 为 5.6。Rider 使用 `C:/Program Files/Epic Games/UE_5.6/Engine/Binaries/Win64/UnrealEditor-Win64-DebugGame.exe` 打开该项目，在 Editor 初始化首个 World 时发生 `EXCEPTION_ACCESS_VIOLATION writing address 0x38`。调用链为 UEngine::Init → UWorld::CreateWorld / InitWorld → FParticleSystemWorldManager::OnWorldInit → FParticleSystemWorldManager 构造函数 → PSCTickData 的 TArray 分配器默认构造；尚未进入相机正常 Tick。
+- **直接根因 / 调试现场：** 本次调试进程中 `this / RBX = 0x278cac61380`，InWorld 为有效 Untitled World，`RDI = 0`、`RSI = 0`。异常地址 `0x7ffc782608ee` 的机器指令为 `mov qword ptr [rdi + 0x38], rsi`，Rider Memory View 确认原始字节 `48 89 77 38`。磁盘文件对应指令为 `48 89 73 38`，即 `[rbx + 0x38]`；并非构造函数收到了空 this。前面的 vtable 地址指令也存在字节差异，不能通过临时改寄存器继续执行来宣称修复。
+- **独立证据 / 排除范围：** 只读检查 Rider Modules 中确认的 `C:/Program Files/Epic Games/UE_5.6/Engine/Binaries/Win64/UnrealEditor-Engine.dll`。普通文件读取与单独 Python 进程的 `CreateFileMappingW(PAGE_READONLY | SEC_IMAGE_NO_EXECUTE)` / `MapViewOfFile(FILE_MAP_READ)` 比对；此进程未加载执行 UE 或插件代码。独立映像映射仍读取到相同异常字节，因此不是仅凭 Rider 的反汇编显示作判断。Run 不附加调试器同样在构造函数写 0x38 崩溃，日志时间为本地 2026-12-02 00:54:22。此证据表明异常存在于系统提供的引擎映像内容中，无需执行相机插件修复路径即可观察；尚不能据此断言是物理内存、存储、驱动或其他具体因素造成。
+- **比对范围 / 结果：** `.text` 比对 52,371,932 字节，共 4 处差异，均在 RVA `0x1cf0000` 所在 4 KB 页，异或值均为 `0x04`；`.uedbg` 比对 328,150 字节无差异。文件 SHA-256：`b14a7ad560938d4d73ff2e2c978e4cc1c9e4862bfbbd4245f2405e57813e23b7`。
+
+  | RVA | 文件偏移 | 普通文件读取 | 独立映像映射 |
+  |---|---|---|---|
+  | `0x1cf0054` | `0x1cef454` | `00` | `04` |
+  | `0x1cf0058` | `0x1cef458` | `3f` | `3b` |
+  | `0x1cf08c8` | `0x1cefcc8` | `11` | `15` |
+  | `0x1cf08f0` | `0x1cefcf0` | `73` | `77` |
+
+- **处理 / 修改文件：** 本次只追加本 BugLog；未修改插件 C++、引擎安装文件或磁盘 DLL，未改调试进程内指令/寄存器。下一步保存工作后重启 Windows，重新比对上述映像字节并由 Rider 启动验证；重开 Editor 的对照已复现，不能当作恢复成功。当前未执行系统重启，未宣称异常已修复。
+- **历史与影响面：** 复核 CR05 引用存储、CR10 FGCObject 材质所有权及 CR-R1～R4；当前证据不支持为此启动崩溃回滚这些修复。插件 Source 未发现 VirtualProtect / WriteProcessMemory 等改写代码页调用。启动日志另有宿主 CombatStateTreeUtility.h 的三个未初始化字段错误，未发现其与本次机器指令差异的因果证据，不合并为同一个问题。
+- **回归规范 / 具体阻碍：** `Environment.EngineImageMatchesFileAndEditorStarts`：重启 Windows 后重新运行不落盘的只读文件/非执行映像比较，以上四处应一致；在 Rider 打开相同 UE5.6 项目，确认越过首个 World 初始化并进入 Editor，再进行原 CR 场景的 PIE 验证。未新增仓库测试代码：此故障阻止 Editor 初始化，插件单元测试不能证明或恢复系统映像页一致性；需要系统重启后的环境复核。独立只读映像比较已实际执行，并非纯时序模型。
+- **预防 / 后续：** 对引擎构造期的近空地址异常，同时检查真实 this、出错指令、进程字节与磁盘文件，避免仅凭 C++ 行号猜测对象生命周期。若系统重启后再次出现映像/文件位差异，应继续保存证据并检查底层环境，不能靠增加空指针判断或修改引擎源码掩盖。
+
+## 2026-12-02 — 数据与内存安全整体复查（CR-M1～M6）
+
+范围：当前 26 个修改源文件及数据/引用/生命周期的直接消费者；另审 Patch、Modifier、异步动作和 MovieScene/LevelSequence 数据链。三路分工审查，主审复读候选；CR-M1/M2 额外独立交叉确认。以下均为开放项，本轮只写 BugLog，未修改生产代码。源码调用链及不落盘模型不是 UE 实测，未编译或运行 Editor/自动化；本轮也未重新验证上条启动环境问题。CR-M6 有明确第三方/遗留原生类型前提，与前五项分开评估。
+
+### CR-M1 [P1] 完成回调替换根，释放正在执行的求值节点
+
+- **日期 / 状态：** 2026-12-02，既有安全缺口，静态确认；CR-R1/R2 的清理保护没有覆盖求值过程。
+- **症状 / 触发：** 同一 Context 内 A→B 使用非零时间过渡，无其他快照持有该根。外部 Controller 绑定实际 Transition 的公开 OnTransitionFinishesDelegate，完成时调用 PCM 的 raw-transition ActivateNewCamera 重载，以 nullptr transition 在同 Context cut 到 C。获取 Transition 时只取得其对象指针，不额外保存根 TSharedPtr。
+- **根因 / 顺序：** EvaluationTree.cpp:270 直接 RootNode->Evaluate，无局部 shared owner；Inner:177 → TransitionBase.cpp:43/66 同步完成广播 → 外部激活 C → EvaluationTree.cpp:321 替换唯一根并析构旧 Inner → 返回 Inner:180/187/188，继续读取 Transition、写 CachedBlendedPose 和帧号。Shipping 仍有缓存写入，属于 native 堆对象释放后访问，不只是 UObject 等待 GC。UE5.6 SharedPointer.h:918–922 的赋值通过 swap 后释放旧 owner；函数调用不自动增加 shared 引用。
+- **涉及文件 / 修复方向：** Private/Core/ComposableCameraEvaluationTree.cpp、Public/Core/ComposableCameraEvaluationTree.h，消费者 TransitionBase.cpp 与 Director.cpp。未修复；求值帧须保留正在访问节点的所有权，并处理回调后的结构变更。只在 Prune 加 guard 或只保住根而忽略可替换子边，不能宣称全面解决。
+- **回归规范 / 验证：** `Manual.TransitionFinishedCutKeepsEvaluatingNodeAlive`。不落盘引用计数模型确认最后 owner 在回调内释放，局部保活对照不释放；两路源码复核通过。IDE 可按上述外部完成委托触发 cut，在 Inner 缓存写入前观察旧节点生命周期；修复还须覆盖 inter-context 右子树替换。遵守用户清除临时测试代码要求，未新增仓库测试。
+- **历史 / 预防 / 冲突面：** 不使用被排除的 Node 内部退出案例。与 CR03/04 共享 Actor 生命周期和 CR-R2 清理操作号相关，但 Actor token 不保住 native node 本体。所有同步用户回调边界都需审执行对象所有权；需兼容冻结快照、同帧 memoization、完成一次性语义。
+
+### CR-M2 [P1] Patch 到期销毁回调后沿用旧数组索引
+
+- **日期 / 状态：** 2026-12-02，既有缺陷，静态确认；不同于历史 CR01 中待核的 CanRemain 插入路径。
+- **症状 / 触发：** 活动非底层 Context 只有一个 Patch P。外部 Controller 通过公开 manager/instance 取得 evaluator 并绑定 OnDestroyed，回调 Pop 该 Context。P 到期，或先 ExpirePatch(handle, 0) 后执行下一次 Apply。
+- **根因 / 顺序：** PatchManager.cpp:469 Destroy evaluator → Actor::Destroyed 同步广播外部 OnDestroyed → PCM::PopCameraContext → ContextStack::RetireContext:283 → Director::DestroyAllCameras:720 → PatchManager::DestroyAll:548 Reset ActivePatches → 返回原 sweep :472 RemoveAt(i)。此时 i=0、Num=0。Debug 越界检查失败，关闭检查后的 RemoveAt 参数非法。引擎会短路重复 Actor Destroy，但不会跳过 PatchManager 的 Reset。
+- **另一个数据后果：** 若 OnDestroyed 改为向同一 manager 加入更低 Layer 的 Q，数组从 [P] 变为 [Q,P]，原 RemoveAt(0) 误删 Q。P 留在列表，Q 的 evaluator 仍存活却脱离 manager 管理。仅加 IsValidIndex 无法解决此变体。
+- **涉及文件 / 修复方向：** Private/Patches/ComposableCameraPatchManager.cpp；关联 ContextStack、Director 和 PatchInstance。未修复；先按实例身份脱离活动集合再触发销毁，或使用明确的延迟变更协议，并审 DestroyAll/CanRemain 的同类回调边界。
+- **回归规范 / 验证：** `Manual.PatchEvaluatorDestroyedPopsContext`、`Manual.PatchEvaluatorDestroyedAddsLowerLayerPatch`。两项不落盘顺序模型实际复现旧索引失效与误删 Q，另一路独立源码复核确认。IDE 按上述外部绑定逐项检查数组、实例身份及 evaluator 数量。未新增仓库测试或运行 UE。
+- **历史 / 预防 / 冲突面：** 复查既有 Patch handle GC/bulk expiry、CR-R3 停用注册与 CR-R1 外层栈写回。外层防护不能修复 manager 内部 RemoveAt；反向迭代只处理本循环自己的删除，不能跨任意同步销毁回调保留索引。
+
+### CR-M3 [P1] transient Context 降级循环被外部销毁回调缩栈
+
+- **日期 / 状态：** 2026-12-02，既有缺陷；CR-R1 的有效性复查尚未覆盖此入口。
+- **症状 / 精确触发：** 依次建立 [Gameplay, PersistentA, TransientB]，B 生命周期足够长。Controller 绑定 B.OnDestroyed，回调依次 cut Pop NewC、PersistentA。再 cut 激活持久 NewC。确保这些切换无来源快照持有 B（使用 nullptr raw transition 重载及无默认返回过渡）。
+- **根因 / 顺序：** PCM.cpp:781/916 → ContextStack::DemoteNonTopTransientContextsToPending:307；Index=2 移除 B 得到 [Gameplay,A,C] → :315 RetireContext → 最后叶拥有者销毁 B → 外部回调两次 Pop 后只剩 [Gameplay] → 外层 --Index 得到 1 → :309 Entries[1] 越界。虽在 Retire 前 RemoveAt，后续迭代仍保留旧索引；与 Evaluate 中已有 IsValidIndex 防护不同。
+- **涉及文件 / 修复方向：** Private/Core/ComposableCameraContextStack.cpp，消费者 PCM 的两个激活重载。未修复；回调后重新确认候选身份/集合状态，或使用可中止的退役批次，不跨回调沿用位置假设。
+- **回归规范 / 验证：** `Manual.TransientDemotionDestroyedCallbackShrinksStack`。不落盘数组模型确认 next_index=1、len=1；已追实际 PCM→Retire→Destroy 路径。IDE 按四 Context 步骤验证，另覆盖回调重排/新建同名 Context。未新增仓库测试，未执行 UE。
+- **历史 / 预防 / 冲突面：** 节点内退出约定保持。与 CR02 同名身份、CR03 共享销毁和 CR-R1 外部销毁回调相关，需同时维持底层 Context 规则与 transient 自动退役；新建同名项不能被旧任务认领。
+
+### CR-M4 [P2] generic POD Struct 参数缺失类型身份校验
+
+- **日期 / 状态：** 2026-12-02，既有数据校验缺口，静态确认；CR05 新 typed helper 保留了此路径。
+- **症状 / 精确触发：** 用公开 ApplyStringValue 将 Payload 解析成 FLinearColor(R=1,G=2,B=3,A=4)，把所得 Block 应用到同名 Payload 为 FGuid 的合法 TypeAsset exposed variable。二者都是 16 字节 POD，错误输入被接受而非保留目标默认值；无需直接改 public 容器。
+- **根因 / 顺序：** ParameterBlock.cpp:381–403 的 POD 分支只保存 Struct 枚举和 bytes，丢弃源 UScriptStruct；ParameterBlock.h:506–528 CopyRawTo 只比较 PinType 与大小。TypeAsset.cpp:42/1220–1251 虽知道目标 StructType，却没有源类型可比较。图布局只校验目标图，无法证明外部参数块类型匹配。错误字节写入后目标 SlotShape 仍为 FGuid，后续 typed read 也无法识别来源错误。
+- **涉及文件 / 修复方向：** Public/Core/ComposableCameraParameterBlock.h、Private/Core/ComposableCameraParameterBlock.cpp、Private/DataAssets/ComposableCameraTypeAsset.cpp、Public/Utils/ComposableCameraBlueprintLibrary.h 的 generic POD thunk。未修复；保留并验证源 StructType，或让 generic Struct 统一走类型化存储，同时审全部入口和 GC 类型引用。
+- **回归规范 / 验证：** `ParameterBlock.RejectsSameSizeDifferentPodStruct`。不落盘字节模型：颜色 1/2/3/4 被解释为整数 1065353216/1073741824/1077936128/1082130432；这只证明串型，不声称越界。UE Guid.h/Color.h 的 POD traits 和应用链已核。IDE 用上述公开 parser→ApplyParameterBlock 验证不应覆盖 FGuid 初值，并保留同类型正控。未新增仓库测试。
+- **历史 / 预防 / 冲突面：** CR05 顶层 Actor/Object 的 canonical 引用修复仍有效。非 POD Struct 已做实际 UScriptStruct 比较，应保持；“同枚举、同大小”只证明拷贝长度，不能证明语义类型一致。
+
+### CR-M5 [P2] Mixing 的空首槽在 AngleInterpolation 产生 NaN
+
+- **日期 / 状态：** 2026-12-02，既有数值安全缺陷，静态与 IEEE 数值模型确认；不是本轮 CR09 判空修改引入。
+- **症状 / 精确触发：** Mixing 的 Cameras=[None,有效相机类]，MixRotationMethod=AngleInterpolation，权重委托返回 [1,1]（符合文档输入权重大于零约定）。NormalizeWeights 自己把空首槽权重归零；TickCameras 为该槽保留默认 Pose。
+- **根因 / 顺序：** MixingCameraNode.cpp:229–255 → Public/Math/ComposableCameraMath.h:475–485；首轮 TotalWeight=0，Alpha=0/0，旋转成为 NaN。后面的有效项仍计算含 NaN 的加权表达式，无法恢复；结果由 node→CameraBase 缓存→PCM 最终 Rotation 传播。UE 开启 ENABLE_NAN_DIAGNOSTIC 时会诊断/清零；关闭诊断时 NaN 可传播，不能把 Debug 清零当作算法正确。
+- **涉及文件 / 修复方向：** Public/Math/ComposableCameraMath.h、Private/Nodes/ComposableCameraMixingCameraNode.cpp。未修复；跳过零贡献，明确全部有效权重为零的回退行为，保持权重与相机索引对应。
+- **回归规范 / 验证：** `Mixing.AngleInterpolationSkipsMissingLeadingChild`。不落盘 IEEE 模型两轮得到 alpha=NaN/yaw=NaN、随后 alpha=1/yaw 仍 NaN。IDE 用 [None,valid]、[None,None,valid]、全部无效，以及全部有效正权重对照。未新增仓库测试/运行 UE。
+- **历史 / 预防 / 冲突面：** CR09 只修销毁阶段空槽；本项属于 Tick 数据链。不能靠要求调用者传正权重解决内部无效槽生成的零权重。避免改动 Matrix/Circular/Quaternion 插值及其他合法权重归一化语义。
+
+### CR-M6 [P1，有条件的扩展边界] POD 原生 Struct 的内嵌对象引用绕过 GC
+
+- **日期 / 状态：** 2026-12-02，代码机制确认，未做 UE GC 实测。触发前提是第三方/遗留原生 USTRUCT 为 POD 且内部有原始 UObject 指针；未声称当前内置节点已提供这种 payload，也未泛化到全部 Blueprint Struct 或 TObjectPtr Struct。项目新增字段必须使用 TObjectPtr 的约定保持。
+- **症状 / 精确触发：** 原生 USTRUCT 没有用户构造函数，仅含 `UPROPERTY() AActor* Target;`，可自动满足 C++ POD。扩展节点以该 Struct 为输出/变量，把 Target 写入数据块；销毁 Target 并 GC。节点自身反射字段可被 GC 清空，但数据块内原始副本仍持有旧地址，随后通过相同 Struct pin 读回，重新传播悬空引用。
+- **根因 / 证据：** NodePinTypes.h:560 仅看 STRUCT_IsPlainOldData。UE5.6 IsPODType.h 使用 __is_pod；Class.h:1356/1372、Class.cpp:3183 自动设置 POD 标志，不能认为这是作者对“无 GC 引用”的显式 opt-in。TypeAsset.cpp:176–224 因而把 Struct 放入 raw Storage；RuntimeDataBlock.cpp:22–28 只注册顶层 Actor/Object，:76–146 的 ARO 不扫描 raw Struct 中的对象字段。类型元数据被引用跟踪不等于值内对象被跟踪。
+- **涉及文件 / 修复方向：** Public/Nodes/ComposableCameraNodePinTypes.h、Private/DataAssets/ComposableCameraTypeAsset.cpp、Private/Core/ComposableCameraRuntimeDataBlock.cpp，以及 ParameterBlock generic Struct 入口。未修复；raw 字节存储的准入条件还必须排除 GC 引用/自定义 ARO 需求，有此需求的类型应使用受跟踪的类型化槽。
+- **回归规范 / 验证阻碍：** `RuntimeDataBlock.PodStructWithObjectReferenceUsesTrackedStorage`。需要原生反射 fixture、UHT/IDE 编译和真实 GC 才能做完整回归；当前遵守不新增临时测试代码要求，仅追源码与引擎 trait。IDE 应验证 Actor 销毁/GC 后 payload 引用清空、普通 UObject 仅由 payload 持有时仍存活，以及纯数值 POD 正控。
+- **历史 / 预防 / 冲突面：** CR05 处理顶层指针，未覆盖内嵌结构体。对扩展 API，POD 只意味着 C++ 复制/析构特性，不能推出 UE GC 安全；不要把历史 raw 指针类型误当成新项目编码规范允许的写法。
+
+本轮未提升为缺陷的候选：ParameterValue.Data 不参与反射存档但无产品持久化消费者/契约；本机 Collector 的局部 TObjectPtr ARO 走同步处理，不是延后写回栈地址；Actor pin 赋值已有目标 PropertyClass 检查；稀疏 Graph Rebuild 的索引消费者、OcclusionFade 共享引用跟踪及弱 replacement 未发现确定新增安全问题。未将本轮发现归因于前条引擎映像位差异。
+
+## 2026-12-02 — CR-M1～M5 修复实施（IDE 验证待完成）
+
+用户授权“1～5改一下”。修改目标为 UE5_6 项目内的 ComposableCameraSystem；保留此前未提交修复。CR-M6 未纳入本次修改，仍开放。以下补充各项修复结果；上节保存发现时的触发链与根因。未调用命令行构建、Editor 或 UE 自动化，不能把源码复核或不落盘模型当成 UE 执行结果。遵守先前清除临时测试代码要求，未恢复 Review 探针、临时 UCLASS 或自动测试入口；各项回归规范保留，IDE 完整编译和真实回调/GC 验证仍待执行。
+
+### CR-M1 — 求值调用持有当前节点及选定子边
+
+- **症状 / 触发 / 根因：** 同 Context A→B 完成时，外部 OnTransitionFinishes 回调 cut 到 C；替换唯一 root 释放正在执行的 native wrapper，返回后访问已释放内存。仅保活 root 仍遗漏 inter-context 右子边或 snapshot 替换。
+- **修复 / 文件：** `Private/Core/ComposableCameraEvaluationTree.cpp`。Tree 持有 RootToEvaluate，Inner 持有 TargetNode / SourceNode 并捕获当前 Transition，Reference 持有 SnapshotToEvaluate。全部递归调用先复制 shared owner；本帧用已捕获输入完成，不写回旧 root/child 边。
+- **语义 / 预防：** wrapper 始终记录本帧结果；回调替换边也不会让同帧第二条 DAG 路径重复推进 transition。新边从下一帧生效。求值阶段不使用全局 cleanup serial 作取消依据，避免无关树变更把未完成混合变成一帧 target cut；已有 prune serial 保护保持。
+- **回归规范 / 验证：** `Manual.TransitionFinishedCutKeepsEvaluatingNodeAlive`，并覆盖 inter-context target 替换、reference snapshot 替换、嵌套 source 完成回调修改独立 tree、同帧 DAG 再访。源码逐一确认四处递归调用都使用局部 owner；引用计数/求值顺序模型验证生命周期与新拓扑保留。IDE 仍需按上述外部回调触发并确认无释放后写入、无重复计时；尚无 UHT/UE 执行结果。
+- **历史 / 冲突面：** 复查 CR03/04 Actor token 与 CR-R2 prune memoization。局部 shared 引用不分配新节点，不改变 source live/frozen 选择或 Patch 顺序；不以 Node 内部退出作为测试前提。
+
+### CR-M2 — Patch 固定求值批次，按身份先移除后销毁
+
+- **症状 / 触发 / 根因：** 到期 evaluator.OnDestroyed 回调 Pop 所属 Context，DestroyAll 清空列表后旧 sweep 索引越界；回调插入更低层 Q 则旧索引误删 Q。CanRemain 对同一列表 Add 也不能保留 range iterator。
+- **修复 / 文件：** `Private/Patches/ComposableCameraPatchManager.cpp`、`Public/Patches/ComposableCameraPatchManager.h`。新增 UPROPERTY ApplyingPatches 复用快照，构造/AddPatch 冷路径预留容量；Apply 固定初始数量、逐次拷贝实例指针，新增项下一次 Apply 参与。sweep 重新按实例身份定位，RemoveAt(NoShrink) 后设置 Expired/alpha=0、清空 Evaluator，再 Destroy。
+- **回调协议 / 预防：** DestroyAll 使用先 Pop 后 Destroy，期间拒绝 AddPatch、递归 DestroyAll 为空操作；递归 Apply 返回输入 pose。快照保持到外层 Apply 完成；回调清理的实例不会继续 Tick/Blend。CanRemain 返回后仅仍 Active 的实例可进入 Exiting，避免重启已请求的退出。清理不再跨回调持有活动数组索引。
+- **回归规范 / 验证：** `Manual.PatchEvaluatorDestroyedPopsContext`、`Manual.PatchEvaluatorDestroyedAddsLowerLayerPatch`，并补 CanRemain 插入/清空、嵌套清理、批量到期与超过预留容量。8 个不落盘模型实际通过，包括回调插入 12 项触发快照 backing storage 迁移的模拟；独立源码 CR 核对 UE5.6 TArray API、UPROPERTY 保活与固定索引循环。IDE 需确认原 Pop 崩溃消失、Q 未误删且下一帧才推进、清理后 handle 为 Expired。未运行 UE。
+- **历史 / 冲突面：** 保留 CR-R3 Patch evaluator 停用注册、Initialize(nullptr) 的 Action 隔离、弱 public handle 与 bulk expiration 语义。自定义 Node::OnInitialize 在 AddPatch 尚未发布实例时主动 teardown 属原有构造期边界，本项没有宣称覆盖任意节点内 Manager 操作。普通稳态 Apply 不增加堆分配。
+
+### CR-M3 — transient 降级使用初始身份工作表
+
+- **症状 / 触发 / 根因：** [Gameplay,A,B,C] 中 B 被退役，其外部 OnDestroyed 连续 Pop C/A；原循环随后访问缩栈前的 Entries[1]。
+- **修复 / 文件：** `Private/Core/ComposableCameraContextStack.cpp`。降级开始时反序保存弱 Director 身份；每个候选在 Retire 前重新按对象身份查找，并复查非顶层与当前 transient 状态。回调删除、重排、重建同名项均不沿用旧位置；新 Director 不归原批次。
+- **回归规范 / 验证：** `Manual.TransientDemotionDestroyedCallbackShrinksStack`；顺序模型覆盖缩至单项、候选移至顶、同名替换、回调新增、空栈和单项。IDE 沿上节四 Context 步骤验证无越界，且新的同名 Context 不被原任务退役。未运行 UE。
+- **预防 / 冲突面：** 复查 CR02 唯一 Director 身份及 CR-R1 pose 写回。TInlineAllocator<8> 避免常见小栈临时分配，超过 8 项仅激活路径可能分配，非每帧求值路径；保留原反向退役顺序和共享 snapshot 生命周期。
+
+### CR-M4 — POD Struct 参数保留并校验真实类型
+
+- **症状 / 触发 / 根因：** 字符串入口构造 Payload=FLinearColor，再应用到同名 FGuid 槽；旧存储只留 Struct 枚举及 16 bytes，无法区分语义类型。
+- **修复 / 文件：** `Public/Core/ComposableCameraParameterBlock.h`、`Private/Core/ComposableCameraParameterBlock.cpp`、`Private/DataAssets/ComposableCameraTypeAsset.cpp`、`Private/DataAssets/ComposableCameraActionTypeAsset.cpp`、`Public/Utils/ComposableCameraBlueprintLibrary.h`、`Private/LevelSequence/ComposableCameraExposedBagUtils.cpp`。ParameterValue 新增 UPROPERTY StructType，并由 Block ARO 上报；typed Set、parser、wildcard thunk、Sequencer Bag 均填源类型。CopyRawTo 对 Struct 强制 expected type 精确相同，TypeAsset 再核实际 SlotShape，Action 传反射目标类型。
+- **回归规范 / 验证：** `ParameterBlock.RejectsSameSizeDifferentPodStruct`。10 条源码断言和 11 个不落盘拷贝模型通过：同尺寸错型、同型正控、任一身份缺失、陈旧目标 SlotShape、字节尺寸/PinType 不符、缺参数、primitive 与 Action 对照。独立 CR 逐入口核对；UE Class.h 的 TBaseStructure 支持 FGuid/FLinearColor/FFloatInterval，未知 C++ 类型安全得到空身份。IDE 需真实 parser→Apply 验证 FGuid 未被颜色字节覆盖，并验证蓝图/Sequencer 同类型正控；未 UHT 编译/真实 GC。
+- **兼容 / 预防 / 冲突面：** 手工 generic byte entry 必须携带 StructType，旧无身份输入安全拒绝。既有 fallback 保持：ExposedVariable 回 InitialValueString，ExposedParameter 保留槽值，Action 保留模板值。拷贝/MoveTemp/Override 传递类型身份；非 POD 存储分类、Enum、顶层 Actor/Object 权威引用语义均不变。本项只追踪类型对象，不解决 M6 的 payload 内嵌对象引用。
+
+### CR-M5 — AngleInterpolation 跳过零贡献
+
+- **症状 / 触发 / 根因：** Mixing Cameras=[None,有效相机]，委托合法权重 [1,1]；NormalizeWeights 将首槽归零，AngleInterp 首次 0/0 导致 NaN。
+- **修复 / 文件：** `Public/Math/ComposableCameraMath.h`。AngleInterpRotation 在累加与除法前跳过精确零权重，空数组/全零返回既有初始 ZeroRotator；不压缩槽索引、不改变其它 rotation mixing 方法。
+- **回归规范 / 验证：** `Mixing.AngleInterpolationSkipsMissingLeadingChild`。不落盘 IEEE/float32 模型覆盖 L1/L2/SoftMax 下首空、连续首空、全空，以及空数组和中间零共 11 项；5,000 组全正权重与原算法逐值一致，旧代码前导零 NaN 对照可复现。IDE 仍需实际节点→Pose→PCM Rotation 验证有限值及全有效正控；未运行 UE。
+- **预防 / 冲突面：** 复查 CR09 空子项销毁保护；输入正权重不能保证内部归一化后非零。修复不改变合法正权重的角度绕行、L1/L2/SoftMax 归一化或 Matrix/Circular/Quaternion 方法。
+
+### CR-M1/M3 连带复查 — 外层激活不得覆盖销毁回调的新状态
+
+- **日期 / 症状 / 触发：** 2026-12-02。M3 缩栈场景即使修掉循环越界，PCM 激活结尾仍会 RunningCamera=已销毁的 C。另一个直接外部回调案例：普通 cut A→B，A.OnDestroyed 再激活 C；Tree root 已为 C，旧 Tree/Director 尾部却把缓存相机写回 B。
+- **根因：** 同步销毁发生在 root/右边赋值释放旧 shared owner 时，调用链各层在回调返回后继续发布旧请求的状态。仅保护容器索引不能解决这一串旧值写回。把 Director 返回值无条件换成“实际 C”也不安全：SetViewTarget 把返回值当本次新建 proxy，会清空 C 的节点；PCM 会把外层 B 的构造委托绑定给 C。
+- **修复 / 文件：** `Private/Core/ComposableCameraEvaluationTree.cpp` 在替换边前发布新 RunningCamera、清空 root 前发布空值；`Private/Core/ComposableCameraDirector.cpp` 完成后从 Tree 同步，包括 Resume/DestroyAll；四个 Activate 重载及 Reactivate 只返回本次仍有效且仍为 target 的新实例，否则 nullptr，契约写入 `Public/Core/ComposableCameraDirector.h`。`Private/Core/ComposableCameraPlayerCameraManager.cpp` 的两个 Activate、Reactivate、Resume、SetViewTarget 完成后从当前 Stack 同步；仅仍活动的本次实例可发布 CurrentOnPreBeginplayEvent。
+- **回归规范 / 验证：** `Manual.DestroyedCallbackActivationWins`、`Manual.TransientDemotionKeepsActualActiveCamera`。不落盘状态模型覆盖普通 cut、reference-source cut、inter-context 右边 cut、B 局部 leaf 释放再激活 E、DestroyAll 回调激活 C，以及正常 B 正控。独立 CR 跟踪全部 RunningCamera 写点及直接 Director 消费者；既有 ReactivateNoRunningCamera 测试仍预期 nullptr，无需修改。IDE 需确认树/Director/PCM 相机一致，嵌套 C/E 保留正确节点与构造委托；未运行 UE。
+- **预防 / 冲突面：** 销毁可同步再入，状态发布顺序必须覆盖 Tree→Director→PCM 整条链；创建请求返回值与当前状态查询须分清。PCM 对外激活返回当前活动相机的既有行为保留，Director C++ 的失败/被替代返回值明确收紧为 nullptr；复查 SetViewTarget、临时 Context、Modifier Reactivate 和原 Resume 调用。任意 Node 初始化内主动改 Manager、强制 GC 和任意递归自定义 Evaluate 不属于本次已验证范围。
+
+**交接：** 已同步 DesignDoc、TechDoc、ExecutionFlowExamples。ParameterValue 新增反射字段，PatchManager 新增反射快照及原生 guard 字段；必须关闭 Editor，在 Rider/Visual Studio 完整编译，再重开验证，不能仅用 Live Coding。当前状态为源码修复和模型复核完成、IDE 编译/UE 回归待完成。

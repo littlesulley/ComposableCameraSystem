@@ -469,11 +469,18 @@ namespace ComposableCameraSystem
 
 	inline FRotator AngleInterpRotation(const TArray<FRotator>& Rotations, const TArray<float>& Weights)
 	{
+		// No contributions (empty arrays or all zero weights) resolve to zero rotation.
 		FRotator AccumulatedRotation = FRotator::ZeroRotator;
 		float TotalWeight = 0.0f;
 
 		for (int i = 0; i < Rotations.Num(); ++i)
 		{
+			// Mixing preserves missing camera slots and gives them zero weight.
+			// Skip before dividing so leading empty slots cannot compute 0 / 0.
+			if (Weights[i] == 0.f)
+			{
+				continue;
+			}
 			TotalWeight += Weights[i];
 
 			float Alpha = Weights[i] / TotalWeight;

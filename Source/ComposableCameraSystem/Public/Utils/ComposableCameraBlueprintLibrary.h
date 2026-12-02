@@ -567,20 +567,8 @@ public:
 				if (bMemcpySafe)
 				{
 					// Derive PinType from ValueProperty so downstream
-					// consumers (CopyRawTo / Get<T> / StoreValue's GC
-					// dispatch) see the correct shape. The previous
-					// implementation forgot this step and left
-					// `Entry.PinType` at its default `Float`, so an
-					// `int32` / `double` / `FName` / POD-struct value
-					// stored under this thunk was silently rejected by
-					// every type-checked downstream read (PinType
-					// mismatch returns 0 / falls back to authored
-					// default). For POD structs we additionally pin
-					// down the exact UScriptStruct identity by routing
-					// through `Entry.Set<T>` for the engine math
-					// structs - same-size cross-USTRUCT literals are
-					// then refused symmetrically by the byte-storage
-					// shape gate in `RuntimeDataBlock`.
+					// consumers see the correct shape. Generic POD structs
+					// also retain their exact type: equal sizes are not enough.
 					EComposableCameraPinType DerivedPinType = EComposableCameraPinType::Float;
 					if (ValueProperty->IsA<FIntProperty>())         { DerivedPinType = EComposableCameraPinType::Int32; }
 					else if (ValueProperty->IsA<FFloatProperty>())  { DerivedPinType = EComposableCameraPinType::Float; }
@@ -599,6 +587,8 @@ public:
 
 					const int32 Size = ValueProperty->GetSize();
 					Entry.PinType = DerivedPinType;
+					Entry.StructType = DerivedPinType == EComposableCameraPinType::Struct
+						? StructProp->Struct : nullptr;
 					Entry.Data.SetNumUninitialized(Size);
 					ValueProperty->CopyCompleteValue(Entry.Data.GetData(), ValuePtr);
 					ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));

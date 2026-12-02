@@ -103,20 +103,16 @@ UComposableCameraActionBase* UComposableCameraActionTypeAsset::CreateAction(
 		case EComposableCameraPinType::Actor:
 		case EComposableCameraPinType::Object:
 		{
-			const FComposableCameraParameterValue* Entry = Parameters.Values.Find(Name);
-			if (!Entry || Entry->PinType != PinType
-				|| (PinType == EComposableCameraPinType::Actor
-					? !Parameters.ActorValues.Contains(Name)
-					: !Parameters.ObjectValues.Contains(Name)))
+			UObject* Value = nullptr;
+			if (PinType == EComposableCameraPinType::Actor)
+			{
+				AActor* Actor = nullptr;
+				if (!Parameters.Get<AActor*>(Name, Actor)) break;
+				Value = Actor;
+			}
+			else if (!Parameters.Get<UObject*>(Name, Value))
 			{
 				break;
-			}
-			UObject* Value = PinType == EComposableCameraPinType::Actor
-				? Parameters.ActorValues.FindRef(Name).Get()
-				: Parameters.ObjectValues.FindRef(Name).Get();
-			if (Value && !IsValid(Value))
-			{
-				Value = nullptr;
 			}
 			const FObjectPropertyBase* ObjectProperty = CastFieldChecked<FObjectPropertyBase>(Property);
 			if (!Value || !ObjectProperty->PropertyClass
@@ -169,7 +165,7 @@ UComposableCameraActionBase* UComposableCameraActionTypeAsset::CreateAction(
 			else if (IsBytewiseSafeStruct(StructType))
 			{
 				Parameters.CopyRawTo(Name, static_cast<uint8*>(Dest),
-					StructType->GetStructureSize(), PinType);
+					StructType->GetStructureSize(), PinType, StructType);
 			}
 			break;
 		}

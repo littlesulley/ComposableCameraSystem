@@ -129,13 +129,21 @@ void AComposableCameraPlayerCameraManager::BeginPlay()
 
 void AComposableCameraPlayerCameraManager::InitializeFor(APlayerController* PlayerController)
 {
+	const UComposableCameraProjectSettings* Settings = GetDefault<UComposableCameraProjectSettings>();
+	LoadedTransitionTable = Settings->TransitionTable.LoadSynchronous();
+	if (!Settings->TransitionTable.IsNull() && !LoadedTransitionTable)
+	{
+		UE_LOG(LogComposableCameraSystem, Warning,
+			TEXT("Could not load configured TransitionTable '%s'. Camera transition defaults will be used."),
+			*Settings->TransitionTable.ToSoftObjectPath().ToString());
+	}
+
 	Super::InitializeFor(PlayerController);
 
 	// Push the base context. The first entry in project settings.
 	// Done here (not BeginPlay) because InitializeFor runs during PostInitializeComponents,
 	// which is before any actor's BeginPlay. This ensures the base context exists when
 	// gameplay code calls ActivateCamera in their BeginPlay.
-	const UComposableCameraProjectSettings* Settings = GetDefault<UComposableCameraProjectSettings>();
 	if (Settings->ContextNames.Num() > 0)
 	{
 		ContextStack->EnsureContext(this, Settings->ContextNames[0]);
@@ -145,6 +153,43 @@ void AComposableCameraPlayerCameraManager::InitializeFor(APlayerController* Play
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("No context names in project settings. Define at least one context (the base gameplay context)."));
 	}
+}
+
+void AComposableCameraPlayerCameraManager::RegisterCameraForEvaluation(AComposableCameraCameraBase* Camera)
+{
+	if (IsValid(Camera))
+	{
+		RegisteredEvaluationCameras.AddUnique(Camera);
+	}
+}
+
+void AComposableCameraPlayerCameraManager::ReconcileCameraEvaluation()
+{
+	for (int32 Index = RegisteredEvaluationCameras.Num() - 1; Index >= 0; --Index)
+	{
+		AComposableCameraCameraBase* Camera = RegisteredEvaluationCameras[Index].Get();
+		if (!Camera)
+		{
+			RegisteredEvaluationCameras.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+		}
+		else if (Camera->IsEvaluationActive() && Camera->LastTickedFrameCounter != GFrameCounter)
+		{
+			Camera->StopEvaluation();
+		}
+	}
+}
+
+void AComposableCameraPlayerCameraManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	for (const TWeakObjectPtr<AComposableCameraCameraBase>& Camera : RegisteredEvaluationCameras)
+	{
+		if (Camera.IsValid())
+		{
+			Camera->StopEvaluation();
+		}
+	}
+	RegisteredEvaluationCameras.Reset();
+	Super::EndPlay(EndPlayReason);
 }
 
 void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
@@ -251,6 +296,8 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 		Transition,
 		ActivationParams,
 		FOnCameraFinishConstructed());
+	AComposableCameraCameraBase* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
+	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
 
 	if (!ProxyCamera)
 	{
@@ -285,7 +332,8 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 #endif
 	}
 
-	RunningCamera = ProxyCamera;
+	ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
+	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
 
 	UE_LOG(LogComposableCameraSystem, Log,
 		TEXT("SetViewTarget: Implicitly activated proxy camera for '%s' (BlendTime=%.2fs)."),
@@ -742,12 +790,15 @@ AComposableCameraCameraBase* AComposableCameraPlayerCameraManager::ActivateNewCa
 			this, CameraClass, Transition, ActivationParams, OnPreBeginplayEvent);
 	}
 
-	if (NewCamera)
+	// Retirement can synchronously pop/reorder contexts or activate another camera.
+	// Publish the actual active camera, not the result captured before those callbacks.
+	AComposableCameraCameraBase* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
+	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
+	if (IsValid(NewCamera) && RunningCamera == NewCamera && GetActiveDirectorSafe() == TargetDirector)
 	{
 		CurrentOnPreBeginplayEvent = OnPreBeginplayEvent;
-		RunningCamera = NewCamera;
 	}
-	else
+	else if (!IsValid(NewCamera))
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
 			"Activating new camera of class %s failed, returning the currently running camera."),
@@ -792,7 +843,10 @@ AComposableCameraCameraBase* AComposableCameraPlayerCameraManager::ReactivateCur
 	}
 
 	TSubclassOf<AComposableCameraCameraBase> CameraClass = RunningCamera->GetClass();
-	return ActiveDirector->ReactivateCurrentCamera(this, CameraClass, Transition, CurrentOnPreBeginplayEvent);
+	ActiveDirector->ReactivateCurrentCamera(this, CameraClass, Transition, CurrentOnPreBeginplayEvent);
+	AComposableCameraCameraBase* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
+	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
+	return RunningCamera;
 }
 
 AComposableCameraCameraBase* AComposableCameraPlayerCameraManager::ActivateNewCamera(
@@ -864,10 +918,8 @@ AComposableCameraCameraBase* AComposableCameraPlayerCameraManager::ActivateNewCa
 			this, CameraClass, TransitionInstance, ActivationParams, OnPreBeginplayEvent, PreviousActiveDirector,
 			&ActivatingTransition);
 
-		// See DesignDoc Section 17 invariant #27. Transient contexts demoted from
-		// the top by this activation are implicitly popped, cleanup bound to
-		// the activating transition. No-op if no transient context was
-		// demoted or if no blend (cut path destroys immediately).
+		// Retire buried transient contexts by identity. A cut can invoke external
+		// destruction callbacks here, including another activation or Pop.
 		ContextStack->DemoteNonTopTransientContextsToPending(ActivatingTransition);
 	}
 	else
@@ -877,12 +929,15 @@ AComposableCameraCameraBase* AComposableCameraPlayerCameraManager::ActivateNewCa
 			this, CameraClass, TransitionInstance, ActivationParams, OnPreBeginplayEvent);
 	}
 
-	if (NewCamera)
+	// As in the asset overload, callbacks may supersede this activation before
+	// demotion returns. The current stack remains authoritative.
+	AComposableCameraCameraBase* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
+	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
+	if (IsValid(NewCamera) && RunningCamera == NewCamera && GetActiveDirectorSafe() == TargetDirector)
 	{
 		CurrentOnPreBeginplayEvent = OnPreBeginplayEvent;
-		RunningCamera = NewCamera;
 	}
-	else
+	else if (!IsValid(NewCamera))
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
 			"Activating new camera of class %s failed, returning the currently running camera."),
@@ -1077,8 +1132,7 @@ UComposableCameraTransitionBase* AComposableCameraPlayerCameraManager::ResolveTr
 	}
 
 	// Tier 2: project-level transition table lookup.
-	const UComposableCameraProjectSettings* Settings = GetDefault<UComposableCameraProjectSettings>();
-	if (const UComposableCameraTransitionTableDataAsset* Table = Settings->TransitionTable.Get())
+	if (const UComposableCameraTransitionTableDataAsset* Table = LoadedTransitionTable.Get())
 	{
 		if (UComposableCameraTransitionBase* TableMatch = Table->FindTransition(SourceTypeAsset, TargetTypeAsset))
 		{
@@ -1488,7 +1542,9 @@ void AComposableCameraPlayerCameraManager::ResumeCamera(AComposableCameraCameraB
 		InitialTransform.SetRotation(SpecifiedTransform.GetRotation());
 	}
 
-	RunningCamera = ActiveDirector->ResumeCamera(ResumeCamera, Transition, InitialTransform);
+	ActiveDirector->ResumeCamera(ResumeCamera, Transition, InitialTransform);
+	AComposableCameraCameraBase* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
+	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
 }
 
 const TSet<UComposableCameraActionBase*>& AComposableCameraPlayerCameraManager::GetCameraActions()
@@ -1515,6 +1571,9 @@ FMinimalViewInfo AComposableCameraPlayerCameraManager::GetCameraViewFromCameraPo
 	DesiredView.OrthoWidth            = OutPose.OrthographicWidth;
 	DesiredView.OrthoNearClipPlane    = OutPose.OrthoNearClipPlane;
 	DesiredView.OrthoFarClipPlane     = OutPose.OrthoFarClipPlane;
+	// The cached view may contain last frame's override. An unset optional
+	// must remain unset so the current LocalPlayer default can take effect.
+	DesiredView.AspectRatioAxisConstraint.Reset();
 	if (OutPose.OverrideAspectRatioAxisConstraint)
 	{
 		DesiredView.AspectRatioAxisConstraint = OutPose.AspectRatioAxisConstraint;
@@ -1526,7 +1585,7 @@ FMinimalViewInfo AComposableCameraPlayerCameraManager::GetCameraViewFromCameraPo
 		// AspectRatio value itself is still owned by the component (it's a viewport-shape property,
 		// not a per-frame blendable one). Axis-constraint override above takes precedence if set.
 		DesiredView.AspectRatio = CameraComponent->AspectRatio;
-		if (!OutPose.OverrideAspectRatioAxisConstraint)
+		if (!OutPose.OverrideAspectRatioAxisConstraint && CameraComponent->bOverrideAspectRatioAxisConstraint)
 		{
 			DesiredView.AspectRatioAxisConstraint = CameraComponent->AspectRatioAxisConstraint;
 		}
@@ -1678,10 +1737,14 @@ void AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
 			"DoUpdateCamera: ContextStack is null. Skipping CCS evaluation for this frame."));
+		ReconcileCameraEvaluation();
 		return;
 	}
 
 	FComposableCameraPose OutPose = ContextStack->Evaluate(DeltaTime);
+	// Reconcile after the entire tree and patch pass: live referenced cameras
+	// still contribute, while suspended/frozen cameras release world effects.
+	ReconcileCameraEvaluation();
 
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_PCM_PostEvaluate);

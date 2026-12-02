@@ -7,14 +7,31 @@
 #include "GameFramework/Actor.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "StructUtils/InstancedStruct.h"
+#include "UObject/Class.h"
 #include <type_traits>
 #include "ComposableCameraParameterBlock.generated.h"
 
 class FReferenceCollector;
 
+namespace UE::ComposableCameras::Private
+{
+	/** TBaseStructure also covers native engine structs without StaticStruct(). */
+	template<typename T, typename = void>
+	struct TParameterStructType
+	{
+		static UScriptStruct* Get() { return nullptr; }
+	};
+
+	template<typename T>
+	struct TParameterStructType<T, std::void_t<decltype(TBaseStructure<T>::Get())>>
+	{
+		static UScriptStruct* Get() { return TBaseStructure<T>::Get(); }
+	};
+}
+
 /**
  * A single parameter value in a ParameterBlock.
- * Type-erased storage using a byte array.
+ * POD values use bytes; object values use a GC-visible reference field.
  */
 USTRUCT(BlueprintType)
 struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterValue
@@ -25,14 +42,38 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterValue
 	UPROPERTY()
 	EComposableCameraPinType PinType = EComposableCameraPinType::Float;
 
-	/** Raw bytes holding the value. Size depends on PinType. */
+	/** POD bytes, or an object-address snapshot. Object reads must use ObjectReference. */
 	TArray<uint8> Data;
+
+	/** Exact source type for generic POD Struct bytes; null for other pin types. */
+	UPROPERTY()
+	TObjectPtr<UScriptStruct> StructType = nullptr;
+
+	/** Authoritative object storage: collectors may rewrite this field after ARO returns. */
+	UPROPERTY()
+	TObjectPtr<UObject> ObjectReference = nullptr;
+
+	/** Distinguishes legacy serialized entries from a canonical explicit null. */
+	UPROPERTY()
+	bool bHasObjectReference = false;
+
+	void PostSerialize(const FArchive& Ar);
 
 	/** Set a typed value. */
 	template<typename T>
 	void Set(EComposableCameraPinType InPinType, const T& Value)
 	{
 		PinType = InPinType;
+		StructType = InPinType == EComposableCameraPinType::Struct
+			? UE::ComposableCameras::Private::TParameterStructType<T>::Get() : nullptr;
+		ObjectReference = nullptr;
+		bHasObjectReference = false;
+		if constexpr (std::is_pointer_v<T>
+			&& std::is_base_of_v<UObject, std::remove_pointer_t<T>>)
+		{
+			ObjectReference = Value;
+			bHasObjectReference = true;
+		}
 		Data.SetNumUninitialized(sizeof(T));
 		FMemory::Memcpy(Data.GetData(), &Value, sizeof(T));
 	}
@@ -63,9 +104,8 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterValue
 		// ComposableCameraRuntimeDataBlock.h but is reproduced inline here so
 		// this header doesn't need to pull in the heavier RuntimeDataBlock
 		// include graph (Concepts/StaticStructProvider, Templates/Models).
-		// Struct values are not stored in this byte-array entry. They live
-		// in FComposableCameraParameterBlock::StructValues. So the Struct
-		// branch is omitted on purpose.
+		// Generic POD structs use CopyRawTo with an explicit expected StructType.
+		// Non-POD structs live in FComposableCameraParameterBlock::StructValues.
 		EComposableCameraPinType ExpectedType;
 		if constexpr (std::is_same_v<T, bool>)            ExpectedType = EComposableCameraPinType::Bool;
 		else if constexpr (std::is_same_v<T, int32>)      ExpectedType = EComposableCameraPinType::Int32;
@@ -93,14 +133,19 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterValue
 			return false;
 		}
 
-		// UObject pointer reads need a class-identity check too. The byte
-		// array can hold any UObject*, but the caller asked for a specific
-		// derived type.
+		// Never read an object address from Data: its snapshot may predate GC.
 		if constexpr (std::is_pointer_v<T>
 			&& std::is_base_of_v<UObject, std::remove_pointer_t<T>>)
 		{
-			UObject* Stored = nullptr;
-			FMemory::Memcpy(&Stored, Data.GetData(), sizeof(UObject*));
+			if (!bHasObjectReference)
+			{
+				return false;
+			}
+			UObject* Stored = ObjectReference.Get();
+			if (!IsValid(Stored))
+			{
+				Stored = nullptr;
+			}
 			if (Stored && !Stored->IsA(std::remove_pointer_t<T>::StaticClass()))
 			{
 				return false;
@@ -116,6 +161,13 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterValue
 	}
 };
 
+template<>
+struct TStructOpsTypeTraits<FComposableCameraParameterValue>
+	: public TStructOpsTypeTraitsBase2<FComposableCameraParameterValue>
+{
+	enum { WithPostSerialize = true };
+};
+
 /**
  * Container for parameter values passed by callers when activating a camera from a type asset.
  *
@@ -127,16 +179,16 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 {
 	GENERATED_BODY()
 
-	/** Type-erased parameter storage, keyed by parameter name.
-	 *  POD-only. Delegates are stored in DelegateValues instead. */
+	/** Typed object references and POD parameter values, keyed by name.
+	 *  Delegates are stored in DelegateValues instead. */
 	UPROPERTY()
 	TMap<FName, FComposableCameraParameterValue> Values;
 
-	/** GC-visible owners for object-valued entries mirrored in Values. */
+	/** Compatibility mirror. Values.ObjectReference owns reads and copies. */
 	UPROPERTY()
 	TMap<FName, TObjectPtr<AActor>> ActorValues;
 
-	/** GC-visible owners for object-valued entries mirrored in Values. */
+	/** Compatibility mirror. Never import this map during ordinary reads or copies. */
 	UPROPERTY()
 	TMap<FName, TObjectPtr<UObject>> ObjectValues;
 
@@ -197,13 +249,13 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 		if (Entry.PinType == EComposableCameraPinType::Actor && Entry.Data.Num() == sizeof(AActor*))
 		{
 			AActor* ActorValue = nullptr;
-			FMemory::Memcpy(&ActorValue, Entry.Data.GetData(), sizeof(AActor*));
+			Entry.Get<AActor*>(ActorValue);
 			ActorValues.Add(Name, ActorValue);
 		}
 		else if (Entry.PinType == EComposableCameraPinType::Object && Entry.Data.Num() == sizeof(UObject*))
 		{
 			UObject* ObjectValue = nullptr;
-			FMemory::Memcpy(&ObjectValue, Entry.Data.GetData(), sizeof(UObject*));
+			Entry.Get<UObject*>(ObjectValue);
 			ObjectValues.Add(Name, ObjectValue);
 		}
 
@@ -291,6 +343,7 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 	}
 
 	void AddReferencedObjects(FReferenceCollector& Collector);
+	void PostSerialize(const FArchive& Ar);
 
 	/**
 	 * Engine reflection hook. Called automatically by `AddPropertyReferencesWithStructARO`
@@ -437,10 +490,11 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 	}
 
 	/** Copy a parameter's raw bytes into a destination buffer, with strict
-	 *  PinType + exact-size validation.
+	 *  PinType + exact-size validation, plus exact type identity for generic Structs.
 	 *
 	 *  Returns the number of bytes copied (== DestSize on success), or 0 on
-	 *  any of: parameter not found, PinType mismatch, Data.Num() != DestSize.
+	 *  any of: parameter not found, PinType mismatch, Data.Num() != DestSize,
+	 *  or a generic Struct with missing/mismatched source or destination type.
 	 *
 	 *  Strict validation rationale: the prior signature accepted any source
 	 *  size `<= DestSize` and silently memcpy'd. A stale row entry that
@@ -453,22 +507,19 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 	 *  miss for any shape-wrong entry, and the caller's existing zero-init
 	 *  of the destination keeps the slot empty rather than half-populated.
 	 *
-	 *  PinType match is sufficient for most types because PinType pins down
-	 *  storage size for primitives / vectors / Actor / Object / Name. For
-	 *  Struct and Enum the additional shape (StructType / EnumType) is
-	 *  metadata the caller carries; layout-phase validation in
-	 *  `BuildRuntimeDataLayout` handles those, so this hot-path check only
-	 *  needs PinType + size to catch the cross-shape case the reviewer
-	 *  reported.
+	 *  Generic Struct callers must provide ExpectedStructType. Equal byte sizes
+	 *  do not establish compatibility: FGuid and FLinearColor both occupy 16 B.
+	 *  Missing identity is rejected rather than inferred from the destination.
 	 */
 	int32 CopyRawTo(
 		FName Name,
 		uint8* Dest,
 		int32 DestSize,
-		EComposableCameraPinType ExpectedPinType) const
+		EComposableCameraPinType ExpectedPinType,
+		const UScriptStruct* ExpectedStructType = nullptr) const
 	{
 		const FComposableCameraParameterValue* Found = Values.Find(Name);
-		if (!Found)
+		if (!Found || !Dest || DestSize <= 0)
 		{
 			return 0;
 		}
@@ -480,7 +531,27 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 		{
 			return 0;
 		}
-		FMemory::Memcpy(Dest, Found->Data.GetData(), DestSize);
+		if (ExpectedPinType == EComposableCameraPinType::Struct
+			&& (!ExpectedStructType || Found->StructType != ExpectedStructType))
+		{
+			return 0;
+		}
+		if (ExpectedPinType == EComposableCameraPinType::Actor)
+		{
+			AActor* Value = nullptr;
+			if (!Found->Get<AActor*>(Value)) return 0;
+			FMemory::Memcpy(Dest, &Value, sizeof(Value));
+		}
+		else if (ExpectedPinType == EComposableCameraPinType::Object)
+		{
+			UObject* Value = nullptr;
+			if (!Found->Get<UObject*>(Value)) return 0;
+			FMemory::Memcpy(Dest, &Value, sizeof(Value));
+		}
+		else
+		{
+			FMemory::Memcpy(Dest, Found->Data.GetData(), DestSize);
+		}
 		return DestSize;
 	}
 
@@ -546,5 +617,6 @@ struct TStructOpsTypeTraits<FComposableCameraParameterBlock>
 		// reflection-driven owner, and the bound-object would silently
 		// become eligible for collection.
 		WithAddStructReferencedObjects = true,
+		WithPostSerialize = true,
 	};
 };

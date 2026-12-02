@@ -53,8 +53,67 @@ namespace ComposableCameraParameterBlockPrivate
 	}
 }
 
+void FComposableCameraParameterValue::PostSerialize(const FArchive& Ar)
+{
+	// Data is transient byte storage. Restore its shape after loading a new-format
+	// reference entry; the UObject field, including explicit null, is authoritative.
+	if (Ar.IsLoading() && bHasObjectReference
+		&& (PinType == EComposableCameraPinType::Actor || PinType == EComposableCameraPinType::Object))
+	{
+		UObject* Value = ObjectReference.Get();
+		Data.SetNumUninitialized(sizeof(Value));
+		FMemory::Memcpy(Data.GetData(), &Value, sizeof(Value));
+	}
+}
+
+void FComposableCameraParameterBlock::PostSerialize(const FArchive& Ar)
+{
+	if (!Ar.IsLoading()) return;
+	for (auto& Pair : Values)
+	{
+		FComposableCameraParameterValue& Entry = Pair.Value;
+		// Old assets serialized only PinType and the parallel reference maps.
+		// Migrate only an entry without the new marker. Never overwrite a new
+		// explicit null with an old compatibility-map value.
+		if (!Entry.bHasObjectReference)
+		{
+			if (Entry.PinType == EComposableCameraPinType::Actor)
+			{
+				if (const auto* Value = ActorValues.Find(Pair.Key))
+					Entry.Set<AActor*>(Entry.PinType, Value->Get());
+			}
+			else if (Entry.PinType == EComposableCameraPinType::Object)
+			{
+				if (const auto* Value = ObjectValues.Find(Pair.Key))
+					Entry.Set<UObject*>(Entry.PinType, Value->Get());
+			}
+		}
+		Entry.PostSerialize(Ar);
+		if (Entry.bHasObjectReference)
+		{
+			if (Entry.PinType == EComposableCameraPinType::Actor)
+			{
+				AActor* Value = nullptr;
+				Entry.Get<AActor*>(Value);
+				ActorValues.Add(Pair.Key, Value);
+				ObjectValues.Remove(Pair.Key);
+			}
+			else if (Entry.PinType == EComposableCameraPinType::Object)
+			{
+				ObjectValues.Add(Pair.Key, Entry.ObjectReference);
+				ActorValues.Remove(Pair.Key);
+			}
+		}
+	}
+}
+
 void FComposableCameraParameterBlock::AddReferencedObjects(FReferenceCollector& Collector)
 {
+	for (auto& Pair : Values)
+	{
+		Collector.AddReferencedObject(Pair.Value.StructType);
+		Collector.AddReferencedObject(Pair.Value.ObjectReference);
+	}
 	for (auto& Pair : ActorValues)
 	{
 		Collector.AddReferencedObject(Pair.Value);
@@ -324,6 +383,7 @@ bool FComposableCameraParameterBlock::ApplyStringValue(
 		{
 			FComposableCameraParameterValue Entry;
 			Entry.PinType = PinType;
+			Entry.StructType = StructType;
 			Entry.Data.SetNumZeroed(Size);
 			StructType->InitializeStruct(Entry.Data.GetData());
 

@@ -2,18 +2,170 @@
 
 #include "Nodes/ComposableCameraFieldOfViewNode.h"
 
-#include "Field/FieldSystemNoiseAlgo.h"
+#include "Camera/CameraComponent.h"
+#include "Core/ComposableCameraPlayerCameraManager.h"
+#include "Engine/LocalPlayer.h"
+#include "GameFramework/PlayerController.h"
+#include "Math/ComposableCameraMath.h"
+#include "SceneView.h"
+#include "Utils/ComposableCameraViewportUtils.h"
+
+void UComposableCameraFieldOfViewNode::OnInitialize_Implementation()
+{
+	Super::OnInitialize_Implementation();
+	SmoothedDynamicFoV = -1.0;
+}
 
 void UComposableCameraFieldOfViewNode::OnTickNode_Implementation(float DeltaTime,
-                                                                 const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
+	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	// FieldOfView and every dynamic-FoV parameter are pin-matched UPROPERTYs.
-	// ResolveAllInputPins() in the base TickNode prologue has already written
-	// any wired / exposed / default-override value into the members.
-	// Use SetFieldOfViewDegrees so the FocalLength sentinel is cleared and this pose is unambiguously
-	// in degrees mode. Otherwise GetEffectiveFieldOfView() downstream might resolve to the focal length
-	// value instead of our explicit degrees.
-	OutCameraPose.SetFieldOfViewDegrees(FieldOfView);
+	// ResolveAllInputPins has already applied this frame's dynamic settings.
+	if (!bDynamicFov)
+	{
+		SmoothedDynamicFoV = -1.0;
+		OutCameraPose.SetFieldOfViewDegrees(FieldOfView);
+		return;
+	}
+
+	// Keep tan(FOV / 2) finite even for values supplied by runtime parameters.
+	const double BoundA = FMath::Clamp(FMath::IsFinite(MinFoV) ? double(MinFoV) : 30.0, 1.0, 179.0);
+	const double BoundB = FMath::Clamp(FMath::IsFinite(MaxFoV) ? double(MaxFoV) : 120.0, 1.0, 179.0);
+	const double MinDegrees = FMath::Min(BoundA, BoundB);
+	const double MaxDegrees = FMath::Max(BoundA, BoundB);
+	const double FallbackDegrees = FMath::Clamp(FMath::IsFinite(FieldOfView) ? double(FieldOfView) : 79.0,
+		MinDegrees, MaxDegrees);
+	auto ApplyFallback = [&]()
+	{
+		SmoothedDynamicFoV = -1.0;
+		OutCameraPose.SetFieldOfViewDegrees(FallbackDegrees);
+	};
+	if (CurrentCameraPose.ProjectionMode != ECameraProjectionMode::Perspective
+		|| CurrentCameraPose.Position.ContainsNaN() || CurrentCameraPose.Rotation.ContainsNaN()
+		|| !FMath::IsFinite(DesiredTargetViewportSize) || DesiredTargetViewportSize <= 0.f)
+	{
+		ApplyFallback();
+		return;
+	}
+
+	// Build only the projection scale at 90 degrees. The engine handles
+	// constrained aspect, MaintainX/Y/MajorAxis and the legacy MaintainY CVar.
+	// Never sample the PCM's previous-frame projection or camera transform.
+	const UCameraComponent* CameraComponent = OwningCamera ? OwningCamera->GetCameraComponent() : nullptr;
+	const APlayerController* PlayerController = OwningPlayerCameraManager
+		? OwningPlayerCameraManager->GetOwningPlayerController() : nullptr;
+	const ULocalPlayer* LocalPlayer = PlayerController ? PlayerController->GetLocalPlayer() : nullptr;
+	FIntPoint ViewportSize;
+	UE::ComposableCameras::TryGetEffectiveViewportSize(OwningPlayerCameraManager, ViewportSize);
+	if (LocalPlayer)
+	{
+		// PlayerController reports the whole viewport; account for split screen.
+		ViewportSize.X = FMath::Max(1, FMath::FloorToInt(ViewportSize.X * LocalPlayer->Size.X));
+		ViewportSize.Y = FMath::Max(1, FMath::FloorToInt(ViewportSize.Y * LocalPlayer->Size.Y));
+	}
+	FMinimalViewInfo ReferenceView;
+	ReferenceView.FOV = 90.f;
+	ReferenceView.AspectRatio = CameraComponent && FMath::IsFinite(CameraComponent->AspectRatio)
+		&& CameraComponent->AspectRatio > 0.f ? CameraComponent->AspectRatio : 16.f / 9.f;
+	ReferenceView.bConstrainAspectRatio = CurrentCameraPose.ConstrainAspectRatio;
+	if (CurrentCameraPose.OverrideAspectRatioAxisConstraint)
+	{
+		ReferenceView.AspectRatioAxisConstraint = CurrentCameraPose.AspectRatioAxisConstraint;
+	}
+	else if (CameraComponent && CameraComponent->bOverrideAspectRatioAxisConstraint)
+	{
+		ReferenceView.AspectRatioAxisConstraint = CameraComponent->AspectRatioAxisConstraint;
+	}
+	const FIntRect ViewRect(0, 0, ViewportSize.X, ViewportSize.Y);
+	FSceneViewProjectionData ProjectionData;
+	ProjectionData.SetViewRectangle(ViewRect);
+	FMinimalViewInfo::CalculateProjectionMatrixGivenViewRectangle(ReferenceView,
+		LocalPlayer ? LocalPlayer->AspectRatioAxisConstraint : GetDefault<ULocalPlayer>()->AspectRatioAxisConstraint,
+		ViewRect, ProjectionData);
+	const double ScaleX = ProjectionData.ProjectionMatrix.M[0][0];
+	const double ScaleY = ProjectionData.ProjectionMatrix.M[1][1];
+	if (ReferenceView.ProjectionMode != ECameraProjectionMode::Perspective
+		|| !FMath::IsFinite(ScaleX) || !FMath::IsFinite(ScaleY) || ScaleX <= 0.0 || ScaleY <= 0.0)
+	{
+		ApplyFallback();
+		return;
+	}
+
+	FVector2D MinSlope(TNumericLimits<double>::Max(), TNumericLimits<double>::Max());
+	FVector2D MaxSlope(TNumericLimits<double>::Lowest(), TNumericLimits<double>::Lowest());
+	bool bHasTarget = false;
+	bool bCrossesEyePlane = false;
+	const FQuat CameraRotation = CurrentCameraPose.Rotation.Quaternion();
+	for (const AActor* Actor : ActorsForDynamicFoV)
+	{
+		if (!IsValid(Actor)) continue;
+		// Native component iteration, no component array or per-frame allocation.
+		// Registered primitives include non-colliding visual geometry.
+		const FBox Bounds = Actor->GetComponentsBoundingBox(true);
+		if (!Bounds.IsValid || Bounds.Min.ContainsNaN() || Bounds.Max.ContainsNaN()
+			|| Bounds.GetExtent().IsNearlyZero()) continue;
+		FVector Corners[8];
+		Bounds.GetVertices(Corners);
+		double MinDepth = TNumericLimits<double>::Max();
+		double MaxDepth = TNumericLimits<double>::Lowest();
+		for (FVector& Corner : Corners)
+		{
+			Corner = CameraRotation.UnrotateVector(Corner - CurrentCameraPose.Position);
+			MinDepth = FMath::Min(MinDepth, Corner.X);
+			MaxDepth = FMath::Max(MaxDepth, Corner.X);
+		}
+		// A target wholly behind the eye cannot be framed by changing FOV.
+		if (MaxDepth <= UE_KINDA_SMALL_NUMBER) continue;
+		bHasTarget = true;
+		if (MinDepth <= UE_KINDA_SMALL_NUMBER)
+		{
+			// A bound crossing the eye plane has no finite projected extent.
+			bCrossesEyePlane = true;
+			break;
+		}
+		for (const FVector& Corner : Corners)
+		{
+			const double Horizontal = Corner.Y / Corner.X;
+			const double Vertical = Corner.Z / Corner.X;
+			MinSlope.X = FMath::Min(MinSlope.X, Horizontal);
+			MinSlope.Y = FMath::Min(MinSlope.Y, Vertical);
+			MaxSlope.X = FMath::Max(MaxSlope.X, Horizontal);
+			MaxSlope.Y = FMath::Max(MaxSlope.Y, Vertical);
+		}
+	}
+	if (!bHasTarget)
+	{
+		ApplyFallback();
+		return;
+	}
+
+	// Percent denotes the larger of group width/frame width and group
+	// height/frame height. This node changes FOV only; aiming remains upstream.
+	double TargetDegrees = MaxDegrees;
+	if (!bCrossesEyePlane)
+	{
+		const double ReferenceShare = 0.5 * FMath::Max(
+			(MaxSlope.X - MinSlope.X) * ScaleX, (MaxSlope.Y - MinSlope.Y) * ScaleY);
+		const double DesiredShare = FMath::Min(double(DesiredTargetViewportSize), 200.0) * 0.01;
+		TargetDegrees = FMath::Clamp(FMath::RadiansToDegrees(2.0 * FMath::Atan(ReferenceShare / DesiredShare)),
+			MinDegrees, MaxDegrees);
+	}
+	if (SmoothedDynamicFoV < 0.0)
+	{
+		const double InitialDegrees = CurrentCameraPose.GetEffectiveFieldOfView();
+		SmoothedDynamicFoV = FMath::IsFinite(InitialDegrees) ? InitialDegrees : FallbackDegrees;
+	}
+	SmoothedDynamicFoV = FMath::Clamp(SmoothedDynamicFoV, MinDegrees, MaxDegrees);
+	if (!FMath::IsFinite(FoVDamping) || FoVDamping <= 0.f)
+	{
+		SmoothedDynamicFoV = TargetDegrees;
+	}
+	else
+	{
+		const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(DeltaTime, 0.f) : 0.f;
+		SmoothedDynamicFoV += ComposableCameraSystem::SimpleExpDamp(SafeDeltaTime, FoVDamping,
+			static_cast<float>(TargetDegrees - SmoothedDynamicFoV));
+	}
+	OutCameraPose.SetFieldOfViewDegrees(FMath::Clamp(SmoothedDynamicFoV, MinDegrees, MaxDegrees));
 }
 
 void UComposableCameraFieldOfViewNode::GetPinDeclarations_Implementation(
@@ -89,7 +241,7 @@ void UComposableCameraFieldOfViewNode::GetPinDeclarations_Implementation(
 		Pin.bDefaultAsPin = false;
 		Pin.DefaultValueString = FString::SanitizeFloat(FoVDamping);
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "FOV_DampInTooltip",
-			"Damping factor applied to dynamic FOV updates.");
+			"Seconds for dynamic FOV to settle by 99%. Zero applies the solved FOV immediately.");
 		OutPins.Add(Pin);
 	}
 
@@ -104,7 +256,7 @@ void UComposableCameraFieldOfViewNode::GetPinDeclarations_Implementation(
 		Pin.bDefaultAsPin = false;
 		Pin.DefaultValueString = FString::SanitizeFloat(DesiredTargetViewportSize);
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "FOV_VPSizeInTooltip",
-			"Target screen-space size (percent) the subject should occupy when dynamic FOV stops zooming.");
+			"Desired maximum width/height of the tracked group's projected bounds as a percentage of the frame. Zero uses the static FOV clamped to the dynamic range.");
 		OutPins.Add(Pin);
 	}
 }

@@ -727,7 +727,10 @@ void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 				{
 					// POD struct: byte-storage path.
 					const int32 Size = StructProp->Struct->GetStructureSize();
-					if (Size > 0
+					const auto* Shape = RuntimeDataBlock->SlotShapes.Find(Offset);
+					if (Shape && Shape->PinType == EComposableCameraPinType::Struct
+						&& Shape->StructType == StructProp->Struct && Shape->Size == Size
+						&& Size > 0
 						&& Offset >= 0
 						&& Offset + Size <= RuntimeDataBlock->Storage.Num())
 					{
@@ -1089,7 +1092,10 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 		}
 
 		const int32 Size = StructProperty->Struct->GetStructureSize();
-		if (Size <= 0 || Offset < 0 || Offset + Size > RuntimeDataBlock->Storage.Num())
+		const auto* Shape = RuntimeDataBlock->SlotShapes.Find(Offset);
+		if (!Shape || Shape->PinType != EComposableCameraPinType::Struct
+			|| Shape->StructType != StructProperty->Struct || Shape->Size != Size
+			|| Size <= 0 || Offset < 0 || Offset + Size > RuntimeDataBlock->Storage.Num())
 		{
 			return false;
 		}
@@ -1313,7 +1319,10 @@ void UComposableCameraCameraNodeBase::ApplySubobjectPinValues(
 				else
 				{
 					const int32 Size = StructProp->Struct->GetStructureSize();
-					if (Size > 0
+					const auto* Shape = RuntimeDataBlock->SlotShapes.Find(Offset);
+					if (Shape && Shape->PinType == EComposableCameraPinType::Struct
+						&& Shape->StructType == StructProp->Struct && Shape->Size == Size
+						&& Size > 0
 						&& Offset >= 0
 						&& Offset + Size <= RuntimeDataBlock->Storage.Num())
 					{

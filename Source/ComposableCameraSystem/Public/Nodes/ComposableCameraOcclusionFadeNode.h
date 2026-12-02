@@ -17,15 +17,9 @@ class UPrimitiveComponent;
 
 /**
  * Per-primitive record of materials replaced while the primitive is in the
- * faded set. Stored as a USTRUCT on the node so GC keeps the
- * original-materials array alive until we restore it, which avoids a
- * dangling-pointer risk the moment a mesh's only remaining reference to its
- * original material is this record.
- *
- * OverrideMaterials is kept in lockstep with OriginalMaterials for symmetry
- * and debug inspection. It also pins the MID we created from the user's
- * OcclusionMaterial, so that reloading / hot-reloading the source material
- * doesn't immediately invalidate our swap.
+ * faded set. The shared slot-ownership registry retains original materials
+ * and all owners' overrides through FGCObject. This node record identifies
+ * its acquired slots and also pins its override materials through UPROPERTY.
  */
 USTRUCT()
 struct FComposableCameraOcclusionMaterialOverride
@@ -37,10 +31,6 @@ struct FComposableCameraOcclusionMaterialOverride
 	 *  entries each tick. */
 	UPROPERTY()
 	TWeakObjectPtr<UPrimitiveComponent> Component;
-
-	/** Original UMaterialInterface per element index, captured at swap time. */
-	UPROPERTY()
-	TArray<TObjectPtr<UMaterialInterface>> OriginalMaterials;
 
 	/** MIDs we created from the occlusion material per element index.
 	 *  Recorded so the node holds a hard GC reference to them for the
@@ -76,9 +66,11 @@ struct FComposableCameraOcclusionMaterialOverride
  * Lifecycle:
  *  - OnInitialize seeds state and restores any stale overrides.
  *  - OnTickNode runs both detection paths and applies the delta.
- *  - BeginDestroy restores every remaining override. Mandatory to avoid
- *    leaving actors stuck in the transparency material after the camera is
- *    popped / destroyed.
+ *  - OnEvaluationStopped releases overrides when the camera stops evaluating
+ *    or ends play; BeginDestroy is an idempotent fallback.
+ *  - Shared slots retain every owner. Releasing an owner preserves the next
+ *    owner's override; final release restores the original material only if
+ *    no external system has replaced the installed material.
  *
  * The sweep path uses the async trace API (submit frame N, consume frame
  * N+1). Occluder decisions lag by one frame, which is visually acceptable
@@ -99,6 +91,7 @@ public:
 
 public:
 	virtual void OnInitialize_Implementation() override;
+	virtual void OnEvaluationStopped() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 	virtual void BeginDestroy() override;
@@ -216,12 +209,16 @@ public:
 private:
 	// --- Per-activation state (reset in OnInitialize) ---------------------
 
-	/** Persistent record of every primitive we've swapped a material on. The
-	 *  struct pins the original materials via UPROPERTY TObjectPtr so GC
-	 *  doesn't collect them while we hold them. Pruned each tick for stale
-	 *  weak refs (actor destroyed) and for components leaving the faded set. */
+	/** Persistent acquisitions; first entry allocates slot records/MIDs, while
+	 *  unchanged membership reuses them. This remains an explicit allocation
+	 *  exception for material acquisition, not per-frame material work. */
 	UPROPERTY(Transient)
 	TArray<FComposableCameraOcclusionMaterialOverride> AppliedMaterialOverrides;
+
+	/** Source used by current acquisitions. Changing the live input releases
+	 *  the old owners before acquiring overrides from the new source. */
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInterface> AppliedOcclusionMaterial;
 
 	/** Async trace handle for the sweep submitted last frame and consumed this
 	 *  frame. Invalidated after each successful read. */
@@ -297,8 +294,7 @@ private:
 	 *  removing many. */
 	void RestoreAndRemoveOverrideAt(int32 Index);
 
-	/** Restore every currently-tracked override. Called from BeginDestroy and
-	 *  from OnInitialize (in case a re-activated node inherited stale state). */
+	/** Release every acquisition, preserving other owners and external writes. */
 	void RestoreAllOverrides();
 
 #if !UE_BUILD_SHIPPING
