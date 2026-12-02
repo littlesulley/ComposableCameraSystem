@@ -10010,3 +10010,26 @@ History/blast-radius pass: reviewed ContextStack/EvaluationTree tests, typed-sto
 - **预防 / 冲突面：** 销毁可同步再入，状态发布顺序必须覆盖 Tree→Director→PCM 整条链；创建请求返回值与当前状态查询须分清。PCM 对外激活返回当前活动相机的既有行为保留，Director C++ 的失败/被替代返回值明确收紧为 nullptr；复查 SetViewTarget、临时 Context、Modifier Reactivate 和原 Resume 调用。任意 Node 初始化内主动改 Manager、强制 GC 和任意递归自定义 Evaluate 不属于本次已验证范围。
 
 **交接：** 已同步 DesignDoc、TechDoc、ExecutionFlowExamples。ParameterValue 新增反射字段，PatchManager 新增反射快照及原生 guard 字段；必须关闭 Editor，在 Rider/Visual Studio 完整编译，再重开验证，不能仅用 Live Coding。当前状态为源码修复和模型复核完成、IDE 编译/UE 回归待完成。
+
+
+## 2026-12-02 - PatchManager included a nonexistent TGuardValue header
+
+- Symptom / trigger: compile the camera lifetime/data-safety changes in either
+  UE5.6 or UE5.7. PatchManager includes Misc/GuardValue.h, which neither SDK ships.
+- Root cause: the CR-M2 reentrancy guard used the correct TGuardValue type but an
+  unverified include path. This is a source defect, not a UE5.7 API difference.
+- History / blast radius: reviewed CR-M2 Apply/DestroyAll guards and all new
+  includes. No guard logic, callback order, data layout or public API changes.
+- Fix / files: replace the include with Templates/UnrealTemplate.h in
+  Source/ComposableCameraSystem/Private/Patches/ComposableCameraPatchManager.cpp;
+  update this log and TechDoc. Apply the same source correction to the UE5.7 port.
+- Regression specification: Build.PatchManagerGuardValueHeader. Read-only SDK
+  checks confirm the old path is absent and the actual header declares TGuardValue
+  in both installed engine versions; diff checks pass. A runtime test cannot
+  prove preprocessing succeeds. No temporary test fixture is added.
+- Verification blocker: project rules require IDE compilation. Close the editor,
+  compile the relevant Editor target in Rider/Visual Studio, and confirm this
+  translation unit has no missing-header error. Compilation has not been run.
+- Prevention / conflicts: verify added include paths against the actual SDK;
+  do not infer header names from utility types or hide source errors in port-only
+  branches. Patch envelope and cleanup behavior are unchanged.

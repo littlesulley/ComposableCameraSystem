@@ -2037,6 +2037,9 @@ Rules:
 
 ## 21. Gotchas
 
+- TGuardValue is declared in Templates/UnrealTemplate.h in UE5.6 and UE5.7.
+  Do not include Misc/GuardValue.h: that header does not exist in either SDK.
+
 - UE5.6 can save a rolled Camera Cut view when the editor exits before Sequencer
   restores its original view. Auto-reopening the sequence can capture that saved
   Roll as the next session's restore pose; closing it then returns to the tilt.

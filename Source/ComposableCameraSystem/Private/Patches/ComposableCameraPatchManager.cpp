@@ -10,7 +10,7 @@
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "Debug/ComposableCameraDebugPanelData.h"
 #include "Engine/World.h"
-#include "Misc/GuardValue.h"
+#include "Templates/UnrealTemplate.h"
 #include "Patches/ComposableCameraPatchEnvelope.h"
 #include "Patches/ComposableCameraPatchHandle.h"
 #include "Patches/ComposableCameraPatchInstance.h"
