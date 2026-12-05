@@ -162,6 +162,59 @@ void UComposableCameraMeshWorldSubsystem::Initialize(FSubsystemCollectionBase& C
 
 void UComposableCameraMeshWorldSubsystem::Deinitialize()
 {
+	FMutationRequest Request;
+	Request.Kind = EMutation::Deinitialize;
+	SubmitMutation(Request);
+}
+
+bool UComposableCameraMeshWorldSubsystem::SubmitMutation(const FMutationRequest& Request)
+{
+	if (bDeinitialized) return false;
+	if (bProcessingMutation)
+	{
+		PendingMutations.Add(Request);
+		// Update's return value describes geometric membership. Effect changes
+		// requested from a callback are committed after the current operation.
+		FComposableCameraMeshLayerQueryResults Results;
+		return Request.Kind == EMutation::Update && Request.Player.IsValid()
+			&& QueryMeshLayersInline(Request.GroundHit, Request.QueryParams, Results);
+	}
+	TGuardValue<bool> ProcessingGuard(bProcessingMutation, true);
+	const bool Result = ExecuteMutation(Request);
+	for (int32 Index = 0; Index < PendingMutations.Num(); ++Index)
+	{
+		// Copy before dispatch: callbacks may append and reallocate this queue.
+		const FMutationRequest Pending = PendingMutations[Index];
+		ExecuteMutation(Pending);
+	}
+	PendingMutations.Reset();
+	return Result;
+}
+
+bool UComposableCameraMeshWorldSubsystem::ExecuteMutation(const FMutationRequest& Request)
+{
+	if (bDeinitialized) return false;
+	switch (Request.Kind)
+	{
+	case EMutation::Update:
+		if (Request.Player.IsValid())
+			return UpdateMeshLayersInternal(Request.Player.Get(), Request.GroundHit, Request.QueryParams);
+		ClearMeshLayersInternal(Request.Player);
+		break;
+	case EMutation::Clear: ClearMeshLayersInternal(Request.Player); break;
+	case EMutation::RegisterStorage:
+		RegisterStorageActorInternal(Cast<AComposableCameraMeshSurfaceStorageActor>(Request.Actor.Get()));
+		break;
+	case EMutation::UnregisterStorage: UnregisterStorageActorInternal(Request.Actor); break;
+	case EMutation::OwnerEndPlay: OnPlayerOwnerEndPlayInternal(Request.Actor); break;
+	case EMutation::Deinitialize: DeinitializeInternal(); break;
+	}
+	return false;
+}
+
+void UComposableCameraMeshWorldSubsystem::DeinitializeInternal()
+{
+	bDeinitialized = true;
 	// World teardown owns both PCMs and their duplicated modifier instances.
 	// Do not reactivate cameras from OnModifierChanged while actors are ending play.
 	for (auto& State : PlayerStates) UnbindPlayerOwners(State);
@@ -184,6 +237,15 @@ bool UComposableCameraMeshWorldSubsystem::DoesSupportWorldType(const EWorldType:
 void UComposableCameraMeshWorldSubsystem::RegisterStorageActor(
 	AComposableCameraMeshSurfaceStorageActor* StorageActor)
 {
+	FMutationRequest Request;
+	Request.Kind = EMutation::RegisterStorage;
+	Request.Actor = StorageActor;
+	SubmitMutation(Request);
+}
+
+void UComposableCameraMeshWorldSubsystem::RegisterStorageActorInternal(
+	AComposableCameraMeshSurfaceStorageActor* StorageActor)
+{
 	if (IsValid(StorageActor) && StorageActor->GetWorld() == GetWorld())
 	{
 		StorageActors.AddUnique(StorageActor);
@@ -195,13 +257,20 @@ void UComposableCameraMeshWorldSubsystem::UnregisterStorageActor(
 	AComposableCameraMeshSurfaceStorageActor* StorageActor)
 {
 	if (!StorageActor) return;
-	const TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor> RemovedStorage(StorageActor);
+	FMutationRequest Request;
+	Request.Kind = EMutation::UnregisterStorage;
+	Request.Actor = StorageActor;
+	SubmitMutation(Request);
+}
+
+void UComposableCameraMeshWorldSubsystem::UnregisterStorageActorInternal(TWeakObjectPtr<AActor> RemovedStorage)
+{
 	const UWorld* World = GetWorld();
 	for (auto& State : PlayerStates)
 	{
 		for (int32 Index = State.ActiveLayers.Num() - 1; Index >= 0; --Index)
 		{
-			if (State.ActiveLayers[Index].StorageActor != RemovedStorage) continue;
+			if (TWeakObjectPtr<AActor>(State.ActiveLayers[Index].StorageActor) != RemovedStorage) continue;
 			// Teardown must not reactivate an already-ending camera. Normal Level
 			// unload still releases this document's effects without another Update.
 			if (World && !World->bIsTearingDown) ExitLayer(State.ActiveLayers[Index], State.CameraManager.Get());
@@ -211,7 +280,7 @@ void UComposableCameraMeshWorldSubsystem::UnregisterStorageActor(
 	StorageActors.RemoveAllSwap(
 		[RemovedStorage](const TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor>& Candidate)
 		{
-			return Candidate == RemovedStorage;
+			return TWeakObjectPtr<AActor>(Candidate) == RemovedStorage;
 		},
 		EAllowShrinking::No);
 	RefreshProfilePreloads();
@@ -406,6 +475,19 @@ bool UComposableCameraMeshWorldSubsystem::UpdateMeshLayers(
 	const FHitResult& GroundHit,
 	const FComposableCameraMeshGroundQueryParams& QueryParams)
 {
+	FMutationRequest Request;
+	Request.Kind = EMutation::Update;
+	Request.Player = PlayerController;
+	Request.GroundHit = GroundHit;
+	Request.QueryParams = QueryParams;
+	return SubmitMutation(Request);
+}
+
+bool UComposableCameraMeshWorldSubsystem::UpdateMeshLayersInternal(
+	APlayerController* PlayerController,
+	const FHitResult& GroundHit,
+	const FComposableCameraMeshGroundQueryParams& QueryParams)
+{
 	UWorld* World = GetWorld();
 	AComposableCameraPlayerCameraManager* CameraManager = IsValid(PlayerController)
 		? Cast<AComposableCameraPlayerCameraManager>(PlayerController->PlayerCameraManager) : nullptr;
@@ -423,7 +505,7 @@ bool UComposableCameraMeshWorldSubsystem::UpdateMeshLayers(
 				IsValid(PlayerController) && PlayerController->IsLocalController());
 		}
 #endif
-		ClearMeshLayers(PlayerController);
+		ClearMeshLayersInternal(PlayerController);
 		return false;
 	}
 	FComposableCameraMeshLayerQueryResults CurrentLayers;
@@ -437,15 +519,29 @@ bool UComposableCameraMeshWorldSubsystem::UpdateMeshLayers(
 		State = &PlayerStates.AddDefaulted_GetRef();
 		State->PlayerController = PlayerController;
 	}
+	const TWeakObjectPtr<APlayerController> PlayerIdentity(PlayerController);
+	const TWeakObjectPtr<AComposableCameraPlayerCameraManager> ManagerIdentity(CameraManager);
 	UpdatePlayerLayers(*State, PlayerController, CameraManager, CurrentLayers);
-	PlayerController->OnEndPlay.AddUniqueDynamic(this, &UComposableCameraMeshWorldSubsystem::OnPlayerOwnerEndPlay);
-	CameraManager->OnEndPlay.AddUniqueDynamic(this, &UComposableCameraMeshWorldSubsystem::OnPlayerOwnerEndPlay);
+	PlayerController = PlayerIdentity.Get();
+	CameraManager = ManagerIdentity.Get();
+	if (!IsValid(PlayerController) || PlayerController->IsActorBeingDestroyed()
+		|| !IsValid(CameraManager) || CameraManager->IsActorBeingDestroyed())
+	{
+		ClearMeshLayersInternal(PlayerIdentity);
+	}
 	return bFound;
 }
 
 void UComposableCameraMeshWorldSubsystem::ClearMeshLayers(APlayerController* PlayerController)
 {
-	const TWeakObjectPtr<APlayerController> Owner(PlayerController);
+	FMutationRequest Request;
+	Request.Kind = EMutation::Clear;
+	Request.Player = PlayerController;
+	SubmitMutation(Request);
+}
+
+void UComposableCameraMeshWorldSubsystem::ClearMeshLayersInternal(TWeakObjectPtr<APlayerController> Owner)
+{
 	for (int32 Index = PlayerStates.Num() - 1; Index >= 0; --Index)
 	{
 		if (PlayerStates[Index].PlayerController != Owner) continue;
@@ -466,7 +562,14 @@ void UComposableCameraMeshWorldSubsystem::UnbindPlayerOwners(FPlayerLayerState& 
 
 void UComposableCameraMeshWorldSubsystem::OnPlayerOwnerEndPlay(AActor* Actor, EEndPlayReason::Type /*EndPlayReason*/)
 {
-	const TWeakObjectPtr<AActor> Owner(Actor);
+	FMutationRequest Request;
+	Request.Kind = EMutation::OwnerEndPlay;
+	Request.Actor = Actor;
+	SubmitMutation(Request);
+}
+
+void UComposableCameraMeshWorldSubsystem::OnPlayerOwnerEndPlayInternal(TWeakObjectPtr<AActor> Owner)
+{
 	for (int32 Index = PlayerStates.Num() - 1; Index >= 0; --Index)
 	{
 		auto& State = PlayerStates[Index];
@@ -495,14 +598,19 @@ void UComposableCameraMeshWorldSubsystem::UpdatePlayerLayers(
 	AComposableCameraPlayerCameraManager* CameraManager,
 	TConstArrayView<FComposableCameraMeshLayerQueryResult> CurrentLayers)
 {
+	const TWeakObjectPtr<APlayerController> PlayerIdentity(PlayerController);
+	const TWeakObjectPtr<AComposableCameraPlayerCameraManager> ManagerIdentity(CameraManager);
 	// Compare weak ownership identities as well as live actors: an already-dead
 	// previous manager must not carry its recorded membership into the new one.
 	if (State.CameraManager != TWeakObjectPtr<AComposableCameraPlayerCameraManager>(CameraManager))
 	{
 		RemoveStateEffects(State);
 	}
+	PlayerController = PlayerIdentity.Get();
+	CameraManager = ManagerIdentity.Get();
 
-	if (!CameraManager)
+	if (!IsValid(CameraManager) || CameraManager->IsActorBeingDestroyed()
+		|| !IsValid(PlayerController) || PlayerController->IsActorBeingDestroyed())
 	{
 		State.ActiveLayers.Reset();
 		State.PlayerController = PlayerController;
@@ -512,6 +620,10 @@ void UComposableCameraMeshWorldSubsystem::UpdatePlayerLayers(
 
 	State.PlayerController = PlayerController;
 	State.CameraManager = CameraManager;
+	// Previous ownership has been cleared. Bind the new owners before any
+	// effect callback, including the first entry and replacement PCM cases.
+	PlayerController->OnEndPlay.AddUniqueDynamic(this, &UComposableCameraMeshWorldSubsystem::OnPlayerOwnerEndPlay);
+	CameraManager->OnEndPlay.AddUniqueDynamic(this, &UComposableCameraMeshWorldSubsystem::OnPlayerOwnerEndPlay);
 
 	// Exit in reverse entry order so nested temporary Contexts pop top-down.
 	for (int32 ActiveIndex = State.ActiveLayers.Num() - 1; ActiveIndex >= 0; --ActiveIndex)
@@ -525,7 +637,7 @@ void UComposableCameraMeshWorldSubsystem::UpdatePlayerLayers(
 			});
 		if (!bStillInside)
 		{
-			ExitLayer(State.ActiveLayers[ActiveIndex], CameraManager);
+			ExitLayer(State.ActiveLayers[ActiveIndex], ManagerIdentity.Get());
 			State.ActiveLayers.RemoveAt(ActiveIndex, EAllowShrinking::No);
 		}
 	}
@@ -534,6 +646,10 @@ void UComposableCameraMeshWorldSubsystem::UpdatePlayerLayers(
 	// Enter bottom list rows first so the top row receives the top Context.
 	for (int32 CurrentIndex = CurrentLayers.Num() - 1; CurrentIndex >= 0; --CurrentIndex)
 	{
+		PlayerController = PlayerIdentity.Get();
+		CameraManager = ManagerIdentity.Get();
+		if (!IsValid(CameraManager) || CameraManager->IsActorBeingDestroyed()
+			|| !IsValid(PlayerController) || PlayerController->IsActorBeingDestroyed()) break;
 		const FComposableCameraMeshLayerQueryResult& CurrentLayer = CurrentLayers[CurrentIndex];
 		const bool bAlreadyActive = State.ActiveLayers.ContainsByPredicate(
 			[&CurrentLayer](const FActiveLayerState& ActiveLayer)
@@ -697,6 +813,8 @@ void UComposableCameraMeshWorldSubsystem::ExitLayer(
 	FActiveLayerState& LayerState,
 	AComposableCameraPlayerCameraManager* CameraManager)
 {
+	const TWeakObjectPtr<AComposableCameraPlayerCameraManager> ManagerIdentity(CameraManager);
+	if (!IsValid(CameraManager) || CameraManager->IsActorBeingDestroyed()) CameraManager = nullptr;
 	if (CameraManager)
 	{
 		if (UComposableCameraActionBase* Action = LayerState.ActionInstance.Get())
@@ -711,6 +829,8 @@ void UComposableCameraMeshWorldSubsystem::ExitLayer(
 	LayerState.ActionInstance.Reset();
 	LayerState.PatchHandle = nullptr;
 	LayerState.PatchManager.Reset();
+	CameraManager = ManagerIdentity.Get();
+	if (!IsValid(CameraManager) || CameraManager->IsActorBeingDestroyed()) CameraManager = nullptr;
 
 	if (!CameraManager)
 	{
@@ -752,7 +872,10 @@ void UComposableCameraMeshWorldSubsystem::ExitLayer(
 
 	// An active pop resumes the exact lower camera state that existed before
 	// this Layer entered. Other exits change the current camera's modifier set.
-	if (UE::ComposableCameras::Mesh::ShouldSyncModifierSelectionAfterLayerExit(
+	CameraManager = ManagerIdentity.Get();
+	// Destruction callbacks can retire the PCM too. Never reactivate it here.
+	const bool bCanRefreshManager = CameraManager && !CameraManager->IsActorBeingDestroyed();
+	if (bCanRefreshManager && UE::ComposableCameras::Mesh::ShouldSyncModifierSelectionAfterLayerExit(
 		!RemovedModifiers.IsEmpty(),
 		bPoppedActiveCameraContext))
 	{
@@ -760,7 +883,7 @@ void UComposableCameraMeshWorldSubsystem::ExitLayer(
 		// drop stale EffectiveModifiers references; rebuilding would reset it.
 		CameraManager->RefreshEffectiveModifierSelection();
 	}
-	else if (UE::ComposableCameras::Mesh::ShouldRefreshModifiersAfterLayerExit(
+	else if (bCanRefreshManager && UE::ComposableCameras::Mesh::ShouldRefreshModifiersAfterLayerExit(
 		!RemovedModifiers.IsEmpty(),
 		bPoppedActiveCameraContext))
 	{
@@ -775,12 +898,11 @@ void UComposableCameraMeshWorldSubsystem::ExitLayer(
 
 void UComposableCameraMeshWorldSubsystem::RemoveStateEffects(FPlayerLayerState& State)
 {
-	AComposableCameraPlayerCameraManager* CameraManager = State.CameraManager.Get();
+	const TWeakObjectPtr<AComposableCameraPlayerCameraManager> CameraManager = State.CameraManager;
 	UnbindPlayerOwners(State);
-	if (CameraManager && CameraManager->IsActorBeingDestroyed()) CameraManager = nullptr;
 	for (int32 LayerIndex = State.ActiveLayers.Num() - 1; LayerIndex >= 0; --LayerIndex)
 	{
-		ExitLayer(State.ActiveLayers[LayerIndex], CameraManager);
+		ExitLayer(State.ActiveLayers[LayerIndex], CameraManager.Get());
 	}
 	State.ActiveLayers.Reset();
 	State.PlayerController.Reset();

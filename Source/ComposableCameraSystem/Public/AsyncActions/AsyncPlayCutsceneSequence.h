@@ -13,6 +13,7 @@ class ULevelSequencePlayer;
 class ALevelSequenceActor;
 class UComposableCameraTransitionDataAsset;
 class AComposableCameraPlayerCameraManager;
+class UComposableCameraDirector;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnCutsceneSequenceFinished);
 
@@ -24,6 +25,8 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnCutsceneSequenceFinished);
  *   1. Pushing a cutscene context (inter-context transition from gameplay).
  *   2. Starting ULevelSequencePlayer playback with user-provided settings.
  *   3. Popping the cutscene context when the LS ends (or is manually stopped).
+ * The configured context name must be unused. Cleanup pops only the Director
+ * instance acquired by this action, never a later same-name replacement.
  *
  * Camera cuts within the LS are handled by the engine's CameraCut track, which
  * calls SetViewTarget on the PCM at each section boundary. The PCM's overridden
@@ -76,11 +79,16 @@ public:
 	virtual void Activate() override;
 
 private:
+	friend class FComposableCameraCutsceneOwnershipTest;
+
 	/** Called when the LS player reports playback finished. */
 	UFUNCTION()
 	void OnSequenceFinished();
 
-	/** Internal cleanup: pop context, destroy player. */
+	UFUNCTION()
+	void CaptureContextOwner(AComposableCameraCameraBase* Camera);
+
+	/** Stop/destroy the player, then pop only the still-owned Context instance. */
 	void CleanUp(UComposableCameraTransitionDataAsset* PopTransition = nullptr);
 
 private:
@@ -101,6 +109,12 @@ private:
 
 	/** Cached from the WorldContextObject in the factory. GetWorld() on the base class is unreliable. */
 	TWeakObjectPtr<UWorld> CachedWorld;
+
+	/** Only this Director instance may be popped by this action. */
+	TWeakObjectPtr<UComposableCameraDirector> OwnedContextDirector;
+	TWeakObjectPtr<AComposableCameraCameraBase> InitialCamera;
+	bool bCapturingContext = false;
+	bool bCleaningUp = false;
 
 	FName CutsceneContextName;
 	FMovieSceneSequencePlaybackSettings CachedPlaybackSettings;

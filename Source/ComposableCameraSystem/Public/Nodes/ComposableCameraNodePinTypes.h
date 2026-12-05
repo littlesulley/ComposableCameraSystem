@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "UObject/Object.h"
+#include "UObject/UnrealType.h"
 #include "ComposableCameraNodePinTypes.generated.h"
 
 /**
@@ -474,59 +475,11 @@ struct FComposableCameraPinKey
 	}
 };
 
-/**
- * Whether a USTRUCT can be safely stored in the byte-array RuntimeDataBlock /
- * ParameterBlock storage path. "Safe" means: copying via FMemory::Memcpy /
- * FProperty::CopyCompleteValue produces a value identical to a deep copy, and
- * the struct's destruction is a no-op (no heap-owned storage to leak).
- *
- * Used by:
- *   - TryMapPropertyToPinType (auto-discovery of exposable struct UPROPERTYs)
- *   - GetPinTypeSize / GetPinTypeAlignment (RuntimeDataBlock layout)
- *   - SetParameterBlockValue (CustomThunk struct write filter)
- *   - ApplyStringValue (string -> struct import path)
- *   - UComposableCameraTypeAsset::Build (authoring-time validation)
- *
- * Decision logic. Strict whitelist, no reflection-layout heuristics:
- *   1. Engine math fast-path (FVector / FRotator / FTransform / etc.) ->safe.
- *   2. `STRUCT_IsPlainOldData` flag set->safe (caller opted in via
- *      `template<> struct TStructOpsTypeTraits<MyStruct> :
- *       TStructOpsTypeTraitsBase2<MyStruct> { enum { WithIsPlainOldData = true }; };`).
- *   3. Anything else->unsafe. Caller must route through `FInstancedStruct`
- *      / the typed slot pool.
- *
- * Why this is strict by design: a UPROPERTY-walk-and-validate approach (the
- * previous implementation) cannot see non-UPROPERTY members. UE allows native
- * C++ members in a USTRUCT body - `FString`, `TArray`, `UObject*`, custom
- * dtors. That the reflection iterator skips entirely. Such members appearing
- * as hidden leading / interior members shift visible-member offsets so the
- * compiler-generated layout looks "consistent" through reflection eyes; even
- * a trailing-padding sanity check fails to catch them when the hidden
- * member's size is exactly absorbed by alignment slack. Concrete bite:
- *
- *   USTRUCT()
- *   struct FBad
- *   {
- *       GENERATED_BODY();
- *       UPROPERTY() float A;
- *       FString Hidden;        // NOT UPROPERTY
- *   };
- *
- * The previous walk reported `A` at offset 0 (size 4); trailing-padding
- * sanity check passes if the struct's natural alignment (8 from FString)
- * absorbs the FString into the padded end. Function returned true. Downstream
- * memcpy'd FString bytes. Shallow copy + dtor leak + GC blindness.
- *
- * The strict whitelist removes the entire failure surface: any user-defined
- * USTRUCT that wants bytewise transport must explicitly opt into
- * `STRUCT_IsPlainOldData` (a one-line trait template), confirming under the
- * author's responsibility that the struct is genuinely POD. Everything else
- * routes through `FInstancedStruct`, which uses `CopyScriptStruct` (per-
- * property `operator=` via FProperty graph) and is correct for any USTRUCT
- * regardless of hidden members. The cost is one extra heap allocation per
- * non-POD slot at activation + slightly slower per-frame copy. Both
- * negligible for typical camera pin counts and dwarfed by the cost of
- * silently-corrupt memcpy crashes the strict path prevents.
+/** Raw transport requires both bytewise C++ copy safety and no GC work.
+ * POD can be inferred by UHT for legacy raw-pointer structs; it is not an
+ * assurance that the payload contains no references. Reflected reference
+ * fields and custom struct ARO must use the typed FInstancedStruct pool.
+ * This check runs during layout/import, not once per node tick.
  */
 inline bool IsBytewiseSafeStruct(const UScriptStruct* Struct)
 {
@@ -550,14 +503,29 @@ inline bool IsBytewiseSafeStruct(const UScriptStruct* Struct)
 	{
 		return true;
 	}
-	// Strict opt-in. Any user-defined USTRUCT that wants bytewise transport
-	// must explicitly set WithIsPlainOldData=true in its TStructOpsTypeTraits
-	// specialization. Reflection-based heuristics were removed because
-	// non-UPROPERTY members are invisible to the walk and the previous
-	// trailing-padding sanity check could not catch hidden interior or
-	// leading members. FInstancedStruct handles every other USTRUCT
-	// correctly via CopyScriptStruct.
-	return (Struct->StructFlags & STRUCT_IsPlainOldData) != 0;
+	if ((Struct->StructFlags & STRUCT_IsPlainOldData) == 0)
+	{
+		return false;
+	}
+	if (const UScriptStruct::ICppStructOps* Ops = Struct->GetCppStructOps())
+	{
+		if (Ops->HasAddStructReferencedObjects()) return false;
+	}
+	for (TFieldIterator<FProperty> It(Struct); It; ++It)
+	{
+		const FProperty* Property = *It;
+		if (const FStructProperty* Nested = CastField<FStructProperty>(Property))
+		{
+			if (!IsBytewiseSafeStruct(Nested->Struct)) return false;
+		}
+		else if (!Property->IsA<FNumericProperty>() && !Property->IsA<FBoolProperty>()
+			&& !Property->IsA<FNameProperty>() && !Property->IsA<FEnumProperty>())
+		{
+			// Objects, delegates, containers and unknown storage require typed ownership.
+			return false;
+		}
+	}
+	return true;
 }
 
 /**
@@ -568,9 +536,9 @@ inline bool IsBytewiseSafeStruct(const UScriptStruct* Struct)
  *
  * For Enum-typed properties (`FEnumProperty` for `enum class`, or `FByteProperty` whose
  * IntPropertyEnum is set), OutEnumType receives the backing UEnum*. Generic Struct
- * properties pass iff `IsBytewiseSafeStruct` returns true (POD-like) -- non-POD
- * structs are rejected until typed storage lands. Both metadata outputs are cleared
- * on entry.
+ * properties map to built-in math pins or a generic Struct pin. Generic structs
+ * use raw bytes only when `IsBytewiseSafeStruct` permits it; all others use typed
+ * storage. Both metadata outputs are cleared on entry.
  *
  * Used by DeclareSubobjectPins to auto-discover exposable sub-properties of an
  * Instanced UObject, and by ApplySubobjectPinValues to dispatch typed reads.
@@ -620,8 +588,8 @@ inline bool TryMapPropertyToPinType(const FProperty* Property, EComposableCamera
 		else if (Struct == TBaseStructure<FVector4>::Get())   { OutPinType = EComposableCameraPinType::Vector4;   return true; }
 		else if (Struct == TBaseStructure<FRotator>::Get())   { OutPinType = EComposableCameraPinType::Rotator;   return true; }
 		else if (Struct == TBaseStructure<FTransform>::Get()) { OutPinType = EComposableCameraPinType::Transform; return true; }
-		// Generic struct: any USTRUCT is acceptable. POD structs land in the
-		// byte-array Storage path (memcpy via ReadValue<T>); non-POD structs
+		// Generic struct: any USTRUCT is acceptable. Bytewise-safe structs use
+		// byte-array Storage (memcpy via ReadValue<T>); other structs
 		// (FString / FText / TArray / object refs / delegates inside the
 		// struct) land in the typed FInstancedStruct slot pool with proper
 		// ctor / dtor / GC traversal -- the dispatch happens at the storage

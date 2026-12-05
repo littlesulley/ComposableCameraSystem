@@ -1,6 +1,6 @@
 # ComposableCameraSystem Tech Notes
 
-Updated: 2026-12-02
+Updated: 2026-12-05
 
 Purpose: compact implementation reference. Keep this file current when code
 patterns, public APIs, hot-path rules, node catalogs, or gotchas change.
@@ -50,7 +50,7 @@ parameters, variables, Sequencer bags, and patches.
 Storage shape:
 
 - `Storage`: flat byte pool for POD-like values.
-- `StructSlots`: `FInstancedStruct` pool for non-POD struct values.
+- `StructSlots`: `FInstancedStruct` pool for struct values requiring typed lifetime or GC tracing, including reference-bearing PODs.
 - offset maps for node input pins, output pins, internal variables, and exposed
   values.
 - shape descriptors that must match before read/write.
@@ -72,6 +72,12 @@ Read/write rules:
   its canonical reference slot.
 
 ## 3. Pin Types
+
+`IsBytewiseSafeStruct` keeps the existing built-in math whitelist. Other types
+must have `STRUCT_IsPlainOldData`, no `HasAddStructReferencedObjects` hook, and
+only numeric, bool, name, enum or recursively safe struct fields. Object,
+container, delegate and unknown fields require typed storage. POD alone does
+not prove GC safety. Rebuild affected runtime layouts after updating the plugin.
 
 Current `EComposableCameraPinType` coverage:
 
@@ -141,8 +147,10 @@ copying, even when both payloads occupy 16 bytes. TypeAsset imports also compare
 the actual target SlotShape, and Action imports supply the reflected field type.
 Existing fallback behavior remains: exposed variables use their initial value,
 exposed parameters retain their slot value, Actions retain their template value.
-Hand-built generic byte entries must now supply StructType. Non-POD InstancedStruct
-storage, POD classification and enum handling are unchanged.
+Hand-built generic byte entries must supply StructType. Native generic `Set<T>`
+and `CopyRawTo` also reject structs that fail `IsBytewiseSafeStruct`; use
+`ParameterBlock.SetStruct` for those values. An old unsafe byte snapshot is not
+automatically promoted, because its embedded references may already be stale.
 
 Blueprint wildcard setter caveat:
 
@@ -151,6 +159,13 @@ Blueprint wildcard setter caveat:
 - Prefer generated typed K2 pins / typed setters for activation nodes.
 
 ## 5. Type Asset Build
+
+`ApplyParameterBlock` is the initialization API: authored defaults and internal
+variables are applied once to a new block. `ApplyParameterInputs` is the runtime
+update API: it writes only supplied exposed parameters/variables and never
+reinitializes internal variables. Legacy Sequencer camera and patch evaluators,
+plus active-Patch parameter updates, use the latter. Omitted inputs retain their
+current value; an explicitly supplied typed null is still an update.
 
 `UComposableCameraTypeAsset` owns durable graph-derived data.
 
@@ -362,6 +377,12 @@ engine-provided Gameplay Tags query customization.
 
 ## 6. Camera Tick
 
+Pin-binding cache keys are weak UClass references. In Editor, a cached table
+records every superclass and `FieldPathSerialNumber`; mismatch rebuilds on the
+cold path and evicts dead class keys. Readers retain a shared table owner while
+using it. This protects the native table, not old FProperty memory across an
+arbitrary Blueprint compile. Normal unchanged-layout lookup does not allocate.
+
 `AComposableCameraCameraBase::TickCamera` is memoized per `GFrameCounter`.
 
 Camera tick:
@@ -436,6 +457,12 @@ These nodes preserve pose and must precede consumers on Start. A data wire does
 not add an execution step. BeginPlay compute semantics remain unchanged.
 
 ## 8. Evaluation Tree
+
+ARO threads one collector-local `TSet<const Node*>` through all leaf/reference/
+inner paths. Mark before descending. It visits distinct native nodes, rather
+than deduplicating UObject values, so each writable reference slot is submitted.
+Do not reuse the mutable game-thread prune serial for GC. This collection-time
+allocation is outside the per-frame evaluation hot path.
 
 `FComposableCameraEvaluationTreeNode` is a `TVariant` wrapper with:
 
@@ -664,6 +691,14 @@ apply latest parameter bags, tick evaluators, and blend by section envelope
 alpha.
 
 ## 12. Level Sequence
+
+Async Cutscene cleanup compares the captured weak Director with the current
+named entry. Capture occurs in `OnPreBeginPlay`, guarded against later delegate
+reuse. Cleanup blocks same-action reentry and stops/destroys the player before
+the final identity check and Pop; actor EndPlay itself stops/tears down playback.
+Do not move this after Pop or rely on `SetDisableCameraCuts` to suppress engine
+preanimated restore. Full stale-player camera-restore isolation remains outside
+this identity fix; forcing KeepState would also alter non-camera animation.
 
 Editor viewport persistence uses `Sequencer/ComposableCameraSequencerViewport`.
 `OnPreSequencerInit` repairs persisted editing Roll before camera-cut capture;
@@ -1785,6 +1820,14 @@ Current node classes:
 
 Node notes:
 
+- Mixing preallocates `PosesScratch` and `RotationsScratch` when children are
+  initialized/rebuilt, then overwrites indexed entries. Pose scratch is a
+  reflected member so embedded references remain GC-visible. A nested evaluate
+  returns before touching shared scratch. The existing Blueprint weight
+  delegate still returns `TArray<float>` by value: that caller-controlled
+  allocation is an explicit compatibility exception, not a zero-allocation
+  guarantee for the complete Mixing path.
+
 - FieldOfView dynamic mode projects the union of target AABB corner slopes using
   a native 90-degree projection from the current input pose. It solves the
   horizontal FOV for the larger normalized width/height and requested percent.
@@ -1892,6 +1935,13 @@ Interpolators:
 - `UComposableCameraSpringDamperInterpolator`
 
 ## 19. Current Automation Tests
+
+Native test fixtures must match UE5.6's declared types. `UScriptStruct::StructFlags`
+is the plain enum `EStructFlags`, without a compound bitwise-assignment overload;
+combine bits and explicitly cast back before assignment. PCM `ActivateNewCamera`
+overloads accept either a transition DataAsset pointer or a transition instance
+pointer. A null argument must specify the intended pointer type. These are
+compile-time requirements; runtime assertions cannot replace an IDE compile.
 
 Added 2026-11-22; IDE compilation and editor execution pending:
 

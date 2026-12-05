@@ -401,7 +401,8 @@ private:
 	/** Recursively register UObject references in the tree for garbage collection. */
 	static void AddTreeReferencedObjects(
 		const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node,
-		FReferenceCollector& Collector);
+		FReferenceCollector& Collector,
+		TSet<const FComposableCameraEvaluationTreeNode*>& VisitedNodes);
 
 #if !UE_BUILD_SHIPPING
 	/** Recursive companion to `DrawTransitionsDebug`. Inner nodes invoke the

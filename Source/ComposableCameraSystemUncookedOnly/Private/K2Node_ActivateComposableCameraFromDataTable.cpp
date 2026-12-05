@@ -23,6 +23,7 @@
 #include "UObject/UObjectGlobals.h"
 
 #include "ComposableCameraEdGraphPinTypeUtils.h"
+#include "ComposableCameraK2ParameterPins.h"
 #include "ComposableCameraSystemModule.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "DataAssets/ComposableCameraParameterTableRow.h"
@@ -441,6 +442,13 @@ void UK2Node_ActivateComposableCameraFromDataTable::ReallocatePinsDuringReconstr
 	// See TechDoc.md Section 7.2 for the full failure-mode taxonomy.
 	TGuardValue<bool> ReconstructionGuard(bIsReconstructing, true);
 
+	if (!bDynamicPinsNamespaced)
+	{
+		const FName FixedInputs[] = { UEdGraphSchema_K2::PN_Execute, PN_PlayerIndex, DataTablePinName, RowNamePinName };
+		ComposableCameraK2ParameterPins::MigrateLegacyPins(OldPins, DynamicParameterPinNames, FixedInputs);
+	}
+	bDynamicPinsNamespaced = true;
+
 	// Stale-state self-heal for CachedTypeAsset. Two failure modes converge
 	// here (mirrors the matching block in UK2Node_ActivateComposableCamera):
 	//
@@ -563,18 +571,21 @@ void UK2Node_ActivateComposableCameraFromDataTable::ReallocatePinsDuringReconstr
 			{
 				continue;
 			}
-			if (!AssetNames.Contains(OldPin->PinName))
+			const FName OldParameterName = ComposableCameraK2ParameterPins::ParameterName(OldPin->PinName);
+			if (!AssetNames.Contains(OldParameterName))
 			{
 				continue;
 			}
-			if (IsNameRequiredParameter(OldPin->PinName))
+			if (IsNameRequiredParameter(OldParameterName))
 			{
 				continue;
 			}
-			UserOverrideNames.AddUnique(OldPin->PinName);
+			UserOverrideNames.AddUnique(OldParameterName);
 		}
 	}
 
+	// Old pins live in OldPins now. Never remove freshly allocated fixed controls.
+	DynamicParameterPinNames.Reset();
 	Super::ReallocatePinsDuringReconstruction(OldPins);
 }
 
@@ -795,7 +806,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::GetNodeContextMenuActions(UT
 	// Pin context: Remove Override Pin 
 	if (Context->Pin != nullptr)
 	{
-		const FName PinName = Context->Pin->PinName;
+		const FName PinName = ComposableCameraK2ParameterPins::ParameterName(Context->Pin->PinName);
 		if (!DynamicParameterPinNames.Contains(PinName))
 		{
 			return;
@@ -991,7 +1002,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::RemoveDynamicParameterPins()
 {
 	for (const FName& PinName: DynamicParameterPinNames)
 	{
-		if (UEdGraphPin* Pin = FindPin(PinName))
+		if (UEdGraphPin* Pin = FindPin(ComposableCameraK2ParameterPins::PinName(PinName), EGPD_Input))
 		{
 			Pin->BreakAllPinLinks();
 			Pins.Remove(Pin);
@@ -1003,6 +1014,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::RemoveDynamicParameterPins()
 void UK2Node_ActivateComposableCameraFromDataTable::CreateDynamicParameterPins()
 {
 	RemoveDynamicParameterPins();
+	bDynamicPinsNamespaced = true;
 
 	if (!CachedTypeAsset)
 	{
@@ -1038,7 +1050,8 @@ void UK2Node_ActivateComposableCameraFromDataTable::CreateDynamicParameterPins()
 		}
 
 		FEdGraphPinType PinType = ComposableCameraEdGraphPinTypeUtils::MakeEdGraphPinTypeFromCameraPinType(Param.PinType, Param.StructType, Param.EnumType, Param.SignatureFunction);
-		UEdGraphPin* NewPin = CreatePin(EGPD_Input, PinType, Param.ParameterName);
+		UEdGraphPin* NewPin = CreatePin(EGPD_Input, PinType, ComposableCameraK2ParameterPins::PinName(Param.ParameterName));
+		NewPin->PinFriendlyName = FText::FromName(Param.ParameterName);
 
 		// PinFriendlyName precedence - same logic as sibling node.
 		if (Param.ParameterName != Param.TargetPinName)
@@ -1112,7 +1125,8 @@ void UK2Node_ActivateComposableCameraFromDataTable::CreateDynamicParameterPins()
 		}
 
 		FEdGraphPinType PinType = ComposableCameraEdGraphPinTypeUtils::MakeEdGraphPinTypeFromCameraPinType(Var.VariableType, Var.StructType, Var.EnumType);
-		UEdGraphPin* NewPin = CreatePin(EGPD_Input, PinType, Var.VariableName);
+		UEdGraphPin* NewPin = CreatePin(EGPD_Input, PinType, ComposableCameraK2ParameterPins::PinName(Var.VariableName));
+		NewPin->PinFriendlyName = FText::FromName(Var.VariableName);
 
 		if (!Var.Tooltip.IsEmpty())
 		{
@@ -1134,7 +1148,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::CreateDynamicParameterPins()
 	int32 NumAdvancedPins = 0;
 	for (const FName& PinName: DynamicParameterPinNames)
 	{
-		if (const UEdGraphPin* Pin = FindPin(PinName))
+		if (const UEdGraphPin* Pin = FindPin(ComposableCameraK2ParameterPins::PinName(PinName), EGPD_Input))
 		{
 			if (Pin->bAdvancedView)
 			{
@@ -1181,7 +1195,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::ExpandNode(FKismetCompilerCo
 
 	for (const FName& ParamPinName: DynamicParameterPinNames)
 	{
-		UEdGraphPin* DynamicPin = FindPin(ParamPinName);
+		UEdGraphPin* DynamicPin = FindPin(ComposableCameraK2ParameterPins::PinName(ParamPinName), EGPD_Input);
 		if (!DynamicPin)
 		{
 			continue;

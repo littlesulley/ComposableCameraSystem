@@ -6,11 +6,14 @@
 #include "ComposableCameraSystemModule.h"
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
+#include "Core/ComposableCameraContextStack.h"
+#include "Core/ComposableCameraDirector.h"
 #include "DataAssets/ComposableCameraTransitionDataAsset.h"
 #include "LevelSequence.h"
 #include "LevelSequencePlayer.h"
 #include "LevelSequenceActor.h"
 #include "GameFramework/PlayerController.h"
+#include "Utils/ComposableCameraProjectSettings.h"
 
 UAsyncPlayCutsceneSequence* UAsyncPlayCutsceneSequence::Create(
 	UObject* WorldContextObject,
@@ -31,6 +34,7 @@ UAsyncPlayCutsceneSequence* UAsyncPlayCutsceneSequence::Create(
 
 void UAsyncPlayCutsceneSequence::Activate()
 {
+	if (bIsActive || bCapturingContext || bCleaningUp) return;
 	if (!LevelSequence)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
@@ -80,6 +84,19 @@ void UAsyncPlayCutsceneSequence::Activate()
 		return;
 	}
 
+	// A cutscene owns a fresh named context. Sharing an existing Director would
+	// let either action tear down the other's camera at completion.
+	const UComposableCameraContextStack* Stack = CachedPCM->GetContextStack();
+	if (!Stack || Stack->GetStackDepth() == 0 || Stack->GetDirectorForContext(CutsceneContextName)
+		|| !GetDefault<UComposableCameraProjectSettings>()->IsValidContextName(CutsceneContextName))
+	{
+		UE_LOG(LogComposableCameraSystem, Warning,
+			TEXT("PlayCutsceneSequence: Context '%s' is already in use or unavailable."), *CutsceneContextName.ToString());
+		OnFinished.Broadcast();
+		SetReadyToDestroy();
+		return;
+	}
+
 	// 1. Push the cutscene context onto the context stack.
 	//    We push an empty context (no camera yet). The first CameraCut in the LS
 	//    will fire SetViewTarget on the PCM, which creates a proxy camera and
@@ -89,18 +106,25 @@ void UAsyncPlayCutsceneSequence::Activate()
 	//    ActivateNewCamera with a dummy camera that will be immediately replaced
 	//    by the first LS camera's SetViewTarget call. The inter-context transition
 	//    is between the gameplay context and the cutscene context.
+	FOnCameraFinishConstructed CaptureOwner;
+	CaptureOwner.BindDynamic(this, &UAsyncPlayCutsceneSequence::CaptureContextOwner);
+	bCapturingContext = true;
 	AComposableCameraCameraBase* DummyCamera = CachedPCM->ActivateNewCamera(
 		AComposableCameraCameraBase::StaticClass(),
 		EnterTransition.Get(),
 		FComposableCameraActivateParams(),
-		FOnCameraFinishConstructed(),
+		CaptureOwner,
 		CutsceneContextName);
+	bCapturingContext = false;
 
-	if (!DummyCamera)
+	if (!IsValid(DummyCamera) || DummyCamera != InitialCamera.Get()
+		|| !OwnedContextDirector.IsValid()
+		|| Stack->GetDirectorForContext(CutsceneContextName) != OwnedContextDirector.Get())
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("PlayCutsceneSequence: Failed to push cutscene context '%s'. Action cancelled."),
 			*CutsceneContextName.ToString());
+		CleanUp();
 		OnFinished.Broadcast();
 		SetReadyToDestroy();
 		return;
@@ -155,12 +179,24 @@ void UAsyncPlayCutsceneSequence::Activate()
 	// 3. Start playback. The engine's CameraCut track will call SetViewTarget
 	//    on the PCM for each camera cut, creating proxy cameras in the cutscene
 	//    context with appropriate transitions.
-	SequencePlayer->Play();
 	bIsActive = true;
+	SequencePlayer->Play();
 
 	UE_LOG(LogComposableCameraSystem, Log,
 		TEXT("PlayCutsceneSequence: Started '%s' in context '%s'."),
 		*LevelSequence->GetName(), *CutsceneContextName.ToString());
+}
+
+void UAsyncPlayCutsceneSequence::CaptureContextOwner(AComposableCameraCameraBase* Camera)
+{
+	// Capture before retirement callbacks can replace the named context. PCM may
+	// retain this delegate for reactivation; only this activation can acquire it.
+	if (bCapturingContext && CachedPCM.IsValid())
+	{
+		const UComposableCameraContextStack* Stack = CachedPCM->GetContextStack();
+		OwnedContextDirector = Stack ? Stack->GetDirectorForContext(CutsceneContextName) : nullptr;
+		InitialCamera = Camera;
+	}
 }
 
 void UAsyncPlayCutsceneSequence::StopCutsceneSequence(UComposableCameraTransitionDataAsset* ExitTransition)
@@ -168,11 +204,6 @@ void UAsyncPlayCutsceneSequence::StopCutsceneSequence(UComposableCameraTransitio
 	if (!bIsActive)
 	{
 		return;
-	}
-
-	if (SequencePlayer)
-	{
-		SequencePlayer->Stop();
 	}
 
 	CleanUp(ExitTransition);
@@ -210,25 +241,38 @@ void UAsyncPlayCutsceneSequence::OnSequenceFinished()
 
 void UAsyncPlayCutsceneSequence::CleanUp(UComposableCameraTransitionDataAsset* PopTransition)
 {
+	if (bCleaningUp) return;
+	TGuardValue<bool> CleaningGuard(bCleaningUp, true);
 	bIsActive = false;
 
-	// 1. Pop the cutscene context. This triggers an inter-context transition back to gameplay.
-	if (CachedPCM.IsValid())
-	{
-		CachedPCM->PopCameraContext(CutsceneContextName, PopTransition);
-	}
-
-	// 2. Clean up the LS player.
+	// Release our identity before callbacks. A replacement with the same name
+	// belongs to its new owner, even if the old Director is still retained by GC.
+	const TWeakObjectPtr<UComposableCameraDirector> Director = OwnedContextDirector;
+	OwnedContextDirector.Reset();
+	InitialCamera.Reset();
+	// Stop before popping: Sequencer can restore its previous view target during
+	// Stop, and that restore must run while our Context still exists. Camera-cut
+	// disabling does not suppress UE's preanimated-state restore path.
 	if (SequencePlayer)
 	{
 		SequencePlayer->OnFinished.RemoveDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceFinished);
 		SequencePlayer->Stop();
 		SequencePlayer = nullptr;
 	}
-
 	if (SequenceActor)
 	{
+		// EndPlay also stops/tears down the player; finish that before the Pop.
 		SequenceActor->Destroy();
 		SequenceActor = nullptr;
+	}
+
+	// Stop/EndPlay may invoke external delegates. Recheck after those callbacks.
+	if (CachedPCM.IsValid() && Director.IsValid())
+	{
+		const UComposableCameraContextStack* Stack = CachedPCM->GetContextStack();
+		if (Stack && Stack->GetDirectorForContext(CutsceneContextName) == Director.Get())
+		{
+			CachedPCM->PopCameraContext(CutsceneContextName, PopTransition);
+		}
 	}
 }

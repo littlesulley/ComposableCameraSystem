@@ -84,21 +84,33 @@ namespace
 
 namespace ComposableCameraSystem::Private
 {
-	/**
-	 * Module-local cache of per-UClass pin binding tables.
-	 *
-	 * Built lazily in UComposableCameraCameraNodeBase::GetOrBuildPinBindings and
-	 * reused by every instance of that class. Keyed by UClass*. Entries become
-	 * unreachable (but not crash-inducing) if a Blueprint class is recompiled;
-	 * TSharedRef keeps payloads alive even if the key is replaced by REINST_.
-	 *
-	 * NOTE: BP recompile currently leaves a stale entry for the old UClass* and
-	 * forces a rebuild against the new UClass*. This is safe (no dangling reads)
-	 * but slightly leaky. Hooking FCoreUObjectDelegates::ReloadCompleteDelegate
-	 * to evict entries is a follow-up.
-	 */
+	/** Blueprint compilation rebuilds fields in the SAME UClass. Match the whole
+	 * inheritance chain before touching any cached FProperty or byte offset. */
+	struct FPinBindingCacheEntry
+	{
+		TSharedRef<FComposableCameraNodePinBindingTable> Table = MakeShared<FComposableCameraNodePinBindingTable>();
+#if WITH_EDITORONLY_DATA
+		TArray<TPair<TWeakObjectPtr<UClass>, int32>> Layouts;
+		void CaptureLayout(UClass* Class)
+		{
+			for (; Class; Class = Class->GetSuperClass()) Layouts.Emplace(TWeakObjectPtr<UClass>(Class), Class->FieldPathSerialNumber);
+		}
+		bool MatchesLayout(UClass* Class) const
+		{
+			for (const auto& Layout : Layouts)
+			{
+				if (!Class || Layout.Key.Get() != Class || Layout.Value != Class->FieldPathSerialNumber) return false;
+				Class = Class->GetSuperClass();
+			}
+			return Class == nullptr;
+		}
+#else
+		void CaptureLayout(UClass*) {}
+		bool MatchesLayout(UClass*) const { return true; }
+#endif
+	};
 	static FCriticalSection GPinBindingCacheCS;
-	static TMap<const UClass*, TSharedRef<FComposableCameraNodePinBindingTable>> GPinBindingCache;
+	static TMap<TWeakObjectPtr<UClass>, FPinBindingCacheEntry> GPinBindingCache;
 
 	/**
 	 * Narrow-cast a normalized int64 enum value into the actual backing FProperty's
@@ -445,24 +457,27 @@ void UComposableCameraCameraNodeBase::AutoApplySubobjectPinValues()
 
 // --- Top-level Pin Auto-Resolution --------------------------------------
 
-const FComposableCameraNodePinBindingTable& UComposableCameraCameraNodeBase::GetOrBuildPinBindings() const
+TSharedRef<const FComposableCameraNodePinBindingTable> UComposableCameraCameraNodeBase::GetOrBuildPinBindings() const
 {
 	using namespace ComposableCameraSystem::Private;
 
 	UClass* Class = GetClass();
+	const TWeakObjectPtr<UClass> ClassKey(Class);
 
 	{
 		FScopeLock Lock(&GPinBindingCacheCS);
-		if (const TSharedRef<FComposableCameraNodePinBindingTable>* Existing = GPinBindingCache.Find(Class))
+		if (const FPinBindingCacheEntry* Existing = GPinBindingCache.Find(ClassKey); Existing && Existing->MatchesLayout(Class))
 		{
-			return Existing->Get();
+			return Existing->Table;
 		}
 	}
 
 	// Build outside the lock first (GetPinDeclarations can run arbitrary native/BP
 	// logic), then insert under the lock. If two threads race to build the same
 	// class, we just discard the later table. The cached one is equally valid.
-	TSharedRef<FComposableCameraNodePinBindingTable> NewTable = MakeShared<FComposableCameraNodePinBindingTable>();
+	FPinBindingCacheEntry NewEntry;
+	NewEntry.CaptureLayout(Class);
+	const TSharedRef<FComposableCameraNodePinBindingTable> NewTable = NewEntry.Table;
 
 	// 1. Gather pin declarations from the CDO. GetPinDeclarations is `const` and,
 	//    by convention, should only read class-default state. This is the same
@@ -471,8 +486,8 @@ const FComposableCameraNodePinBindingTable& UComposableCameraCameraNodeBase::Get
 	if (!CDO)
 	{
 		FScopeLock Lock(&GPinBindingCacheCS);
-		GPinBindingCache.Add(Class, NewTable);
-		return NewTable.Get();
+		GPinBindingCache.Add(ClassKey, MoveTemp(NewEntry));
+		return NewTable;
 	}
 
 	TArray<FComposableCameraNodePinDeclaration> Pins;
@@ -555,12 +570,17 @@ const FComposableCameraNodePinBindingTable& UComposableCameraCameraNodeBase::Get
 	//    the earlier entry (deterministic; both tables describe the same class).
 	{
 		FScopeLock Lock(&GPinBindingCacheCS);
-		if (const TSharedRef<FComposableCameraNodePinBindingTable>* Existing = GPinBindingCache.Find(Class))
+		if (const FPinBindingCacheEntry* Existing = GPinBindingCache.Find(ClassKey); Existing && Existing->MatchesLayout(Class))
 		{
-			return Existing->Get();
+			return Existing->Table;
 		}
-		GPinBindingCache.Add(Class, NewTable);
-		return NewTable.Get();
+		// Cold path only. Weak identity also prevents address reuse from aliasing a dead class.
+		for (auto It = GPinBindingCache.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid()) It.RemoveCurrent();
+		}
+		GPinBindingCache.Add(ClassKey, MoveTemp(NewEntry));
+		return NewTable;
 	}
 }
 
@@ -574,7 +594,8 @@ void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 		return;
 	}
 
-	const FComposableCameraNodePinBindingTable& Table = GetOrBuildPinBindings();
+	const auto TableOwner = GetOrBuildPinBindings();
+	const FComposableCameraNodePinBindingTable& Table = TableOwner.Get();
 	if (Table.InputBindings.Num() == 0)
 	{
 		return;
@@ -765,7 +786,8 @@ void UComposableCameraCameraNodeBase::ApplyCustomModifierWithPinOwnership(
 	TArray<FPinValueBeforeModifier, TInlineAllocator<8>> BeforeValues;
 	if (RuntimeDataBlock)
 	{
-		const FComposableCameraNodePinBindingTable& Table = GetOrBuildPinBindings();
+		const auto TableOwner = GetOrBuildPinBindings();
+		const FComposableCameraNodePinBindingTable& Table = TableOwner.Get();
 		BeforeValues.Reserve(Table.InputBindings.Num());
 		for (const FComposableCameraNodePinBinding& Binding : Table.InputBindings)
 		{

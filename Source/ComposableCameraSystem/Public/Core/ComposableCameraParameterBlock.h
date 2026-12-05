@@ -59,7 +59,8 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterValue
 
 	void PostSerialize(const FArchive& Ar);
 
-	/** Set a typed value. */
+	/** Set a typed bytewise value. Generic Struct values requiring GC or typed
+	 *  ownership are rejected; use FComposableCameraParameterBlock::SetStruct. */
 	template<typename T>
 	void Set(EComposableCameraPinType InPinType, const T& Value)
 	{
@@ -68,6 +69,13 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterValue
 			? UE::ComposableCameras::Private::TParameterStructType<T>::Get() : nullptr;
 		ObjectReference = nullptr;
 		bHasObjectReference = false;
+		if (PinType == EComposableCameraPinType::Struct && !IsBytewiseSafeStruct(StructType))
+		{
+			// Do not retain even a temporary untracked snapshot. A ParameterValue
+			// can outlive this call or be inserted directly into Values by native code.
+			Data.Reset();
+			return;
+		}
 		if constexpr (std::is_pointer_v<T>
 			&& std::is_base_of_v<UObject, std::remove_pointer_t<T>>)
 		{
@@ -510,6 +518,8 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 	 *  Generic Struct callers must provide ExpectedStructType. Equal byte sizes
 	 *  do not establish compatibility: FGuid and FLinearColor both occupy 16 B.
 	 *  Missing identity is rejected rather than inferred from the destination.
+	 *  Structs requiring typed storage are also rejected, including hand-authored
+	 *  or legacy byte entries that bypassed ParameterValue::Set.
 	 */
 	int32 CopyRawTo(
 		FName Name,
@@ -532,7 +542,8 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 			return 0;
 		}
 		if (ExpectedPinType == EComposableCameraPinType::Struct
-			&& (!ExpectedStructType || Found->StructType != ExpectedStructType))
+			&& (!ExpectedStructType || Found->StructType != ExpectedStructType
+				|| !IsBytewiseSafeStruct(ExpectedStructType)))
 		{
 			return 0;
 		}

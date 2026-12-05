@@ -1,6 +1,6 @@
 # ComposableCameraSystem Design
 
-Updated: 2026-12-02
+Updated: 2026-12-05
 
 This document describes the current runtime architecture of the UE 5.6
 ComposableCameraSystem plugin. It is intentionally compact. Implementation
@@ -171,6 +171,10 @@ Important rules:
 Inter-context blends use reference leaves so the source context can keep
 animating through the blend without creating cycles.
 
+GC collection visits each native DAG node once per tree collector invocation.
+Its visited set is local to collection, independent of evaluation/prune serials;
+shared paths retain every distinct UObject slot without exponential traversal.
+
 Each camera has one shared evaluation lifetime token. Every leaf, including a
 new leaf for Resume of the same instance, acquires that token before the old
 path is released. The final leaf owner destroys the actor. The actor holds only
@@ -241,6 +245,20 @@ Unrelated classes are errors; a general source feeding a narrower target is a
 warning because the runtime class guard still decides whether each object fits.
 
 ## 8. Cameras and Nodes
+
+Struct byte storage requires both valid POD lifetime semantics and absence of
+reflected reference/container fields or custom reference collection. Other
+structs use typed `FInstancedStruct` slots. Native generic byte setters reject
+unsafe structs; callers must use `SetStruct` to preserve lifetime and GC tracing.
+
+Editor pin bindings follow the current class and superclass field layouts.
+Blueprint recompilation invalidates cached `FProperty` pointers even when the
+`UClass` identity is unchanged. Rebuilt tables replace the cache entry; holding
+a table owner does not make old reflected fields safe after compilation.
+
+Mixing nodes own reusable pose/rotation buffers sized when child cameras are
+built. Nested evaluation cannot reuse those buffers concurrently. The legacy
+weight delegate returns an array by value and can still allocate in user code.
 
 `AComposableCameraCameraBase` is the runtime evaluator.
 
@@ -563,6 +581,20 @@ Sequencer patch overlays use a component-local path with stateless section
 envelopes. They still tick patch evaluators and blend in layer order.
 
 ## 12. Level Sequence Path
+
+Camera construction uses `ApplyParameterBlock` to initialize defaults and
+internal state. Repeated Sequencer and active-Patch updates use
+`ApplyParameterInputs`: only supplied exposed inputs change; missing exposed
+variables and internal variables retain accumulated state. Rebuilding a camera
+still initializes a new state lifetime.
+
+The async Cutscene action requires an unused configured context name. It captures
+the newly acquired Director during camera construction, before retirement
+callbacks can replace it. Cleanup releases its ownership token, stops/destroys
+the sequence player, then rechecks Director identity before Pop. An old action
+cannot pop a same-name replacement. This does not isolate Sequencer's own
+preanimated camera restoration after external ownership loss; see CR-D08 in
+BugLog. `bDisableCameraCuts` does not block that engine restoration path.
 
 Sequencer evaluation does not require a PCM.
 
@@ -900,6 +932,14 @@ does not emit transition primitives because it has no context stack / director
 transition tree.
 
 ## 15. Mesh Camera Layers
+
+Mesh effect mutation is serialized. Update, Clear, storage registration/removal,
+owner EndPlay and subsystem teardown requested inside an effect callback enter
+a FIFO queue and run after the current mutation. Queries remain immediate;
+a reentrant Update returns geometric membership before its effects commit.
+Queued requests observe actors weakly and revalidate ownership on dispatch.
+Active states remain in the GC-visible registry until cleanup completes.
+Teardown rejects subsequent requests; callbacks cannot resurrect ended owners.
 
 Mesh camera behavior uses a Level-local painted surface document. It does not
 use collision volumes, source-floor identity, or a persistent query StaticMesh.

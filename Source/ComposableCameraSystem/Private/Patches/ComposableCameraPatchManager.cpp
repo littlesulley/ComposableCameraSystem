@@ -550,7 +550,7 @@ void UComposableCameraPatchManager::ApplyParameterBlockToActivePatch(
 	// re-construction (e.g. a hypothetical asset-modified hot-reload path)
 	// reading the most-recently-keyed values instead of the AddPatch snapshot.
 	Instance->CachedParameters = Parameters;
-	Asset->ApplyParameterBlock(*Evaluator->OwnedRuntimeDataBlock, Parameters);
+	Asset->ApplyParameterInputs(*Evaluator->OwnedRuntimeDataBlock, Parameters);
 }
 
 void UComposableCameraPatchManager::ExpireAll(float ExitDurationOverride)

@@ -53,14 +53,16 @@ public:
 		const FComposableCameraMeshGroundQueryParams& QueryParams,
 		FComposableCameraMeshLayerQueryResults& OutResults) const;
 
-	/** Query the supplied ground and reconcile one local player. Invalid/missed ground also exits previous Layers. Retry on later calls while assets load. */
+	/** Query the supplied ground and reconcile one local player. Invalid/missed ground also exits previous Layers. Retry on later calls while assets load.
+	 *  Calls made during effect callbacks retain their request order and apply after the current mutation; the return value still reports geometric membership. */
 	UFUNCTION(BlueprintCallable, Category = "Composable Camera System|Mesh Camera")
 	bool UpdateMeshLayers(
 		APlayerController* PlayerController,
 		const FHitResult& GroundHit,
 		const FComposableCameraMeshGroundQueryParams& QueryParams);
 
-	/** Stop using Mesh Layers for this player. Removes only effects owned by this subsystem. */
+	/** Stop using Mesh Layers for this player. Removes only effects owned by this subsystem.
+	 *  Reentrant effect-callback calls are applied after the current mutation. */
 	UFUNCTION(BlueprintCallable, Category = "Composable Camera System|Mesh Camera")
 	void ClearMeshLayers(APlayerController* PlayerController);
 
@@ -68,6 +70,7 @@ protected:
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 
 private:
+	friend class FCCSReviewMeshReentryTest;
 	friend class FComposableCameraMeshProfileDispatchTest;
 	friend class FComposableCameraMeshProfilePreloadTest;
 	friend class FComposableCameraMeshManualUpdateTest;
@@ -130,4 +133,29 @@ private:
 	TArray<TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor>> StorageActors;
 	TArray<FPlayerLayerState> PlayerStates;
 	TArray<FProfilePreloadState> ProfilePreloads;
+
+	/** External destruction callbacks may request more mutations. Complete the
+	 *  current operation before applying these in FIFO order; queries stay immediate.
+	 *  Requests observe owners weakly and never extend an Actor's lifetime. */
+	enum class EMutation : uint8 { Update, Clear, RegisterStorage, UnregisterStorage, OwnerEndPlay, Deinitialize };
+	struct FMutationRequest
+	{
+		EMutation Kind = EMutation::Clear;
+		TWeakObjectPtr<APlayerController> Player;
+		TWeakObjectPtr<AActor> Actor;
+		FHitResult GroundHit;
+		FComposableCameraMeshGroundQueryParams QueryParams;
+	};
+	bool SubmitMutation(const FMutationRequest& Request);
+	bool ExecuteMutation(const FMutationRequest& Request);
+	bool UpdateMeshLayersInternal(APlayerController* PlayerController, const FHitResult& GroundHit,
+		const FComposableCameraMeshGroundQueryParams& QueryParams);
+	void ClearMeshLayersInternal(TWeakObjectPtr<APlayerController> Owner);
+	void RegisterStorageActorInternal(AComposableCameraMeshSurfaceStorageActor* StorageActor);
+	void UnregisterStorageActorInternal(TWeakObjectPtr<AActor> RemovedStorage);
+	void OnPlayerOwnerEndPlayInternal(TWeakObjectPtr<AActor> Owner);
+	void DeinitializeInternal();
+	TArray<FMutationRequest> PendingMutations;
+	bool bProcessingMutation = false;
+	bool bDeinitialized = false;
 };

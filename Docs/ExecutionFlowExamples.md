@@ -1,8 +1,53 @@
 # Execution Flow Examples
 
-Updated: 2026-12-02
+Updated: 2026-12-05
 
 This file gives compact end-to-end flows. Keep examples current with source.
+
+## Review regression flows (2026-12-05; IDE verification pending)
+
+```text
+Mesh Update -> ExitLayer -> Pop temporary Context -> camera OnDestroyed
+  -> external ClearMeshLayers(owner) -> append weak-owner request
+  -> return to ExitLayer; finish current state mutation
+  -> drain Clear request; release remaining effects and remove owner state
+```
+
+All subsystem mutation entrypoints participate in this ordering. Read-only
+queries remain immediate; a reentrant Update reports membership and commits its
+effects after the current operation. Owner EndPlay queues cleanup; a dead owner
+cannot be reactivated by a queued Update. State stays available to ARO throughout.
+
+```text
+Construct camera -> ApplyParameterBlock -> Counter=authored initial value
+Legacy Sequencer frame -> ApplyParameterInputs -> supplied exposed values only
+  -> Start chain updates Counter -> next frame continues from this state
+Rebuild camera -> new runtime block -> initialization runs again
+```
+
+The active-Patch parameter-update API follows the same input-only rule. Missing
+exposed values retain their previous value; explicit supplied null remains valid.
+
+```text
+GC enters tree -> collector-local visited set
+  -> first path to shared native node: submit every reference slot, descend
+  -> later paths to same native node: skip
+  -> another tree collector invocation starts with its own visited set
+```
+
+Deduplication follows native node identity, not UObject identity, so distinct
+writable slots referencing one UObject are still all visible to the collector.
+
+```text
+Cutscene A captures Director A -> external Pop -> B creates same-name Director B
+  -> A cleanup releases its ownership token, stops/destroys its player
+  -> compare current Director B with captured A -> skip Pop
+```
+
+Normal cleanup stops/tears down playback before Pop, then rechecks identity
+because those operations can invoke callbacks. This flow only guarantees
+Context identity: UE's own preanimated camera restore can still affect the view
+target after external replacement, including before natural OnFinished fires.
 
 ## Callback-safe Patch expiration (2026-12-02; IDE verification pending)
 

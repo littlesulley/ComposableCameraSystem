@@ -1215,6 +1215,20 @@ void UComposableCameraTypeAsset::ApplyParameterBlock(
 	FComposableCameraRuntimeDataBlock& DataBlock,
 	const FComposableCameraParameterBlock& Parameters) const
 {
+	ApplyParameterBlockInternal(DataBlock, Parameters, true);
+}
+
+void UComposableCameraTypeAsset::ApplyParameterInputs(
+	FComposableCameraRuntimeDataBlock& DataBlock,
+	const FComposableCameraParameterBlock& Parameters) const
+{
+	ApplyParameterBlockInternal(DataBlock, Parameters, false);
+}
+
+void UComposableCameraTypeAsset::ApplyParameterBlockInternal(
+	FComposableCameraRuntimeDataBlock& DataBlock,
+	const FComposableCameraParameterBlock& Parameters, bool bInitializeVariables) const
+{
 	using namespace ComposableCameraTypeAssetPrivate;
 
 	// Slot-write helpers that dispatch on the runtime offset's storage class
@@ -1312,7 +1326,7 @@ void UComposableCameraTypeAsset::ApplyParameterBlock(
 		const bool bSupplied = CopyParamIntoSlot(
 			Param.ParameterName, *Offset, Param.PinType, Param.StructType);
 
-		if (!bSupplied && Param.bRequired)
+		if (!bSupplied && Param.bRequired && bInitializeVariables)
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("ApplyParameterBlock: Required parameter '%s' was not provided by the caller."),
@@ -1326,18 +1340,17 @@ void UComposableCameraTypeAsset::ApplyParameterBlock(
 	// BuildRuntimeDataLayout so the data block layout step stays a pure offset
 	// computation, and so the initial-value parse failure path logs exactly
 	// once per activation instead of once per layout rebuild.
-	for (const FComposableCameraInternalVariable& Var : InternalVariables)
+	if (bInitializeVariables)
 	{
-		const int32* Offset = DataBlock.InternalVariableOffsets.Find(Var.VariableName);
-		if (!Offset)
+		for (const FComposableCameraInternalVariable& Var : InternalVariables)
 		{
-			continue;
+			const int32* Offset = DataBlock.InternalVariableOffsets.Find(Var.VariableName);
+			if (Offset) SeedFromInitialValue(Var, *Offset);
 		}
-		SeedFromInitialValue(Var, *Offset);
 	}
 
 	// --- Exposed variables ---
-	// Caller-provided value wins. If the caller didn't supply one, fall back to
+	// Caller-provided value wins. At initialization only, absent values fall back to
 	// the variable's InitialValueString so the author's default in the Details
 	// panel is honored. This mirrors the DataTable row path's node-pin-default
 	// fallback for exposed parameters.
@@ -1351,7 +1364,7 @@ void UComposableCameraTypeAsset::ApplyParameterBlock(
 
 		const bool bSupplied = CopyParamIntoSlot(
 			Var.VariableName, *Offset, Var.VariableType, Var.StructType);
-		if (!bSupplied)
+		if (!bSupplied && bInitializeVariables)
 		{
 			SeedFromInitialValue(Var, *Offset);
 		}

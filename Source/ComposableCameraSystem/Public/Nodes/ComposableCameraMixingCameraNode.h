@@ -97,6 +97,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraMixingCameraNode :
 	public UComposableCameraCameraNodeBase
 {
 	GENERATED_BODY()
+	friend class FCCSReviewMixingScratchTest;
 
 public:
 	UComposableCameraMixingCameraNode() { PaletteCategory = TEXT("Composition"); }
@@ -159,7 +160,14 @@ private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<AComposableCameraCameraBase>> CameraInstances;
 
+	/** Reused evaluation storage. Pose references remain visible to GC between ticks. */
+	UPROPERTY(Transient)
+	TArray<FComposableCameraPose> PosesScratch;
+	TArray<FRotator> RotationsScratch;
+	bool bEvaluatingMix = false;
+
 private:
+	void PrepareEvaluationBuffers();
 	void NormalizeWeights(TArray<float>& Array);
 	void TickCameras(TArray<FComposableCameraPose>& Poses, float DeltaTime);
 

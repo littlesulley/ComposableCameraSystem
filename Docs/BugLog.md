@@ -10033,3 +10033,173 @@ History/blast-radius pass: reviewed ContextStack/EvaluationTree tests, typed-sto
 - Prevention / conflicts: verify added include paths against the actual SDK;
   do not infer header names from utility types or hide source errors in port-only
   branches. Patch envelope and cleanup behavior are unchanged.
+
+## 2026-12-05 — 全项目静态审查：CR-D01～D10
+
+基线 `ac213d4b036a33bb81692fd72f43be0b10d7a698`，UE5.6。完整调用链、精确复现步骤、涉及文件、回归规范及模块评价见 [CodeReview-2026-12-05.md](CodeReview-2026-12-05.md)。编号 D01～D10 对应该报告 R01～R10。
+
+以下逐项描述保留最初审查时的基线状态；后续修复状态见本节末尾“修复追记”。未编译/运行 UE；Manual.* 为待执行规范，不代表测试通过。所有源码位置以本次基线为准。检查了旧 CR01/CR06 的设计边界、12/01 生产修复、12/02 CR-R/CR-M 修复；没有把这些已修项重复计算为新缺陷。
+
+### CR-D01 [P1] Blueprint pin binding 缓存跨重编译失效
+
+- 日期：2026-12-05。症状：再次激活自定义 Blueprint node 时错误字段写入或反射指针释放后访问。
+- 复现：Object/Struct pin 先运行建立缓存，退出 PIE，改 Blueprint 字段并 Compile，同 Editor 再次运行。
+- 原因：NodeBase.cpp:456 命中原 UClass*，返回旧 FProperty*/offset；UE 编译器原地重建 GeneratedClass 属性，shared table 不保活属性。
+- 涉及文件：`Private/Nodes/ComposableCameraCameraNodeBase.cpp`。未修复；方向为明确 compile/reinstance 缓存失效协议。
+- 回归：`Manual.PinBindings.BlueprintRecompileInvalidatesLayout`。缺口：没有覆写 GetPinDeclarations 的可变 Blueprint fixture；需 Editor 实际编译/重实例化验证，详见报告 R01。
+- 预防/冲突面：缓存绑定结构版本，不能只看类型地址；影响 Node auto resolve、Modifier 属性读取、Blueprint 扩展及 LiveEdit。
+
+### CR-D02 [P1] Mesh 退出的外部销毁回调结束外层状态寿命
+
+- 日期：2026-12-05。症状：退出 Mesh Layer 后使用已析构 State/LayerState。
+- 复现：CameraType Layer 使用 cut 退出；外部相机 OnDestroyed 调 ClearMeshLayers(同玩家)；无其他快照保留该相机。
+- 原因：MeshWorldSubsystem.cpp:749 同步 Pop；Context 已移除后销毁相机，回调清空 ActiveLayers/删除 PlayerStates；770–773 及 529 仍使用原引用。inline capacity 保留不保留元素寿命。
+- 涉及文件：`Private/MeshCamera/ComposableCameraMeshWorldSubsystem.cpp`。未修复；方向为先摘除、回调后重查身份或延迟重入写操作。
+- 回归：`Manual.Mesh.ExitDestroyedCallbackClearsOwner`。缺口：现有 query/几何 fixture 不覆盖外部 OnDestroyed 集成链；IDE 需验证单层、嵌套、回调新建 Layer 与有过渡正控。
+- 预防/冲突面：数组元素引用不得跨外部回调；影响 Mesh profile 清理、Context、Modifier 与玩家 teardown。触发不依赖节点内部执行控制操作。
+
+### CR-D03 [P1] 旧插件 latent 回调捕获局部指针变量引用
+
+- 日期：2026-12-05。症状：正常完成就可读取已结束寿命的栈变量，UB。
+- 复现：旧插件 SetPropertyByName(Duration>0)，thunk 返回后等待完成/中断广播。
+- 原因：`../Private_ComponentCameraSystem_v5.6/Source/ComponentCameraSystem/Public/Utils/ECameraLibrary.h:621` 捕获 `&Action`；ESetPropertyLatentAction.h:301 延后执行 lambda。
+- 涉及文件：上述两文件。未修复；方向为捕获指针值并统一注销协议。
+- 回归：`Manual.LegacyLatent.CompletionAfterCallerReturns`。缺口：CCS 测试不依赖旧插件；需旧模块 Blueprint latent fixture，直接 new Action 绕过 thunk 不覆盖问题。
+- 预防/冲突面：异步回调禁止捕获调用帧局部变量引用；影响旧插件 property animation、完成/中断及 registry 清理。
+
+### CR-D04 [P1] 旧插件 latent registry 未随任务销毁注销
+
+- 日期：2026-12-05。症状：下一次 property animation 解引用已释放任务。
+- 复现：未完成时销毁 CallbackTarget 或 World；引擎删除 latent action；另一 Actor 再调用 SetPropertyByName。
+- 原因：静态 ActionList 仅在正常完成/显式中断广播时删除；析构与 NotifyObjectDestroyed/NotifyActionAborted 没有注销。ECameraLibrary.h:613 仍调用旧指针的 IsSameProperty。
+- 涉及文件：同 D03，另 `ESetPropertyLatentAction.h:114`。未修复；方向为所有销毁路径 exactly-once 注销。独立于 D03 捕获错误。
+- 回归：`Manual.LegacyLatent.OwnerDestroyedUnregistersAction`。缺口：需真实 LatentActionManager owner/world teardown fixture；IDE 验证销毁调用者、重复 PIE、跨 World 再启动。
+- 预防/冲突面：全局原生 registry 不得超出 UE owner 生命周期；影响旧插件跨 World/PIE 任务隔离。
+
+### CR-D05 [P2] GC ARO 重复展开共享 DAG
+
+- 日期：2026-12-05。症状：少量唯一节点产生大量 GC 扫描，非泄漏。
+- 复现：长过渡未完成时重复 Push/Pop；旧根同时出现在 resumed target 与 source snapshot。
+- 原因：`Private/Core/ComposableCameraEvaluationTree.cpp:989,995–998` ARO 递归无去重。Prune 的 CR-R2 修复不保护此处。
+- 涉及文件：EvaluationTree.cpp。未修复；需 GC 适用的去重策略，注意并行 collector。
+- 回归：`Manual.EvaluationDAG.GCVisitsScaleWithUniqueNodes`。纯内存模型 20 轮=101 唯一节点/6,291,451 次访问；非 UE 耗时。缺口：现有树测试无计数 collector；需 IDE 验证完整引用集合、真实 GC 与线性增长。
+- 预防/冲突面：所有 tree→DAG 消费者都审复杂度；不可复用游戏线程 prune serial 破坏 GC 线程安全。
+
+### CR-D06 [P2] Legacy Sequencer 输入更新重置内部变量
+
+- 日期：2026-12-05。症状：Start 链 Counter 每帧保持初值+1，不能累计。
+- 复现：内部 Counter=0，每帧 Counter=Counter+1，连续运行 legacy LevelSequenceComponent。
+- 原因：LevelSequenceComponent.cpp:342 每帧调用 ApplyParameterBlock；TypeAsset.cpp:1328–1342 重播 InternalVariables 初值。legacy compute chain 本来被跳过，不计入此问题。
+- 涉及文件：`Private/LevelSequence/ComposableCameraLevelSequenceComponent.cpp`、`Private/DataAssets/ComposableCameraTypeAsset.cpp`。未修复；分开初始化与输入更新。
+- 回归：`Manual.LegacySequencer.PreservesInternalVariableState`。缺口：需 component+Start Set-variable 集成 fixture；IDE 验证 1/2/3、新 CameraInstance 正控、动画输入更新、重建时重置。
+- 预防/冲突面：运行状态与作者默认值分层；影响 Sequencer、Patch 参数更新，不能随意改变所有 ApplyParameterBlock 消费者。
+
+### CR-D07 [P2] K2 固定 pin 与动态参数同名
+
+- 日期：2026-12-05。症状：编译搬错连线/读取固定控制值，重建可丢固定 pin。
+- 复现：exposed variable 命名 PlayerIndex，Activate 添加 override，两个同名 pin 连不同值；再移除 override 或切换资产并重建。
+- 原因：Activate K2 :1034 仅动态互斥，:1061/1185 用原名 CreatePin，:1288 与 :994 FindPin 返回固定首项。UE 不强制 pin 名唯一。
+- 涉及文件：UncookedOnly/Private 的 `K2Node_ActivateComposableCamera.cpp`、`K2Node_AddCameraPatch.cpp`、`K2Node_ActivateComposableCameraFromDataTable.cpp`。未修复；动态内部身份与参数显示名分离，统一共用逻辑。
+- 回归：`Manual.K2.DynamicPins.StaticNameCollision`。缺口：无相关 K2 编译 fixture；IDE 覆盖 PlayerIndex/ContextName/ReturnValue/execute 的生成、编译、重建、删除、换资产。
+- 预防/冲突面：名称并非身份；修复须迁移旧 Blueprint pin links，避免只改创建端导致 ExpandNode/重建不兼容。
+
+### CR-D08 [P2] 旧 Cutscene Action Pop 同名新 Context
+
+- 日期：2026-12-05。症状：新 cutscene 被旧任务清理。
+- 复现：A 播放 Cutscene；外部 Pop；B 新建同名 Context；A 完成或 Stop。
+- 原因：AsyncPlayCutsceneSequence.cpp:215–218 只按 CutsceneContextName 清理，未保存 Director 身份/独占权。
+- 涉及文件：`Private/AsyncActions/AsyncPlayCutsceneSequence.cpp`。未修复；按实例匹配或独占 temporary Context，并明确重叠语义。
+- 回归：`Manual.Cutscene.OldActionCannotPopReplacementContext`。缺口：缺少真实 SequencePlayer completion 与 Context 联动 fixture；IDE 验证新 Director 保留、旧 player 收尾、单次正常播放。
+- 预防/冲突面：名称重用不等于旧 owner 延续；影响 async sequence、外部打断、SetViewTarget 与 Context 恢复。
+
+### CR-D09 [P2] Mixing 热路径数组持续分配
+
+- 日期：2026-12-05。症状：非空 Mixing 每帧分配/释放临时数组，违反热路径规则；未测帧时间。
+- 复现：常量 weights、固定子相机，连续 tick；Rotation/Both 还分配 Rotations。
+- 原因：MixingCameraNode.cpp:55/251 局部 Poses Add，:276–277 局部 Rotations SetNum；weights 按值返回无复用约定。
+- 涉及文件：`Private/Nodes/ComposableCameraMixingCameraNode.cpp`。未修复；初始化预分配并复用，明确缓冲和重入协议。
+- 回归：`Manual.Mixing.SteadyStateAllocationBudget`。阻碍：无 UE 分配采样；IDE 用 Insights/allocator 计数验证预热后稳态，值测试不能证明不分配。
+- 预防/冲突面：热路径不使用默认堆 allocator 的临时增长容器；改缓冲时保持权重/缺槽对齐和旋转算法结果。
+
+### CR-D10 [P1，条件性，复核旧 CR-M6] POD Struct 内嵌引用
+
+- 日期：2026-12-05。原 CR-M6 仍开放，未重复计算为新发现。
+- 症状/复现/原因：遗留 native POD USTRUCT 内嵌 raw UPROPERTY UObject*，被 NodePinTypes.h:560 归为 raw Storage；payload 内引用不参与 ARO，普通对象可丢保活，销毁 Actor 后可重播悬垂引用。未声称内置节点已触发。
+- 涉及文件：NodePinTypes.h、TypeAsset.cpp、RuntimeDataBlock.cpp、ParameterBlock generic Struct 入口；本轮未修改。方向：分类额外排除 GC 引用和自定义 ARO 需求。
+- 回归沿用 `RuntimeDataBlock.PodStructWithObjectReferenceUsesTrackedStorage`。阻碍：需 native UHT fixture 和真实 GC；IDE 验证对象保活/销毁后清空与纯数值正控。
+- 预防/冲突面：POD 不推出 GC 安全；影响第三方扩展 Struct transport，项目新增字段 TObjectPtr 约束保持。
+
+### 2026-12-05 修复追记 — 已落源码，IDE 验证待完成
+
+用户要求修改后，以上 D01～D10 均已提交到当前工作树（未创建 git commit）。
+每项根因、触发和冲突面沿用上文；实际修复与新增回归如下。修复前重新检查
+旧 CR-M4/M6、Context retirement、Mesh owner teardown、变量初始化及 pin 迁移消费者。
+
+| Bug | 实际修改 / 文件（相对 Source） | 新增自动化回归 |
+|---|---|---|
+| D01 | Runtime `Nodes/ComposableCameraCameraNodeBase.h/.cpp`：弱 UClass key，检查完整父类链 FieldPathSerialNumber；冷路径重建并清死 key；调用者持有 shared table。 | `ComposableCameraSystem.Editor.PinBindings.BlueprintRecompileInvalidatesLayout` |
+| D02 | Runtime `MeshCamera/ComposableCameraMeshWorldSubsystem.h/.cpp`：所有写入口 FIFO 延迟重入；state 保留 GC registry；弱请求执行时重验 owner。旧 owner 清理后再绑定新 EndPlay，避免首次绑定/PCM 更换立即被解绑。 | `ComposableCameraSystem.Review.Mesh.ExitDestroyedCallbackClearsOwner`；包含 Clear、Update 离开、Unregister、再入、FIFO、PCM 更换与 PC 销毁 |
+| D03 | 旧插件 `ComponentCameraSystem/Public/Utils/ECameraLibrary.h`：按值捕获 Action，完成时取得 registry。 | `ComponentCameraSystem.Latent.CompletionAfterThunkReturns`；真实 FFrame VM 调原 CustomThunk |
+| D04 | 旧插件 `Public/Utils/ESetPropertyLatentAction.h`：完成、abort、owner 销毁、析构统一一次性通知并注销；销毁路径不写已过期 OutPin。 | `ComponentCameraSystem.Latent.AbortUnregistersOnce`、`OwnerDestroyedUnregistersOnce`、`WorldDestroyedUnregistersOnce`（同前缀） |
+| D05 | Runtime `Core/ComposableCameraEvaluationTree.h/.cpp`：collector-local visited 集合，所有 DAG 边共享本次 visited；每个不同引用槽仍提交。 | `System.Engine.ComposableCameraSystem.ReviewSafety.DAGReferenceVisits` |
+| D06 | Runtime `DataAssets/ComposableCameraTypeAsset.h/.cpp` 新增 ApplyParameterInputs；`LevelSequence/ComposableCameraLevelSequenceComponent.h/.cpp`、`Patches/ComposableCameraPatchManager.cpp` 的持续更新改入口。初始化保留 ApplyParameterBlock。 | `ComposableCameraSystem.Review.LegacySequencer.PreservesInternalVariableState` |
+| D07 | UncookedOnly 三组 Activate/FromDataTable/AddPatch K2 `.h/.cpp` 与新 `ComposableCameraK2ParameterPins.h/.cpp`：内部名称加命名空间；旧 pin 根/拆分子项先迁移，再重建。显示名、参数键不变。 | `ComposableCameraSystem.Editor.K2.DynamicPins.StaticNameCollision`、`LegacySplitPinMigration`（同前缀） |
+| D08 | Runtime `AsyncActions/AsyncPlayCutsceneSequence.h/.cpp`：要求配置内未占用 Context；构造回调捕获 Director 身份；先 Stop/Destroy player，再按当前身份 Pop；清理阻止同 action 重入。 | `System.Engine.ComposableCameraSystem.ReviewSafety.CutsceneContextOwnership` |
+| D09 | Runtime `Nodes/ComposableCameraMixingCameraNode.h/.cpp`：初始化/重建预配 pose/rotation scratch，逐槽覆盖；pose scratch GC 可见；防嵌套求值覆盖。 | `ComposableCameraSystem.Review.Mixing.ReusesEvaluationBuffers` |
+| D10 | Runtime `Nodes/ComposableCameraNodePinTypes.h` 排除含引用、容器、未知字段或自定义 ARO 的 POD；`Core/ComposableCameraParameterBlock.h` 拒绝 unsafe generic Set/CopyRawTo，要求 SetStruct。M4 精确类型身份校验保留。 | `System.Engine.ComposableCameraSystem.ReviewSafety.PodReferenceStorage` |
+
+测试文件：Runtime `Private/Tests/ComposableCameraReviewSafetyTests.cpp`、
+`ComposableCameraReviewLifecycleTests.cpp` / `ComposableCameraReviewLifecycleTestObjects.h`；
+Editor `Private/Tests/ComposableCameraReviewPinTests.cpp` / `ComposableCameraReviewPinTestTypes.h`；
+旧插件 `Private/Tests/ESetPropertyLatentActionTests.cpp`。共 13 项新 automation，均未执行。
+
+验证边界与后续防护：
+
+- 编译和自动化受项目规定限制，只能交 IDE；关闭 Editor，Rider/Visual Studio 完整编译后重启。
+  涉及反射测试类、成员和 K2 序列化字段，不适用 Live Coding 验收。
+- D01 实际临时 Blueprint 编译 fixture 已写入；shared table 仅保活原生表，
+  不允许把旧 FProperty 跨任意 Blueprint compile 继续使用。
+- D08 的 identity 测试没有真实 CameraCut track/local-player 播放 fixture。
+  **剩余风险：外部 Pop/替换后，旧 Sequencer 的 preanimated restore 仍可能直接
+  调 PCM.SetViewTarget 并改变当前相机；自然结束时 restore 早于 OnFinished。**
+  Stop 前设置 bDisableCameraCuts 不拦此引擎路径。未采用 ForceKeepState，因为那会
+  改变所有非相机动画的恢复策略；本修复只保证旧 action 不误 Pop 新 Director。
+  IDE 手测普通结束、主动 Stop、PauseAtEnd、外部同名替换；完整 stale-player
+  restore 隔离需要后续明确中断/动画状态恢复契约，并补真实 Sequencer 集成 fixture。
+- D08 另有既有失败边界：EnsureContext 成功后，dummy SpawnCamera 在构造回调前
+  失败（例如 World 正在销毁），尚未取得 Director token，清理可能遗留空 Context。
+  不能在返回失败后直接认领当前同名 Director，否则又会误删回调创建的替代者。
+  涉及 PCM activation / ContextStack / Async action；本轮未更改该跨层 API。
+  待补 `Manual.Cutscene.DummySpawnFailureDoesNotLeakContext`：IDE 注入 spawn 失败，
+  检查 stack depth 与同名替代者保留。当前 fixture 无该失败注入点，未自动化覆盖。
+- D09 仅断言顶层 pose/rotation 缓冲复用；旧权重委托按值返回、Pose 内嵌动态数据
+  仍可分配。需 Insights 测量实际稳态，不宣称 Mixing 全路径零分配。
+- D10 使用临时反射 POD 与计数/重写 collector，验证布局分流和嵌入引用提交；
+  不等价于 native UHT POD fixture 的真实 GC/销毁压力测试。unsafe 原生字节入口
+  回归、FGuid 正控已写入；旧不安全字节 snapshot 不自动迁移，调用者改用 SetStruct。
+- 新问题预防：跨回调的数组引用须统一保护所有变更入口；初始化与持续输入分开；
+  身份与名称分开；POD 生命周期安全与 GC 引用安全分别审查。
+
+### 2026-12-05 — CR-D-Build01：新增 ReviewSafety 测试的两处编译错误
+
+- 症状 / 复现：用户在 UE5.6 IDE 编译包含新增测试的 Editor target；
+  `ComposableCameraReviewSafetyTests.cpp:101` 的 StructFlags `|=` 失败，输出大量
+  无关枚举候选重载；`:175` 的 ActivateNewCamera 报 C2668 重载歧义。
+- 根因：测试错误假定所有 UE flag 枚举均提供复合位运算；EStructFlags 实际是
+  普通枚举。另一个调用向 TransitionDataAsset* / TransitionBase* 两个同形重载
+  传裸 nullptr，无法唯一选择。两处均由本次新增测试引入，不是引擎头文件错误。
+- 修复 / 文件：`Source/ComposableCameraSystem/Private/Tests/ComposableCameraReviewSafetyTests.cpp`
+  用 `static_cast<EStructFlags>(原 flags | STRUCT_IsPlainOldData)` 保留原位并赋值；
+  Cutscene fixture 明确传 `UComposableCameraTransitionDataAsset*` 空指针。
+  同步 `Docs/TechDoc.md` 的原生测试类型约束。
+- 历史 / 影响面：回查 CR-D05/D08/D10、既有激活/GC 修复与全部新增测试调用；
+  Lifecycle 测试已使用具名指针类型，无同类修改需要。未修改生产 API、GC 分类、
+  Context 身份逻辑、引擎文件或其他 UE 副本。
+- 回归：沿用 `System.Engine.ComposableCameraSystem.ReviewSafety.PodReferenceStorage`
+  和 `System.Engine.ComposableCameraSystem.ReviewSafety.CutsceneContextOwnership`。
+  它们的编译本身覆盖这两项错误；不新增重复测试。IDE 编译成功后运行这两项，
+  再运行整组 ReviewSafety。
+- 验证 / 阻碍：已核对本机 UE5.6 Class.h 的类型、Class.cpp 的枚举赋值模式与 PCM
+  两个重载声明。按项目规则未运行命令行编译或 UE 自动化；等待用户 IDE 复编。
+- 预防：按实际枚举声明选择位运算；空指针传入多指针重载时明确目标类型，
+  不通过增补无关 include、强制 reinterpret_cast 或修改引擎规避编译错误。

@@ -1,6 +1,6 @@
 # ComposableCameraSystem Editor Design
 
-Updated: 2026-12-01
+Updated: 2026-12-05
 
 This document describes the current editor module. It replaces the old
 phase-by-phase implementation plan. Runtime architecture lives in
@@ -299,6 +299,24 @@ Patch-incompatible nodes should be errors. Compatible-with-caveat nodes should
 be warnings.
 
 ## 11. K2 Nodes
+
+Camera activation, DataTable activation and AddCameraPatch separate fixed pin
+identity from asset parameter names. Dynamic internal names use
+`__CCS_Parameter_` plus the parameter name; friendly labels and ParameterBlock
+keys retain the asset name. A parameter named `PlayerIndex` therefore cannot
+replace the fixed player control. Creation, removal, reconstruction and
+expansion use the shared `ComposableCameraK2ParameterPins` mapping.
+
+Old serialized nodes migrate dynamic roots and split subpins before name-based
+reconstruction. The migration respects the old fixed-first creation order and
+keeps defaults and links. The serialized `bDynamicPinsNamespaced` flag prevents
+repeating migration. Already-lost links from old corruption cannot be recovered.
+
+Runtime node pin-binding caches in Editor also validate the entire superclass
+chain's `FieldPathSerialNumber`. A Blueprint compile can rebuild fields inside
+the same class object; weak class identity alone is insufficient. Tests compile
+a real temporary Blueprint, add/remove a reflected field, and check the cache
+uses current bindings. Native table sharing does not retain obsolete fields.
 
 UncookedOnly contains custom Blueprint nodes:
 

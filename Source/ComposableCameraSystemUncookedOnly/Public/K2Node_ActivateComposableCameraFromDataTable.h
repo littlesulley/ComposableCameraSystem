@@ -170,6 +170,10 @@ private:
 	UPROPERTY()
 	TArray<FName> DynamicParameterPinNames;
 
+	/** Serialized pin identity format; old assets migrate before K2 rewires links. */
+	UPROPERTY()
+	bool bDynamicPinsNamespaced = false;
+
 	/** Author-opted override set: non-required exposed parameters and
 	 * exposed variables the user has explicitly added via "Add Override Pin". */
 	UPROPERTY()

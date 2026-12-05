@@ -322,10 +322,9 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 	// ticking. Sequencer's stock FPropertyTrack evaluation writes
 	// directly into the bag's backing FProperty each frame; our job is to
 	// propagate those writes into the camera's data block so node tick
-	// reads see the animated value. ApplyParameterBlock handles enum
+	// reads see the animated value. ApplyParameterInputs handles enum
 	// narrow-cast / struct copy / every pin type correctly. Same path
-	// that's used at activation. So re-calling it each frame is safe and
-	// idempotent for values that didn't change.
+	// used at activation, without replaying internal-variable defaults.
 	//
 	// Cost is O(number of exposed parameters) per frame, bounded by the
 	// TypeAsset's surface (typically <20). No allocations on the hot path
@@ -339,7 +338,7 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 				+ TypeAssetReference.TypeAsset->ExposedVariables.Num());
 		}
 		TypeAssetReference.BuildParameterBlock(Block);
-		TypeAssetReference.TypeAsset->ApplyParameterBlock(*InternalCamera->OwnedRuntimeDataBlock, Block);
+		TypeAssetReference.TypeAsset->ApplyParameterInputs(*InternalCamera->OwnedRuntimeDataBlock, Block);
 	}
 
 	// Apply Sequencer Shot override BEFORE TickCamera so the
@@ -412,7 +411,7 @@ void UComposableCameraLevelSequenceComponent::PostEditChangeProperty(FPropertyCh
 
 	// Bag value edits (Parameters / Variables) do not rebuild the camera.
 	// The next TickComponent re-applies the bag via
-	// ApplyParameterBlock, which is O(exposed-parameter count) and cheap
+	// ApplyParameterInputs, which is O(exposed-input count) and cheap
 	// enough to pay once per frame. This also matches the Sequencer-driven
 	// path: when a property track writes to the bag's backing field, the
 	// same per-tick re-apply picks it up automatically. No special hook.
@@ -893,7 +892,7 @@ void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 			{
 				if (Overlay->Evaluator->OwnedRuntimeDataBlock)
 				{
-					Asset->ApplyParameterBlock(*Overlay->Evaluator->OwnedRuntimeDataBlock, Overlay->LatestParameters);
+					Asset->ApplyParameterInputs(*Overlay->Evaluator->OwnedRuntimeDataBlock, Overlay->LatestParameters);
 				}
 			}
 			continue;
@@ -906,7 +905,7 @@ void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 		{
 			if (Overlay->Evaluator->OwnedRuntimeDataBlock)
 			{
-				Asset->ApplyParameterBlock(*Overlay->Evaluator->OwnedRuntimeDataBlock, Overlay->LatestParameters);
+				Asset->ApplyParameterInputs(*Overlay->Evaluator->OwnedRuntimeDataBlock, Overlay->LatestParameters);
 			}
 		}
 

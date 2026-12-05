@@ -941,18 +941,23 @@ void UComposableCameraEvaluationTree::DrawTransitionsNodeDebug(
 void UComposableCameraEvaluationTree::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
 {
 	UComposableCameraEvaluationTree* This = CastChecked<UComposableCameraEvaluationTree>(InThis);
-	AddTreeReferencedObjects(This->RootNode, Collector);
+	// Collector-local scratch: no shared node marks or game-thread prune serials.
+	// Allocation is confined to GC, never the camera evaluation hot path.
+	TSet<const FComposableCameraEvaluationTreeNode*> VisitedNodes;
+	AddTreeReferencedObjects(This->RootNode, Collector, VisitedNodes);
 	Super::AddReferencedObjects(InThis, Collector);
 }
 
 void UComposableCameraEvaluationTree::AddTreeReferencedObjects(
 	const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node,
-	FReferenceCollector& Collector)
+	FReferenceCollector& Collector,
+	TSet<const FComposableCameraEvaluationTreeNode*>& VisitedNodes)
 {
-	if (!Node)
+	if (!Node || VisitedNodes.Contains(Node.Get()))
 	{
 		return;
 	}
+	VisitedNodes.Add(Node.Get());
 
 	// Walk the UObject references inside a cached `FComposableCameraPose`.
 	// `FPostProcessSettings` (a UPROPERTY field on the pose) carries TObjectPtr
@@ -986,15 +991,15 @@ void UComposableCameraEvaluationTree::AddTreeReferencedObjects(
 		// reachable from the snapshot stays GC-pinned, even if the
 		// originating director has already been popped off the stack.
 		// DebugSourceDirector is a weak ref and isn't collected here.
-		AddTreeReferencedObjects(RefLeaf.SnapshotRoot, Collector);
+		AddTreeReferencedObjects(RefLeaf.SnapshotRoot, Collector, VisitedNodes);
 		WalkPose(RefLeaf.CachedPose);
 	}
 	else if (Node->IsInner())
 	{
 		FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Node->AsInner();
 		Collector.AddReferencedObject(Inner.Transition);
-		AddTreeReferencedObjects(Inner.LeftNode, Collector);
-		AddTreeReferencedObjects(Inner.RightNode, Collector);
+		AddTreeReferencedObjects(Inner.LeftNode, Collector, VisitedNodes);
+		AddTreeReferencedObjects(Inner.RightNode, Collector, VisitedNodes);
 		WalkPose(Inner.CachedBlendedPose);
 	}
 }

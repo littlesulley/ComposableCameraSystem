@@ -603,11 +603,21 @@ public:
 	FComposableCameraRuntimeDataBlock BuildRuntimeDataLayout() const;
 
 	/**
-	 * Fill a RuntimeDataBlock's exposed parameter slots from a ParameterBlock.
+	 * Initialize a RuntimeDataBlock's exposed parameters and variable defaults.
 	 * Called after BuildRuntimeDataLayout() and before the camera starts ticking.
 	 */
 	void ApplyParameterBlock(FComposableCameraRuntimeDataBlock& DataBlock,
 							 const FComposableCameraParameterBlock& Parameters) const;
+
+	/** Refresh supplied exposed inputs on an existing evaluator. Internal variables
+	 *  and omitted exposed variables retain their runtime state. */
+	void ApplyParameterInputs(FComposableCameraRuntimeDataBlock& DataBlock,
+		const FComposableCameraParameterBlock& Parameters) const;
+
+private:
+	void ApplyParameterBlockInternal(FComposableCameraRuntimeDataBlock& DataBlock,
+		const FComposableCameraParameterBlock& Parameters, bool bInitializeVariables) const;
+public:
 
 	/** Apply delegate bindings from the parameter block to the camera's node UPROPERTYs.
 	 *

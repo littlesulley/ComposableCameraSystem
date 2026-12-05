@@ -160,6 +160,7 @@ UCLASS(ClassGroup = (ComposableCameraSystem), meta = (BlueprintSpawnableComponen
 class COMPOSABLECAMERASYSTEM_API UComposableCameraLevelSequenceComponent : public UActorComponent
 {
 	GENERATED_BODY()
+	friend class FCCSReviewLegacyVariableTest;
 
 public:
 	UComposableCameraLevelSequenceComponent();

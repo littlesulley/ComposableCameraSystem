@@ -20,10 +20,10 @@ struct FComposableCameraRuntimeDataBlock;
 /**
  * Cached description of a single pin ->UPROPERTY binding on a camera node class.
  *
- * Produced once per concrete UClass by UComposableCameraCameraNodeBase::GetOrBuildPinBindings()
+ * Produced per concrete class layout by UComposableCameraCameraNodeBase::GetOrBuildPinBindings()
  * and reused by every instance of that class to resolve declared input pins without
  * per-frame reflection. Bindings are indexed by raw byte offset into the node UObject,
- * not by FProperty*, so the hot path is a straight pointer + switch.
+ * with backing FProperty metadata for object, enum and struct validation.
  *
  * Only top-level pins matched to a top-level UPROPERTY on the node are recorded here.
  * Subobject property pins (compound "Subobject.Field" names) are still handled by
@@ -59,7 +59,8 @@ struct FComposableCameraNodePinBinding
 /**
  * Class-level binding table for a camera node UClass.
  *
- * Built once (lazily, on first call) per concrete UClass and cached module-locally.
+ * Built lazily per concrete class layout and cached module-locally. Editor
+ * recompilation invalidates the cached layout before its fields are consumed.
  * The node's TickNode prologue uses this to re-resolve every input pin into its
  * matching UPROPERTY field each frame, so subclass code can just read members
  * directly instead of calling GetInputPinValue<T>(FName).
@@ -452,11 +453,15 @@ private:
 
 	/**
 	 * Get or lazily build the pin binding table for this node's concrete UClass.
-	 * Thread-safe (game-thread-only in practice, but guarded with a critical
-	 * section so Blueprint recompile on the game thread cannot race with
-	 * ResolveAllInputPins on the same frame).
+	 * Editor lookups validate every class's field-layout serial in the inheritance
+	 * chain. The returned owner keeps a table alive across cache replacement; it
+	 * does not keep reflected fields alive across Blueprint compilation. Consumers
+	 * must finish before recompiling. UObject evaluation/compilation remains game-thread-only.
 	 */
-	const FComposableCameraNodePinBindingTable& GetOrBuildPinBindings() const;
+	TSharedRef<const FComposableCameraNodePinBindingTable> GetOrBuildPinBindings() const;
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FCCSReviewPinRecompileTest;
+#endif
 
 public:
 

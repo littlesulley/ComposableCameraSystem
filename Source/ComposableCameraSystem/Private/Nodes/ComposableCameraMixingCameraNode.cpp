@@ -39,11 +39,23 @@ void UComposableCameraMixingCameraNode::OnInitialize_Implementation()
 
 		CameraInstances.Add(CameraInstance);
 	}
+	PrepareEvaluationBuffers();
+}
+
+void UComposableCameraMixingCameraNode::PrepareEvaluationBuffers()
+{
+	PosesScratch.SetNum(CameraInstances.Num());
+	RotationsScratch.SetNum(CameraInstances.Num());
 }
 
 void UComposableCameraMixingCameraNode::OnTickNode_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
+	// A weight callback can reenter evaluation. Do not overwrite the outer scratch.
+	if (bEvaluatingMix) return;
+	TGuardValue<bool> EvaluatingGuard(bEvaluatingMix, true);
+	// Retain the existing Blueprint delegate ABI. Its by-value return can allocate;
+	// the node-owned pose and rotation arrays are prepared at initialization only.
 	TArray<float> Weights = OnReceiveMixingCameraWeights.IsBound() ? OnReceiveMixingCameraWeights.Execute() : TArray<float>();
 
 	if (Weights.Num() != CameraInstances.Num())
@@ -51,8 +63,9 @@ void UComposableCameraMixingCameraNode::OnTickNode_Implementation(float DeltaTim
 		UE_LOG(LogComposableCameraSystem, Error, TEXT("The number of weights (%d) is not equal to the number of cameras (%d), will not proceed."), Weights.Num(), CameraInstances.Num())
 		return;
 	}
+	if (PosesScratch.Num() != CameraInstances.Num() || RotationsScratch.Num() != CameraInstances.Num()) return;
 
-	TArray<FComposableCameraPose> Poses;
+	TArray<FComposableCameraPose>& Poses = PosesScratch;
 	TickCameras(Poses, DeltaTime);
 	NormalizeWeights(Weights);
 
@@ -248,11 +261,11 @@ void UComposableCameraMixingCameraNode::TickCameras(TArray<FComposableCameraPose
 	{
 		if (CameraInstances[Index])
 		{
-			Poses.Add(CameraInstances[Index]->TickCamera(DeltaTime));
+			Poses[Index] = CameraInstances[Index]->TickCamera(DeltaTime);
 		}
 		else
 		{
-			Poses.Add(FComposableCameraPose());
+			Poses[Index] = FComposableCameraPose();
 		}
 	}
 }
@@ -273,8 +286,7 @@ FVector UComposableCameraMixingCameraNode::GetMixedPosition(const TArray<FCompos
 FRotator UComposableCameraMixingCameraNode::GetMixedRotation(const TArray<FComposableCameraPose>& Poses,
 	const TArray<float>& Weights)
 {
-	TArray<FRotator> Rotations;
-	Rotations.SetNum(Poses.Num());
+	TArray<FRotator>& Rotations = RotationsScratch;
 	std::transform(Poses.GetData(), Poses.GetData() + Poses.Num(), Rotations.GetData(),
 		[](const FComposableCameraPose& Pose){
 		return Pose.Rotation;
