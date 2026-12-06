@@ -1,6 +1,6 @@
 # ComposableCameraSystem Tech Notes
 
-Updated: 2026-12-05
+Updated: 2026-12-06
 
 Purpose: compact implementation reference. Keep this file current when code
 patterns, public APIs, hot-path rules, node catalogs, or gotchas change.
@@ -2328,6 +2328,22 @@ empty gap between old/new positions, including an empty original document.
 Name/Profile/Channel reuse geometry; Color updates material parameters during Interactive.
 Metadata document GUIDs alias the same checkpoint; checkpoint Revision represents
 geometry provenance, not every alias's document GUID.
+ApplySelectedLayer captures the previous DocumentRevision before TouchDocument;
+only pending Shape tasks based on that exact revision can be retagged. A task
+already stale from another edit/Delete must retain its old revision and rebase
+before installation. RealtimeEditing observes a real worker snapshot through a
+test-only read helper, then deletes another Shape, changes metadata and completes
+the worker; it also checks the current-snapshot metadata-only control. The helper
+does not mutate task state or add a public/header/reflected API.
+AdvanceShapeCreation also yields while StrokeCoverage owns pending work. A source
+revision alone does not prove that EditingCheckpoint/Visualization represents it:
+Delete updates source before its coverage finishes. Tick services coverage first;
+completion retires the old checkpoint, after which Shape rebase uses the completed
+cache. No synchronous flush, worker join or new input transaction is introduced.
+Queued GPU uploads need not drain: QueuePreparedRegion replaces waiting results
+for the same tile and marks in-flight results for that tile superseded. The regression holds a genuinely
+ready old Shape result, deletes another Shape without draining coverage, and
+checks that Shape advancement preserves the ready snapshot until coverage finishes.
 Intermediate property transactions do not create per-tick preview histories;
 the completed bookend shares coverage once. Channel cancels pending
 projection. Repeated Details pre-edit events retain the live drag base.
@@ -2406,7 +2422,12 @@ No scene collision query or Pawn lookup is performed. GroundHit.ImpactPoint is
 used rather than capsule sweep Location. Business checks walkability and freshness,
 and chooses handling for jumping or custom movement. Ordinary Character Walking
 can reuse CurrentFloor.HitResult after IsWalkableFloor; NavWalking needs its own
-appropriate ground source. This validates coverage and height, not source Component
+appropriate ground source. On UE5.6, FFindFloorResult::SetFromLineTrace deliberately
+retains the sweep ImpactPoint/Location while replacing normal/component with the
+line result. Thus a walkable CurrentFloor (especially bLineTrace at stair edges)
+does not guarantee that ImpactPoint is the line's underfoot contact. Inspect the
+actual input before attributing a membership miss to Profile dispatch; no query-side
+trace or implicit grace period repairs that caller input. This validates coverage and height, not source Component
 ownership. An incorrect supplied floor or large tolerance can still select another
 storey; simple collision can differ from the authored complex/render surface.
 
@@ -2690,8 +2711,10 @@ Editor technique:
   16 refinement levels. Draw divides its local error and minimum-edge thresholds
   by the anchor's maximum absolute scale, a conservative world-error bound under
   nonuniform scale. Mixed-support leaves refine to 10 cm edges; completely
-  missing samples are dropped. Unresolved error reports partial support, never a
-  bridge across a discontinuity. All successes/failures remain in the sample map.
+  missing samples are dropped. Unresolved error reports partial support unless the
+  normal-aware terminal step path verifies two planar supports and a single boundary.
+  All successes/failures remain in the sample map; missing support never authorizes
+  a triangle bridging the discontinuity.
   Store accepted leaves until every query finishes, then recursively walk their
   cached dyadic edge samples and fan curved boundaries around the projected
   centroid. Both sides use the same edge points even after unequal refinement;
@@ -2705,6 +2728,41 @@ Editor technique:
   copied and all World callbacks remain on the game thread. Document-Up traces
   are bounded around the initial hit plane; collision component identity remains
   irrelevant. Features not observed by the samples remain approximate.
+  AdvanceWithNormals / BuildProjectedShapeWithNormals retain the position-only
+  entry points for existing callers. Production projection supplies normals in
+  the same output frame as Position, plus its projection direction. Brush uses
+  relative-world positions/normals and document-world Up; Draw uses document-local
+  positions, local Up and normalized S * inverse(R) * worldNormal, preserving the
+  plane equation under nonuniform anchor scale. No sample normals are serialized.
+  At an all-supported terminal leaf, two matching normal/plane groups and two
+  corner-edge crossings permit deterministic boundary bisection. Probe both sides
+  of the inferred seam; reject missing, third-plane or inconsistent samples.
+  Each face intersects the same boundary with its own support plane, retaining
+  separate heights. New probes are cached and resume within Advance's budgets;
+  near-seam probes bound perpendicular distance to the seam, since motion toward
+  a thin polygon's center may be almost parallel to it. Clamp the inset to available
+  interior width for a nonzero thin side; it must still pass actual support probes.
+  If the converged edge bracket contains an original corner, snap within that
+  boundary error band and remove duplicate polygon vertices. A zero-area side is
+  an explicit point/edge contact, not a failed whole leaf: emit its validated
+  nonzero neighbor. Original and later cached samples on the degenerate support
+  must stay within the contact's distance band; a zero side-sign is never a wildcard.
+  Restart the accepted-leaf
+  recheck cursor whenever resumed work can add samples, including after a time yield.
+  Emitted polygons count toward the original output cap. Recheck previously
+  accepted shared boundaries after later probes, rather than fanning a newly
+  discovered opposite-height sample into an old leaf. Finite sampling still cannot
+  prove arbitrary unsampled sub-resolution holes or general nonplanar discontinuities.
+  ShapeStepDiscontinuity covers complete stair footprints, strict saved queries,
+  inclined treads/oblique edges, exact/near vertex and edge alignment, one-query
+  resumption equivalence, real gaps and atomic density failures. ShapeAlignedBrushSteps
+  checks the production 12-sided Brush outline within its 4096-triangle cap.
+  UnevenBrushProjection also follows the main budgeted
+  Brush source path on physical stair meshes, saves its output and checks stable
+  Profile Action identity through strict ground Update calls in both directions.
+  A stamp crossing the outer tread edge checks retained geometry and partial-floor
+  feedback in both queued and synchronous Brush paths.
+  These fixtures do not simulate CharacterMovement's mixed sweep/line CurrentFloor.
   Partial floor coverage is reported; failure leaves OutData
   untouched. Successful commit saves FComposableCameraMeshAuthoredShape and fills
   TriangleShapeIds alongside triangle Layer GUIDs. Replacement removes only the
@@ -2728,6 +2786,21 @@ Editor technique:
   into the mode. Source revision mismatch reruns coverage on current source using
   retained projected geometry. Ready results wait for active drags/transactions;
   completion installs source/cache in one creation Undo step on the editor thread.
+  Final replacement builds one index of the completed source on its worker and
+  transfers it to the mode. On a stable grid, FAuthoringVisualizationUpdate resolves
+  old bounds before new bounds, using that index and complete final source. Order
+  matters: Begin updates LocalBounds to final bounds; processing new bounds first
+  could clamp away old cells outside the final extent. Tile preparation deduplicates
+  the two footprints instead of enumerating their bounding rectangle. Full rebuild
+  remains necessary for missing coverage, empty source and grid growth. Coverage
+  advances in 256-operation batches with cancellation between batches; source
+  copying, index construction and individual geometry operations remain indivisible.
+  ApplyCreatedShape advances PreviewRevision on accepted prepared publication,
+  including upload that finishes immediately. RememberPreview still rejects pending
+  uploads/transactions. Otherwise the next drag misses its coverage checkpoint and
+  unnecessarily starts from full source. RealtimeEditing checks old/new coverage,
+  an unchanged component between distant endpoints, full-resolve equivalence, the
+  installed index and the remembered revision; no wall-clock speedup is asserted.
   Queued fills survive tool changes and focus loss; explicit cancellation, Undo,
   Layer structural changes, lost World and exit discard them. Save and Brush/Erase
   mutation wait for completion. Preview fill is provisional on the captured plane;
@@ -2779,6 +2852,19 @@ Editor technique:
   release validates/projects, preserves GUID and erase masks, then transactionally
   replaces geometry. Cached Shape overlays avoid ordinary Render allocations;
   hit-proxy allocation occurs only in the editor picking pass.
+  QueueShapeCreation compares the complete retained Shape struct before canceling
+  same-GUID pending work. Identical input is a no-op, preserving accepted pending
+  work and avoiding projection/Undo on a plain Select click. ShapeEditingAndErase
+  exercises native press/release, changed drag commit and pending task identity.
+  RebuildShapeOverlays includes only Shape GUIDs owning valid indexed triangles
+  on the active Layer. Full Erase retains metadata/masks but removes its unpickable
+  outline; partial Erase retains the outline. FinishStroke rebuilds this cache once
+  after changed source completes. Regression verifies full/partial Erase and Undo,
+  including preserved holes; this is distinct from explicit Delete removing metadata.
+  Native viewport input fixtures must own FEditorModeTools with MakeShared:
+  FEditorViewportClient's UE5.6 constructor calls AsShared on it. A stack-only
+  owner asserts before input is tested. Clear the client's Viewport before its
+  destructor, and destroy client/mode/preview objects before the fixture World.
 - BeginStroke keeps one FScopedTransaction until release/focus loss, calls Modify
   once and captures cancellation source/revision. No-op strokes cancel their
   transaction; Esc/right mouse restores the capture and cancels it. Layer CRUD,
@@ -2965,6 +3051,13 @@ Editor technique:
   reaching that point. Disjoint regions publish independently; full/regrid jobs
   emit their latest complete cache at the job's end. This coalesces display assembly,
   not source edits or coverage replay, and bounds long-backlog publication gaps.
+  Initialize the batch result's full-publication flag from the whole-input plan
+  before replay. A later empty-document input can suppress regional planning even
+  while the first input still updates regionally; an accumulated-so-far flag alone
+  would index an empty InputTiles array. Replay all inputs, then publish one full
+  result, including zero tiles to clear the old preview. EmptyEraseBatch covers
+  this mixed regional/empty sequence and stale-preview removal; ErasePreviewBatch
+  retains the normal regional/full batch controls.
   PrepareEditPreviewTiles accepts exact region keys, deduplicates them and retains
   empty removals, without building the rectangle between distant footprints.
   Normal and opening prepared outputs use immutable shared geometry with bounds

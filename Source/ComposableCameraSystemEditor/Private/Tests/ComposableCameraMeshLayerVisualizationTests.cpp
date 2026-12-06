@@ -1833,6 +1833,78 @@ bool FComposableCameraMeshErasePreviewBatchTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshEmptyEraseBatchTest,
+	"ComposableCameraSystem.Editor.MeshCamera.EmptyEraseBatch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FComposableCameraMeshEmptyEraseBatchTest::RunTest(const FString&)
+{
+	using namespace UE::ComposableCamera::MeshEditor;
+	UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
+	if (!TestNotNull(TEXT("Empty Erase preview fixture exists"), World)) { return false; }
+	const bool bResult = [this, World]()
+	{
+		TArray<FComposableCameraMeshLayerDefinition> Layers; Layers.AddDefaulted(); Layers[0].LayerId = FGuid::NewGuid();
+		FComposableCameraMeshSurfaceAuthoringData Data;
+		AddMeshVisualizationTriangle(Data, Layers[0].LayerId);
+		AddMeshVisualizationTriangle(Data, Layers[0].LayerId, 0, FVector2D(1000, 0));
+		FMeshLayerAuthoringIndex Index; Index.Build(Data);
+		FResolvedSurfaceVisualization Cache; BuildAuthoringVisualization(Data, Layers, Cache); auto Reference = Cache;
+		FMeshLayerEditPreview Preview;
+		if (!TestTrue(TEXT("Initial document has a persistent preview"), Preview.Update(*World->PersistentLevel, FTransform::Identity, Cache, Layers))) { return false; }
+		TArray<UComposableCameraMeshLayerEditPreviewComponent*> Components;
+		if (auto* Actor = Preview.GetActor()) { Actor->GetComponents(Components); }
+		if (!TestEqual(TEXT("Fixture begins with two separate visible regions"), Components.Num(), 2)) { return false; }
+		FMeshLayerStrokeCoverage Pipeline; Pipeline.EnablePreparedPreview();
+		auto QueueCut = [&](double X)
+		{
+			FComposableCameraMeshEraseStamp Stamp; Stamp.Center = FVector(X + 50, 50, 0); Stamp.Radius = 200; Stamp.Depth = 10;
+			FBox2D Dirty(ForceInit);
+			if (!EraseShapeGeometry(Data, Layers[0].LayerId, Stamp, false, nullptr, &Dirty, &Index)) { return false; }
+			UpdateAuthoringVisualization(Data, Layers, Dirty, Reference, nullptr, &Index);
+			Pipeline.Queue(Data, Layers, Index, Dirty, INDEX_NONE, Cache.CellSize, false); return true;
+		};
+		if (!TestTrue(TEXT("First queued Erase removes only one region"), QueueCut(0))) { return false; }
+		if (!TestTrue(TEXT("First input remains regional against the valid cache"), Index.GetProjectedBounds(Layers).bIsValid)) { return false; }
+		if (!TestTrue(TEXT("Second queued Erase removes the final region"), QueueCut(1000))) { return false; }
+		if (!TestFalse(TEXT("Final Erase invalidates projected bounds"), Index.GetProjectedBounds(Layers).bIsValid)) { return false; }
+		// No Advance between Queue calls: both snapshots must reach the same worker.
+		// Previously its later empty input disabled planning, then input zero read InputTiles[0].
+		Data.Reset(); Index.Reset();
+		FBox2D Changed(ForceInit); bool bFull = false;
+		int32 Publications = 0, CompletedBatches = 0, CompletedInputs = 0;
+		for (int32 Attempt = 0; Attempt < 16 && Pipeline.HasPending(); ++Attempt)
+		{
+			FPreparedEditPreview Prepared; bool bPreparedFull = false;
+			while (Pipeline.TakePrepared(Prepared, bPreparedFull))
+			{
+				++Publications;
+				TestTrue(TEXT("Empty final state publishes as a whole-document replacement"), bPreparedFull);
+				TestEqual(TEXT("Final publication contains no stale fill geometry"), Prepared.Tiles.Num(), 0);
+				if (!TestTrue(TEXT("Actual preview consumer accepts the full empty publication"),
+					Preview.QueuePreparedRegion(*World->PersistentLevel, MoveTemp(Prepared), bPreparedFull))) { return false; }
+				Preview.AdvanceQueuedUpdates(*World->PersistentLevel, FTransform::Identity, Layers, 0.0);
+			}
+			if (Pipeline.Advance(Cache, Changed, bFull, true))
+			{
+				++CompletedBatches; CompletedInputs += Pipeline.GetLastCoverageUpdateCount();
+			}
+		}
+		TestFalse(TEXT("Worker batch and every publication drain"), Pipeline.HasPending());
+		TestEqual(TEXT("Both source operations execute in the same worker batch"), CompletedBatches, 1);
+		TestEqual(TEXT("Batch planning never drops either source operation"), CompletedInputs, 2);
+		TestEqual(TEXT("The mixed batch publishes only its final complete state"), Publications, 1);
+		TestTrue(TEXT("Completed cache retains its full-replacement policy"), bFull);
+		TestTrue(TEXT("Ordered worker coverage equals independent resolution"), SameResolvedVisualization(Cache, Reference));
+		TestTrue(TEXT("Final Erase clears coverage and spatial lookup"), Cache.Cells.IsEmpty() && Cache.CellsByGrid.IsEmpty() && !Cache.LocalBounds.bIsValid);
+		Components.Reset();
+		if (auto* Actor = Preview.GetActor()) { Actor->GetComponents(Components); }
+		TestEqual(TEXT("Full empty publication removes all existing preview components"), Components.Num(), 0);
+		TestFalse(TEXT("Preview removal finishes without leaving pending updates"), Preview.HasQueuedUpdates());
+		return true;
+	}();
+	World->DestroyWorld(false); return bResult;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshRegionalSnapshotFilterTest,
 	"ComposableCameraSystem.Editor.MeshCamera.RegionalSnapshotFiltering",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

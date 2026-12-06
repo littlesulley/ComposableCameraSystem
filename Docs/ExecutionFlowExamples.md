@@ -1,6 +1,6 @@
 # Execution Flow Examples
 
-Updated: 2026-12-05
+Updated: 2026-12-06
 
 This file gives compact end-to-end flows. Keep examples current with source.
 
@@ -439,22 +439,34 @@ Tools -> Edit Mesh Camera Layers
        -> show small captured-plane filled preview immediately
        -> project vertices/midpoints/centroids in resumable per-frame batches
        -> compare interior hits with corner interpolation; refine curvature/support
+       -> terminal stair discontinuity: verify two hit-normal support planes
+       -> budgeted shared boundary search -> close both tread faces at separate heights
+       -> vertex/edge-only contact: validate its bounded contact band, retain the supported nonzero side
+       -> missing/ambiguous support remains partial; never connect treads with a ramp
        -> emit curved leaves using shared edge samples and projected centroids
        -> compute resolved coverage from source/cache snapshots on a worker
+       -> build completed source index; stable-grid replacement resolves old then new footprint
+       -> check cancellation between coverage batches; prepare deduplicated endpoint tiles
+       -> missing cache / grid growth / empty source uses complete replacement
        -> if source revision changed, rebase coverage without repeating projection
        -> retain Shape GUID + controls + local projection settings
        -> install successful source + ready coverage in one creation transaction
+       -> install worker index; accepted publication advances preview revision
+       -> remember checkpoint after transaction and all uploads finish, even for immediate upload
        -> report omitted floor samples; failed commits preserve existing data
        -> tool/focus changes preserve released regions; explicit cancel/Undo/Layer
           structural changes/exit discard pending fills without waiting on workers
   -> Select: ray-pick active Layer Shape -> drag interior / control or edit Details
        -> show edit snapping and Shape Details/delete; hide Draw menu/Erase options
+       -> unchanged press/release or Details value: no worker/revision/Undo; preserve earlier queued edit
        -> Interactive temporary fill; source/history unchanged -> final budgeted replacement -> replay erasures
        -> replace matching Shape geometry, preserving identity
   -> Erase: circular-prism subtraction on active Layer triangles
        -> show radius/depth options; hide Draw menu and selected Shape panel
        -> reject distant triangles in brush coordinates before clipping
        -> retain fragment heights and ownership -> remember cuts on affected Shapes
+       -> completed stroke rebuilds outlines from remaining owned triangles
+       -> fully erased Shape keeps metadata/masks for Undo, but shows no unpickable outline
   -> drag a numeric option in Draw / Select / Erase
        -> PropertyEditor opens slider transaction
        -> interactive values update without rebuilding Details
@@ -464,6 +476,10 @@ Tools -> Edit Mesh Camera Layers
   -> Delete: cancel queued replacements for selected Shape identity
        -> remove its source and owned triangles
        -> fused regional coverage/publication removes fill; retain remote geometry
+       -> other pending Shape snapshots stay stale and rebase against the deletion
+       -> Shape advancement yields until deletion coverage finishes and retires the old checkpoint
+       -> newer upload tiles supersede old same-tile work; no synchronous coverage flush
+       -> later metadata edits retag only current snapshots; deleted source cannot return
   -> Layer CRUD / projected brush paint
        -> hover and interior projection use the same owning Layer Channel
        -> retain tangent-plane outline; trace document-Up across component seams
@@ -676,6 +692,7 @@ storage actor BeginPlay
 
 business obtains its current supporting ground
   -> ordinary Character Walking: CurrentFloor.HitResult, after IsWalkableFloor
+       -> validate contact at stair edges; line fallback may retain an earlier sweep ImpactPoint
   -> custom movement/NavWalking: business-selected valid ground FHitResult
   -> GroundQueryParams: SurfaceTolerance only (default 5 cm)
 business -> MeshWorldSubsystem.QueryMeshLayer / QueryMeshLayers
@@ -754,7 +771,8 @@ cannot match a lower painted floor outside SurfaceTolerance, even if the upper
 floor has no Layer. Each Layer must intersect the short segment at ground XY.
 No SurfaceId is added and saved geometry does not change.
 
-Example business-side C++ integration, after movement, for ordinary Character Walking:
+Example business-side C++ integration, after movement, where the Character's
+CurrentFloor contact has been validated against the painted surface:
 
 ```cpp
 // GroundQueryParams is configured once and reused.
@@ -782,6 +800,12 @@ those are not fields of the Layer query. The plugin adds no implicit scene trace
 
 Blueprint: after movement, inspect CurrentFloor/WalkableFloor, pass its HitResult
 to Update Mesh Layers with local PlayerController and Make Mesh Ground Query Params.
+At stair edges this example needs an explicit contact-validation policy:
+UE5.6's SetFromLineTrace keeps the old capsule sweep ImpactPoint while replacing
+the normal/component with the line hit. IsWalkableFloor alone does not prove that
+the point lies on the line's tread. A caller needing exact tread contact supplies
+its validated scene hit; merely increasing SurfaceTolerance does not fix an XY
+coverage hole and can merge neighboring storeys.
 Clear on loss of ground or integration shutdown according to the business policy.
 Old WorldPosition and collision-policy pins/Make struct nodes need refreshing or
 recreation after a full IDE build and editor restart. SurfaceTolerance bounds height

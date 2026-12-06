@@ -1,6 +1,6 @@
 # ComposableCameraSystem Editor Design
 
-Updated: 2026-12-05
+Updated: 2026-12-06
 
 This document describes the current editor module. It replaces the old
 phase-by-phase implementation plan. Runtime architecture lives in
@@ -1323,7 +1323,11 @@ package and checkpoint durations separately; no measured speedup is claimed.
 Brush/Erase coverage workers directly prepare complete touched display tiles,
 including empty removal results. Each job owns at most eight waiting coverage
 inputs. It executes them all in order and assembles each region only at its last
-update in that batch; full batches emit the latest whole state. Native immutable
+update in that batch; full batches emit the latest whole state. The batch's
+publication mode is decided before replay: if any input requires a full result
+(including erasing the document empty), earlier regional inputs also wait for the
+final complete publication. They must not index a regional plan that was skipped.
+An empty full publication removes all existing preview tiles. Native immutable
 buffers include worker-computed bounds, and identical shared content/bounds retain
 the component's existing buffer identity. QueuePreparedRegion coalesces waiting versions
 and supersedes older active assembly. No second polygon snapshot/geometry worker
@@ -1348,6 +1352,12 @@ restores remembered display. Release/final Details commit uses the budgeted Shap
 creation/replacement task; complete source/coverage apply together in one
 transaction. Save remains unavailable during pending Shape completion. Unsupported
 or density-rejected final geometry preserves existing source.
+Final replacement resolves old and new footprints separately on a stable grid,
+then publishes their deduplicated tiles; long moves do not visit the empty gap.
+Global grid changes and empty documents still use complete replacement. Workers
+return the completed source index and check cancellation between bounded coverage
+steps. Accepted prepared fill advances PreviewRevision even if upload completes
+in the commit call; history capture still waits for all publication/transaction work.
 
 Name/Profile/Channel advance metadata without clipping, compaction or geometry
 reconstruction. Color updates the existing component's material parameter during
@@ -1358,6 +1368,13 @@ do not snapshot every intermediate value. Shape deletion cancels its queued
 replacements and resolves only affected display regions.
 Metadata history revisions share immutable coverage/index with separate exact
 colors; the checkpoint's internal Revision records geometry provenance.
+Metadata changes retag a pending Shape snapshot only if it matched the immediately
+preceding document revision. An already stale snapshot still rebases against
+current source, so a later color/name edit cannot restore an intervening deletion.
+Shape tasks yield while committed StrokeCoverage work remains pending. Tick keeps
+advancing that work first; its completion retires the old checkpoint before Shape
+rebase/installation. This prevents late deletion coverage from replacing a newer
+Shape result. Already queued tile uploads can merge with newer prepared tiles.
 
 Edit proxies retain power-of-two vertex/index capacity and update used position,
 tangent, UV, color and index ranges on the render thread. Actual draw counts differ
@@ -1495,7 +1512,15 @@ coverage. `DocumentUndoRedo` checks the actual Channel property handle, while
   density failure preserves existing source rather than publishing an incomplete
   mesh. New creation retains the 256-query / soft 4 ms per-frame budget, including
   final emission. Small features missed by all samples remain approximate, and
-  unresolved sharp discontinuities report partial coverage. Projection Distance
+  terminal stair leaves with two verified planar supports split at their sampled
+  boundary instead of dropping the entire leaf. Both treads close at the same
+  footprint boundary with separate heights; no triangle connects them into a ramp.
+  A boundary touching a subdivision vertex/edge can leave one side with zero area.
+  Preserve the verified nonzero side; the other support may occur only within the
+  sampled point/edge contact band. Nonzero thin sides still require real probes.
+  Normals come from the actual projection hits. Boundary searches and support
+  probes share the existing query/time budgets and triangle limits. Missing hits,
+  third surfaces and ambiguous boundaries still report partial coverage. Projection Distance
   still bounds the search around the initial floor plane; refinement never
   extends traces to another storey or bypasses Channel/floor-normal rules.
   Brush uses this same builder with a 4096-triangle stamp cap and world-centimeter
@@ -1507,6 +1532,9 @@ coverage. `DocumentUndoRedo` checks the actual Channel property handle, while
   traces and an excessive stamp requests a smaller radius. There is no runtime
   camera work added. Existing triangle-only strokes need repainting to obtain
   denser source; loading does not manufacture coverage in previously omitted areas.
+  This includes old staircase strokes: saving/loading old triangles cannot recover
+  discarded tread-edge coverage. Brush preserves partial-projection feedback so
+  an unsupported or unresolved area is not silently reported as a complete stamp.
 - Esc, right mouse, viewport focus loss, tool-setting changes, Layer selection
   changes and Layer edits cancel drafts. Preview/cancel never writes triangles
   or dirties the document. Shape validation feedback stays visible beside draft
@@ -1536,6 +1564,11 @@ coverage. `DocumentUndoRedo` checks the actual Channel property handle, while
   toggles are hidden; users cannot change the internal bHasShape selection cache
   through a checkbox beside Shape Type, Position or dimensions.
   Delete or Delete Selected Shape removes that Shape's triangles and metadata.
+  A click or final Details notification with an unchanged complete Shape record
+  schedules no projection, source revision or Undo step; an existing pending edit
+  remains queued. Outlines require remaining owned triangles on the active Layer.
+  Fully erased Shape metadata/masks remain for Undo and source fidelity, but their
+  unpickable outline is removed at stroke completion and on cache rebuild.
   Control points use editor hit proxies; cached outline geometry is rebuilt on
   authoring changes, rather than allocated in ordinary viewport rendering.
 - Erase clips triangles against a 32-sided circular prism, bounded by Brush

@@ -51,6 +51,7 @@ IMPLEMENT_HIT_PROXY(HComposableCameraMeshShapeControl, HHitProxy);
 struct FComposableCameraMeshShapeCreationResult
 {
 	FComposableCameraMeshSurfaceAuthoringData Data;
+	UE::ComposableCamera::MeshEditor::FMeshLayerAuthoringIndex Index;
 	UE::ComposableCamera::MeshEditor::FResolvedSurfaceVisualization Visualization;
 	UE::ComposableCamera::MeshEditor::FPreparedEditPreview Prepared;
 	bool bFull = false;
@@ -69,6 +70,16 @@ struct FComposableCameraMeshShapeCreationTask
 	TSharedRef<std::atomic<bool>, ESPMode::ThreadSafe> Alive = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(true);
 	~FComposableCameraMeshShapeCreationTask() { Alive->store(false, std::memory_order_relaxed); }
 };
+
+#if WITH_DEV_AUTOMATION_TESTS
+namespace UE::ComposableCamera::MeshEditor
+{
+	bool IsShapeTaskSnapshotForTesting(const FComposableCameraMeshShapeCreationTask* Task, const FGuid& Revision)
+	{
+		return Task && Task->Future.IsValid() && Task->Future.IsReady() && Task->BaseRevision == Revision;
+	}
+}
+#endif
 
 struct FComposableCameraMeshStrokeTask
 {
@@ -937,6 +948,13 @@ bool FComposableCameraMeshLayerEdMode::QueueShapeCreation(FComposableCameraMeshA
 {
 	using namespace UE::ComposableCamera::MeshEditor;
 	if (!Settings || Shape.LayerId != Settings->GetActiveLayerId()) { return false; }
+	if (Shape.ShapeId.IsValid())
+	{
+		const auto* Existing = Settings->WorkingData.Shapes.FindByPredicate([&](const auto& Item) { return Item.ShapeId == Shape.ShapeId; });
+		// Selecting without changing a Shape must not project, rewrite source or
+		// create Undo work. An older accepted replacement remains queued unchanged.
+		if (Existing && FComposableCameraMeshAuthoredShape::StaticStruct()->CompareScriptStruct(Existing, &Shape, 0)) { return true; }
+	}
 	auto Task = MakeUnique<FComposableCameraMeshShapeCreationTask>();
 	TArray<FVector2D> Outline;
 	BuildShapeOutline(Shape, Outline);
@@ -993,6 +1011,9 @@ void FComposableCameraMeshLayerEdMode::AdvanceShapeCreation()
 	auto& Task = *PendingShapes[0];
 	UWorld* World = Task.World.Get();
 	if (!World || World != GetWorld() || Task.Shape.LayerId != Settings->GetActiveLayerId()) { CancelInteraction(); return; }
+	// Source edits must finish resolving their cache before a Shape captures or
+	// replaces it. Tick advances coverage independently; never flush or wait here.
+	if (StrokeCoverage->HasPending()) { return; }
 	if (Task.Future.IsValid())
 	{
 		if (!Task.Future.IsReady()) { return; }
@@ -1004,6 +1025,7 @@ void FComposableCameraMeshLayerEdMode::AdvanceShapeCreation()
 			const bool bPartial = Task.bPartial;
 			RetirePendingShape(0);
 			ApplyCreatedShape(MoveTemp(Completed.Data), MoveTemp(Completed.Visualization), ShapeId, bPartial, &Completed.Prepared, Completed.bFull);
+			*AuthoringIndex = MoveTemp(Completed.Index);
 			return;
 		}
 		// An existing Shape may have been edited while coverage was computed.
@@ -1014,7 +1036,7 @@ void FComposableCameraMeshLayerEdMode::AdvanceShapeCreation()
 	const FVector Up = AnchorTransform.TransformVectorNoScale(FVector::UpVector).GetSafeNormal();
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerShape), true);
 	if (AComposableCameraMeshSurfaceStorageActor* Actor = StorageActor.Get()) { QueryParams.AddIgnoredActor(Actor); }
-	const bool bFinished = Task.Build.Advance([this, World, Up, &QueryParams, &Task](const FVector2D& Point, FVector& LocalPosition)
+	const bool bFinished = Task.Build.AdvanceWithNormals([this, World, Up, &QueryParams, &Task](const FVector2D& Point, FVector& LocalPosition, FVector& LocalNormal)
 	{
 		const FVector Desired = AnchorTransform.TransformPosition(ShapePlanePosition(Task.Shape, Point));
 		FHitResult Hit;
@@ -1022,6 +1044,7 @@ void FComposableCameraMeshLayerEdMode::AdvanceShapeCreation()
 			Desired - Up * Task.Shape.ProjectionDistance, QueryParams, Hit)
 			|| FVector::DotProduct(Hit.ImpactNormal, Up) < Task.Shape.MinimumFloorNormalZ) { return false; }
 		LocalPosition = AnchorTransform.InverseTransformPosition(Hit.ImpactPoint);
+		LocalNormal = (AnchorTransform.InverseTransformVectorNoScale(Hit.ImpactNormal) * AnchorTransform.GetScale3D()).GetSafeNormal();
 		return true;
 	}, 256, 0.004);
 	if (!bFinished) { return; }
@@ -1056,25 +1079,68 @@ void FComposableCameraMeshLayerEdMode::AdvanceShapeCreation()
 		[Source = MoveTemp(Source), Cached = MoveTemp(Cached), Layers = MoveTemp(Layers),
 			Shape = Task.Shape, Geometry = Task.Geometry, Alive = Task.Alive, bRebuild, Checkpoint]() mutable
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_ShapeCommitWorker);
 		FComposableCameraMeshShapeCreationResult Completed;
 		if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
 		if (Checkpoint) { Cached = Checkpoint->Visualization; }
-		FBox2D Bounds(ForceInit);
-		for (const FVector3f& Point : Geometry.Vertices) { Bounds += FVector2D(Point.X, Point.Y); }
+		FBox2D NewBounds(ForceInit), OldBounds(ForceInit);
+		for (const FVector3f& Point : Geometry.Vertices) { NewBounds += FVector2D(Point.X, Point.Y); }
 		// Replacement uses the same resumable projection/worker path as creation.
 		for (int32 Triangle = 0; Triangle < Source.TriangleShapeIds.Num(); ++Triangle)
 		{
+			if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
 			if (Source.TriangleShapeIds[Triangle] == Shape.ShapeId)
-			{ for (int32 Corner = 0; Corner < 3; ++Corner) { const auto& Point = Source.Vertices[Source.Indices[Triangle * 3 + Corner]]; Bounds += FVector2D(Point.X, Point.Y); } }
+			{ for (int32 Corner = 0; Corner < 3; ++Corner) { const auto& Point = Source.Vertices[Source.Indices[Triangle * 3 + Corner]]; OldBounds += FVector2D(Point.X, Point.Y); } }
 		}
 		RemoveShapeGeometry(Source, Shape.ShapeId); Source.Shapes.RemoveAll([&](const auto& Item) { return Item.ShapeId == Shape.ShapeId; });
-		for (const auto& Erasure : Shape.Erasures) { EraseShapeGeometry(Geometry, Shape.LayerId, Erasure, false); }
+		for (const auto& Erasure : Shape.Erasures)
+		{
+			if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
+			EraseShapeGeometry(Geometry, Shape.LayerId, Erasure, false);
+		}
 		AppendShapeGeometry(Source, Geometry, Shape.ShapeId); Source.Shapes.Add(MoveTemp(Shape));
-		const double PreviousCellSize = Cached.CellSize;
-		if (bRebuild) { BuildAuthoringVisualization(Source, Layers, Cached); }
-		else { UpdateAuthoringVisualization(Source, Layers, Bounds, Cached); }
-		Completed.bFull = bRebuild || PreviousCellSize != Cached.CellSize || !Cached.LocalBounds.bIsValid;
-		Completed.Prepared = PrepareEditPreview(Cached, Layers, &Alive.Get(), Completed.bFull ? nullptr : &Bounds);
+		if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
+		Completed.Index.Build(Source);
+		const FBox2D ProjectedBounds = Completed.Index.GetProjectedBounds(Layers);
+		TArray<FBox2D, TInlineAllocator<2>> Regions;
+		if (OldBounds.bIsValid) { Regions.Add(OldBounds); }
+		if (NewBounds.bIsValid) { Regions.Add(NewBounds); }
+		Completed.bFull = bRebuild || !Cached.LocalBounds.bIsValid || !ProjectedBounds.bIsValid || Regions.IsEmpty()
+			|| GetAuthoringVisualizationCellSize(ProjectedBounds) > Cached.CellSize * 1.25;
+		// Full regrids retain the original global policy. Stable-grid moves rebuild
+		// only their old/new footprints, never the potentially enormous empty gap.
+		const int32 Updates = Completed.bFull ? 1 : Regions.Num();
+		for (int32 RegionIndex = 0; RegionIndex < Updates; ++RegionIndex)
+		{
+			if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
+			FAuthoringVisualizationUpdate Update;
+			Update.Begin(Source, Layers, Cached, Completed.bFull ? nullptr : &Regions[RegionIndex], &Completed.Index,
+				INDEX_NONE, &ProjectedBounds);
+			while (!Update.Advance(Source, Layers, Cached, 256))
+			{
+				if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
+			}
+		}
+		if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
+		if (Completed.bFull) { Completed.Prepared = PrepareEditPreview(Cached, Layers, &Alive.Get(), nullptr, true); }
+		else
+		{
+			TSet<FIntPoint> SeenTiles; TArray<FIntPoint> Tiles;
+			const double TileSize = Cached.CellSize * EditPreviewTileCells;
+			for (const FBox2D& Region : Regions)
+			{
+				const FIntPoint Min(FMath::FloorToInt(Region.Min.X / TileSize), FMath::FloorToInt(Region.Min.Y / TileSize));
+				const FIntPoint Max(FMath::FloorToInt(Region.Max.X / TileSize), FMath::FloorToInt(Region.Max.Y / TileSize));
+				for (int32 Y = Min.Y; Y <= Max.Y; ++Y) { for (int32 X = Min.X; X <= Max.X; ++X)
+				{
+					if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
+					const FIntPoint Tile(X, Y);
+					if (!SeenTiles.Contains(Tile)) { SeenTiles.Add(Tile); Tiles.Add(Tile); }
+				} }
+			}
+			Completed.Prepared = PrepareEditPreviewTiles(Cached, Layers, Tiles, Regions.Last().GetCenter(), &Alive.Get());
+		}
+		if (!Alive->load(std::memory_order_relaxed)) { return Completed; }
 		Completed.Data = MoveTemp(Source); Completed.Visualization = MoveTemp(Cached);
 		return Completed;
 	});
@@ -1098,6 +1164,9 @@ void FComposableCameraMeshLayerEdMode::ApplyCreatedShape(FComposableCameraMeshSu
 	{
 		bEditPreviewDirty = !EditPreview->QueuePreparedRegion(*TargetLevel.Get(), MoveTemp(*Prepared), bFull);
 		EditPreview->AdvanceQueuedUpdates(*TargetLevel.Get(), AnchorTransform, Settings->Layers, 0.004);
+		// A small publication can finish here, leaving no later preview Tick to
+		// advance its identity. RememberPreview still waits for queued work and this transaction.
+		if (!bEditPreviewDirty) { PreviewRevision = Settings->DocumentRevision; }
 	}
 	bDirty = Settings->DocumentRevision != SavedRevision;
 	ShapeFeedback = bPartial ? LOCTEXT("ShapePartialFloor", "Shape updated. Samples without compatible floor were omitted.") : FText::GetEmpty();
@@ -1119,8 +1188,8 @@ bool FComposableCameraMeshLayerEdMode::CommitEditedShape(FComposableCameraMeshAu
 	using namespace UE::ComposableCamera::MeshEditor;
 	TArray<FVector2D> Outline;
 	BuildShapeOutline(Shape, Outline);
-	const EShapeBuildResult Result = BuildProjectedShape(Outline, Shape.SampleSpacing, Shape.LayerId,
-		[this, World, Up, &QueryParams, &Shape](const FVector2D& Point, FVector& LocalPosition)
+	const EShapeBuildResult Result = BuildProjectedShapeWithNormals(Outline, Shape.SampleSpacing, Shape.LayerId,
+		[this, World, Up, &QueryParams, &Shape](const FVector2D& Point, FVector& LocalPosition, FVector& LocalNormal)
 		{
 			const FVector Desired = AnchorTransform.TransformPosition(ShapePlanePosition(Shape, Point));
 			FHitResult Hit;
@@ -1128,6 +1197,7 @@ bool FComposableCameraMeshLayerEdMode::CommitEditedShape(FComposableCameraMeshAu
 				Desired - Up * Shape.ProjectionDistance, QueryParams, Hit)
 				|| FVector::DotProduct(Hit.ImpactNormal, Up) < Shape.MinimumFloorNormalZ) { return false; }
 			LocalPosition = AnchorTransform.InverseTransformPosition(Hit.ImpactPoint);
+			LocalNormal = (AnchorTransform.InverseTransformVectorNoScale(Hit.ImpactNormal) * AnchorTransform.GetScale3D()).GetSafeNormal();
 			return true;
 		}, ShapeData, 16384, 1.0 / FMath::Max(AnchorTransform.GetScale3D().GetAbsMax(), UE_DOUBLE_SMALL_NUMBER));
 	switch (Result)
@@ -1288,22 +1358,23 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 			FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerProjection), true);
 			QueryParams.bTraceComplex = true;
 			if (auto* Actor = StorageActor.Get()) { QueryParams.AddIgnoredActor(Actor); }
-			if (!Task.Projection.Advance([&](const FVector2D& Point, FVector& Position)
+			if (!Task.Projection.AdvanceWithNormals([&](const FVector2D& Point, FVector& Position, FVector& Normal)
 			{
 				const FVector Desired = Stamp.Center + Task.TangentX * Point.X + Task.TangentY * Point.Y;
 				FHitResult Hit;
 				if (Stamp.Channel >= ECC_OverlapAll_Deprecated || !World->LineTraceSingleByChannel(Hit,
 					Desired + Up * Stamp.ProjectionDistance, Desired - Up * Stamp.ProjectionDistance, Stamp.Channel, QueryParams)
 					|| FVector::DotProduct(Hit.ImpactNormal, Up) < Stamp.MinimumFloorNormalZ) { return false; }
-				Position = Hit.ImpactPoint - Stamp.Center; return true;
-			}, MaxOperations, Remaining())) { break; }
+				Position = Hit.ImpactPoint - Stamp.Center; Normal = Hit.ImpactNormal; return true;
+			}, MaxOperations, Remaining(), Up)) { break; }
 			const auto Result = Task.Projection.GetResult();
 			if (Result != EShapeBuildResult::Success && Result != EShapeBuildResult::PartialSurface)
 			{
 				if (Result == EShapeBuildResult::TooComplex) { ShapeFeedback = LOCTEXT("BrushTooDense", "Surface is too complex for this stamp. Reduce Brush Radius."); }
 				StrokeTask.Reset(); continue;
 			}
-			ShapeFeedback = FText::GetEmpty();
+			ShapeFeedback = Result == EShapeBuildResult::PartialSurface
+				? LOCTEXT("BrushPartialFloor", "Some brush coverage could not follow the surface. Check gaps and projection settings.") : FText::GetEmpty();
 			auto Geometry = Task.Projection.TakeData();
 			auto& Data = Settings->WorkingData;
 			const int32 Base = Data.Vertices.Num(); Task.FirstAddedTriangle = Data.TriangleLayerIds.Num();
@@ -1683,9 +1754,9 @@ bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 	// traces keep neighboring samples' XY positions fixed on uneven ground.
 	FComposableCameraMeshSurfaceAuthoringData Stamp;
 	using namespace UE::ComposableCamera::MeshEditor;
-	const EShapeBuildResult Result = BuildProjectedShape(Outline,
+	const EShapeBuildResult Result = BuildProjectedShapeWithNormals(Outline,
 		FMath::Clamp(Settings->BrushRadius * 0.5, 10.0, 100.0), LayerId,
-		[this, World, LayerId, &CenterHit, TangentX, TangentY, Up, &QueryParams](const FVector2D& Point, FVector& Position)
+		[this, World, LayerId, &CenterHit, TangentX, TangentY, Up, &QueryParams](const FVector2D& Point, FVector& Position, FVector& SurfaceNormal)
 	{
 		const FVector Desired = CenterHit.ImpactPoint
 			+ TangentX * Point.X + TangentY * Point.Y;
@@ -1694,8 +1765,9 @@ bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 			Desired - Up * Settings->ProjectionDistance, QueryParams, ProjectionHit)
 			|| FVector::DotProduct(ProjectionHit.ImpactNormal, Up) < Settings->MinimumFloorNormalZ) { return false; }
 		Position = ProjectionHit.ImpactPoint - CenterHit.ImpactPoint; // Relative world cm; retain precision far from the origin.
+		SurfaceNormal = ProjectionHit.ImpactNormal;
 		return true;
-	}, Stamp, 4096);
+	}, Stamp, 4096, 1.0, Up);
 	if (Result != EShapeBuildResult::Success && Result != EShapeBuildResult::PartialSurface)
 	{
 		if (Result == EShapeBuildResult::TooComplex)
@@ -1704,7 +1776,8 @@ bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 		}
 		return false;
 	}
-	ShapeFeedback = FText::GetEmpty();
+	ShapeFeedback = Result == EShapeBuildResult::PartialSurface
+		? LOCTEXT("BrushPartialFloor", "Some brush coverage could not follow the surface. Check gaps and projection settings.") : FText::GetEmpty();
 	const int32 Base = Settings->WorkingData.Vertices.Num();
 	const int32 FirstTriangle = Settings->WorkingData.TriangleLayerIds.Num();
 	Settings->WorkingData.TriangleShapeIds.SetNum(Settings->WorkingData.TriangleLayerIds.Num());
@@ -1969,6 +2042,7 @@ void FComposableCameraMeshLayerEdMode::FinishStroke(bool bRevert, bool bKeepPrev
 	{
 		// Source is complete. Derived coverage/fill can keep progressing without
 		// retaining this transaction or stalling the next press.
+		RebuildShapeOverlays();
 		bDirty = Settings->DocumentRevision != SavedRevision;
 		if (GEditor) { GEditor->RedrawLevelEditingViewports(); }
 	}
@@ -2056,10 +2130,14 @@ void FComposableCameraMeshLayerEdMode::ApplySelectedLayer()
 		else
 		{
 			// Name/Profile/Channel are prospective metadata. Color changes only the render parameter.
+			const FGuid PreviousRevision = Settings->DocumentRevision;
 			Settings->TouchDocument(); bDirty = Settings->DocumentRevision != SavedRevision;
 			EditPreview->UpdateLayerAppearance(Settings->Layers);
 			DocumentBuild->RetagRevision(Settings->DocumentRevision);
-			for (auto& Task : PendingShapes) { Task->BaseRevision = Settings->DocumentRevision; }
+			// Metadata can alias a current snapshot, but cannot make source captured
+			// before another edit/deletion current again. Stale tasks must still rebase.
+			for (auto& Task : PendingShapes)
+			{ if (Task->BaseRevision == PreviousRevision) { Task->BaseRevision = Settings->DocumentRevision; } }
 			if (Previous.TraceChannel != Current.TraceChannel) { CancelPendingShapes(); }
 			if (!bVisualizationDirty && !bEditPreviewDirty && !StrokeCoverage->HasPending())
 			{ PreviewRevision = Settings->DocumentRevision; RememberPreview(); }
@@ -2247,13 +2325,14 @@ void FComposableCameraMeshLayerEdMode::AdvanceLiveShapePreview()
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(CCSMeshLayerLiveShape), true);
 	if (const auto* Storage = StorageActor.Get()) { Params.AddIgnoredActor(Storage); }
 	UWorld* World = GetWorld();
-	if (!Task.Projection.Advance([&](const FVector2D& Point, FVector& Local)
+	if (!Task.Projection.AdvanceWithNormals([&](const FVector2D& Point, FVector& Local, FVector& LocalNormal)
 	{
 		const FVector Desired = AnchorTransform.TransformPosition(ShapePlanePosition(Task.Shape, Point)); FHitResult Hit;
 		if (!TraceLayerSurface(*World, Task.Shape.LayerId, Desired + Up * Task.Shape.ProjectionDistance,
 			Desired - Up * Task.Shape.ProjectionDistance, Params, Hit)
 			|| FVector::DotProduct(Hit.ImpactNormal, Up) < Task.Shape.MinimumFloorNormalZ) { return false; }
-		Local = AnchorTransform.InverseTransformPosition(Hit.ImpactPoint); return true;
+		Local = AnchorTransform.InverseTransformPosition(Hit.ImpactPoint);
+		LocalNormal = (AnchorTransform.InverseTransformVectorNoScale(Hit.ImpactNormal) * AnchorTransform.GetScale3D()).GetSafeNormal(); return true;
 	}, 256, 0.003)) { return; }
 	if (Task.Projection.GetResult() != EShapeBuildResult::Success && Task.Projection.GetResult() != EShapeBuildResult::PartialSurface)
 	{ LiveShapeTask.Reset(); return; }
@@ -2352,10 +2431,22 @@ void FComposableCameraMeshLayerEdMode::RebuildShapeOverlays()
 {
 	ShapeOverlays.Reset();
 	if (!Settings) { return; }
+	const auto& Data = Settings->WorkingData;
+	const FGuid ActiveLayer = Settings->GetActiveLayerId();
+	TSet<FGuid> VisibleShapes;
+	const int32 TriangleCount = FMath::Min(Data.TriangleShapeIds.Num(), Data.Indices.Num() / 3);
+	for (int32 Triangle = 0; Triangle < TriangleCount; ++Triangle)
+	{
+		if (!Data.TriangleLayerIds.IsValidIndex(Triangle) || Data.TriangleLayerIds[Triangle] != ActiveLayer) { continue; }
+		const int32 Offset = Triangle * 3;
+		if (Data.TriangleShapeIds[Triangle].IsValid() && Data.Vertices.IsValidIndex(Data.Indices[Offset])
+			&& Data.Vertices.IsValidIndex(Data.Indices[Offset + 1]) && Data.Vertices.IsValidIndex(Data.Indices[Offset + 2]))
+		{ VisibleShapes.Add(Data.TriangleShapeIds[Triangle]); }
+	}
 	const FVector Up = AnchorTransform.TransformVectorNoScale(FVector::UpVector).GetSafeNormal();
 	for (const auto& Shape : Settings->WorkingData.Shapes)
 	{
-		if (Shape.LayerId != Settings->GetActiveLayerId()) { continue; }
+		if (Shape.LayerId != ActiveLayer || !VisibleShapes.Contains(Shape.ShapeId)) { continue; }
 		FShapeOverlay& Overlay = ShapeOverlays.AddDefaulted_GetRef();
 		Overlay.ShapeId = Shape.ShapeId;
 		TArray<FVector2D> Outline;

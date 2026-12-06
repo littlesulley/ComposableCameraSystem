@@ -1,6 +1,6 @@
 # ComposableCameraSystem Design
 
-Updated: 2026-12-05
+Updated: 2026-12-06
 
 This document describes the current runtime architecture of the UE 5.6
 ComposableCameraSystem plugin. It is intentionally compact. Implementation
@@ -986,6 +986,12 @@ Business owns walkability and hit freshness: ordinary Character Walking may use
 CurrentFloor.HitResult after checking IsWalkableFloor. Custom movement/NavWalking
 must provide their own ground. Capsule sweep Location is its center; ImpactPoint
 is the contact used here. Jump/disable policies remain business-owned.
+CurrentFloor is not always an exact underfoot surface sample: UE5.6's
+FFindFloorResult::SetFromLineTrace retains the previous sweep ImpactPoint while
+replacing the normal/component with the line hit. At stair edges, walkability
+alone therefore does not establish a matching painted surface point. Integrations
+requiring exact tread contact must validate their supplied hit separately; Query
+does not silently resample it or widen its allowed height interval.
 
 At ImpactPoint XY, a world-Z segment runs from ground Z plus tolerance to ground Z
 minus tolerance. Each document queries this entire segment. Each enabled Layer

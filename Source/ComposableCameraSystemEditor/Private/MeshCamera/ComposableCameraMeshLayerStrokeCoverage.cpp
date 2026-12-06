@@ -45,6 +45,9 @@ namespace UE::ComposableCamera::MeshEditor
 			TMap<FIntPoint, int32> LastTileUpdate;
 			const bool bPlannedFull = Inputs.ContainsByPredicate([](const auto& Input)
 			{ return Input->bFull || !Input->ProjectedBounds.bIsValid || !Input->DirtyBounds.bIsValid; });
+			// Full publication is a batch decision, including inputs not yet replayed.
+			// Such batches have no regional plan; publish only their final complete cache.
+			Result.bFull = bPlannedFull;
 			if (Publications && !bPlannedFull)
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_StrokePreviewPlan);

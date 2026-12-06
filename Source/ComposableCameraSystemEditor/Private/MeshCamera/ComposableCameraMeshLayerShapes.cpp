@@ -18,6 +18,8 @@ namespace UE::ComposableCamera::MeshEditor
 		constexpr double MinimumRefinementEdge = 2.5;
 		constexpr double MissingSurfaceRefinementEdge = 10.0;
 		constexpr int32 MaxRefinementDepth = 16;
+		constexpr int32 MaxBoundaryIterations = 24;
+		constexpr int32 MaxCachedEdgeDepth = MaxRefinementDepth + MaxBoundaryIterations;
 		constexpr double PointTolerance = 0.001;
 
 		bool HasValidTriangle(const FComposableCameraMeshSurfaceAuthoringData& Data, int32 Triangle)
@@ -30,6 +32,14 @@ namespace UE::ComposableCamera::MeshEditor
 		}
 
 		double Cross2D(const FVector2D& A, const FVector2D& B) { return A.X * B.Y - A.Y * B.X; }
+
+		bool WithinBoundaryContact(const FVector2D& Point, const FVector2D& A, const FVector2D& B, double Tolerance)
+		{
+			const FVector2D Segment = B - A;
+			const double LengthSquared = Segment.SizeSquared();
+			const double T = LengthSquared > 0.0 ? FMath::Clamp(FVector2D::DotProduct(Point - A, Segment) / LengthSquared, 0.0, 1.0) : 0.0;
+			return (Point - (A + Segment * T)).SizeSquared() <= FMath::Square(Tolerance);
+		}
 
 		bool OnSegment(const FVector2D& A, const FVector2D& B, const FVector2D& P)
 		{
@@ -415,7 +425,7 @@ namespace UE::ComposableCamera::MeshEditor
 	{
 		const FVector2D Mid = (Start + End) * 0.5;
 		const FSample* Middle = Samples.Find(Mid);
-		if (Depth < MaxRefinementDepth && Middle && Middle->bValid && Mid != Start && Mid != End)
+		if (Depth < MaxCachedEdgeDepth && Middle && Middle->bValid && Mid != Start && Mid != End)
 		{
 			AppendEdgeSamples(Start, Mid, Boundary, Depth + 1);
 			AppendEdgeSamples(Mid, End, Boundary, Depth + 1);
@@ -423,11 +433,265 @@ namespace UE::ComposableCamera::MeshEditor
 		else { Boundary.Add(Samples.FindChecked(Start).Position); }
 	}
 
+	double FProjectedShapeBuild::CachedBoundaryError(const FTriangle& Triangle, bool& bInvalid) const
+	{
+		double Error = 0.0;
+		auto Visit = [&](auto&& Self, const FVector2D& A, const FVector2D& B, const FVector& PA, const FVector& PB, int32 Depth) -> void
+		{
+			const FVector2D Mid = (A + B) * 0.5;
+			if (Depth >= MaxCachedEdgeDepth || Mid == A || Mid == B) { return; }
+			const FSample* Sample = Samples.Find(Mid);
+			if (!Sample) { return; }
+			if (!Sample->bValid) { bInvalid = true; return; }
+			const FVector Expected = (PA + PB) * 0.5;
+			Error = FMath::Max(Error, FVector::Distance(Sample->Position, Expected));
+			Self(Self, A, Mid, PA, Expected, Depth + 1);
+			Self(Self, Mid, B, Expected, PB, Depth + 1);
+		};
+		const FVector2D Corners[] = {Triangle.A, Triangle.B, Triangle.C};
+		for (int32 Edge = 0; Edge < 3; ++Edge)
+		{
+			Visit(Visit, Corners[Edge], Corners[(Edge + 1) % 3], Samples.FindChecked(Corners[Edge]).Position,
+				Samples.FindChecked(Corners[(Edge + 1) % 3]).Position, 0);
+		}
+		return Error;
+	}
+
+	int32 FProjectedShapeBuild::ClassifySupport(const FSample& Sample) const
+	{
+		if (!Sample.bValid || Sample.Normal.IsNearlyZero()) { return INDEX_NONE; }
+		for (int32 Side = 0; Side < 2; ++Side)
+		{
+			const auto& Plane = Discontinuity.Planes[Side];
+			if (FVector::DotProduct(Sample.Normal, Plane.Normal) >= 1.0 - 1.e-6
+				&& FMath::Abs(FVector::DotProduct(Sample.Position - Plane.Position, Plane.Normal)) <= ApproximationError * 0.01)
+			{ return Side; }
+		}
+		return INDEX_NONE;
+	}
+
+	bool FProjectedShapeBuild::BeginDiscontinuity(const FTriangle& Triangle, const FVector& ProjectionDirection)
+	{
+		Discontinuity = FDiscontinuityWork();
+		auto& Work = Discontinuity; Work.Triangle = Triangle; Work.Axis = ProjectionDirection.GetSafeNormal();
+		if (ProjectionDirection.ContainsNaN() || Work.Axis.IsNearlyZero()) { return false; }
+		const FVector2D Locations[] = {Triangle.A, Triangle.B, Triangle.C, (Triangle.A + Triangle.B) * 0.5,
+			(Triangle.B + Triangle.C) * 0.5, (Triangle.C + Triangle.A) * 0.5, (Triangle.A + Triangle.B + Triangle.C) / 3.0};
+		int32 Planes = 0;
+		for (const FVector2D& Point : Locations)
+		{
+			const FSample Sample = Samples.FindChecked(Point);
+			if (!Sample.bValid || Sample.Normal.IsNearlyZero() || FMath::Abs(FVector::DotProduct(Sample.Normal, Work.Axis)) < 1.e-4) { return false; }
+			if (ClassifySupport(Sample) == INDEX_NONE)
+			{
+				if (Planes == 2) { return false; }
+				Work.Planes[Planes++] = {Sample.Position, Sample.Normal};
+			}
+		}
+		if (Planes != 2) { return false; }
+		for (int32 Corner = 0; Corner < 3; ++Corner) { Work.CornerSides[Corner] = ClassifySupport(Samples.FindChecked(Locations[Corner])); }
+		int32 Crossings = 0;
+		for (int32 Edge = 0; Edge < 3; ++Edge)
+		{
+			if (Work.CornerSides[Edge] == Work.CornerSides[(Edge + 1) % 3]) { continue; }
+			Work.CrossingEdges[Crossings] = Edge;
+			FVector2D A = Locations[Edge], B = Locations[(Edge + 1) % 3];
+			// A shared dyadic edge takes the same bisection path from either leaf.
+			if (A.X > B.X || (A.X == B.X && A.Y > B.Y)) { Swap(A, B); }
+			Work.Starts[Crossings] = A; Work.Ends[Crossings++] = B;
+		}
+		bDiscontinuityActive = Crossings == 2;
+		return bDiscontinuityActive;
+	}
+
+	bool FProjectedShapeBuild::ValidateSupportedBoundary(const FSupportedPatch& Patch) const
+	{
+		const FVector2D Line = Patch.Cuts[1] - Patch.Cuts[0];
+		auto Valid = [&](const FVector2D& Point, const FSample& Sample)
+		{
+			if (!Sample.bValid || Sample.Normal.IsNearlyZero()) { return false; }
+			for (int32 Side = 0; Side < 2; ++Side)
+			{
+				const auto& Plane = Patch.Planes[Side];
+				if (FVector::DotProduct(Sample.Normal, Plane.Normal) < 1.0 - 1.e-6
+					|| FMath::Abs(FVector::DotProduct(Sample.Position - Plane.Position, Plane.Normal)) > ApproximationError * 0.01) { continue; }
+				if (Patch.DegenerateSide != INDEX_NONE)
+				{
+					// A zero-area face may only touch this patch at its retained point
+					// or edge. A zero line sign must never admit that face everywhere.
+					return Side != Patch.DegenerateSide || WithinBoundaryContact(Point, Patch.Cuts[0], Patch.Cuts[1], ApproximationError * 1.e-4);
+				}
+				const double Sign = Cross2D(Line, Point - Patch.Cuts[0]);
+				return Sign * Patch.SideSigns[Side] >= 0.0 || FMath::Abs(Sign) <= ApproximationError * 1.e-4 * Line.Size();
+			}
+			return false;
+		};
+		auto Visit = [&](auto&& Self, const FVector2D& A, const FVector2D& B, int32 Depth) -> bool
+		{
+			const FVector2D Mid = (A + B) * 0.5;
+			if (Depth >= MaxCachedEdgeDepth || Mid == A || Mid == B) { return true; }
+			const FSample* Sample = Samples.Find(Mid);
+			return !Sample || (Valid(Mid, *Sample) && Self(Self, A, Mid, Depth + 1) && Self(Self, Mid, B, Depth + 1));
+		};
+		const FVector2D Corners[] = {Patch.Triangle.A, Patch.Triangle.B, Patch.Triangle.C};
+		for (int32 Edge = 0; Edge < 3; ++Edge)
+		{
+			if (!Valid(Corners[Edge], Samples.FindChecked(Corners[Edge])) || !Visit(Visit, Corners[Edge], Corners[(Edge + 1) % 3], 0)) { return false; }
+		}
+		return true;
+	}
+
+	bool FProjectedShapeBuild::AdvanceDiscontinuity(TFunctionRef<bool(const FVector2D&, FVector&, FVector&)> Project,
+		int32& Queries, int32 MaxQueries, double Started, double TimeBudgetSeconds)
+	{
+		auto& Work = Discontinuity;
+		auto Expired = [&]() { return TimeBudgetSeconds > 0.0 && FPlatformTime::Seconds() - Started >= TimeBudgetSeconds; };
+		auto Reject = [&]() { ++SkippedCount; bDiscontinuityActive = false; return true; };
+		auto Read = [&](const FVector2D& Point, FSample& Sample)
+		{
+			if (const auto* Cached = Samples.Find(Point)) { Sample = *Cached; return true; }
+			if (Queries >= MaxQueries || Expired()) { return false; }
+			Sample.bValid = Project(Point, Sample.Position, Sample.Normal) && !Sample.Position.ContainsNaN();
+			Sample.Normal = Sample.Normal.ContainsNaN() ? FVector::ZeroVector : Sample.Normal.GetSafeNormal();
+			Samples.Add(Point, Sample); ++Queries; return true;
+		};
+		const double BoundaryTolerance = ApproximationError * 1.e-4;
+		while (Work.EdgeIndex < 2)
+		{
+			if (Expired()) { return false; }
+			auto& A = Work.Starts[Work.EdgeIndex]; auto& B = Work.Ends[Work.EdgeIndex];
+			const FVector2D Mid = (A + B) * 0.5;
+			if ((B - A).SizeSquared() <= FMath::Square(BoundaryTolerance))
+			{
+				FVector2D Cut = Mid;
+				const FVector2D Corners[] = {Work.Triangle.A, Work.Triangle.B, Work.Triangle.C};
+				const int32 Edge = Work.CrossingEdges[Work.EdgeIndex];
+				// If the final bracket still ends at an original edge corner, no
+				// positive-area support of that side was observed inside this bracket.
+				// Keep that exact contact instead of inventing a tiny sliver beside it.
+				for (int32 Endpoint : {Edge, (Edge + 1) % 3})
+				{
+					if (A == Corners[Endpoint] || B == Corners[Endpoint]) { Cut = Corners[Endpoint]; break; }
+				}
+				Work.Cuts[Work.EdgeIndex++] = Cut; Work.EdgeIterations = 0; continue;
+			}
+			if (Work.EdgeIterations >= MaxBoundaryIterations || Mid == A || Mid == B) { return Reject(); }
+			FSample Sample;
+			if (!Read(Mid, Sample)) { return false; }
+			const int32 Side = ClassifySupport(Sample);
+			if (Side == INDEX_NONE) { return Reject(); } // Missing collision or a third support never becomes a bridge.
+			if (Side == ClassifySupport(Samples.FindChecked(A))) { A = Mid; } else { B = Mid; }
+			++Work.EdgeIterations;
+		}
+		if (!Work.bPrepared)
+		{
+			const auto& T = Work.Triangle;
+			const FVector2D Corners[] = {T.A, T.B, T.C};
+			const FVector2D Line = Work.Cuts[1] - Work.Cuts[0];
+			for (int32 Side = 0; Side < 2; ++Side)
+			{
+				auto& Polygon = Work.Polygons[Side];
+				auto AddDistinct = [&Polygon](const FVector2D& Point)
+				{ if (Polygon.IsEmpty() || Polygon.Last() != Point) { Polygon.Add(Point); } };
+				for (int32 Edge = 0; Edge < 3; ++Edge)
+				{
+					if (Work.CornerSides[Edge] == Side) { AddDistinct(Corners[Edge]); }
+					for (int32 Cut = 0; Cut < 2; ++Cut) { if (Work.CrossingEdges[Cut] == Edge) { AddDistinct(Work.Cuts[Cut]); } }
+				}
+				if (Polygon.Num() > 1 && Polygon[0] == Polygon.Last()) { Polygon.Pop(EAllowShrinking::No); }
+				if (Polygon.Num() < 3)
+				{
+					if (Work.DegenerateSide != INDEX_NONE) { return Reject(); }
+					Work.DegenerateSide = Side;
+				}
+			}
+			double SideSigns[2] = {};
+			for (int32 Corner = 0; Corner < 3; ++Corner)
+			{ SideSigns[Work.CornerSides[Corner]] += Cross2D(Line, Corners[Corner] - Work.Cuts[0]); }
+			if (Work.DegenerateSide == INDEX_NONE && (Line.SizeSquared() == 0.0 || SideSigns[0] * SideSigns[1] >= 0.0)) { return Reject(); }
+			const FVector2D Locations[] = {T.A, T.B, T.C, (T.A + T.B) * 0.5, (T.B + T.C) * 0.5,
+				(T.C + T.A) * 0.5, (T.A + T.B + T.C) / 3.0};
+			for (const auto& Point : Locations)
+			{
+				const int32 Side = ClassifySupport(Samples.FindChecked(Point));
+				if (Side == INDEX_NONE) { return Reject(); }
+				if (Work.DegenerateSide != INDEX_NONE)
+				{
+					if (Side == Work.DegenerateSide && !WithinBoundaryContact(Point, Work.Cuts[0], Work.Cuts[1], BoundaryTolerance)) { return Reject(); }
+					continue;
+				}
+				const double Sign = Cross2D(Line, Point - Work.Cuts[0]);
+				if (Sign * SideSigns[Side] < 0.0 && FMath::Abs(Sign) > BoundaryTolerance * Line.Size()) { return Reject(); }
+			}
+			for (int32 Side = 0; Side < 2; ++Side)
+			{
+				auto& Polygon = Work.Polygons[Side];
+				if (Side == Work.DegenerateSide) { continue; }
+				FVector2D Center = FVector2D::ZeroVector;
+				for (const auto& Point : Polygon) { Center += Point; }
+				Center /= Polygon.Num(); Work.Probes.Add({Center, Side});
+				for (const auto& Point : Polygon) { Work.Probes.Add({(Center + Point) * 0.5, Side}); }
+				// Validate both faces close to the inferred straight seam, not just their corners.
+				for (double Fraction : {0.25, 0.5, 0.75})
+				{
+					const FVector2D OnSeam = FMath::Lerp(Work.Cuts[0], Work.Cuts[1], Fraction);
+					// In a thin polygon, motion toward its centroid can be almost
+					// parallel to the seam. Bound the perpendicular inset instead.
+					const double Distance = Line.SizeSquared() > 0.0
+						? FMath::Abs(Cross2D(Line, Center - OnSeam)) / Line.Size() : (Center - OnSeam).Size();
+					if (Distance <= 0.0) { return Reject(); }
+					// A nonzero thin face still needs actual probes, but those probes
+					// must stay inside its own available width. Point contacts use a radial inset.
+					Work.Probes.Add({FMath::Lerp(OnSeam, Center, FMath::Min(0.5, BoundaryTolerance * 8.0 / Distance)), Side});
+				}
+			}
+			Work.bPrepared = true;
+		}
+		while (Work.ProbeIndex < Work.Probes.Num())
+		{
+			if (Expired()) { return false; }
+			const auto Probe = Work.Probes[Work.ProbeIndex]; FSample Sample;
+			if (!Read(Probe.Point, Sample)) { return false; }
+			if (ClassifySupport(Sample) != Probe.Side) { return Reject(); }
+			++Work.ProbeIndex;
+		}
+		const auto& T = Work.Triangle;
+		const FVector PA = Samples.FindChecked(T.A).Position, PB = Samples.FindChecked(T.B).Position, PC = Samples.FindChecked(T.C).Position;
+		const double Area2 = Cross2D(T.B - T.A, T.C - T.A);
+		auto PositionOnPlane = [&](const FVector2D& Point, const FSupportPlane& Plane)
+		{
+			const double B = Cross2D(Point - T.A, T.C - T.A) / Area2;
+			const double C = Cross2D(T.B - T.A, Point - T.A) / Area2;
+			const FVector Position = PA + (PB - PA) * B + (PC - PA) * C;
+			return Position + Work.Axis * (FVector::DotProduct(Plane.Position - Position, Plane.Normal) / FVector::DotProduct(Work.Axis, Plane.Normal));
+		};
+		const int32 Added = FMath::Max(Work.Polygons[0].Num() - 2, 0) + FMath::Max(Work.Polygons[1].Num() - 2, 0);
+		if (SupportedTriangles.Num() + Completed.Num() + Added > TriangleLimit)
+		{ Result = EShapeBuildResult::TooComplex; bFinished = true; bDiscontinuityActive = false; return true; }
+		auto& Patch = SupportedPatches.AddDefaulted_GetRef(); Patch.Triangle = T;
+		Patch.FirstTriangle = SupportedTriangles.Num(); Patch.TriangleCount = Added; Patch.DegenerateSide = Work.DegenerateSide;
+		for (int32 Side = 0; Side < 2; ++Side) { Patch.Planes[Side] = Work.Planes[Side]; Patch.Cuts[Side] = Work.Cuts[Side]; }
+		const FVector2D Corners[] = {T.A, T.B, T.C};
+		for (int32 Corner = 0; Corner < 3; ++Corner)
+		{ Patch.SideSigns[Work.CornerSides[Corner]] += Cross2D(Work.Cuts[1] - Work.Cuts[0], Corners[Corner] - Work.Cuts[0]); }
+		for (int32 Side = 0; Side < 2; ++Side)
+		{
+			const auto& Polygon = Work.Polygons[Side];
+			for (int32 Index = 1; Index + 1 < Polygon.Num(); ++Index)
+			{
+				SupportedTriangles.Add({PositionOnPlane(Polygon[0], Work.Planes[Side]),
+					PositionOnPlane(Polygon[Index], Work.Planes[Side]), PositionOnPlane(Polygon[Index + 1], Work.Planes[Side])});
+			}
+		}
+		bDiscontinuityActive = false; return true;
+	}
+
 	EShapeBuildResult FProjectedShapeBuild::Begin(TConstArrayView<FVector2D> Outline, double SampleSpacing, const FGuid& LayerId,
 		int32 MaxTriangles, double SurfaceErrorTolerance)
 	{
-		Points.Reset(); OutlineIndices.Reset(); Leaves.Reset(); Completed.Reset(); Samples.Reset(); Data.Reset();
+		Points.Reset(); OutlineIndices.Reset(); Leaves.Reset(); Completed.Reset(); SupportedTriangles.Reset(); SupportedPatches.Reset(); Samples.Reset(); Data.Reset();
 		LeafIndex = EmissionIndex = SampleIndex = SkippedCount = ValidSampleCount = 0;
+		SupportEmissionIndex = RecheckIndex = SupportRecheckIndex = 0; bDiscontinuityActive = false; Discontinuity = FDiscontinuityWork();
 		TriangleLimit = FMath::Clamp(MaxTriangles, 1, MaxShapeTriangles);
 		ApproximationError = SurfaceErrorTolerance;
 		bLeafValid = true; bFinished = true;
@@ -478,58 +742,106 @@ namespace UE::ComposableCamera::MeshEditor
 
 	bool FProjectedShapeBuild::Advance(TFunctionRef<bool(const FVector2D&, FVector&)> Project, int32 MaxQueries, double TimeBudgetSeconds)
 	{
+		return AdvanceWithNormals([&](const FVector2D& Point, FVector& Position, FVector& Normal)
+		{ Normal = FVector::ZeroVector; return Project(Point, Position); }, MaxQueries, TimeBudgetSeconds);
+	}
+
+	bool FProjectedShapeBuild::AdvanceWithNormals(TFunctionRef<bool(const FVector2D&, FVector&, FVector&)> Project,
+		int32 MaxQueries, double TimeBudgetSeconds, const FVector& ProjectionDirection)
+	{
 		if (bFinished || MaxQueries <= 0) { return bFinished; }
 		const double Started = FPlatformTime::Seconds();
 		int32 Queries = 0;
-		while (LeafIndex < Leaves.Num())
+		if (LeafIndex < Leaves.Num()) { RecheckIndex = 0; }
+		for (;;)
+		{
+			while (LeafIndex < Leaves.Num())
+			{
+				if (TimeBudgetSeconds > 0.0 && FPlatformTime::Seconds() - Started >= TimeBudgetSeconds) { return false; }
+				if (bDiscontinuityActive)
+				{
+					if (!AdvanceDiscontinuity(Project, Queries, MaxQueries, Started, TimeBudgetSeconds)) { return false; }
+					if (bFinished) { return true; }
+					++LeafIndex; SampleIndex = ValidSampleCount = 0; bLeafValid = true; continue;
+				}
+				const FTriangle Triangle = Leaves[LeafIndex];
+				const FVector2D Locations[] = {Triangle.A, Triangle.B, Triangle.C,
+					(Triangle.A + Triangle.B) * 0.5, (Triangle.B + Triangle.C) * 0.5,
+					(Triangle.C + Triangle.A) * 0.5, (Triangle.A + Triangle.B + Triangle.C) / 3.0};
+				const FVector2D& Point = Locations[SampleIndex];
+				FSample Sample;
+				if (const FSample* Existing = Samples.Find(Point)) { Sample = *Existing; }
+				else
+				{
+					if (Queries >= MaxQueries) { return false; }
+					Sample.bValid = Project(Point, Sample.Position, Sample.Normal) && !Sample.Position.ContainsNaN();
+					Sample.Normal = Sample.Normal.ContainsNaN() ? FVector::ZeroVector : Sample.Normal.GetSafeNormal();
+					Samples.Add(Point, Sample); ++Queries;
+				}
+				bLeafValid &= Sample.bValid;
+				ValidSampleCount += Sample.bValid ? 1 : 0;
+				CurrentVertices[SampleIndex] = Sample.Position;
+				++SampleIndex;
+				if (SampleIndex < static_cast<int32>(UE_ARRAY_COUNT(Locations))) { continue; }
+				double Error = 0.0;
+				if (bLeafValid)
+				{
+					for (int32 Edge = 0; Edge < 3; ++Edge)
+					{
+						Error = FMath::Max(Error, FVector::Distance(CurrentVertices[3 + Edge],
+							(CurrentVertices[Edge] + CurrentVertices[(Edge + 1) % 3]) * 0.5));
+					}
+					Error = FMath::Max(Error, FVector::Distance(CurrentVertices[6],
+						(CurrentVertices[0] + CurrentVertices[1] + CurrentVertices[2]) / 3.0));
+					bool bInvalidBoundary = false;
+					Error = FMath::Max(Error, CachedBoundaryError(Triangle, bInvalidBoundary));
+					bLeafValid &= !bInvalidBoundary;
+				}
+				const double LongestEdgeSquared = FMath::Max3((Triangle.B - Triangle.A).SizeSquared(),
+					(Triangle.C - Triangle.B).SizeSquared(), (Triangle.A - Triangle.C).SizeSquared());
+				const double MinimumEdge = (bLeafValid ? MinimumRefinementEdge : MissingSurfaceRefinementEdge) * ApproximationError;
+				if ((bLeafValid ? Error > ApproximationError : ValidSampleCount > 0)
+					&& LongestEdgeSquared > FMath::Square(MinimumEdge) && Triangle.RefinementDepth < MaxRefinementDepth)
+				{
+					if (Leaves.Num() + 2 > TriangleLimit * 2)
+					{
+						Result = EShapeBuildResult::TooComplex; bFinished = true; return true;
+					}
+					FTriangle First, Second;
+					SplitTriangle(Triangle, First, Second);
+					Leaves.Add(First); Leaves.Add(Second);
+				}
+				else if (bLeafValid && Error <= ApproximationError) { Completed.Add(Triangle); }
+				else if (bLeafValid && BeginDiscontinuity(Triangle, ProjectionDirection)) { continue; }
+				else { ++SkippedCount; }
+				++LeafIndex; SampleIndex = ValidSampleCount = 0; bLeafValid = true;
+			}
+			// A later step search can discover a different face on an earlier leaf's
+			// edge. Revisit it before emission; blindly fanning those new samples bridges the step.
+			bool bRequeued = false;
+			while (RecheckIndex < Completed.Num())
+			{
+				if (TimeBudgetSeconds > 0.0 && FPlatformTime::Seconds() - Started >= TimeBudgetSeconds) { return false; }
+				bool bInvalid = false;
+				if (CachedBoundaryError(Completed[RecheckIndex], bInvalid) > ApproximationError || bInvalid)
+				{
+					if (Leaves.Num() + 1 > TriangleLimit * 2) { Result = EShapeBuildResult::TooComplex; bFinished = true; return true; }
+					Leaves.Add(Completed[RecheckIndex]); Completed.RemoveAt(RecheckIndex, 1, EAllowShrinking::No); bRequeued = true;
+				}
+				else { ++RecheckIndex; }
+			}
+			if (!bRequeued) { break; }
+			RecheckIndex = 0;
+		}
+		while (SupportRecheckIndex < SupportedPatches.Num())
 		{
 			if (TimeBudgetSeconds > 0.0 && FPlatformTime::Seconds() - Started >= TimeBudgetSeconds) { return false; }
-			const FTriangle Triangle = Leaves[LeafIndex];
-			const FVector2D Locations[] = {Triangle.A, Triangle.B, Triangle.C,
-				(Triangle.A + Triangle.B) * 0.5, (Triangle.B + Triangle.C) * 0.5,
-				(Triangle.C + Triangle.A) * 0.5, (Triangle.A + Triangle.B + Triangle.C) / 3.0};
-			const FVector2D& Point = Locations[SampleIndex];
-			FSample Sample;
-			if (const FSample* Existing = Samples.Find(Point)) { Sample = *Existing; }
-			else
+			const auto& Patch = SupportedPatches[SupportRecheckIndex++];
+			if (!ValidateSupportedBoundary(Patch))
 			{
-				if (Queries >= MaxQueries) { return false; }
-				Sample.bValid = Project(Point, Sample.Position) && !Sample.Position.ContainsNaN();
-				Samples.Add(Point, Sample); ++Queries;
+				++SkippedCount;
+				for (int32 Index = 0; Index < Patch.TriangleCount; ++Index) { SupportedTriangles[Patch.FirstTriangle + Index].bValid = false; }
 			}
-			bLeafValid &= Sample.bValid;
-			ValidSampleCount += Sample.bValid ? 1 : 0;
-			CurrentVertices[SampleIndex] = Sample.Position;
-			++SampleIndex;
-			if (SampleIndex < static_cast<int32>(UE_ARRAY_COUNT(Locations))) { continue; }
-			double Error = 0.0;
-			if (bLeafValid)
-			{
-				for (int32 Edge = 0; Edge < 3; ++Edge)
-				{
-					Error = FMath::Max(Error, FVector::Distance(CurrentVertices[3 + Edge],
-						(CurrentVertices[Edge] + CurrentVertices[(Edge + 1) % 3]) * 0.5));
-				}
-				Error = FMath::Max(Error, FVector::Distance(CurrentVertices[6],
-					(CurrentVertices[0] + CurrentVertices[1] + CurrentVertices[2]) / 3.0));
-			}
-			const double LongestEdgeSquared = FMath::Max3((Triangle.B - Triangle.A).SizeSquared(),
-				(Triangle.C - Triangle.B).SizeSquared(), (Triangle.A - Triangle.C).SizeSquared());
-			const double MinimumEdge = (bLeafValid ? MinimumRefinementEdge : MissingSurfaceRefinementEdge) * ApproximationError;
-			if ((bLeafValid ? Error > ApproximationError : ValidSampleCount > 0)
-				&& LongestEdgeSquared > FMath::Square(MinimumEdge) && Triangle.RefinementDepth < MaxRefinementDepth)
-			{
-				if (Leaves.Num() + 2 > TriangleLimit * 2)
-				{
-					Result = EShapeBuildResult::TooComplex; bFinished = true; return true;
-				}
-				FTriangle First, Second;
-				SplitTriangle(Triangle, First, Second);
-				Leaves.Add(First); Leaves.Add(Second);
-			}
-			else if (bLeafValid && Error <= ApproximationError) { Completed.Add(Triangle); }
-			else { ++SkippedCount; }
-			++LeafIndex; SampleIndex = ValidSampleCount = 0; bLeafValid = true;
 		}
 		// Emit only after all refinement samples are known. Both sides of a shared
 		// edge use every cached midpoint, avoiding curved-surface T-junction cracks.
@@ -569,6 +881,16 @@ namespace UE::ComposableCamera::MeshEditor
 				}
 			}
 		}
+		while (SupportEmissionIndex < SupportedTriangles.Num())
+		{
+			if (TimeBudgetSeconds > 0.0 && FPlatformTime::Seconds() - Started >= TimeBudgetSeconds) { return false; }
+			const auto& Triangle = SupportedTriangles[SupportEmissionIndex++];
+			if (!Triangle.bValid) { continue; }
+			if (Data.TriangleLayerIds.Num() >= TriangleLimit) { Result = EShapeBuildResult::TooComplex; bFinished = true; return true; }
+			const int32 Base = Data.Vertices.Num();
+			Data.Vertices.Append({FVector3f(Triangle.A), FVector3f(Triangle.B), FVector3f(Triangle.C)});
+			Data.Indices.Append({Base, Base + 1, Base + 2}); Data.TriangleLayerIds.Add(Layer);
+		}
 		bFinished = true;
 		Result = Data.Indices.IsEmpty() ? EShapeBuildResult::NoSurface
 			: SkippedCount > 0 ? EShapeBuildResult::PartialSurface : EShapeBuildResult::Success;
@@ -583,6 +905,19 @@ namespace UE::ComposableCamera::MeshEditor
 		const EShapeBuildResult Started = Build.Begin(Outline, SampleSpacing, LayerId, MaxTriangles, SurfaceErrorTolerance);
 		if (Started != EShapeBuildResult::Success) { return Started; }
 		Build.Advance(Project, MAX_int32);
+		const EShapeBuildResult Result = Build.GetResult();
+		if (Result == EShapeBuildResult::Success || Result == EShapeBuildResult::PartialSurface) { OutData = Build.TakeData(); }
+		return Result;
+	}
+
+	EShapeBuildResult BuildProjectedShapeWithNormals(TConstArrayView<FVector2D> Outline, double SampleSpacing,
+		const FGuid& LayerId, TFunctionRef<bool(const FVector2D&, FVector&, FVector&)> Project,
+		FComposableCameraMeshSurfaceAuthoringData& OutData, int32 MaxTriangles, double SurfaceErrorTolerance, const FVector& ProjectionDirection)
+	{
+		FProjectedShapeBuild Build;
+		const EShapeBuildResult Started = Build.Begin(Outline, SampleSpacing, LayerId, MaxTriangles, SurfaceErrorTolerance);
+		if (Started != EShapeBuildResult::Success) { return Started; }
+		Build.AdvanceWithNormals(Project, MAX_int32, 0.0, ProjectionDirection);
 		const EShapeBuildResult Result = Build.GetResult();
 		if (Result == EShapeBuildResult::Success || Result == EShapeBuildResult::PartialSurface) { OutData = Build.TakeData(); }
 		return Result;

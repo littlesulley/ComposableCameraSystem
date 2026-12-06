@@ -4,6 +4,15 @@
 
 #include "Algo/Reverse.h"
 #include "Editor.h"
+#include "EditorModeManager.h"
+#include "EditorViewportClient.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/Level.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "Framework/Application/SlateApplication.h"
+#include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
 #include "PropertyHandle.h"
 #include "IDetailCustomization.h"
@@ -17,6 +26,7 @@
 #include "MeshCamera/ComposableCameraMeshLayerModeToolkit.h"
 #include "MeshCamera/ComposableCameraMeshLayerShapes.h"
 #include "MeshCamera/ComposableCameraMeshLayerAuthoringIndex.h"
+#include "MeshCamera/ComposableCameraMeshLayerEditPreview.h"
 #include "MeshCamera/ComposableCameraMeshLayerToolSettings.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceTypes.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceStorageActor.h"
@@ -24,11 +34,41 @@
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
+#include "Slate/SceneViewport.h"
 #include "UObject/UnrealType.h"
 #include "UObject/GCObject.h"
 
 namespace
 {
+	class FShapeDragModeTools final : public FEditorModeTools
+	{
+	public:
+		explicit FShapeDragModeTools(UWorld& World) : FixtureWorld(&World) {}
+		virtual UWorld* GetWorld() const override { return FixtureWorld.Get(); }
+	private:
+		TWeakObjectPtr<UWorld> FixtureWorld;
+	};
+	class FShapeDragViewportClient final : public FEditorViewportClient
+	{
+	public:
+		explicit FShapeDragViewportClient(FShapeDragModeTools& Tools) : FEditorViewportClient(&Tools), FixtureWorld(Tools.GetWorld()) {}
+		virtual ~FShapeDragViewportClient() override { Viewport = nullptr; }
+		virtual UWorld* GetWorld() const override { return FixtureWorld.Get(); }
+	private:
+		TWeakObjectPtr<UWorld> FixtureWorld;
+	};
+	class FShapeDragViewport final : public FSceneViewport
+	{
+	public:
+		explicit FShapeDragViewport(FEditorViewportClient& Client) : FSceneViewport(&Client, nullptr) {}
+		virtual FIntPoint GetSizeXY() const override { return FIntPoint(640, 480); }
+		virtual int32 GetMouseX() const override { return Mouse.X; }
+		virtual int32 GetMouseY() const override { return Mouse.Y; }
+		virtual bool KeyState(FKey Key) const override { return bLeftDown && Key == EKeys::LeftMouseButton; }
+		FIntPoint Mouse = FIntPoint(320, 240);
+		bool bLeftDown = false;
+	};
+
 	double ShapeArea(const FComposableCameraMeshSurfaceAuthoringData& Data)
 	{
 		double Area = 0.0;
@@ -453,6 +493,189 @@ bool FComposableCameraMeshShapeCurvatureTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshShapeStepTest,
+	"ComposableCameraSystem.Editor.MeshCamera.ShapeStepDiscontinuity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraMeshShapeStepTest::RunTest(const FString&)
+{
+	using namespace UE::ComposableCamera::MeshEditor;
+	const TArray<FVector2D> Outline = {FVector2D(0, 0), FVector2D(100, 0), FVector2D(0, 100)};
+	const FGuid LayerId = FGuid::NewGuid();
+	TArray<FComposableCameraMeshLayerDefinition> Layers; Layers.AddDefaulted(); Layers[0].LayerId = LayerId;
+	struct FStepCase { double EdgeX, EdgeSlope, FloorSlopeX, FloorSlopeY, Error; };
+	for (const FStepCase& Case : {FStepCase{45.3, 0, 0, 0, 1}, FStepCase{45.3, 0.35, 0.12, -0.08, 1},
+		FStepCase{45.3, 0, 0, 0, 0.25}, FStepCase{50, 0, 0, 0, 1}, FStepCase{50, 0, 0, 0, 0.25},
+		FStepCase{49.999, 0, 0, 0, 1}, FStepCase{50.001, 0, 0, 0, 1}, FStepCase{50, 1, 0, 0, 1}})
+	{
+		auto BaseHeight = [&](const FVector2D& Point) { return Case.FloorSlopeX * Point.X + Case.FloorSlopeY * Point.Y; };
+		auto Height = [&](const FVector2D& Point) { return BaseHeight(Point) + (Point.X + Case.EdgeSlope * Point.Y < Case.EdgeX ? 0.0 : 20.0); };
+		const FVector Normal = FVector(-Case.FloorSlopeX, -Case.FloorSlopeY, 1).GetSafeNormal();
+		auto Project = [&](const FVector2D& Point, FVector& Position, FVector& SurfaceNormal)
+		{
+			Position = FVector(Point.X, Point.Y, Height(Point)); SurfaceNormal = Normal; return true;
+		};
+		FComposableCameraMeshSurfaceAuthoringData Immediate;
+		if (!TestTrue(FString::Printf(TEXT("Supported stair boundary X+%.2fY=%.3f completes with error %.2f"), Case.EdgeSlope, Case.EdgeX, Case.Error),
+			BuildProjectedShapeWithNormals(Outline, 1000, LayerId, Project, Immediate, 16384, Case.Error) == EShapeBuildResult::Success)) { return false; }
+		if (!TestTrue(TEXT("Supported treads retain the complete painted footprint"), Immediate.IsConsistent()
+			&& FMath::IsNearlyEqual(ShapeArea(Immediate), 5000.0, 0.02))) { return false; }
+		bool bBridgedTreads = false;
+		for (int32 Index = 0; Index < Immediate.Indices.Num(); Index += 3)
+		{
+			const FVector First(Immediate.Vertices[Immediate.Indices[Index]]);
+			const double FirstOffset = First.Z - BaseHeight(FVector2D(First.X, First.Y));
+			for (int32 Corner = 0; Corner < 3; ++Corner)
+			{
+				const FVector Point(Immediate.Vertices[Immediate.Indices[Index + Corner]]);
+				const double Offset = Point.Z - BaseHeight(FVector2D(Point.X, Point.Y));
+				bBridgedTreads |= !FMath::IsNearlyEqual(Offset, FirstOffset, 0.001)
+					|| !(FMath::IsNearlyEqual(Offset, 0.0, 0.001) || FMath::IsNearlyEqual(Offset, 20.0, 0.001));
+			}
+		}
+		TestFalse(TEXT("Every output triangle stays on one actual tread instead of creating a ramp"), bBridgedTreads);
+		FComposableCameraMeshSurfaceRuntimeData Runtime;
+		Runtime.Vertices = Immediate.Vertices; Runtime.Indices = Immediate.Indices;
+		Runtime.TriangleLayerIndices.Init(0, Immediate.TriangleLayerIds.Num()); Runtime.RebuildSpatialIndex();
+		for (double Y : {5.0, 25.0, 45.0})
+		{
+			for (double Offset : {-2.0, -0.8, -0.1, -0.05, 0.05, 0.1, 0.8, 2.0})
+			{
+				const FVector2D Point(Case.EdgeX - Case.EdgeSlope * Y + Offset, Y);
+				TArray<int32, TInlineAllocator<16>> Hits; FVector Surface; double Distance = 0;
+				TestTrue(TEXT("Strict runtime height-band probes remain covered on both sides of each step"),
+					Runtime.QueryLocalRayLayers(FVector(Point.X, Point.Y, Height(Point) + 5), FVector::DownVector, 10, 10,
+						Layers, Hits, Surface, Distance) && FMath::Abs(Surface.Z - Height(Point)) <= 0.01);
+			}
+		}
+		FProjectedShapeBuild Budgeted; Budgeted.Begin(Outline, 1000, LayerId, 16384, Case.Error);
+		int32 Advances = 0; bool bRepeated = false; TSet<FVector2D> Queried;
+		while (!Budgeted.IsFinished() && Advances++ < 100000)
+		{
+			int32 Queries = 0;
+			Budgeted.AdvanceWithNormals([&](const FVector2D& Point, FVector& Position, FVector& SurfaceNormal)
+			{
+				++Queries; bRepeated |= Queried.Contains(Point); Queried.Add(Point); return Project(Point, Position, SurfaceNormal);
+			}, 1);
+			if (!TestTrue(TEXT("Discontinuity searches obey a one-query resume budget"), Queries <= 1)) { return false; }
+		}
+		if (!TestTrue(TEXT("Stair splitting finishes under incremental advancement"), Budgeted.IsFinished()
+			&& Budgeted.GetResult() == EShapeBuildResult::Success)) { return false; }
+		TestFalse(TEXT("Shared stair edge samples reuse collision results"), bRepeated);
+		const auto Incremental = Budgeted.TakeData();
+		TestTrue(TEXT("Budgeting cannot change stair topology, heights or ownership"), Incremental.Vertices == Immediate.Vertices
+			&& Incremental.Indices == Immediate.Indices && Incremental.TriangleLayerIds == Immediate.TriangleLayerIds);
+		FComposableCameraMeshSurfaceAuthoringData Preserved = Immediate;
+		TestTrue(TEXT("Stair refinement still obeys the triangle cap"), BuildProjectedShapeWithNormals(Outline, 1000, LayerId,
+			Project, Preserved, 4, Case.Error) == EShapeBuildResult::TooComplex);
+		TestTrue(TEXT("Stair density rejection preserves prior source atomically"), Preserved.Vertices == Immediate.Vertices
+			&& Preserved.Indices == Immediate.Indices && Preserved.TriangleLayerIds == Immediate.TriangleLayerIds);
+		TestTrue(TEXT("Extra stair polygons count toward the final output cap"), BuildProjectedShapeWithNormals(Outline, 1000, LayerId,
+			Project, Preserved, Immediate.TriangleLayerIds.Num() - 1, Case.Error) == EShapeBuildResult::TooComplex);
+		TestTrue(TEXT("Late stair output rejection also preserves prior source"), Preserved.Vertices == Immediate.Vertices
+			&& Preserved.Indices == Immediate.Indices && Preserved.TriangleLayerIds == Immediate.TriangleLayerIds);
+	}
+	FComposableCameraMeshSurfaceAuthoringData Gap;
+	TestTrue(TEXT("A real unsupported gap remains partial even with surface normals"), BuildProjectedShapeWithNormals(Outline, 1000, LayerId,
+		[](const FVector2D& Point, FVector& Position, FVector& Normal)
+		{
+			Position = FVector(Point.X, Point.Y, Point.X < 45.3 ? 0 : 20); Normal = FVector::UpVector;
+			return Point.X < 43.3 || Point.X > 47.3;
+		}, Gap) == EShapeBuildResult::PartialSurface);
+	TestFalse(TEXT("Stair repair cannot paint a real unsupported gap"), ShapeCoversPoint(Gap, LayerId, FVector2D(45.3, 25)));
+	TestTrue(TEXT("Supported neighborhoods beside a real gap remain paintable"), ShapeCoversPoint(Gap, LayerId, FVector2D(35, 25))
+		&& ShapeCoversPoint(Gap, LayerId, FVector2D(55, 25)));
+	FComposableCameraMeshSurfaceAuthoringData NarrowGap;
+	TestTrue(TEXT("A missing sample discovered inside step-boundary bisection rejects repair"), BuildProjectedShapeWithNormals(Outline, 1000, LayerId,
+		[](const FVector2D& Point, FVector& Position, FVector& Normal)
+		{
+			Position = FVector(Point.X, Point.Y, Point.X < 45.3 ? 0 : 20); Normal = FVector::UpVector;
+			return FMath::Abs(Point.X - 45.3) >= 0.01;
+		}, NarrowGap) == EShapeBuildResult::PartialSurface);
+	TestFalse(TEXT("Boundary recovery leaves an observed narrow floor gap unpainted"),
+		ShapeCoversPoint(NarrowGap, LayerId, FVector2D(45.3, 25)));
+	FComposableCameraMeshSurfaceAuthoringData AlignedGap;
+	TestTrue(TEXT("Aligned-boundary recovery rejects an observed real gap at a subdivision edge"), BuildProjectedShapeWithNormals(Outline, 1000, LayerId,
+		[](const FVector2D& Point, FVector& Position, FVector& Normal)
+		{
+			Position = FVector(Point.X, Point.Y, Point.X < 50.0 ? 0 : 20); Normal = FVector::UpVector;
+			return FMath::Abs(Point.X - 50.0) >= 0.01;
+		}, AlignedGap) == EShapeBuildResult::PartialSurface);
+	TestFalse(TEXT("Aligned-boundary recovery does not fill the real gap"), ShapeCoversPoint(AlignedGap, LayerId, FVector2D(50, 25)));
+	TestTrue(TEXT("Supported neighborhoods survive beside an aligned real gap"), ShapeCoversPoint(AlignedGap, LayerId, FVector2D(40, 25))
+		&& ShapeCoversPoint(AlignedGap, LayerId, FVector2D(60, 25)));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshShapeAlignedBrushStepsTest,
+	"ComposableCameraSystem.Editor.MeshCamera.ShapeAlignedBrushSteps",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraMeshShapeAlignedBrushStepsTest::RunTest(const FString&)
+{
+	using namespace UE::ComposableCamera::MeshEditor;
+	// Match the real Brush's 12-gon, spacing and cap. The center seam crosses
+	// triangulation vertices/edges; rejecting a negligible side must not erase its large neighbor.
+	TArray<FVector2D> Outline; BuildCircleOutline(FVector2D::ZeroVector, 30.0, 12, Outline);
+	const FGuid LayerId = FGuid::NewGuid();
+	auto Height = [](const FVector2D& Point) { return 20.0 * FMath::FloorToInt(Point.X / 30.0); };
+	auto Project = [&](const FVector2D& Point, FVector& Position, FVector& Normal)
+	{
+		Position = FVector(Point.X, Point.Y, Height(Point)); Normal = FVector::UpVector; return true;
+	};
+	FComposableCameraMeshSurfaceAuthoringData Immediate;
+	if (!TestTrue(TEXT("Aligned Brush stair footprint completes within its ordinary triangle cap"),
+		BuildProjectedShapeWithNormals(Outline, 15, LayerId, Project, Immediate, 4096) == EShapeBuildResult::Success)) { return false; }
+	if (!TestTrue(TEXT("Aligned Brush retains its full 12-gon area and bounded source"), Immediate.IsConsistent()
+		&& Immediate.TriangleLayerIds.Num() <= 4096 && FMath::IsNearlyEqual(ShapeArea(Immediate), 2700.0, 0.02))) { return false; }
+	bool bInvalidTread = false;
+	for (int32 Index = 0; Index < Immediate.Indices.Num(); Index += 3)
+	{
+		const FVector A(Immediate.Vertices[Immediate.Indices[Index]]);
+		const FVector B(Immediate.Vertices[Immediate.Indices[Index + 1]]);
+		const FVector C(Immediate.Vertices[Immediate.Indices[Index + 2]]);
+		bInvalidTread |= !FMath::IsNearlyEqual(A.Z, B.Z, 0.001) || !FMath::IsNearlyEqual(A.Z, C.Z, 0.001)
+			|| !FMath::IsNearlyEqual(A.Z, FMath::GridSnap(A.Z, 20.0), 0.001);
+		const FVector Center = (A + B + C) / 3.0;
+		// Cut locations have finite precision; compare triangle interiors outside that seam band.
+		if (FMath::Abs(Center.X - FMath::GridSnap(Center.X, 30.0)) > 0.001)
+		{ bInvalidTread |= !FMath::IsNearlyEqual(Center.Z, Height(FVector2D(Center.X, Center.Y)), 0.001); }
+	}
+	TestFalse(TEXT("Aligned Brush triangles lie on real treads without a connecting ramp"), bInvalidTread);
+	TArray<FComposableCameraMeshLayerDefinition> Layers; Layers.AddDefaulted(); Layers[0].LayerId = LayerId;
+	FComposableCameraMeshSurfaceRuntimeData Runtime;
+	Runtime.Vertices = Immediate.Vertices; Runtime.Indices = Immediate.Indices;
+	Runtime.TriangleLayerIndices.Init(0, Immediate.TriangleLayerIds.Num()); Runtime.RebuildSpatialIndex();
+	for (double Y : {-7.0, 0.0, 7.0})
+	{
+		for (double X : {-2.0, -0.8, -0.1, -0.05, 0.05, 0.1, 0.8, 2.0})
+		{
+			const FVector2D Point(X, Y); TArray<int32, TInlineAllocator<16>> Hits; FVector Surface; double Distance = 0;
+			TestTrue(FString::Printf(TEXT("Aligned Brush strict ground query at X=%.2f Y=%.2f stays on its tread"), X, Y),
+				Runtime.QueryLocalRayLayers(FVector(X, Y, Height(Point) + 5), FVector::DownVector, 10, 10,
+					Layers, Hits, Surface, Distance) && FMath::Abs(Surface.Z - Height(Point)) <= 0.01);
+		}
+	}
+	FProjectedShapeBuild Budgeted; Budgeted.Begin(Outline, 15, LayerId, 4096);
+	int32 Advances = 0; bool bRepeated = false; TSet<FVector2D> Queried;
+	while (!Budgeted.IsFinished() && Advances++ < 100000)
+	{
+		int32 Queries = 0;
+		Budgeted.AdvanceWithNormals([&](const FVector2D& Point, FVector& Position, FVector& Normal)
+		{
+			++Queries; bRepeated |= Queried.Contains(Point); Queried.Add(Point); return Project(Point, Position, Normal);
+		}, 1);
+		if (!TestTrue(TEXT("Aligned seam work obeys its one-query resume budget"), Queries <= 1)) { return false; }
+	}
+	if (!TestTrue(TEXT("Aligned Brush completes incrementally"), Budgeted.IsFinished()
+		&& Budgeted.GetResult() == EShapeBuildResult::Success && Advances > 1)) { return false; }
+	TestFalse(TEXT("Aligned shared edges reuse cached collision samples"), bRepeated);
+	const auto Incremental = Budgeted.TakeData();
+	TestTrue(TEXT("One-query scheduling preserves aligned Brush geometry and ownership"), Incremental.Vertices == Immediate.Vertices
+		&& Incremental.Indices == Immediate.Indices && Incremental.TriangleLayerIds == Immediate.TriangleLayerIds);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshShapeCreationTest,
 	"ComposableCameraSystem.Editor.MeshCamera.ShapeCreationPreview",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -647,7 +870,13 @@ bool FComposableCameraMeshShapeEditingTest::RunTest(const FString&)
 	TestTrue(TEXT("Preview preserves committed Shape"), Mode.Settings->WorkingData.Shapes[0].ControlPoints[1].Equals(FVector2D(250.0, 250.0)));
 	Mode.InputKey(nullptr, nullptr, EKeys::Escape, IE_Pressed);
 	TestFalse(TEXT("Esc cancels edit drag"), Mode.bEditingShape);
-	TestTrue(TEXT("Existing Shape replacement queues before deletion"), Mode.QueueShapeCreation(Shape, nullptr));
+	Shape.ControlPoints[1] += FVector2D(20.0, 20.0);
+	if (!TestTrue(TEXT("Changed Shape replacement queues before deletion"), Mode.QueueShapeCreation(Shape, nullptr) && Mode.IsCreatingShapes())) { return false; }
+	const int32 PendingCount = Mode.PendingShapes.Num();
+	const auto* PendingReplacement = Mode.PendingShapes.Last().Get();
+	TestTrue(TEXT("A no-op request cannot discard an already queued real replacement"),
+		Mode.QueueShapeCreation(Mode.Settings->WorkingData.Shapes[0], nullptr) && Mode.PendingShapes.Num() == PendingCount
+		&& Mode.PendingShapes.Last().Get() == PendingReplacement);
 	Mode.DeleteSelectedShape();
 	TestFalse(TEXT("Delete cancels pending replacement so it cannot resurrect the Shape"), Mode.IsCreatingShapes());
 	TestFalse(TEXT("Deleting Shape removes its entire region"), ShapeCoversPoint(Mode.Settings->WorkingData, Shape.LayerId, FVector2D(240.0, 240.0)));
@@ -671,7 +900,140 @@ bool FComposableCameraMeshShapeEditingTest::RunTest(const FString&)
 	Mode.UpdateEditPreview();
 	TestTrue(TEXT("Interior drag translates whole polygon"), Mode.EditShape.ControlPoints[0].Equals(FVector2D(30.0, 40.0)) && Mode.EditShape.ControlPoints[1].Equals(FVector2D(230.0, 40.0)));
 	Mode.CancelInteraction();
-	return true;
+	// Exercise the actual Select press/move/release handlers with native cursor
+	// deprojection and collision, rather than assigning EditShape then committing it.
+	if (!TestNotNull(TEXT("Editor exists for drag commit"), GEditor)
+		|| !TestFalse(TEXT("Shape drag fixture requires no active editor transaction"), GEditor->IsTransactionActive())
+		|| !TestTrue(TEXT("Slate exists for native viewport deprojection"), FSlateApplication::IsInitialized())) { return false; }
+	{
+		FComposableCameraMeshLayerEdMode OverlayMode;
+		OverlayMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
+		OverlayMode.Settings->Layers.AddDefaulted(); OverlayMode.Settings->NormalizeLayers();
+		FComposableCameraMeshAuthoredShape RetainedShape;
+		RetainedShape.ShapeId = FGuid::NewGuid(); RetainedShape.LayerId = OverlayMode.Settings->GetActiveLayerId();
+		RetainedShape.ControlPoints = {FVector2D::ZeroVector, FVector2D(200, 200)};
+		TArray<FVector2D> RetainedOutline; BuildShapeOutline(RetainedShape, RetainedOutline);
+		FComposableCameraMeshSurfaceAuthoringData RetainedGeometry;
+		BuildProjectedShape(RetainedOutline, 1000, RetainedShape.LayerId,
+			[](const FVector2D& Point, FVector& Position) { Position = FVector(Point.X, Point.Y, 0); return true; }, RetainedGeometry);
+		AppendShapeGeometry(OverlayMode.Settings->WorkingData, RetainedGeometry, RetainedShape.ShapeId);
+		OverlayMode.Settings->WorkingData.Shapes.Add(RetainedShape); OverlayMode.Settings->TouchDocument();
+		OverlayMode.bVisualizationDirty = false;
+		FComposableCameraMeshEraseStamp Partial; Partial.Center = FVector(100, 100, 0); Partial.Radius = 20; Partial.Depth = 10;
+		if (!TestTrue(TEXT("Partial Erase cuts the retained Shape"), EraseShapeGeometry(OverlayMode.Settings->WorkingData, RetainedShape.LayerId, Partial))) { return false; }
+		OverlayMode.RebuildShapeOverlays();
+		TestEqual(TEXT("Partly erased Shapes retain their editable outline"), OverlayMode.ShapeOverlays.Num(), 1);
+		const auto BeforeFullErase = OverlayMode.Settings->WorkingData;
+		OverlayMode.BeginStroke();
+		FComposableCameraMeshEraseStamp Full = Partial; Full.Radius = 500;
+		if (!TestTrue(TEXT("Full Erase removes the remaining Shape surface"), EraseShapeGeometry(OverlayMode.Settings->WorkingData, RetainedShape.LayerId, Full)))
+		{ OverlayMode.FinishStroke(true); return false; }
+		OverlayMode.Settings->TouchDocument(); OverlayMode.FinishStroke(false, true);
+		TestEqual(TEXT("Completed Erase removes its unpickable outline immediately"), OverlayMode.ShapeOverlays.Num(), 0);
+		TestTrue(TEXT("Empty Shape retains its source identity and both erasure masks"), OverlayMode.Settings->WorkingData.Shapes.Num() == 1
+			&& OverlayMode.Settings->WorkingData.Shapes[0].ShapeId == RetainedShape.ShapeId
+			&& OverlayMode.Settings->WorkingData.Shapes[0].Erasures.Num() == 2);
+		OverlayMode.RebuildShapeOverlays();
+		TestEqual(TEXT("Reload-style overlay rebuild also excludes an empty retained Shape"), OverlayMode.ShapeOverlays.Num(), 0);
+		GEditor->RegisterForUndo(&OverlayMode); GEditor->UndoTransaction(); GEditor->UnregisterForUndo(&OverlayMode);
+		TestTrue(TEXT("Undo restores exact partially erased source"), OverlayMode.Settings->WorkingData.Vertices == BeforeFullErase.Vertices
+			&& OverlayMode.Settings->WorkingData.Indices == BeforeFullErase.Indices
+			&& OverlayMode.Settings->WorkingData.TriangleShapeIds == BeforeFullErase.TriangleShapeIds
+			&& OverlayMode.Settings->WorkingData.Shapes.Num() == 1 && OverlayMode.Settings->WorkingData.Shapes[0].Erasures.Num() == 1);
+		TestEqual(TEXT("Undo restores the selectable Shape outline"), OverlayMode.ShapeOverlays.Num(), 1);
+		TestEqual(TEXT("Undo restores picking without filling the erased hole"), FindShapeOnRay(OverlayMode.Settings->WorkingData,
+			RetainedShape.LayerId, FVector(20, 20, 1000), -FVector::UpVector), RetainedShape.ShapeId);
+		TestFalse(TEXT("The retained hole remains unpickable after Undo"), FindShapeOnRay(OverlayMode.Settings->WorkingData,
+			RetainedShape.LayerId, FVector(100, 100, 1000), -FVector::UpVector).IsValid());
+	}
+	UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
+	if (!TestNotNull(TEXT("Shape drag world exists"), World)) { return false; }
+	const bool bDragResult = [this, World]()
+	{
+		const TSharedPtr<FShapeDragModeTools> Owner = MakeShared<FShapeDragModeTools>(*World);
+		FShapeDragViewportClient Client(*Owner);
+		FShapeDragViewport Viewport(Client); Client.Viewport = &Viewport;
+		Client.SetViewLocation(FVector(0, 0, 1000)); Client.SetViewRotation(FRotator(-90, 0, 0));
+		FComposableCameraMeshLayerEdMode DragMode; DragMode.Owner = Owner.Get();
+		DragMode.TargetLevel = World->PersistentLevel;
+		DragMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
+		DragMode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();
+		DragMode.Settings->Layers.AddDefaulted(); DragMode.Settings->NormalizeLayers();
+		DragMode.Settings->Tool = EComposableCameraMeshDrawTool::Select; DragMode.Settings->ShapeGridSize = 10;
+		const FGuid LayerId = DragMode.Settings->GetActiveLayerId();
+		AActor* Floor = World->SpawnActor<AActor>();
+		if (!TestNotNull(TEXT("Shape drag floor exists"), Floor)) { return false; }
+		auto* FloorMesh = NewObject<UStaticMeshComponent>(Floor); Floor->SetRootComponent(FloorMesh); Floor->AddInstanceComponent(FloorMesh);
+		auto* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		if (!TestNotNull(TEXT("Shape drag floor mesh is available"), Cube)) { return false; }
+		FloorMesh->SetMobility(EComponentMobility::Movable); FloorMesh->SetStaticMesh(Cube);
+		FloorMesh->SetRelativeScale3D(FVector(40, 40, 0.1)); Floor->SetActorLocation(FVector(0, 0, -5));
+		FloorMesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly); FloorMesh->SetCollisionResponseToAllChannels(ECR_Ignore);
+		FloorMesh->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block); FloorMesh->RegisterComponent();
+		FComposableCameraMeshAuthoredShape Rectangle; Rectangle.ShapeId = FGuid::NewGuid(); Rectangle.LayerId = LayerId;
+		Rectangle.ControlPoints = {FVector2D(-100, -100), FVector2D(100, 100)};
+		TArray<FVector2D> Outline; BuildShapeOutline(Rectangle, Outline);
+		FComposableCameraMeshSurfaceAuthoringData Geometry;
+		if (!TestTrue(TEXT("Initial rectangle projects"), BuildProjectedShape(Outline, Rectangle.SampleSpacing, LayerId,
+			[](const FVector2D& Point, FVector& Position) { Position = FVector(Point.X, Point.Y, 0); return true; }, Geometry)
+			== EShapeBuildResult::Success)) { return false; }
+		AppendShapeGeometry(DragMode.Settings->WorkingData, Geometry, Rectangle.ShapeId);
+		DragMode.Settings->WorkingData.Shapes.Add(Rectangle); DragMode.Settings->TouchDocument();
+		DragMode.SavedRevision = DragMode.Settings->DocumentRevision;
+		DragMode.AuthoringIndex->Build(DragMode.Settings->WorkingData);
+		BuildAuthoringVisualization(DragMode.Settings->WorkingData, DragMode.Settings->Layers, DragMode.Visualization);
+		DragMode.bVisualizationDirty = false;
+		if (!TestTrue(TEXT("Initial rectangle has actual filled preview"), DragMode.EditPreview->Update(*World->PersistentLevel,
+			FTransform::Identity, DragMode.Visualization, DragMode.Settings->Layers))) { return false; }
+		DragMode.bEditPreviewDirty = false; DragMode.PreviewRevision = DragMode.Settings->DocumentRevision; DragMode.RememberPreview();
+		const FGuid BeforeClickRevision = DragMode.Settings->DocumentRevision;
+		Viewport.bLeftDown = true;
+		if (!TestTrue(TEXT("Select click starts editing"), DragMode.InputKey(&Client, nullptr, EKeys::LeftMouseButton, IE_Pressed) && DragMode.bEditingShape)) { return false; }
+		Viewport.bLeftDown = false;
+		TestTrue(TEXT("Releasing without movement is consumed"), DragMode.InputKey(&Client, &Viewport, EKeys::LeftMouseButton, IE_Released));
+		TestFalse(TEXT("Selection-only click queues no projection or coverage work"), DragMode.IsCreatingShapes());
+		TestTrue(TEXT("Selection-only click preserves source and revision"), DragMode.Settings->DocumentRevision == BeforeClickRevision
+			&& DragMode.Settings->WorkingData.Shapes[0].ControlPoints == Rectangle.ControlPoints);
+		TestFalse(TEXT("Selection-only click does not dirty the document"), DragMode.IsDirty());
+		Viewport.bLeftDown = true;
+		// No hit-proxy argument: Select exercises its real interior ray-pick fallback.
+		if (!TestTrue(TEXT("Select press consumes the rectangle"), DragMode.InputKey(&Client, nullptr, EKeys::LeftMouseButton, IE_Pressed))
+			|| !TestTrue(TEXT("Select press starts editing the same Shape"), DragMode.bEditingShape && DragMode.SelectedShapeId == Rectangle.ShapeId)) { return false; }
+		Viewport.Mouse.X += 160;
+		if (!TestTrue(TEXT("Captured mouse movement updates the rectangle"), DragMode.CapturedMouseMove(&Client, &Viewport, Viewport.Mouse.X, Viewport.Mouse.Y))) { return false; }
+		const auto MovedControls = DragMode.EditShape.ControlPoints;
+		const FVector2D MovedCenter = (MovedControls[0] + MovedControls[1]) * 0.5;
+		if (!TestTrue(TEXT("Drag moves beyond the old footprint and previews valid floor"), DragMode.bHasHoverHit && MovedCenter.Size() > 200)) { return false; }
+		TestTrue(TEXT("Captured movement leaves committed source untouched"), DragMode.Settings->WorkingData.Shapes[0].ControlPoints == Rectangle.ControlPoints);
+		Viewport.bLeftDown = false;
+		if (!TestTrue(TEXT("Mouse release consumes and queues the replacement"), DragMode.InputKey(&Client, &Viewport, EKeys::LeftMouseButton, IE_Released)
+			&& !DragMode.bEditingShape && DragMode.IsCreatingShapes())) { return false; }
+		const double Deadline = FPlatformTime::Seconds() + 5;
+		while (DragMode.IsCreatingShapes() && FPlatformTime::Seconds() < Deadline)
+		{ DragMode.AdvanceShapeCreation(); FPlatformProcess::SleepNoStats(0.001f); }
+		DragMode.EditPreview->AdvanceQueuedUpdates(*World->PersistentLevel, FTransform::Identity, DragMode.Settings->Layers, 0);
+		if (!TestFalse(TEXT("Released replacement completes"), DragMode.IsCreatingShapes())
+			|| !TestEqual(TEXT("Replacement retains one Shape record"), DragMode.Settings->WorkingData.Shapes.Num(), 1)) { return false; }
+		const auto& Committed = DragMode.Settings->WorkingData.Shapes[0];
+		TestTrue(TEXT("Committed controls retain the previewed move and stable GUID"), Committed.ShapeId == Rectangle.ShapeId && Committed.ControlPoints == MovedControls);
+		TestTrue(TEXT("Source covers moved center"), ShapeCoversPoint(DragMode.Settings->WorkingData, LayerId, MovedCenter));
+		TestFalse(TEXT("Source no longer covers old center"), ShapeCoversPoint(DragMode.Settings->WorkingData, LayerId, FVector2D::ZeroVector));
+		FComposableCameraMeshSurfaceAuthoringData Visible;
+		TArray<UComposableCameraMeshLayerEditPreviewComponent*> Components;
+		if (auto* PreviewActor = DragMode.EditPreview->GetActor()) { PreviewActor->GetComponents(Components); }
+		for (const auto* Component : Components)
+		{
+			const int32 Base = Visible.Vertices.Num();
+			for (const auto& Vertex : Component->GetVertices()) { Visible.Vertices.Add(Vertex.Position); }
+			for (uint32 VertexIndex : Component->GetIndices()) { Visible.Indices.Add(Base + static_cast<int32>(VertexIndex)); }
+		}
+		Visible.TriangleLayerIds.Init(LayerId, Visible.Indices.Num() / 3);
+		TestTrue(TEXT("Actual preview fill follows committed rectangle"), ShapeCoversPoint(Visible, LayerId, MovedCenter));
+		TestFalse(TEXT("Actual preview fill clears old rectangle footprint"), ShapeCoversPoint(Visible, LayerId, FVector2D::ZeroVector));
+		TestTrue(TEXT("Successful drag marks the source dirty"), DragMode.IsDirty());
+		return true;
+	}();
+	World->DestroyWorld(false); return bDragResult;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshEraseBroadPhaseTest,

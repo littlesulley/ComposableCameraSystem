@@ -30,6 +30,11 @@
 #include "UObject/Package.h"
 #include "UObject/Class.h"
 
+namespace UE::ComposableCamera::MeshEditor
+{
+	bool IsShapeTaskSnapshotForTesting(const FComposableCameraMeshShapeCreationTask* Task, const FGuid& Revision);
+}
+
 namespace
 {
 	using namespace UE::ComposableCamera::MeshEditor;
@@ -417,13 +422,234 @@ bool FComposableCameraMeshRealtimeEditingTest::RunTest(const FString&)
 		{ Mode.AdvanceShapeCreation(); FPlatformProcess::SleepNoStats(0.001f); }
 		Mode.EditPreview->AdvanceQueuedUpdates(*World->PersistentLevel, FTransform::Identity, Mode.Settings->Layers, 0);
 		if (!TestTrue(TEXT("Budgeted Shape commit installs complete source"), !Mode.IsCreatingShapes() && Mode.HasSelectedShape())) { return false; }
-		Mode.PreviewRevision = Mode.Settings->DocumentRevision; Mode.RememberPreview();
+		TestTrue(TEXT("Shape completion advances preview identity and installs its ready source index"),
+			Mode.PreviewRevision == Mode.Settings->DocumentRevision && Mode.AuthoringIndex->IsCurrent(Mode.Settings->WorkingData));
+		Mode.RememberPreview();
+		TestTrue(TEXT("Completed Shape immediately supports the next edit's immutable checkpoint"),
+			Mode.EditingCheckpoint && Mode.EditingCheckpoint->Revision == Mode.Settings->DocumentRevision);
 		Mode.DeleteSelectedShape();
 		TestTrue(TEXT("Shape deletion schedules local coverage rather than document reconstruction"), Mode.Settings->WorkingData.Shapes.IsEmpty()
 			&& Mode.StrokeCoverage->HasPending() && !Mode.DocumentBuild->HasPending());
 		Mode.AdvanceStrokeCoverage(true); Mode.EditPreview->AdvanceQueuedUpdates(*World->PersistentLevel, FTransform::Identity, Mode.Settings->Layers, 0);
 		TestTrue(TEXT("Deleted Shape fill disappears while unrelated geometry remains exact"), Mode.Settings->WorkingData.Indices == Source.Indices
 			&& FMath::IsNearlyEqual(RealtimeActorArea(*Mode.EditPreview), 1600.0, 0.01));
+		// A stable-grid move must update its two footprints without rebuilding the
+		// intervening document. The old footprint lies wholly outside final bounds.
+		FComposableCameraMeshLayerEdMode MoveMode; MoveMode.Owner = &Owner; MoveMode.TargetLevel = World->PersistentLevel;
+		MoveMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
+		MoveMode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();
+		MoveMode.Settings->Layers.AddDefaulted(); MoveMode.Settings->NormalizeLayers();
+		MoveMode.Settings->Layers[0].TraceChannel = ECC_Camera;
+		const FGuid MoveLayer = MoveMode.Settings->GetActiveLayerId();
+		FComposableCameraMeshAuthoredShape OriginalShape; OriginalShape.ShapeId = FGuid::NewGuid(); OriginalShape.LayerId = MoveLayer;
+		OriginalShape.ControlPoints = {FVector2D(50, 50), FVector2D(90, 90)}; OriginalShape.SampleSpacing = 20;
+		TArray<FVector2D> Outline; BuildShapeOutline(OriginalShape, Outline);
+		FComposableCameraMeshSurfaceAuthoringData OriginalGeometry;
+		if (!TestTrue(TEXT("Distant move fixture builds original rectangle"), BuildProjectedShape(Outline, 20, MoveLayer,
+			[](const FVector2D& Point, FVector& Position) { Position = FVector(Point.X, Point.Y, 0); return true; }, OriginalGeometry)
+			== EShapeBuildResult::Success)) { return false; }
+		AppendShapeGeometry(MoveMode.Settings->WorkingData, OriginalGeometry, OriginalShape.ShapeId);
+		MoveMode.Settings->WorkingData.Shapes.Add(OriginalShape);
+		// An unrelated patch in the gap makes accidental intermediate-region replacement visible.
+		FComposableCameraMeshSurfaceAuthoringData Middle;
+		Middle.Vertices = {FVector3f(1500, 1500, 0), FVector3f(1540, 1500, 0), FVector3f(1500, 1540, 0)};
+		Middle.Indices = {0, 1, 2}; Middle.TriangleLayerIds = {MoveLayer};
+		AppendShapeGeometry(MoveMode.Settings->WorkingData, Middle, FGuid());
+		MoveMode.Settings->TouchDocument(); MoveMode.SavedRevision = MoveMode.Settings->DocumentRevision;
+		MoveMode.AuthoringIndex->Build(MoveMode.Settings->WorkingData);
+		BuildAuthoringVisualization(MoveMode.Settings->WorkingData, MoveMode.Settings->Layers, MoveMode.Visualization);
+		MoveMode.bVisualizationDirty = false;
+		if (!TestTrue(TEXT("Distant move fixture installs its original preview"), MoveMode.EditPreview->Update(*World->PersistentLevel,
+			FTransform::Identity, MoveMode.Visualization, MoveMode.Settings->Layers))) { return false; }
+		MoveMode.bEditPreviewDirty = false; MoveMode.PreviewRevision = MoveMode.Settings->DocumentRevision; MoveMode.RememberPreview();
+		Components.Reset(); MoveMode.EditPreview->GetActor()->GetComponents(Components);
+		auto** MiddleEntry = Components.FindByPredicate([](const auto* Item)
+			{ return !Item->GetVertices().IsEmpty() && Item->GetVertices()[0].Position.X >= 1500; });
+		if (!TestNotNull(TEXT("Intervening patch has its own component"), MiddleEntry)) { return false; }
+		auto* MiddleComponent = *MiddleEntry; const auto MiddleGeometry = MiddleComponent->GetSharedGeometry();
+		const uint64 MiddleRevision = MiddleComponent->GetGeometryRevision();
+		auto MovedShape = OriginalShape; for (auto& Point : MovedShape.ControlPoints) { Point += FVector2D(3000, 3000); }
+		Floor->SetActorLocation(FVector(3070, 3070, -5));
+		if (!TestTrue(TEXT("Distant replacement queues"), MoveMode.QueueShapeCreation(MovedShape, World))) { return false; }
+		const double MoveDeadline = FPlatformTime::Seconds() + 5;
+		while (MoveMode.IsCreatingShapes() && FPlatformTime::Seconds() < MoveDeadline)
+		{ MoveMode.AdvanceShapeCreation(); FPlatformProcess::SleepNoStats(0.001f); }
+		MoveMode.EditPreview->AdvanceQueuedUpdates(*World->PersistentLevel, FTransform::Identity, MoveMode.Settings->Layers, 0);
+		if (!TestFalse(TEXT("Distant replacement completes"), MoveMode.IsCreatingShapes())) { return false; }
+		TestTrue(TEXT("Distant replacement keeps one Shape identity and its complete controls"), MoveMode.Settings->WorkingData.Shapes.Num() == 1
+			&& MoveMode.Settings->WorkingData.Shapes[0].ShapeId == OriginalShape.ShapeId
+			&& MoveMode.Settings->WorkingData.Shapes[0].ControlPoints == MovedShape.ControlPoints);
+		TestTrue(TEXT("Intervening component, geometry and revision survive the two-footprint update"), IsValid(MiddleComponent)
+			&& MiddleComponent->GetSharedGeometry() == MiddleGeometry && MiddleComponent->GetGeometryRevision() == MiddleRevision);
+		FResolvedSurfaceVisualization Full; BuildAuthoringVisualization(MoveMode.Settings->WorkingData, MoveMode.Settings->Layers, Full);
+		const auto& ResolvedMove = MoveMode.GetVisualization();
+		TestEqual(TEXT("Local replacement retains the independent resolver's grid"), ResolvedMove.CellSize, Full.CellSize);
+		TestEqual(TEXT("Local replacement retains every independently resolved cell"), ResolvedMove.Cells.Num(), Full.Cells.Num());
+		TestTrue(TEXT("Actual moved preview has the independent full resolver's area"), FMath::IsNearlyEqual(RealtimeActorArea(*MoveMode.EditPreview),
+			RealtimePreviewArea(PrepareEditPreview(Full, MoveMode.Settings->Layers)), 0.01));
+		auto Covers = [&](const FComposableCameraMeshSurfaceAuthoringData& Data, const FVector2D& Point)
+		{
+			FComposableCameraMeshSurfaceRuntimeData Runtime; Runtime.Vertices = Data.Vertices; Runtime.Indices = Data.Indices;
+			Runtime.TriangleLayerIndices.Init(0, Data.Indices.Num() / 3);
+			TArray<int32, TInlineAllocator<16>> Hits; FVector Surface; double Distance = 0;
+			return Runtime.QueryLocalRayLayers(FVector(Point.X, Point.Y, 100), FVector::DownVector, 200, 5,
+				MoveMode.Settings->Layers, Hits, Surface, Distance);
+		};
+		FComposableCameraMeshSurfaceAuthoringData Visible;
+		Components.Reset(); MoveMode.EditPreview->GetActor()->GetComponents(Components);
+		for (const auto* Item : Components)
+		{
+			const int32 Base = Visible.Vertices.Num();
+			for (const auto& Vertex : Item->GetVertices()) { Visible.Vertices.Add(Vertex.Position); }
+			for (uint32 VertexIndex : Item->GetIndices()) { Visible.Indices.Add(Base + static_cast<int32>(VertexIndex)); }
+		}
+		for (const auto& Point : {FVector2D(3070, 3070), FVector2D(1510, 1510)})
+		{
+			TestTrue(TEXT("Both moved Shape and unrelated gap surface retain source coverage"), Covers(MoveMode.Settings->WorkingData, Point));
+			TestTrue(TEXT("Both moved Shape and unrelated gap surface retain actual preview coverage"), Covers(Visible, Point));
+		}
+		TestFalse(TEXT("Replacement clears source outside the new document bounds"), Covers(MoveMode.Settings->WorkingData, FVector2D(70, 70)));
+		TestFalse(TEXT("Replacement clears old preview outside the new document bounds"), Covers(Visible, FVector2D(70, 70)));
+		MoveMode.RememberPreview();
+		TestTrue(TEXT("Repeated edits obtain a current checkpoint without an unrelated preview tick"), MoveMode.EditingCheckpoint
+			&& MoveMode.EditingCheckpoint->Revision == MoveMode.Settings->DocumentRevision
+			&& MoveMode.EditingCheckpoint->Index.IsCurrent(MoveMode.Settings->WorkingData));
+		MoveMode.Owner = nullptr;
+		// Observe the real worker's captured revision before changing source. A mere
+		// queued projection would capture the post-Delete source and miss this race.
+		Floor->SetActorLocation(FVector(0, 0, -5));
+		for (int32 Interleaving = 0; Interleaving < 3; ++Interleaving)
+		{
+			const bool bDeleteOtherShape = Interleaving != 0;
+			const bool bDeferDeleteCoverage = Interleaving == 2;
+			FComposableCameraMeshLayerEdMode RetagMode; RetagMode.Owner = &Owner; RetagMode.TargetLevel = World->PersistentLevel;
+			RetagMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
+			RetagMode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();
+			RetagMode.Settings->Layers.AddDefaulted(); RetagMode.Settings->NormalizeLayers();
+			RetagMode.Settings->Layers[0].TraceChannel = ECC_Camera;
+			const FGuid RetagLayer = RetagMode.Settings->GetActiveLayerId();
+			FComposableCameraMeshAuthoredShape PendingShape; PendingShape.ShapeId = FGuid::NewGuid(); PendingShape.LayerId = RetagLayer;
+			PendingShape.ControlPoints = {FVector2D(-100, -20), FVector2D(-60, 20)}; PendingShape.SampleSpacing = 1000;
+			auto OtherShape = PendingShape; OtherShape.ShapeId = FGuid::NewGuid();
+			for (auto& Point : OtherShape.ControlPoints) { Point.X += 160; }
+			for (const auto& InitialShape : {PendingShape, OtherShape})
+			{
+				TArray<FVector2D> InitialOutline; BuildShapeOutline(InitialShape, InitialOutline);
+				FComposableCameraMeshSurfaceAuthoringData InitialGeometry;
+				if (!TestTrue(TEXT("Revision fixture builds both source Shapes"), BuildProjectedShape(InitialOutline, InitialShape.SampleSpacing, RetagLayer,
+					[](const FVector2D& Point, FVector& Position) { Position = FVector(Point.X, Point.Y, 0); return true; }, InitialGeometry)
+					== EShapeBuildResult::Success)) { return false; }
+				AppendShapeGeometry(RetagMode.Settings->WorkingData, InitialGeometry, InitialShape.ShapeId);
+				RetagMode.Settings->WorkingData.Shapes.Add(InitialShape);
+			}
+			RetagMode.Settings->TouchDocument(); RetagMode.SavedRevision = RetagMode.Settings->DocumentRevision;
+			RetagMode.AuthoringIndex->Build(RetagMode.Settings->WorkingData);
+			BuildAuthoringVisualization(RetagMode.Settings->WorkingData, RetagMode.Settings->Layers, RetagMode.Visualization);
+			RetagMode.bVisualizationDirty = false;
+			if (!TestTrue(TEXT("Revision fixture displays both source Shapes"), RetagMode.EditPreview->Update(*World->PersistentLevel,
+				FTransform::Identity, RetagMode.Visualization, RetagMode.Settings->Layers))) { return false; }
+			RetagMode.bEditPreviewDirty = false; RetagMode.PreviewRevision = RetagMode.Settings->DocumentRevision; RetagMode.RememberPreview();
+			for (auto& Point : PendingShape.ControlPoints) { Point.Y += 100; }
+			if (!TestTrue(TEXT("Replacement queues before metadata/deletion"), RetagMode.QueueShapeCreation(PendingShape, World))) { return false; }
+			const FGuid CapturedRevision = RetagMode.Settings->DocumentRevision;
+			const auto* CapturedTask = RetagMode.PendingShapes[0].Get();
+			RetagMode.bEditingShape = true; // Hold ready installation without modifying the task or its snapshot.
+			const double CaptureDeadline = FPlatformTime::Seconds() + 5;
+			while (RetagMode.IsCreatingShapes() && !IsShapeTaskSnapshotForTesting(CapturedTask, CapturedRevision)
+				&& FPlatformTime::Seconds() < CaptureDeadline)
+			{ RetagMode.AdvanceShapeCreation(); FPlatformProcess::SleepNoStats(0.001f); }
+			if (!TestTrue(TEXT("Worker completed the original source snapshot before mutation"), RetagMode.IsCreatingShapes()
+				&& IsShapeTaskSnapshotForTesting(CapturedTask, CapturedRevision))) { return false; }
+			RetagMode.bEditingShape = false;
+			if (bDeleteOtherShape)
+			{
+				RetagMode.SelectedShapeId = OtherShape.ShapeId; RetagMode.DeleteSelectedShape();
+				if (!TestTrue(TEXT("Deleting another Shape preserves the pending replacement"), RetagMode.IsCreatingShapes()
+					&& RetagMode.PendingShapes[0].Get() == CapturedTask)) { return false; }
+				if (!bDeferDeleteCoverage)
+				{
+					RetagMode.AdvanceStrokeCoverage(true);
+					RetagMode.EditPreview->AdvanceQueuedUpdates(*World->PersistentLevel, FTransform::Identity, RetagMode.Settings->Layers, 0);
+				}
+				TestFalse(TEXT("Deleted identity is absent before metadata edit"), RetagMode.Settings->WorkingData.Shapes.ContainsByPredicate(
+					[&](const auto& Item) { return Item.ShapeId == OtherShape.ShapeId; }));
+			}
+			RetagMode.SelectionEditor->Layer = RetagMode.Settings->Layers[0];
+			RetagMode.SelectionEditor->Layer.DebugColor = FLinearColor(0.6f, 0.2f, 0.8f, 0.3f);
+			{ const FScopedTransaction Transaction(FText::FromString(TEXT("Pending Shape metadata regression")));
+				RetagMode.Settings->Modify(); RetagMode.ApplySelectedLayer(); }
+			if (!TestTrue(TEXT("Metadata keeps the captured task alive"), RetagMode.IsCreatingShapes()
+				&& RetagMode.PendingShapes[0].Get() == CapturedTask)) { return false; }
+			TestEqual(TEXT("Metadata aliases only a snapshot whose source was already current"),
+				IsShapeTaskSnapshotForTesting(CapturedTask, RetagMode.Settings->DocumentRevision), !bDeleteOtherShape);
+			if (bDeleteOtherShape) { TestTrue(TEXT("Stale task retains its original revision so installation must rebase"),
+				IsShapeTaskSnapshotForTesting(CapturedTask, CapturedRevision)); }
+			if (bDeferDeleteCoverage)
+			{
+				if (!TestTrue(TEXT("Deletion coverage remains pending at the Shape boundary"), RetagMode.StrokeCoverage->HasPending())) { return false; }
+				const FGuid BeforeGuard = RetagMode.Settings->DocumentRevision;
+				RetagMode.AdvanceShapeCreation();
+				if (!TestTrue(TEXT("Pending coverage preserves the same ready Shape snapshot without rebasing or installing"), RetagMode.IsCreatingShapes()
+					&& RetagMode.PendingShapes[0].Get() == CapturedTask && IsShapeTaskSnapshotForTesting(CapturedTask, CapturedRevision))) { return false; }
+				TestTrue(TEXT("Shape boundary neither flushes coverage nor changes source revision"), RetagMode.StrokeCoverage->HasPending()
+					&& RetagMode.Settings->DocumentRevision == BeforeGuard);
+				TestEqual(TEXT("Pending replacement has not moved source while deletion coverage is unresolved"), FindShapeOnRay(RetagMode.Settings->WorkingData,
+					RetagLayer, FVector(-80, 0, 1000), FVector::DownVector), PendingShape.ShapeId);
+			}
+			const double RetagDeadline = FPlatformTime::Seconds() + 5;
+			while ((RetagMode.IsCreatingShapes() || RetagMode.StrokeCoverage->HasPending() || RetagMode.EditPreview->HasQueuedUpdates())
+				&& FPlatformTime::Seconds() < RetagDeadline)
+			{
+				// Match Tick's budgeted ordering without a synchronous coverage/display flush.
+				RetagMode.AdvancePainting(); RetagMode.AdvanceShapeCreation(); RetagMode.RememberPreview();
+				FPlatformProcess::SleepNoStats(0.001f);
+			}
+			if (!TestFalse(TEXT("Replacement and pending deletion finish through normal budgeted advancement"), RetagMode.IsCreatingShapes()
+				|| RetagMode.StrokeCoverage->HasPending() || RetagMode.EditPreview->HasQueuedUpdates())) { return false; }
+			TestEqual(TEXT("Unrelated deletion survives final source installation"), RetagMode.Settings->WorkingData.Shapes.Num(), bDeleteOtherShape ? 1 : 2);
+			TestEqual(TEXT("Replacement keeps its identity at the moved location"), FindShapeOnRay(RetagMode.Settings->WorkingData,
+				RetagLayer, FVector(-80, 100, 1000), FVector::DownVector), PendingShape.ShapeId);
+			TestEqual(TEXT("Other Shape stays deleted or retained according to the intervening source edit"), FindShapeOnRay(RetagMode.Settings->WorkingData,
+				RetagLayer, FVector(80, 0, 1000), FVector::DownVector), bDeleteOtherShape ? FGuid() : OtherShape.ShapeId);
+			TestTrue(TEXT("Final preview excludes deleted coverage and retains ordinary metadata behavior"),
+				FMath::IsNearlyEqual(RealtimeActorArea(*RetagMode.EditPreview), bDeleteOtherShape ? 1600.0 : 3200.0, 0.01));
+			FResolvedSurfaceVisualization Reference; BuildAuthoringVisualization(RetagMode.Settings->WorkingData, RetagMode.Settings->Layers, Reference);
+			const auto& FinalCache = RetagMode.GetVisualization();
+			TestEqual(TEXT("Interleaved result retains the full resolver's grid"), FinalCache.CellSize, Reference.CellSize);
+			TestEqual(TEXT("Interleaved result retains every full-resolver cell"), FinalCache.Cells.Num(), Reference.Cells.Num());
+			bool bSameGridLocations = FinalCache.CellsByGrid.Num() == Reference.CellsByGrid.Num();
+			for (const auto& Pair : Reference.CellsByGrid)
+			{
+				const auto* Actual = FinalCache.CellsByGrid.Find(Pair.Key);
+				bSameGridLocations &= Actual && Actual->Num() == Pair.Value.Num();
+			}
+			TestTrue(TEXT("Interleaved cache retains the full resolver's moved and cleared cell locations"), bSameGridLocations);
+			TestTrue(TEXT("Interleaved cache and actual preview retain the independent full-resolver area"),
+				FMath::IsNearlyEqual(RealtimePreviewArea(PrepareEditPreview(FinalCache, RetagMode.Settings->Layers)),
+					RealtimePreviewArea(PrepareEditPreview(Reference, RetagMode.Settings->Layers)), 0.01)
+				&& FMath::IsNearlyEqual(RealtimeActorArea(*RetagMode.EditPreview),
+					RealtimePreviewArea(PrepareEditPreview(Reference, RetagMode.Settings->Layers)), 0.01));
+			FComposableCameraMeshSurfaceRuntimeData Published;
+			if (!TestNotNull(TEXT("Interleaved preview actor remains available"), RetagMode.EditPreview->GetActor())) { return false; }
+			Components.Reset(); RetagMode.EditPreview->GetActor()->GetComponents(Components);
+			for (const auto* Item : Components)
+			{
+				const int32 Base = Published.Vertices.Num();
+				for (const auto& Vertex : Item->GetVertices()) { Published.Vertices.Add(Vertex.Position); }
+				for (uint32 Index : Item->GetIndices()) { Published.Indices.Add(Base + static_cast<int32>(Index)); }
+			}
+			Published.TriangleLayerIndices.Init(0, Published.Indices.Num() / 3);
+			auto PreviewCovers = [&](const FVector2D& Point)
+			{
+				TArray<int32, TInlineAllocator<16>> Hits; FVector Surface; double Distance = 0;
+				return Published.QueryLocalRayLayers(FVector(Point.X, Point.Y, 100), FVector::DownVector, 200, 5,
+					RetagMode.Settings->Layers, Hits, Surface, Distance);
+			};
+			TestTrue(TEXT("Actual preview covers the replacement's moved footprint"), PreviewCovers(FVector2D(-80, 100)));
+			TestFalse(TEXT("Actual preview clears the replacement's old footprint"), PreviewCovers(FVector2D(-80, 0)));
+			TestEqual(TEXT("Actual preview respects the unrelated Shape deletion"), PreviewCovers(FVector2D(80, 0)), !bDeleteOtherShape);
+			RetagMode.Owner = nullptr;
+		}
 		Mode.Owner = nullptr; return true;
 	}();
 	World->DestroyWorld(false); return bResult;

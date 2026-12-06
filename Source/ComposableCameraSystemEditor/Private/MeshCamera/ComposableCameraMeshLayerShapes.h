@@ -63,6 +63,9 @@ namespace UE::ComposableCamera::MeshEditor
 		EShapeBuildResult Begin(TConstArrayView<FVector2D> Outline, double SampleSpacing, const FGuid& LayerId,
 			int32 MaxTriangles = 16384, double SurfaceErrorTolerance = 1.0);
 		bool Advance(TFunctionRef<bool(const FVector2D&, FVector&)> Project, int32 MaxQueries, double TimeBudgetSeconds = 0.0);
+		/** Normals and projection direction use the same output frame as Position. Enables bounded planar step splitting. */
+		bool AdvanceWithNormals(TFunctionRef<bool(const FVector2D&, FVector&, FVector&)> Project, int32 MaxQueries,
+			double TimeBudgetSeconds = 0.0, const FVector& ProjectionDirection = FVector::UpVector);
 		bool IsFinished() const { return bFinished; }
 		EShapeBuildResult GetResult() const { return Result; }
 		FComposableCameraMeshSurfaceAuthoringData TakeData() { return MoveTemp(Data); }
@@ -70,25 +73,61 @@ namespace UE::ComposableCamera::MeshEditor
 		TConstArrayView<int32> GetOutlineIndices() const { return OutlineIndices; }
 	private:
 		struct FTriangle { FVector2D A, B, C; int32 RefinementDepth = 0; };
-		struct FSample { FVector Position = FVector::ZeroVector; bool bValid = false; };
+		struct FSample { FVector Position = FVector::ZeroVector, Normal = FVector::ZeroVector; bool bValid = false; };
+		struct FSupportPlane { FVector Position = FVector::ZeroVector, Normal = FVector::ZeroVector; };
+		struct FSupportTriangle { FVector A, B, C; bool bValid = true; };
+		struct FSupportedPatch
+		{
+			FTriangle Triangle;
+			FSupportPlane Planes[2];
+			FVector2D Cuts[2];
+			double SideSigns[2] = {};
+			int32 DegenerateSide = INDEX_NONE;
+			int32 FirstTriangle = 0, TriangleCount = 0;
+		};
+		struct FSupportProbe { FVector2D Point; int32 Side = 0; };
+		struct FDiscontinuityWork
+		{
+			FTriangle Triangle;
+			FSupportPlane Planes[2];
+			FVector Axis = FVector::UpVector;
+			int32 CornerSides[3] = {}, CrossingEdges[2] = {};
+			FVector2D Starts[2], Ends[2], Cuts[2];
+			TArray<FVector2D, TInlineAllocator<4>> Polygons[2];
+			TArray<FSupportProbe, TInlineAllocator<20>> Probes;
+			int32 EdgeIndex = 0, EdgeIterations = 0, ProbeIndex = 0;
+			int32 DegenerateSide = INDEX_NONE;
+			bool bPrepared = false;
+		};
 		static void SplitTriangle(const FTriangle& Triangle, FTriangle& First, FTriangle& Second);
 		void AppendEdgeSamples(const FVector2D& Start, const FVector2D& End, TArray<FVector, TInlineAllocator<16>>& Boundary, int32 Depth = 0) const;
+		double CachedBoundaryError(const FTriangle& Triangle, bool& bInvalid) const;
+		bool BeginDiscontinuity(const FTriangle& Triangle, const FVector& ProjectionDirection);
+		int32 ClassifySupport(const FSample& Sample) const;
+		bool ValidateSupportedBoundary(const FSupportedPatch& Patch) const;
+		bool AdvanceDiscontinuity(TFunctionRef<bool(const FVector2D&, FVector&, FVector&)> Project,
+			int32& Queries, int32 MaxQueries, double Started, double TimeBudgetSeconds);
 		TArray<FVector2D> Points;
 		TArray<int32> OutlineIndices;
 		TArray<FTriangle> Leaves;
 		TArray<FTriangle> Completed;
+		TArray<FSupportTriangle> SupportedTriangles;
+		TArray<FSupportedPatch> SupportedPatches;
 		TMap<FVector2D, FSample> Samples;
+		FDiscontinuityWork Discontinuity;
 		FComposableCameraMeshSurfaceAuthoringData Data;
 		FGuid Layer;
 		FVector CurrentVertices[7] = {};
 		int32 LeafIndex = 0;
 		int32 EmissionIndex = 0;
+		int32 SupportEmissionIndex = 0, RecheckIndex = 0, SupportRecheckIndex = 0;
 		int32 SampleIndex = 0;
 		int32 SkippedCount = 0;
 		int32 ValidSampleCount = 0;
 		int32 TriangleLimit = 16384;
 		double ApproximationError = 1.0;
 		bool bLeafValid = true;
+		bool bDiscontinuityActive = false;
 		bool bFinished = true;
 		EShapeBuildResult Result = EShapeBuildResult::InvalidOutline;
 	};
@@ -115,4 +154,9 @@ namespace UE::ComposableCamera::MeshEditor
 		const FGuid& LayerId,
 		TFunctionRef<bool(const FVector2D&, FVector&)> Project,
 		FComposableCameraMeshSurfaceAuthoringData& OutData, int32 MaxTriangles = 16384, double SurfaceErrorTolerance = 1.0);
+	EShapeBuildResult BuildProjectedShapeWithNormals(
+		TConstArrayView<FVector2D> Outline, double SampleSpacing, const FGuid& LayerId,
+		TFunctionRef<bool(const FVector2D&, FVector&, FVector&)> Project,
+		FComposableCameraMeshSurfaceAuthoringData& OutData, int32 MaxTriangles = 16384,
+		double SurfaceErrorTolerance = 1.0, const FVector& ProjectionDirection = FVector::UpVector);
 }

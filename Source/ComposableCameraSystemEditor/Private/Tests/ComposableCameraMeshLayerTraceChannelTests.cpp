@@ -5,18 +5,28 @@
 #include "MeshCamera/ComposableCameraMeshLayerEdMode.h"
 #include "MeshCamera/ComposableCameraMeshLayerToolSettings.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceStorageActor.h"
+#include "MeshCamera/ComposableCameraMeshWorldSubsystem.h"
+#include "Actions/ComposableCameraActionBase.h"
+#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraPlayerCameraManager.h"
+#include "DataAssets/ComposableCameraActionTypeAsset.h"
+#include "DataAssets/ComposableCameraMeshProfile.h"
 #include "CollisionQueryParams.h"
 #include "Components/StaticMeshComponent.h"
 #include "Editor.h"
 #include "EditorModeManager.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/Engine.h"
+#include "Engine/Level.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/PlayerController.h"
 #include "Misc/AutomationTest.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
 #include "UObject/UnrealType.h"
+#include "Utils/ComposableCameraProjectSettings.h"
 
 namespace
 {
@@ -28,6 +38,41 @@ namespace
 	private:
 		TWeakObjectPtr<UWorld> FixtureWorld;
 	};
+
+	struct FMeshLayerGroundTestWorld
+	{
+		TObjectPtr<UWorld> World = UWorld::CreateWorld(EWorldType::Game, false);
+		FMeshLayerGroundTestWorld()
+		{
+			if (!World) { return; }
+			GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
+			World->InitializeActorsForPlay(FURL()); World->BeginPlay();
+		}
+		~FMeshLayerGroundTestWorld()
+		{
+			if (!World) { return; }
+			GEngine->DestroyWorldContext(World); World->DestroyWorld(false);
+		}
+	};
+
+	bool AddMeshLayerStairFloors(UWorld& World, UStaticMesh& Cube)
+	{
+		const double Boundaries[] = {-150.0, -20.0, 20.0, 150.0};
+		for (int32 Step = 0; Step < 3; ++Step)
+		{
+			AActor* Actor = World.SpawnActor<AActor>();
+			if (!Actor) { return false; }
+			auto* Mesh = NewObject<UStaticMeshComponent>(Actor);
+			Actor->AddInstanceComponent(Mesh); Actor->SetRootComponent(Mesh);
+			Mesh->SetMobility(EComponentMobility::Movable); Mesh->SetStaticMesh(&Cube);
+			Mesh->SetRelativeScale3D(FVector((Boundaries[Step + 1] - Boundaries[Step]) / 100.0, 3.0, 0.1));
+			Actor->SetActorLocation(FVector((Boundaries[Step + 1] + Boundaries[Step]) * 0.5, 0, Step * 20.0 - 5.0));
+			Mesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly); Mesh->SetCollisionResponseToAllChannels(ECR_Ignore);
+			Mesh->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
+			Mesh->SetCollisionResponseToChannel(ECC_Pawn, ECR_Block); Mesh->RegisterComponent();
+		}
+		return true;
+	}
 
 	// Write tagged data without the new field, reproducing an older Layer record.
 	class FMeshLayerLegacyChannelWriter : public FObjectAndNameAsStringProxyArchive
@@ -183,6 +228,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshUnevenBrushTest,
 
 bool FComposableCameraMeshUnevenBrushTest::RunTest(const FString&)
 {
+	if (!TestNotNull(TEXT("Editor transactions are available"), GEditor)
+		|| !TestNotNull(TEXT("Engine is available"), GEngine)
+		|| !TestFalse(TEXT("Projection fixture requires no unrelated transaction"), GEditor->IsTransactionActive())) { return false; }
 	UWorld* World = UWorld::CreateWorld(EWorldType::EditorPreview, false);
 	if (!TestNotNull(TEXT("Isolated projection World exists"), World)) { return false; }
 	const bool bResult = [this, World]()
@@ -233,6 +281,133 @@ bool FComposableCameraMeshUnevenBrushTest::RunTest(const FString&)
 					&& Hits.Num() == 1 && FMath::Abs(Hits[0].SurfacePosition.Z - Ground.ImpactPoint.Z) <= 1.1)) { return false; }
 			}
 		}
+
+		UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		if (!TestNotNull(TEXT("Stair cube mesh loads"), Cube)
+			|| !TestTrue(TEXT("Three separate real stair collision components exist"), AddMeshLayerStairFloors(*World, *Cube))) { return false; }
+		FComposableCameraMeshLayerEdMode StairMode; StairMode.Owner = &Owner; StairMode.TargetLevel = World->PersistentLevel;
+		StairMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
+		StairMode.Settings->Layers.AddDefaulted(); StairMode.Settings->NormalizeLayers();
+		StairMode.Settings->BrushRadius = 90; StairMode.Settings->ProjectionDistance = 100;
+		StairMode.Settings->TouchDocument(); StairMode.SavedRevision = StairMode.Settings->DocumentRevision;
+		StairMode.bVisualizationDirty = false; // This fixture tests durable source, not editor publication.
+		const FGuid StairLayer = StairMode.Settings->GetActiveLayerId();
+		if (!TestTrue(TEXT("Budgeted Brush center hits the middle tread"), StairMode.TraceLayerSurface(*World, StairLayer,
+			FVector(0, 0, 100), FVector(0, 0, -100), Params, StairMode.HoverHit))) { return false; }
+		StairMode.bHasHoverHit = true; StairMode.BeginStroke(); StairMode.QueuePaintAtHover(nullptr);
+		if (!TestTrue(TEXT("Main Brush input queues its stamp without writing source"), StairMode.QueuedStamps.Num() == 1
+			&& StairMode.Settings->WorkingData.Indices.IsEmpty())) { StairMode.FinishStroke(true); return false; }
+		StairMode.InputKey(nullptr, nullptr, EKeys::LeftMouseButton, IE_Released);
+		int32 ProjectionSteps = 0;
+		while (StairMode.bPainting && ProjectionSteps++ < 30000) { StairMode.AdvancePainting(1, 0.0, false); }
+		if (!TestFalse(TEXT("One-query Brush slices complete the released stair stroke"), StairMode.bPainting))
+		{ StairMode.FinishStroke(true); return false; }
+		TestTrue(TEXT("Stair projection really resumed across multiple slices"), ProjectionSteps > 1);
+		TestFalse(TEXT("Completed stair stroke closes its transaction"), GEditor->IsTransactionActive());
+		const auto& StairSource = StairMode.Settings->WorkingData;
+		if (!TestTrue(TEXT("Budgeted Brush commits bounded, consistent stair source"), StairSource.IsConsistent()
+			&& !StairSource.Indices.IsEmpty() && StairSource.Indices.Num() / 3 <= 4096)) { return false; }
+		bool bNoRiserBridges = true;
+		for (int32 Index = 0; Index < StairSource.Indices.Num(); Index += 3)
+		{
+			const double A = StairSource.Vertices[StairSource.Indices[Index]].Z;
+			const double B = StairSource.Vertices[StairSource.Indices[Index + 1]].Z;
+			const double C = StairSource.Vertices[StairSource.Indices[Index + 2]].Z;
+			bNoRiserBridges &= FMath::Max3(A, B, C) - FMath::Min3(A, B, C) < 0.1;
+		}
+		TestTrue(TEXT("Projected source contains tread polygons rather than ramps across risers"), bNoRiserBridges);
+		{
+			// The last tread ends at X=150. A radius-30 stamp centered at X=140
+			// has both supported samples and real misses, independently of the step seam repair.
+			FComposableCameraMeshLayerEdMode PartialMode; PartialMode.Owner = &Owner; PartialMode.TargetLevel = World->PersistentLevel;
+			PartialMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
+			PartialMode.Settings->Layers.AddDefaulted(); PartialMode.Settings->NormalizeLayers();
+			PartialMode.Settings->BrushRadius = 30; PartialMode.Settings->ProjectionDistance = 100;
+			PartialMode.Settings->TouchDocument(); PartialMode.SavedRevision = PartialMode.Settings->DocumentRevision;
+			PartialMode.bVisualizationDirty = false;
+			const FGuid PartialLayer = PartialMode.Settings->GetActiveLayerId();
+			if (!TestTrue(TEXT("Partial Brush center lies on the last real tread"), PartialMode.TraceLayerSurface(*World, PartialLayer,
+				FVector(140, 0, 100), FVector(140, 0, -100), Params, PartialMode.HoverHit)
+				&& FMath::IsNearlyEqual(PartialMode.HoverHit.ImpactPoint.Z, 40.0, 0.01))) { return false; }
+			FHitResult Missing;
+			if (!TestFalse(TEXT("Outer portion of the partial Brush has no floor"), PartialMode.TraceLayerSurface(*World, PartialLayer,
+				FVector(160, 0, 100), FVector(160, 0, -100), Params, Missing))) { return false; }
+			PartialMode.bHasHoverHit = true; PartialMode.BeginStroke(); PartialMode.QueuePaintAtHover(nullptr);
+			if (!TestEqual(TEXT("Partial Brush queues through the normal input path"), PartialMode.QueuedStamps.Num(), 1))
+			{ PartialMode.FinishStroke(true); return false; }
+			PartialMode.InputKey(nullptr, nullptr, EKeys::LeftMouseButton, IE_Released);
+			for (int32 Slice = 0; Slice < 30000 && PartialMode.bPainting; ++Slice) { PartialMode.AdvancePainting(1, 0.0, false); }
+			if (!TestFalse(TEXT("Partial Brush finishes its released transaction"), PartialMode.bPainting))
+			{ PartialMode.FinishStroke(true); return false; }
+			if (!TestFalse(TEXT("Partial Brush leaves no active editor transaction"), GEditor->IsTransactionActive()))
+			{ PartialMode.FinishStroke(true); return false; }
+			TestTrue(TEXT("Budgeted partial Brush retains its supported geometry"), PartialMode.Settings->WorkingData.IsConsistent()
+				&& !PartialMode.Settings->WorkingData.Indices.IsEmpty());
+			TestFalse(TEXT("Budgeted partial Brush preserves a visible partial-surface warning"), PartialMode.ShapeFeedback.IsEmpty());
+			FComposableCameraMeshLayerEdMode LegacyPartial; LegacyPartial.Owner = &Owner;
+			LegacyPartial.Settings = NewObject<UComposableCameraMeshLayerToolSettings>();
+			LegacyPartial.Settings->Layers = PartialMode.Settings->Layers;
+			LegacyPartial.Settings->BrushRadius = 30; LegacyPartial.Settings->ProjectionDistance = 100;
+			TestTrue(TEXT("Synchronous partial Brush also retains supported geometry"), LegacyPartial.AddProjectedBrushStamp(PartialMode.HoverHit, PartialLayer)
+				&& LegacyPartial.Settings->WorkingData.IsConsistent() && !LegacyPartial.Settings->WorkingData.Indices.IsEmpty());
+			TestFalse(TEXT("Synchronous partial Brush preserves the same warning contract"), LegacyPartial.ShapeFeedback.IsEmpty());
+			LegacyPartial.Owner = PartialMode.Owner = nullptr;
+		}
+
+		TGuardValue<TArray<FName>> Contexts(GetMutableDefault<UComposableCameraProjectSettings>()->ContextNames,
+			TArray<FName>{TEXT("MeshStairTest")});
+		FMeshLayerGroundTestWorld Runtime;
+		if (!TestNotNull(TEXT("Runtime ground fixture exists"), Runtime.World.Get())
+			|| !TestTrue(TEXT("Runtime stair collision matches authored treads"), AddMeshLayerStairFloors(*Runtime.World, *Cube))) { return false; }
+		auto* Subsystem = Runtime.World->GetSubsystem<UComposableCameraMeshWorldSubsystem>();
+		auto* PC = Runtime.World->SpawnActor<APlayerController>();
+		auto* PCM = Runtime.World->SpawnActor<AComposableCameraPlayerCameraManager>();
+		auto* RuntimeStorage = Runtime.World->SpawnActor<AComposableCameraMeshSurfaceStorageActor>();
+		if (!TestTrue(TEXT("Runtime membership owners exist"), Subsystem && PC && PCM && RuntimeStorage)) { return false; }
+		if (!PC->HasActorBegunPlay()) { PC->DispatchBeginPlay(); }
+		if (!PCM->HasActorBegunPlay()) { PCM->DispatchBeginPlay(); }
+		PC->PlayerCameraManager = PCM;
+		if (!TestNotNull(TEXT("Stair Profile has a live camera owner"), PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
+			static_cast<UComposableCameraTransitionDataAsset*>(nullptr), FComposableCameraActivateParams{},
+			FOnCameraFinishConstructed{}, TEXT("MeshStairTest")))) { return false; }
+		auto* Profile = NewObject<UComposableCameraMeshProfile>(); Profile->Type = EComposableCameraMeshProfileType::Action;
+		auto* ActionAsset = NewObject<UComposableCameraActionTypeAsset>();
+		ActionAsset->ActionTemplate = NewObject<UComposableCameraActionBase>(ActionAsset);
+		ActionAsset->ActionTemplate->ExpirationType = static_cast<uint8>(EComposableCameraActionExpirationType::Manual);
+		Profile->Action.ActionAsset = ActionAsset;
+		auto RuntimeLayers = StairMode.Settings->Layers; RuntimeLayers[0].Profile = Profile;
+		RuntimeStorage->SetAuthoringData(RuntimeLayers, StairSource); Subsystem->RegisterStorageActor(RuntimeStorage);
+		FComposableCameraMeshGroundQueryParams GroundParams; GroundParams.SurfaceTolerance = 5.0;
+		const TArray<double> PathX{-60, -40, -20.5, -20.25, -20.1, -19.9, -19.75, -19.5,
+			0, 19.5, 19.75, 19.9, 20.1, 20.25, 20.5, 40, 60};
+		UComposableCameraActionBase* FirstAction = nullptr;
+		for (double Y : {0.0, 7.0})
+		{
+			for (int32 Direction = 0; Direction < 2; ++Direction)
+			{
+				for (int32 Sample = 0; Sample < PathX.Num(); ++Sample)
+				{
+					const double X = PathX[Direction == 0 ? Sample : PathX.Num() - 1 - Sample];
+					FHitResult Ground;
+					if (!TestTrue(TEXT("Business ground trace finds each physical tread beside the risers"), Runtime.World->LineTraceSingleByChannel(
+						Ground, FVector(X, Y, 100), FVector(X, Y, -100), ECC_Pawn,
+						FCollisionQueryParams(SCENE_QUERY_STAT(CCSMeshStairGroundTest), false)))) { return false; }
+					FComposableCameraMeshLayerQueryResult Match;
+					if (!TestTrue(FString::Printf(TEXT("Saved budgeted Brush matches physical stair ground at X=%.2f Y=%.2f"), X, Y),
+						Subsystem->QueryMeshLayer(Ground, GroundParams, Match) && Match.LayerId == StairLayer
+						&& Match.Profile == Profile && Match.VerticalDistance <= 1.1)) { return false; }
+					if (!TestTrue(TEXT("Strict ground updates remain inside one painted Layer across the stairs"),
+						Subsystem->UpdateMeshLayers(PC, Ground, GroundParams))
+						|| !TestEqual(TEXT("Stair membership owns exactly one Profile Action"), PCM->GetCameraActions().Num(), 1)) { return false; }
+					if (!FirstAction) { FirstAction = *PCM->GetCameraActions().CreateConstIterator(); }
+					TestTrue(TEXT("Walking up and down preserves the exact Profile Action instance"), PCM->GetCameraActions().Contains(FirstAction));
+				}
+			}
+		}
+		TestFalse(TEXT("Missing business ground still exits instead of retaining the stair Profile"),
+			Subsystem->UpdateMeshLayers(PC, FHitResult(), GroundParams));
+		TestEqual(TEXT("Ground loss releases the stair Profile Action"), PCM->GetCameraActions().Num(), 0);
+		StairMode.Owner = nullptr;
 		return true;
 	}();
 	World->DestroyWorld(false);

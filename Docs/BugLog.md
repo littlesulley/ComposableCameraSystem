@@ -10203,3 +10203,498 @@ Editor `Private/Tests/ComposableCameraReviewPinTests.cpp` / `ComposableCameraRev
   两个重载声明。按项目规则未运行命令行编译或 UE 自动化；等待用户 IDE 复编。
 - 预防：按实际枚举声明选择位运算；空指针传入多指针重载时明确目标类型，
   不通过增补无关 include、强制 reinterpret_cast 或修改引擎规避编译错误。
+
+## 2026-12-06 - Mesh Layer mixed erase batch indexes an absent preview plan
+
+- Status: source fix and regression added; IDE compilation and editor execution pending.
+- Symptom / evidence: the user's Rider screenshot stops on the CCSMeshEdit worker
+  in `ResolveStrokeCoverage`, at `InputTiles[InputIndex]`, with access violation
+  reading address `0x0`. `Inputs.Num == 2`, `InputTiles` and `LastTileUpdate` are
+  empty, and `bPlannedFull == true`.
+- Exact trigger / repro: begin with resolved coverage for two painted regions.
+  Queue a regional erase leaving one region, then erase the remaining region
+  before the coverage worker starts its next batch. Both immutable inputs enter
+  one prepared-preview job; the first has valid document bounds, the second empty
+  document bounds. Ordinary editing can reach this when erase work accumulates.
+- Why / root cause: planning examines the whole batch and skips regional Tile
+  arrays if any input requires full publication. Publication instead consulted
+  `Result.bFull`, initially false and accumulated only from already replayed inputs.
+  The first regional input therefore indexed a plan never allocated. Queue's
+  per-input full flag can remain false on the final erase because it reflects the
+  previous valid bounds; invalid current bounds still require a full publication.
+- History / blast radius: reviewed the 2026-10-07 fused/realtime preview changes,
+  later bounded ErasePreviewBatch coverage and source snapshot rules. Audited
+  Queue, Advance, TakePrepared, normal/opening coverage consumers and
+  QueuePreparedRegion. Existing FusedStrokePreview drained painting before its
+  empty erase, so it did not cover the mixed batch. Runtime effects/queries,
+  authoritative source, Undo transactions and persistence are not modified.
+- Fix: initialize `Result.bFull` from `bPlannedFull` before replay. Every source
+  operation still resolves in FIFO order. Full batches wait until their final
+  input and publish one complete cache, including an empty replacement that
+  clears old preview tiles. Fully regional batches retain their existing plan.
+- Touched files: editor `MeshCamera/ComposableCameraMeshLayerStrokeCoverage.cpp`,
+  `Tests/ComposableCameraMeshLayerVisualizationTests.cpp`, `Docs/EditorDesignDoc.md`,
+  `Docs/TechDoc.md`, and this log.
+- Regression-test name: `ComposableCameraSystem.Editor.MeshCamera.EmptyEraseBatch`.
+  Exercises multiple queued operations before worker dispatch; checks complete
+  coverage and empty replacement through the actual preview consumer. Existing
+  ErasePreviewBatch retains the normal regional/full batch controls. The crash
+  path is established by the screenshot and source inspection;
+  the new automation has not been run in this session.
+- Verification / blocker: AGENTS.md requires compilation in Rider/Visual Studio
+  and no shell-launched editor/automation. Compile the UE5.6 editor target there,
+  then run EmptyEraseBatch, FusedStrokePreview and ErasePreviewBatch. Manually erase
+  all painted coverage while work is queued, redraw, and check Undo/Redo plus
+  Save/reopen. No reflected/header/module changes are part of this fix.
+- Avoid next time: a whole-batch plan and its consumer must share the same
+  publication decision from the first input. Test valid-to-empty transitions
+  within a batch, not only operations separated by a completed worker.
+- Possible conflicts: opening-region feedback shares this resolver and must also
+  clear obsolete display when the document becomes empty. A full result may defer
+  intermediate display until this bounded batch finishes; source replay and
+  cancellation remain unchanged. Do not replace the fix with an index guard that
+  silently drops required display updates.
+
+## 2026-12-06 - Select Shape drag initially appears to return on release
+
+- Status at initial investigation: user-reported, root cause unconfirmed; added
+  input-path regression. Follow-up below records the user's correction to severe
+  latency, confirmed performance defects and source fixes awaiting IDE validation.
+- Symptom / exact reported trigger: in Select mode, drag an existing rectangle.
+  Its yellow outline follows the drag, then returns to its original position on
+  release; the filled region does not move. Other Shape types may share the path.
+- Why / root cause: pending reproduction. Release re-traces the floor, recomputes
+  the preview and queues replacement only with a valid hit. The worker also
+  requires a matching world, compatible projected floor and an idle editor
+  transaction. Static inspection has not established which gate rejects or
+  blocks the user's edit. Do not attribute the symptom to cursor restoration:
+  UE5.6 SceneViewport updates its cached release position before InputKey.
+- History / blast radius: reviewed the 2026-10-04 retained Shape identity fix,
+  2026-10-07 realtime/live preview and pending replacement cancellation entries.
+  Audited InputKey, CapturedMouseMove, UpdateEditPreview, ResetInteraction,
+  QueueShapeCreation, AdvanceShapeCreation, ApplyCreatedShape and preview
+  restoration. ResetInteraction does not cancel an already queued replacement;
+  source/control data are copied into workers. Invalid projection intentionally
+  preserves existing source. Existing tests bypassed release or tested only
+  cancellation, so they did not verify a complete Select move.
+- Touched files: `Source/ComposableCameraSystemEditor/Private/Tests/ComposableCameraMeshLayerShapeTests.cpp`
+  `Docs/TechDoc.md` and this log. The earlier empty-erase batch crash fix remains separate.
+- Regression-test name: `ComposableCameraSystem.Editor.MeshCamera.ShapeEditingAndErase`.
+  Extended with an isolated collision floor and native editor viewport cursor
+  deprojection: Select press -> captured move -> release -> asynchronous commit.
+  Checks stable GUID, one Shape record, moved controls, new/old source coverage,
+  actual preview component coverage and dirty state. This is a diagnostic
+  regression for the intended behavior, not evidence the user's failure is fixed.
+  It calls the mode's input handlers directly with native deprojection/collision;
+  it does not simulate Slate capture or tick live projection during the drag.
+- Test review correction: constructing FEditorViewportClient with a stack-only
+  FEditorModeTools would assert in UE5.6's constructor at AsShared. The new fixture
+  now retains its owner with MakeShared and checks transaction/Slate prerequisites;
+  the same regression exercises construction. Keep editor-client ownership
+  contracts in test fixtures as well as production integrations.
+- Verification / concrete blocker at initial investigation: no running Unreal Editor was available for
+  observing the reported release state; project instructions prohibit shell
+  compilation/editor tests. Compile/run the regression in Rider/Visual Studio.
+  On the original Level, capture the tool's State and any Shape feedback after
+  release; distinguish no queued replacement, failed projection and a pending
+  task. If needed, inspect bHasHoverHit, PendingShapes and IsTransactionActive
+  at release/AdvanceShapeCreation. Compilation and execution remain pending.
+- Initial fix decision: pending the above evidence; preserve the existing invalid-floor contract
+  instead of silently committing the last hovered position or widening traces.
+- Avoid next time: test the public viewport event sequence and final visible
+  geometry together; direct preview/commit helper calls cannot validate release.
+- Possible conflicts: selection, collision channels, projection distance, live
+  display restoration and transaction ownership share this interaction. Tests
+  use a transient world and clear the viewport client's Viewport before client
+  destruction; production settings, assets and user Level data are unchanged.
+
+## 2026-12-06 - Mesh Select replacement latency and missing preview checkpoint
+
+- Status: source fixes and focused regression assertions added; IDE compile,
+  automation execution and before/after timing remain pending.
+- Symptom / exact triggers: the user clarified that Select-dragging an existing
+  rectangle eventually moves it, with severe delay. Three source defects amplify
+  work: (1) move a small Shape far across an otherwise sparse document; (2) finish
+  a small Shape publication in its commit call, then start another edit; (3) simply
+  press/release Select on an existing Shape without changing any value.
+- Why / root causes: (1) final coverage and preview preparation used one union
+  rectangle spanning old/new positions, visiting unrelated empty cells/tiles;
+  coverage ran without cancellation checks once started. (2) ApplyCreatedShape
+  left PreviewRevision stale when upload finished immediately, so no later upload
+  Tick corrected it; RememberPreview rejected the current revision and subsequent
+  live editing fell back to full source preparation. (3) QueueShapeCreation treated
+  unchanged Shape records as replacements, needlessly projecting and rewriting
+  source/revision/Undo.
+- History / blast radius: reviewed retained Shape identity, realtime sparse live
+  preview, pending replacement cancellation and revision-history entries. Audited
+  QueueShapeCreation, AdvanceShapeCreation, ApplyCreatedShape, visualization Begin,
+  prepared regional publication, RememberPreview and all queue callers. Existing
+  live-preview footprint separation did not cover final Shape commit. No runtime
+  query, serialized layout, reflection, floor projection or grid-growth policy changes.
+- Fix: build the completed source index once on the worker; resolve old then new
+  footprint on a stable grid, using complete final source for overlap/Layer priority.
+  Prepare only deduplicated endpoint tiles. Missing cache, empty source and grid
+  growth retain full replacement. Coverage advances in 256-operation batches with
+  cancellation checks. Install the returned index with source/cache. Advance
+  PreviewRevision on accepted prepared publication; checkpoint capture remains
+  guarded by pending publication and active transactions. Compare the entire
+  retained Shape struct before queue mutation; unchanged input preserves an
+  earlier accepted replacement and creates no new work.
+- Touched files: editor `MeshCamera/ComposableCameraMeshLayerEdMode.cpp`,
+  `Tests/ComposableCameraMeshLayerRealtimeTests.cpp`,
+  `Tests/ComposableCameraMeshLayerShapeTests.cpp`, `Docs/EditorDesignDoc.md`,
+  `Docs/TechDoc.md`, `Docs/ExecutionFlowExamples.md`, and this log.
+- Regression-test names: `ComposableCameraSystem.Editor.MeshCamera.RealtimeEditing`
+  checks distant old/new coverage, unchanged middle component/buffers/revision,
+  full-reference coverage equivalence, returned index and a current checkpoint
+  without manually patching PreviewRevision. `ComposableCameraSystem.Editor.MeshCamera.ShapeEditingAndErase`
+  checks no-op native Select press/release, changed native drag commit, and exact
+  identity/count of pending work preserved by an unchanged request. Tests added,
+  not executed; no artificial wall-clock threshold or measured speedup claim.
+- Verification / blocker: existing DebugGame editor was opened by the user. A
+  short drag on the selected rectangle committed during the observed interaction;
+  one Undo restored it. This baseline does not reproduce every severe-delay case
+  and does not validate new source. AGENTS.md requires user IDE compilation and
+  editor-side automation. After compilation, run the named tests; compare long
+  Select moves, rapid repeated edits, Undo/Redo and Save/reopen on the original Level.
+- Avoid next time: use sparse footprints for final commits as well as temporary
+  display; assign publication identity on every accepted path, including immediate
+  completion; test unchanged input through actual mode handlers. Cancellation checks
+  belong inside long work as well as before dispatch.
+- Possible conflicts / limits: process old bounds first because Begin installs
+  final LocalBounds; reversed order can omit old cells beyond the final extent.
+  Full source/cache copies, index construction, removal/erasure and individual
+  projection/upload operations still cost time. This patch does not guarantee a
+  frame-time bound or prove all reported latency eliminated.
+
+## 2026-12-06 - Fully erased retained Shape leaves an unpickable outline
+
+- Status: independently confirmed source defect; fix and regression added,
+  IDE compile/execution pending. The user's reported blue frame was produced by
+  Select -> Delete, so this Erase defect is not asserted as that report's root cause.
+- Symptom / exact repro: create a rectangle, use Erase to remove all owned surface
+  triangles, finish the stroke (or rebuild/reload the overlay cache). A blue outline
+  remains, but Select cannot hit it. Partial Erase should retain an editable outline.
+- Why / root cause: Erase intentionally retains Shape controls/identity/masks.
+  RebuildShapeOverlays drew every retained Shape record, whereas FindShapeOnRay
+  requires remaining owned triangles. FinishStroke also did not refresh that cache.
+- History / blast radius: reviewed exact Shape erasure, retained masks, nearest
+  triangle picking, source identity and transaction restoration. Audited overlay
+  rebuild callers, FinishStroke, DeleteSelectedShape and PostUndo. Explicit Delete
+  removes both metadata and geometry and already rebuilds overlays; it is separate.
+- Fix: gather active-Layer Shape GUIDs with valid indexed owned triangles once
+  during overlay rebuild; omit empty records from display. Rebuild after a changed
+  stroke completes. Retain source metadata/masks for exact Undo; no per-stamp scan
+  or ordinary Render allocation is introduced.
+- Touched files: editor `MeshCamera/ComposableCameraMeshLayerEdMode.cpp`,
+  `Tests/ComposableCameraMeshLayerShapeTests.cpp`, `Docs/EditorDesignDoc.md`,
+  `Docs/TechDoc.md`, `Docs/ExecutionFlowExamples.md`, and this log.
+- Regression-test name: `ComposableCameraSystem.Editor.MeshCamera.ShapeEditingAndErase`.
+  Partial cut retains outline; full cut removes outline at FinishStroke and after
+  rebuild while preserving Shape identity and both masks; actual Undo restores
+  partial geometry, outline and picking while the erased hole stays unpickable.
+- Verification / blocker: static review and diff checks only. Compile in Rider/VS,
+  run the test in editor, and exercise Erase-all -> Undo/Redo -> Save/reopen.
+- Avoid next time: derive selectable-object overlays from the same surviving
+  geometry contract as picking, and refresh caches at completed mutation boundaries.
+- Possible conflicts: partially erased Shapes remain editable; legacy triangle-only
+  source gains no invented Shapes; controls/masks stay serialized unchanged. Hidden
+  empty Shape records are preserved, not destructively removed as cache cleanup.
+
+## 2026-12-06 - Select Delete reportedly leaves a blue frame (open reproduction)
+
+- Status: user explicitly confirmed Select -> Delete key/button. Exact residual
+  frame cause remains unconfirmed; do not close this report based on the Erase fix.
+- Symptom / repro: select an existing rectangle and press Delete or its Delete
+  button; user reports a blue outline left behind which cannot be selected.
+- Evidence / root cause: inspected DeleteSelectedShape; it cancels pending work
+  for that GUID, removes owned geometry and its retained record, updates revision,
+  clears selection and rebuilds overlays. In the existing running editor, deleting
+  the selected small right-hand rectangle removed its fill and outline. One Undo
+  restored the rectangle and, after asynchronous publication, its fill. Other
+  pre-existing outlines stayed visible. No Save was performed. This attempt did
+  not reproduce the reported residual frame; it does not establish their identity.
+- History / blast radius: reviewed Erase retained-record discrepancy above and
+  asynchronous replacement/rebase behavior. A separate pending-task metadata
+  revision defect is documented below; it can restore deleted source but is not
+  evidence that the user's unpickable frame followed that multi-action sequence.
+- Touched files / fix: no speculative Delete-only change. Existing ShapeEditingAndErase
+  deletion, queued replacement cancellation and Undo tests remain; related source
+  fixes are recorded in their own entries.
+- Regression-test name / concrete blocker: existing
+  `ComposableCameraSystem.Editor.MeshCamera.ShapeEditingAndErase` covers normal
+  deletion. A failing regression for this exact residual frame needs the affected
+  Shape identity/source/overlay state or a repeatable gesture sequence. After IDE
+  compilation, repeat Select Delete on the originally affected rectangle; if a
+  frame survives, inspect ShapeOverlays, WorkingData.Shapes, TriangleShapeIds,
+  PendingShapes and the active Layer without saving away the state.
+- Avoid next time / possible conflicts: distinguish retained empty records,
+  overlapping Shapes, stale drawing caches and asynchronous source resurrection
+  before altering Delete semantics. Do not clear all outlines or unrelated Shapes
+  to hide a residual-frame symptom.
+
+## 2026-12-06 - Layer metadata retag can revive another deleted Shape
+
+- Status: confirmed control-flow defect; minimal source fix and deterministic
+  regression added. IDE compilation and automation execution pending. This requires
+  intervening metadata editing and is not asserted as the user's blue-frame repro.
+- Symptom / exact repro: start replacing Shape A and let its worker capture source
+  revision r1 containing A and B. Before A installs, Select-delete B (r2). Then
+  change Layer name/profile/color (r3), and let A's pending result complete. The
+  old complete source snapshot may restore B along with A's replacement.
+- Why / root cause: ApplySelectedLayer unconditionally assigned r3 to every pending
+  task's BaseRevision, including tasks already stale at r2. AdvanceShapeCreation
+  then saw equality with DocumentRevision and skipped its required source rebase.
+  Canceling only B's own queued replacements cannot prevent A's old snapshot
+  containing B from reinstalling it.
+- History / blast radius: reviewed 2026-10-07 metadata-only updates, pending Shape
+  deletion cancellation and checkpoint provenance. Audited metadata dispatch,
+  DeleteSelectedShape, all task BaseRevision writes and AdvanceShapeCreation's
+  accept/rebase path. Delete already cancels DocumentBuild; no additional change
+  to that separate pipeline is required. Channel still cancels pending Shapes;
+  enabled-state and Layer structural changes retain their existing invalidation.
+- Fix: capture the immediately previous document revision before metadata mutation.
+  Retag only tasks matching that revision. Older tasks remain stale and rebuild
+  coverage from current source with their retained projected geometry. Metadata-only
+  changes on a genuinely current snapshot still avoid unnecessary reprojection/rebase.
+- Touched files: editor `MeshCamera/ComposableCameraMeshLayerEdMode.cpp`,
+  `Tests/ComposableCameraMeshLayerRealtimeTests.cpp`, `Docs/EditorDesignDoc.md`,
+  `Docs/TechDoc.md`, `Docs/ExecutionFlowExamples.md`, and this log.
+- Regression-test name: `ComposableCameraSystem.Editor.MeshCamera.RealtimeEditing`.
+  A WITH_DEV_AUTOMATION_TESTS read-only helper observes a ready worker future and
+  its captured revision; merely queueing a projection would miss this race. The
+  test holds installation, deletes B, changes Layer color, then completes A and
+  checks source identity, picking and actual preview area. A no-deletion control
+  checks legitimate metadata retag and retention of B. No task snapshot is forged.
+- Verification / blocker: independent static review and diff checks; project rules
+  require user compilation in Rider/VS and automation inside the editor. Run the
+  named test, then manually repeat pending A -> Delete B -> Layer color -> finish
+  A -> Undo/Redo. The newly added regression has not been executed in this session.
+- Avoid next time: revision aliasing must preserve whether work was already stale;
+  metadata may alias the current source version, never repair old source provenance.
+- Possible conflicts: adds no serialized fields or public/header API; source and
+  coverage still install atomically in the existing Shape transaction. Rebase may
+  cost an extra worker pass when source actually changed; accepting stale source
+  to avoid that work would discard user edits.
+
+## 2026-12-06 - Shape rebase overtakes pending deletion coverage
+
+- Status: confirmed adjacent control-flow defect during review; source ordering
+  fix and focused regression added, IDE compilation/execution pending. No claim
+  that this was observed in the user's particular residual-frame interaction.
+- Symptom / exact repro: let replacement A's worker finish against source/cache r1.
+  Delete another Shape B, advancing source to r2 and queuing regional coverage.
+  Before that coverage is consumed, advance A again. Its revision rebase can use
+  source r2 with the retained r1 EditingCheckpoint. Later deletion coverage may
+  overwrite A's newly installed Visualization (or full fill when publication is full).
+- Why / root cause: Tick advances coverage with a frame budget, then advances
+  Shapes even if coverage remains pending. Source revision checks do not encode
+  derived-cache readiness. The old checkpoint is retired only on coverage completion,
+  and ApplyCreatedShape did not supersede that separate pending coverage pipeline.
+  Therefore source could be correct while coverage/display were based on older edits.
+- History / blast radius: reviewed fused stroke coverage/source separation,
+  asynchronous source completion, checkpoint provenance and the metadata-retag
+  defect above. Audited Tick, AdvancePainting, AdvanceStrokeCoverage,
+  AdvanceShapeCreation, ApplyCreatedShape and QueuePreparedRegion. The retag-only
+  regression drained deletion coverage first and did not previously test this order.
+- Fix: after validating the Shape task's World/Layer, return from its advance while
+  StrokeCoverage has pending work. Normal Tick continues advancing coverage first.
+  Once all results/publications are consumed, its checkpoint has been retired and
+  Shape rebase sees current coverage. No blocking flush/cancel or lost source input.
+  GPU publication may remain queued because newer prepared tiles replace waiting
+  same-tile work and mark older in-flight results for those tiles superseded.
+- Touched files: editor `MeshCamera/ComposableCameraMeshLayerEdMode.cpp`,
+  `Tests/ComposableCameraMeshLayerRealtimeTests.cpp`, `Docs/EditorDesignDoc.md`,
+  `Docs/TechDoc.md`, `Docs/ExecutionFlowExamples.md`, and this log.
+- Regression-test name: `ComposableCameraSystem.Editor.MeshCamera.RealtimeEditing`.
+  Observe a genuinely ready pre-deletion worker while holding installation; delete
+  B without draining coverage; call Shape advance and assert its same ready snapshot
+  remains at the old revision. Then complete coverage and the Shape task, checking
+  final source/picking/actual fill. Readiness is essential: a still-running future
+  would also make the old implementation return and conceal the defect.
+- Verification / blocker: static review only; compile in Rider/VS, run the named
+  automation in editor, and test rapid Shape replacement -> Delete another Shape
+  with coverage pending. Include Undo/Redo and repeated selection changes. No new
+  behavior has been executed against the user's open editor binary.
+- Avoid next time: serialize dependent cache writers at consumption boundaries;
+  validate both source revision and availability of its derived base. Concurrency
+  tests must choose the ready-but-unconsumed ordering rather than rely on timing.
+- Possible conflicts: pending Shape projection/rebase waits for prior committed
+  coverage, which can add latency when that dependency is expensive. Tick continues
+  servicing it before Shapes, so the wait is nonblocking and creates no circular
+  dependency. Existing cancel/World validation remains before the new gate.
+
+## 2026-12-06 - Painted stair edges lose coverage and repeatedly exit/re-enter a Profile
+
+- Status: confirmed authoring defect; source fix and focused regressions added.
+  IDE compilation, automation and original-Level verification pending. The actual
+  caller was inspected, but runtime frames at the user's failure point were not
+  captured; the separate CurrentFloor caveat below remains relevant.
+- Symptom / reported trigger: Brush over stairs, then walk across them. The user
+  confirms the same Profile repeatedly enters/exits. UI inspection of
+  `Content/Blueprints/CBP_SandboxCharacter.uasset` shows CurrentFloor -> Break Find
+  Floor Result.HitResult -> Update Mesh Layers, with SurfaceTolerance 5.0. Blueprint
+  connections and Level data were not changed. Computer Use was stopped on the
+  user's physical Escape; no further UI testing was performed.
+- Exact geometry repro: triangular outline (0,0), (100,0), (0,100), spacing 1000,
+  every projection successful, height 0 for X < 45.3 and 20 otherwise. The old
+  longest-edge/seven-sample algorithm retains 105 leaves and skips 71: projected
+  area 4913.330078125 instead of 5000. At Y=25, X=44.5/45.2 lie in missing coverage.
+  Those numbers come from an independent arithmetic mirror, not an executed UE test.
+- Why / root cause: a height jump never meets the 1 cm interpolation-error target.
+  Once the longest edge reaches 2.5 cm (or the depth limit), the all-supported leaf
+  was discarded in full. The resulting tread-edge gaps survive Save/Bake because
+  storage preserves source triangles. A strict ImpactPoint XY query misses them;
+  Update exits on a miss and re-enters when the next query hits. Continuous
+  StorageActor + LayerId membership already preserves its Profile instance.
+- Additional confirmed feedback defect: both Brush paths accepted PartialSurface
+  but cleared ShapeFeedback, hiding partial projection. This was not evidence that
+  the stamp's complete footprint had been painted.
+- History / blast radius: reviewed the 2026-10-07 uneven-surface/shared-edge fix,
+  same-height Layer clipping, ground-hit API, true-gap exclusion, bounded strokes,
+  projection budgets and storage-local transforms. Audited all FProjectedShapeBuild,
+  BuildProjectedShape, main/legacy Brush, final/live Shape projection and storage
+  bake consumers. Runtime Profile dispatch/query semantics remain unchanged.
+- Fix: preserve existing position-only projection entry points and add a normal-aware
+  path used by Brush and Shape projections. At a fully supported terminal leaf,
+  require two verified support planes and one consistent boundary. Cache and resume
+  edge bisection plus side probes, then triangulate each side against its own plane.
+  The shared footprint edge has distinct upper/lower heights; no ramp bridges them.
+  Missing/third/ambiguous support remains partial. Recheck shared cached boundaries
+  before final emission so later opposite-face samples cannot contaminate old leaves.
+  Keep query/time/work/output caps and atomic failure. Retain partial Brush feedback.
+- Review corrections: thin polygons need perpendicular near-seam probe insets;
+  a fixed travel distance toward the center can leave the probe on the wrong side.
+  Resumed/requeued leaves reset the shared-boundary recheck cursor so an intervening
+  time yield cannot skip older accepted leaves. The independent arithmetic mirror
+  now reports area 5000, no skipped leaves and all 24 probes covered for horizontal,
+  inclined/oblique and 0.25-tolerance fixtures. An observed 0.02-wide real gap remains
+  unpainted. These are model results, not UE automation results.
+- Touched files: editor `MeshCamera/ComposableCameraMeshLayerShapes.cpp/.h`,
+  `MeshCamera/ComposableCameraMeshLayerEdMode.cpp`,
+  `Tests/ComposableCameraMeshLayerShapeTests.cpp`,
+  `Tests/ComposableCameraMeshLayerTraceChannelTests.cpp`, `Docs/DesignDoc.md`,
+  `Docs/EditorDesignDoc.md`, `Docs/TechDoc.md`, `Docs/ExecutionFlowExamples.md`,
+  and this log. Earlier uncommitted Mesh fixes are retained separately.
+- Regression-test names:
+  `ComposableCameraSystem.Editor.MeshCamera.ShapeStepDiscontinuity` checks planar
+  and inclined treads, oblique boundaries, complete area, no sloping bridge,
+  strict saved-data/BVH probes at both sides, one-query versus unlimited output,
+  sample reuse, early/late triangle-cap atomic failure and wide/narrow true gaps.
+  `ComposableCameraSystem.Editor.MeshCamera.UnevenBrushProjection` adds physical
+  stair collision to the main queued Brush path, one-query advancement, saved
+  source and strict runtime Query/Update. Up/down edge probes must retain the same
+  Action instance; invalid ground still exits. A radius-30 stamp at X=140 crosses
+  the physical tread's X=150 outer edge and checks retained geometry plus partial
+  feedback in both queued and synchronous Brush paths. The test does not synthesize a
+  CharacterMovement walk or claim CurrentFloor fallback is corrected.
+- Verification / blocker: source/consumer review and diff checks. No shell build,
+  UE test launch or IDE compile was performed. Compile UE5_6Editor in Rider/VS,
+  restart because the native builder header/layout changed, then run the named
+  tests plus ShapeCurvatureAndSeams, ShapeProjectionBudget and LayerTraceChannel.
+  Repaint the affected stair coverage and Save before PIE: old triangle-only
+  strokes contain no missing geometry to reconstruct automatically. Compare
+  continuous up/down walking and leaving/jumping off the painted region.
+- Avoid next time: distinguish a supported discontinuity from missing collision.
+  Curved-surface tests alone do not cover steps. Test saved-query membership and
+  effect identity across boundaries, not only visible fill or total triangle count.
+- Possible conflicts / limits: additional editor samples/triangles cost work but
+  remain budgeted; no serialized/runtime fields, Layer identity, tolerance or
+  Profile timing changes. General curved/multi-face discontinuities and features
+  below sampling resolution can still be partial. Do not widen the runtime band
+  or retain stale membership to conceal absent source coverage.
+
+## 2026-12-06 - CurrentFloor integration example overstates stair-contact accuracy
+
+- Status: documentation corrected from local UE5.6 source and actual Blueprint
+  inspection. Possible contributor to the reported stair symptom, not proven for
+  the user's failing frame; no speculative query-side trace or timing change.
+- Symptom / exact trigger: CharacterMovement accepts its line fallback at a stair
+  edge and the caller passes CurrentFloor.HitResult directly to strict painted-ground
+  matching. IsWalkableFloor can be true while ImpactPoint remains the preceding
+  capsule sweep's edge/riser contact rather than the accepted line's tread point.
+- Root cause / evidence: UE5.6 `Engine/Source/Runtime/Engine/Private/Components/CharacterMovementComponent.cpp`,
+  FFindFloorResult::SetFromLineTrace, explicitly restores OldHit.ImpactPoint and
+  Location after assigning the line result, while keeping the line normal/component.
+  The prior docs suggested IsWalkableFloor alone was enough to reuse the result.
+  Brush uses complex collision; movement's collision policy may also differ.
+- History / blast radius: reviewed GroundHitQuery/GroundHitGeometry and the
+  caller-driven membership contract. Query must still inspect the supplied point
+  without hidden Pawn sampling, another-storey search or a grace-period fallback.
+- Fix / files: clarify contact-validation limits in `Docs/DesignDoc.md`,
+  `Docs/TechDoc.md`, `Docs/ExecutionFlowExamples.md` and this log. No engine file,
+  runtime API or user Blueprint connection is modified.
+- Regression / concrete blocker: existing GroundHitQuery covers ordinary capsule
+  sweep contact versus center; it does not drive CharacterMovement's physical
+  stair fallback. The new UnevenBrushProjection regression supplies actual direct
+  scene hits to isolate painted-source correctness. Original-scene verification
+  must inspect CurrentFloor.bLineTrace, ImpactPoint, query outcome and saved-height
+  delta at an actual enter/exit edge after the authoring fix is rebuilt/repainted.
+  Without that failing-frame evidence, replacing caller hit policy would be speculative.
+- Prevention / possible conflicts: distinguish a walkable movement result from
+  an exact surface sample. Keep the scene/collision policy explicit in the caller;
+  raising height tolerance does not fix XY holes and may merge close storeys.
+
+## 2026-12-06 - Stair repair drops supported leaves when a boundary meets subdivision vertices
+
+- Status: confirmed omission in the preceding stair repair. The user reports the
+  same Profile still entering/exiting. Rider showed a successful 12:24:19 build;
+  the editor DLL is newer than that repair and the 12:25 editor session saved the
+  Level at 12:34 before logging repeated Downstair context pop/push pairs, sometimes
+  one frame apart. No failing-frame GroundHit was captured, so this geometry defect
+  is not yet established as the only cause in the user's Level.
+- Exact repro: keep the ShapeStepDiscontinuity triangle (0,0), (100,0), (0,100),
+  spacing 1000 and heights 0/20, but move the boundary from X=45.3 to X=50. With
+  every projection successful, the preceding repair returns PartialSurface and
+  retains area 4920.654296875 / 5000; 65 terminal leaves are discarded. At Y=25,
+  X=49.2 and X=49.9 are real supported lower-tread points with no saved coverage.
+  A 12-sided radius-30 Brush outline, spacing 15 and height 20*floor(X/30), also
+  loses coverage within the normal 4096-triangle cap. These are independent
+  arithmetic-mirror results, not executed Unreal automation results.
+- Why / root cause: when a discontinuity only touches a leaf corner or edge, one
+  inferred support polygon has zero or near-zero area. The short-cut / thin-side
+  safety checks reject the entire leaf, including its well-supported large side.
+  The earlier tests placed the seam away from dyadic subdivision vertices and
+  therefore did not exercise this degeneracy.
+- History / blast radius: reviewed the previous stair fix, narrow missing-surface
+  exclusion, shared-sample rechecks, projection budgets and density caps. Brush,
+  final/live Shape and synchronous projection use this same builder. Saved runtime
+  data copies source triangles, so fixing preview or Profile dispatch cannot restore
+  omitted source. Continuous Brush append and Save do not trim successful stamps.
+- Fix: snap a converged boundary bracket to its original corner only within the
+  boundary error band, deduplicate polygon points and represent zero-area sides as
+  point/edge contacts. Validate the nonzero side before emission; all samples of
+  the degenerate support, including later shared-cache samples, must lie within
+  its contact band. Nonzero thin sides use an inset bounded by their interior
+  width and still require real support probes. Missing/third support remains
+  rejected; triangle caps, runtime membership and height tolerance are unchanged.
+- Touched files: editor MeshCamera/ComposableCameraMeshLayerShapes.cpp/.h,
+  Tests/ComposableCameraMeshLayerShapeTests.cpp, Docs/EditorDesignDoc.md,
+  Docs/TechDoc.md, Docs/ExecutionFlowExamples.md and this log.
+- Regression names: ComposableCameraSystem.Editor.MeshCamera.ShapeStepDiscontinuity
+  (X=50 at tolerances 1 and 0.25, near-aligned X=49.999/50.001, X+Y=50,
+  and an aligned true gap, alongside existing oblique/gap/cap fixtures) and
+  ComposableCameraSystem.Editor.MeshCamera.ShapeAlignedBrushSteps (actual 12-sided
+  Brush footprint, strict saved-height probes, per-triangle tread support,
+  one-query resumption/sample reuse/output equivalence, unchanged 4096 cap).
+- Verification / blocker: independent source review and diff checks passed. The
+  updated arithmetic mirror reports area 5000 and all 24 probes covered for X=50
+  at both tolerances, near-aligned seams and X+Y=50; the radius-30 Brush reports
+  area 2700 / 466 triangles and all 24 probes covered. The radius-90 original
+  positive control remains complete; aligned/offset true gaps remain unpainted.
+  These are model checks, not UE automation passes. No UE build/test launch from
+  the shell. The new changes
+  require a further IDE compile and editor restart, followed by the named tests and
+  UnevenBrushProjection. Repaint and Save the affected coverage before walking it;
+  prior triangle-only source cannot reconstruct omitted leaves on load.
+- Avoid next time: geometry regressions must include seams through vertices and
+  shared edges, as well as offset seams; test realistic Brush outlines within
+  production limits. A tiny inferred side must not invalidate all supported area.
+- Possible conflicts / limits: finite sampling, true missing floors and existing
+  stamp-density limits still apply. A separate radius-150 / 30-wide-tread mirror
+  exceeds the 4096-triangle work/output limits in both old and new algorithms;
+  that is not proof of a new regression or of the user's stamp settings. CurrentFloor
+  mixed sweep/line contact remains an independent candidate requiring a failing
+  frame. DebugNextQuery's wide native probe chooses the highest hit along its ray,
+  despite the NearestEnabledSourceZ label; a different storey's delta must not be
+  mistaken for proof that the supplied GroundHit is wrong.
