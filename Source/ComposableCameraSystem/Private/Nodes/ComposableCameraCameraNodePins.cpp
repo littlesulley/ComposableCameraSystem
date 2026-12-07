@@ -409,6 +409,8 @@ bool UComposableCameraCameraNodeBase::MatchesCompiledClassLayout() const
 }
 #endif
 
+DECLARE_CYCLE_STAT(TEXT("Node ResolveAllInputPins"), STAT_CCS_Node_ResolveAllInputPins, STATGROUP_CCS);
+
 void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 {
 	SCOPE_CYCLE_COUNTER(STAT_CCS_Node_ResolveAllInputPins);

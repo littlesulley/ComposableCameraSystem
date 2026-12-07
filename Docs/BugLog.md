@@ -1,7 +1,6 @@
 # ComposableCameraSystem Bug Log
 
-Historical pre-refactor entries are archived at `Docs/Archive/BugLog-PreRefactor.md`.
-Keep new entries concise and actionable.
+Concise, actionable record of post-refactor bugs and regressions. Pre-refactor history lives in git.
 
 ---
 

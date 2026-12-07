@@ -8,6 +8,7 @@
 
 #include "Actions/ComposableCameraActionBase.h"
 #include "Core/ComposableCameraContextStack.h"
+#include "DataAssets/ComposableCameraModifierDataAsset.h"
 #include "Modifiers/ComposableCameraModifierBase.h"
 #include "Modifiers/ComposableCameraModifierRuntimeState.h"
 #include "Patches/ComposableCameraPatchTypes.h"
