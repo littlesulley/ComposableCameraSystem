@@ -12,9 +12,7 @@
 #include "ReferenceSkeleton.h"
 #include "GameFramework/Actor.h"
 #include "Math/ComposableCameraShotSolver.h"
-#include "LevelSequence/ComposableCameraLevelSequenceShotActor.h"
 #include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "Transitions/ComposableCameraLinearTransition.h"
 #include "Misc/AutomationTest.h"
 
@@ -166,48 +164,4 @@ bool FShotPivotTransformTest::RunTest(const FString&)
 	TestTrue(TEXT("Missing actor preserves caller's frame"), Frame.Equals(Sentinel));
 	return true;
 }
-
-#if WITH_EDITOR
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FShotPreviewRefreshTest,
-	"ComposableCameraSystem.ShotAuthoring.ActivePreviewPreservesBlend",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-bool FShotPreviewRefreshTest::RunTest(const FString&)
-{
-	FAuthoringTestWorld Fixture;
-	auto* Actor = Fixture.World->SpawnActor<AComposableCameraLevelSequenceShotActor>();
-	auto* Component = Actor->FindComponentByClass<UComposableCameraLevelSequenceComponent>();
-	auto* A = NewObject<UMovieSceneComposableCameraShotSection>(Component);
-	auto* B = NewObject<UMovieSceneComposableCameraShotSection>(Component);
-	auto* C = NewObject<UMovieSceneComposableCameraShotSection>(Component);
-	auto* Transition = NewObject<UComposableCameraTransitionDataAsset>(Component);
-	Transition->Transition = NewObject<UComposableCameraLinearTransition>(Transition);
-	const auto EntryAt = [](double X, int32 Row)
-	{
-		FComposableCameraSequencerShotEntry Entry;
-		Entry.RowIndex = Row;
-		Entry.Shot.Placement.Mode = EShotPlacementMode::FixedWorldPosition;
-		Entry.Shot.Placement.FixedWorldPosition = FVector(X, 0, 0);
-		Entry.Shot.Placement.PlacementAnchor.Mode = EShotAnchorMode::FixedWorldPosition;
-		Entry.Shot.Aim.Mode = EShotAimMode::NoOp;
-		Entry.Shot.Aim.AimAnchor.Mode = EShotAnchorMode::FixedWorldPosition;
-		Entry.Shot.Focus.Mode = EShotFocusMode::Manual;
-		return Entry;
-	};
-	FComposableCameraSequencerShotEntry Outgoing = EntryAt(100, 0);
-	FComposableCameraSequencerShotEntry Incoming = EntryAt(300, 3);
-	Incoming.EnterTransition = Transition; Incoming.BlendAlpha = .25f;
-	TestFalse(TEXT("Inactive section cannot be registered by preview"), Component->RefreshShotEditorPreview(B, Incoming.Shot));
-	Component->SetSequencerShotOverride(A, Outgoing);
-	Component->SetSequencerShotOverride(B, Incoming);
-	Component->SetSequencerShotOverride(C, EntryAt(900, 7));
-	Incoming.Shot.Placement.FixedWorldPosition.X = 500;
-	TestTrue(TEXT("Existing active section refreshes immediately"), Component->RefreshShotEditorPreview(B, Incoming.Shot));
-	const double Weight = Transition->Transition->GetBlendWeightAt(.25f);
-	TestTrue(TEXT("Preview retains row priority, transition, alpha and ignores third section"),
-		FMath::IsNearlyEqual(Component->OutputCineCameraComponent->GetComponentLocation().X, 100.0 + 400.0 * Weight, .01));
-	Component->RemoveSequencerShotOverride(B);
-	TestFalse(TEXT("Removed section cannot be revived by authoring"), Component->RefreshShotEditorPreview(B, Incoming.Shot));
-	return true;
-}
-#endif
 #endif

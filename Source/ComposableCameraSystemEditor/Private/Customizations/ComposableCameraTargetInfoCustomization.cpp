@@ -14,7 +14,7 @@
 #include "IDetailChildrenBuilder.h"
 #include "ISequencer.h"
 #include "MovieScene.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
+#include "MovieScene/ComposableCameraInstanceData.h"
 #include "MovieSceneSequence.h"
 #include "PropertyEditorModule.h"
 #include "PropertyHandle.h"
@@ -406,83 +406,71 @@ AActor* FComposableCameraTargetInfoCustomization::ResolveLSOverrideContext(FText
 	// in a raw `FStructOnScope(StaticStruct, uint8*)` which carries
 	// no host UObject, so GetOuterObjects returns empty. Fall back
 	// to the editor's static "currently live host" lookup.
-	UMovieSceneComposableCameraShotSection* Section = nullptr;
+	UComposableCameraInstanceData* Instance = nullptr;
 
 	if (StructHandle.IsValid())
 	{
 		TArray<UObject*> OuterObjects;
 		StructHandle->GetOuterObjects(OuterObjects);
-		for (UObject* Outer: OuterObjects)
+		for (UObject* Outer : OuterObjects)
 		{
-			if (UMovieSceneComposableCameraShotSection* Found =
-				Cast<UMovieSceneComposableCameraShotSection>(Outer))
+			if (UComposableCameraInstanceData* Found = Cast<UComposableCameraInstanceData>(Outer))
 			{
-				Section = Found;
+				Instance = Found;
 				break;
 			}
 		}
 	}
 
-	if (!Section)
+	if (!Instance)
 	{
-		Section = Cast<UMovieSceneComposableCameraShotSection>(FComposableCameraShotEditor::GetCurrentLiveHost());
+		Instance = Cast<UComposableCameraInstanceData>(FComposableCameraShotEditor::GetCurrentLiveHost());
 	}
 
-	if (!Section)
+	if (!Instance || !Instance->Shot.Targets.IsValidIndex(TargetIndex) || !Instance->Shot.Targets[TargetIndex].SubjectId.IsValid())
 	{
 		return nullptr;
 	}
 
-	// Linear scan - TargetActorOverrides is small (one entry per overridden
-	// target index, capped by Shot's target count which is typically 1-4).
-	const FComposableCameraShotTargetActorOverride* MatchingOverride = nullptr;
-	for (const FComposableCameraShotTargetActorOverride& O: Section->TargetActorOverrides)
+	const FName ExpectedInput(*(TEXT("Shot.Targets.")
+		+ Instance->Shot.Targets[TargetIndex].SubjectId.ToString(EGuidFormats::Digits)
+		+ TEXT(".Target.Actor")), FNAME_Find);
+	if (ExpectedInput.IsNone())
 	{
-		if (O.TargetIndex == TargetIndex && O.Binding.IsValid())
+		return nullptr;
+	}
+
+	const FComposableCameraInstanceBinding* MatchingBinding = nullptr;
+	for (const FComposableCameraInstanceBinding& Slot : Instance->Subjects)
+	{
+		if (Slot.Input == ExpectedInput && Slot.Binding.IsValid())
 		{
-			MatchingOverride = &O;
+			MatchingBinding = &Slot;
 			break;
 		}
 	}
-	if (!MatchingOverride)
+	if (!MatchingBinding)
 	{
 		return nullptr;
 	}
 
-	UMovieSceneSequence* Sequence = Section->GetTypedOuter<UMovieSceneSequence>();
+	UMovieSceneSequence* Sequence = Instance->GetTypedOuter<UMovieSceneSequence>();
 	if (!Sequence)
 	{
 		return nullptr;
 	}
 
-	// Sequence display name = the LS asset's object name (matches the tab
-	// title in the Sequencer editor). FName route avoids any localization
-	// detour through `UObject::GetDisplayNameText` which can return the
-	// class name on certain assets.
 	OutSequenceDisplayName = FText::FromName(Sequence->GetFName());
 
-	// Binding display name = the name shown in the Sequencer outliner for
-	// this binding (e.g. "Hero" for a possessable, "MainCamSpawn" for a
-	// spawnable). Resolved from the MovieScene's authored display map; falls
-	// back to the binding GUID as a last resort.
 	if (UMovieScene* MovieScene = Sequence->GetMovieScene())
 	{
-		const FGuid BindingGuid = MatchingOverride->Binding.GetGuid();
+		const FGuid BindingGuid = MatchingBinding->Binding.GetGuid();
 		const FText DisplayName = MovieScene->GetObjectDisplayName(BindingGuid);
 		OutBindingDisplayName = DisplayName.IsEmpty()
 			? FText::FromString(BindingGuid.ToString(EGuidFormats::DigitsWithHyphens))
 			: DisplayName;
 	}
 
-	// `FindOpenSequencerForSequence` is the editor-only registry that maps
-	// running Sequencer instances to their MovieSceneSequence. Without an
-	// open Sequencer there's no playback context to resolve binding GUIDs
-	// against - we silently fall through to "no override" so the customization
-	// picks up the directly-authored Actor field instead. Note: sequence /
-	// binding names ABOVE are still populated even when no Sequencer is open,
-	// so future code that wants to surface the override metadata in a
-	// disabled state can read them; current label hides everything when
-	// the actor doesn't resolve.
 	FComposableCameraSystemEditorModule& EditorModule =
 		FModuleManager::GetModuleChecked<FComposableCameraSystemEditorModule>(TEXT("ComposableCameraSystemEditor"));
 	const TSharedPtr<ISequencer> OpenSequencer =
@@ -492,12 +480,8 @@ AActor* FComposableCameraTargetInfoCustomization::ResolveLSOverrideContext(FText
 		return nullptr;
 	}
 
-	// Possessables resolve immediately to their level-world actor;
-	// Spawnables only while their binding's section is active in the
-	// timeline (designer must scrub the playhead inside the spawnable's
-	// range to see it bound). FocusedTemplateID handles sub-sequences.
 	const FMovieSceneSequenceID SourceID = OpenSequencer->GetFocusedMovieSceneSequence() == Sequence ? OpenSequencer->GetFocusedTemplateID() : MovieSceneSequenceID::Root;
-	const TArrayView<TWeakObjectPtr<>> Bound = MatchingOverride->Binding.ResolveBoundObjects(SourceID, *OpenSequencer);
+	const TArrayView<TWeakObjectPtr<>> Bound = MatchingBinding->Binding.ResolveBoundObjects(SourceID, *OpenSequencer);
 	for (const TWeakObjectPtr<UObject>& Weak: Bound)
 	{
 		if (AActor* Actor = Cast<AActor>(Weak.Get()))

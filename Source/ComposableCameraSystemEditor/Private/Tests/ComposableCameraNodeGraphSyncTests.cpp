@@ -28,6 +28,11 @@
 #include "Editors/ComposableCameraGraphNodeBase.h"
 #include "Editors/ComposableCameraNodeGraph.h"
 #include "Editors/ComposableCameraNodeGraphNode.h"
+#include "Editors/ComposableCameraNodeGraphSchema.h"
+#include "Editors/ComposableCameraOutputGraphNode.h"
+#include "Editors/ComposableCameraRerouteGraphNode.h"
+#include "Editors/ComposableCameraStartGraphNode.h"
+#include "EdGraphNode_Comment.h"
 #include "Editors/ComposableCameraVariableGraphNode.h"
 #include "EdGraph/EdGraphPin.h"
 #include "Misc/AutomationTest.h"
@@ -163,10 +168,10 @@ namespace ComposableCameraNodeGraphSyncTest
 	}
 }
 
-// Test 1. Visual-position-driven NodeTemplates ordering
+// Test 1. Stable TemplateGuid NodeTemplates ordering across visual drags
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraNodeGraphSyncSortByVisualPositionTest,
-	"ComposableCameraSystem.Editor.NodeGraphSync.SortByVisualPosition",
+	"ComposableCameraSystem.Editor.NodeGraphSync.StableGuidOrdering",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FComposableCameraNodeGraphSyncSortByVisualPositionTest::RunTest(const FString& /*Parameters*/)
@@ -175,42 +180,37 @@ bool FComposableCameraNodeGraphSyncSortByVisualPositionTest::RunTest(const FStri
 
 	FFixture Fixture;
 	Fixture.Build(/*Count=*/2);
-
-	// Simulate "add Node A first, then Node B, then visually drag B above A".
-	// Creation order is [A, B] (NodeIndex 0 and 1, NodeTemplates [A, B]).
-	// Y positions: B above A means smaller Y for B.
-	Fixture.GraphNodes[0]->NodePosY = 100.0f; // Node A stays at Y = 100
-	Fixture.GraphNodes[1]->NodePosY = 0.0f;   // Node B dragged to Y = 0
-	UComposableCameraCameraNodeBase* TemplateA = Fixture.Templates[0];
-	UComposableCameraCameraNodeBase* TemplateB = Fixture.Templates[1];
-
 	Fixture.Graph->SyncToTypeAsset();
 
-	if (!TestEqual(TEXT("NodeTemplates resized to 2 after sync"),
-			Fixture.Asset->NodeTemplates.Num(), 2))
+	if (!TestEqual(TEXT("NodeTemplateGuids populated"), Fixture.Asset->NodeTemplateGuids.Num(), 2))
 	{
 		return false;
 	}
-	// Visually-higher node (B at Y=0) must land at NodeTemplates[0].
-	TestTrue(TEXT("NodeTemplates[0] is the visually-higher node (B)"),
-		Fixture.Asset->NodeTemplates[0] == TemplateB);
-	TestTrue(TEXT("NodeTemplates[1] is the visually-lower node (A)"),
-		Fixture.Asset->NodeTemplates[1] == TemplateA);
+	const FGuid GuidA = Fixture.Asset->NodeTemplateGuids[0];
+	const FGuid GuidB = Fixture.Asset->NodeTemplateGuids[1];
+	UComposableCameraCameraNodeBase* TemplateA = Fixture.Templates[0];
+	UComposableCameraCameraNodeBase* TemplateB = Fixture.Templates[1];
 
-	// Graph nodes' NodeIndex has been reassigned to match the new array order.
-	TestEqual(TEXT("Node B's NodeIndex is now 0"),
-		Fixture.GraphNodes[1]->NodeIndex, 0);
-	TestEqual(TEXT("Node A's NodeIndex is now 1"),
-		Fixture.GraphNodes[0]->NodeIndex, 1);
+	// Drag B vertically above A: template order & GUIDs must stay stable!
+	Fixture.GraphNodes[0]->NodePosY = 100.0f;
+	Fixture.GraphNodes[1]->NodePosY = 0.0f;
+	Fixture.Graph->SyncToTypeAsset();
 
-	// Canvas positions survive the round-trip in the parallel array.
-	if (TestEqual(TEXT("NodeTemplatePositions has 2 entries"),
-			Fixture.Asset->NodeTemplatePositions.Num(), 2))
+	if (!TestEqual(TEXT("NodeTemplates remains 2 after drag"), Fixture.Asset->NodeTemplates.Num(), 2))
 	{
-		TestEqual(TEXT("Position[0] matches Node B's Y"),
-			Fixture.Asset->NodeTemplatePositions[0].Y, 0.0);
-		TestEqual(TEXT("Position[1] matches Node A's Y"),
-			Fixture.Asset->NodeTemplatePositions[1].Y, 100.0);
+		return false;
+	}
+	TestTrue(TEXT("NodeTemplates[0] stays TemplateA despite vertical drag"), Fixture.Asset->NodeTemplates[0] == TemplateA);
+	TestTrue(TEXT("NodeTemplates[1] stays TemplateB despite vertical drag"), Fixture.Asset->NodeTemplates[1] == TemplateB);
+	TestEqual(TEXT("GuidA stays at index 0"), Fixture.Asset->NodeTemplateGuids[0], GuidA);
+	TestEqual(TEXT("GuidB stays at index 1"), Fixture.Asset->NodeTemplateGuids[1], GuidB);
+	TestEqual(TEXT("Node A's NodeIndex stays 0"), Fixture.GraphNodes[0]->NodeIndex, 0);
+	TestEqual(TEXT("Node B's NodeIndex stays 1"), Fixture.GraphNodes[1]->NodeIndex, 1);
+
+	if (TestEqual(TEXT("NodeTemplatePositions has 2 entries"), Fixture.Asset->NodeTemplatePositions.Num(), 2))
+	{
+		TestEqual(TEXT("Position[0] records Node A's Y"), Fixture.Asset->NodeTemplatePositions[0].Y, 100.0);
+		TestEqual(TEXT("Position[1] records Node B's Y"), Fixture.Asset->NodeTemplatePositions[1].Y, 0.0);
 	}
 
 	return true;
@@ -894,6 +894,144 @@ bool FComposableCameraBeginPlaySetVariableExecRoundTripWithGetNodeTest::RunTest(
 		ArePinsLinked(
 			RebuiltSetPivotNode->FindPin(UComposableCameraVariableGraphNode::PN_ExecOut, EGPD_Output),
 			RebuiltRotationNode->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input)));
+
+	return true;
+}
+
+// Track 1C: Persisted EditorGraph hydration, Comments, and Reroutes
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraEditorGraphHydrationAndCommentTest,
+	"ComposableCameraSystem.Editor.NodeGraphSync.PersistedHydrationAndComments",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraEditorGraphHydrationAndCommentTest::RunTest(const FString& /*Parameters*/)
+{
+	using namespace ComposableCameraNodeGraphSyncTest;
+
+	FFixture Fixture;
+	Fixture.Build(/*Count=*/2);
+	Fixture.Graph->GetSchema()->CreateDefaultNodesForGraph(*Fixture.Graph);
+	for (UComposableCameraNodeGraphNode* Node : Fixture.GraphNodes)
+	{
+		Node->AllocateDefaultPins();
+	}
+
+	// Add a UEdGraphNode_Comment to the graph.
+	UEdGraphNode_Comment* Comment = NewObject<UEdGraphNode_Comment>(Fixture.Graph, NAME_None, RF_Transactional);
+	Comment->CreateNewGuid();
+	Comment->NodeComment = TEXT("Framing Pipeline");
+	Comment->NodePosX = -50;
+	Comment->NodePosY = -120;
+	Comment->NodeWidth = 640;
+	Comment->NodeHeight = 320;
+	Comment->CommentColor = FLinearColor(0.2f, 0.6f, 0.9f, 1.0f);
+	Fixture.Graph->AddNode(Comment, /*bFromUI=*/false, /*bSelectNewNode=*/false);
+
+	Fixture.Graph->SyncToTypeAsset();
+
+	// Simulate reload from disk: clear Transient NodeTemplate & RuntimePinOverrides on all graph nodes.
+	for (UComposableCameraNodeGraphNode* Node : Fixture.GraphNodes)
+	{
+		Node->NodeTemplate = nullptr;
+		Node->RuntimePinOverrides.Reset();
+	}
+
+	TestTrue(TEXT("HydrateFromTypeAsset succeeds on persisted graph"), Fixture.Graph->HydrateFromTypeAsset());
+	TestTrue(TEXT("Node 0 template re-hydrated via TemplateGuid"), Fixture.GraphNodes[0]->NodeTemplate == Fixture.Templates[0]);
+	TestTrue(TEXT("Node 1 template re-hydrated via TemplateGuid"), Fixture.GraphNodes[1]->NodeTemplate == Fixture.Templates[1]);
+	TestTrue(TEXT("Comment node survives Sync + Hydration untouched"), Fixture.Graph->Nodes.Contains(Comment));
+	TestEqual(TEXT("Comment text preserved"), Comment->NodeComment, FString(TEXT("Framing Pipeline")));
+	TestEqual(TEXT("Comment width preserved"), Comment->NodeWidth, 640);
+
+	// Verify legacy fallback: empty graph returns false from HydrateFromTypeAsset so EnsureEditorGraph rebuilds.
+	UComposableCameraNodeGraph* EmptyGraph = NewObject<UComposableCameraNodeGraph>(Fixture.Asset);
+	EmptyGraph->OwningTypeAsset = Fixture.Asset;
+	TestFalse(TEXT("Empty EditorGraph reports false so legacy RebuildFromTypeAsset triggers"), EmptyGraph->HydrateFromTypeAsset());
+	EmptyGraph->RebuildFromTypeAsset();
+	TestTrue(TEXT("Legacy RebuildFromTypeAsset recreates nodes with TemplateGuids"),
+		EmptyGraph->Nodes.Num() >= 4);
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraEditorGraphRerouteChainTest,
+	"ComposableCameraSystem.Editor.NodeGraphSync.RerouteChainTransparentSync",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraEditorGraphRerouteChainTest::RunTest(const FString& /*Parameters*/)
+{
+	using namespace ComposableCameraNodeGraphSyncTest;
+
+	FFixture Fixture;
+	Fixture.Build(/*Count=*/2);
+
+	const UComposableCameraNodeGraphSchema* Schema =
+		CastChecked<UComposableCameraNodeGraphSchema>(Fixture.Graph->GetSchema());
+	Schema->CreateDefaultNodesForGraph(*Fixture.Graph);
+	for (UComposableCameraNodeGraphNode* Node : Fixture.GraphNodes)
+	{
+		Node->AllocateDefaultPins();
+	}
+
+	UComposableCameraStartGraphNode* StartNode = nullptr;
+	UComposableCameraOutputGraphNode* OutputNode = nullptr;
+	for (UEdGraphNode* N : Fixture.Graph->Nodes)
+	{
+		if (auto* S = Cast<UComposableCameraStartGraphNode>(N)) { StartNode = S; }
+		if (auto* O = Cast<UComposableCameraOutputGraphNode>(N)) { OutputNode = O; }
+	}
+	if (!TestNotNull(TEXT("Start sentinel created"), StartNode) || !TestNotNull(TEXT("Output sentinel created"), OutputNode))
+	{
+		return false;
+	}
+
+	// Wire exec chain Start -> RerouteExec -> Node0 -> Node1 -> Output
+	UComposableCameraRerouteGraphNode* ExecKnot = NewObject<UComposableCameraRerouteGraphNode>(Fixture.Graph);
+	ExecKnot->CreateNewGuid();
+	ExecKnot->AllocateDefaultPins();
+	Fixture.Graph->AddNode(ExecKnot, false, false);
+
+	UEdGraphPin* StartOut = StartNode->FindPin(UComposableCameraGraphNodeBase::PN_ExecOut, EGPD_Output);
+	UEdGraphPin* Node0In = Fixture.GraphNodes[0]->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input);
+	UEdGraphPin* Node0Out = Fixture.GraphNodes[0]->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
+	UEdGraphPin* Node1In = Fixture.GraphNodes[1]->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input);
+	UEdGraphPin* Node1Out = Fixture.GraphNodes[1]->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
+	UEdGraphPin* OutputIn = OutputNode->FindPin(UComposableCameraGraphNodeBase::PN_ExecIn, EGPD_Input);
+
+	TestTrue(TEXT("Start -> ExecReroute connects"), Schema->TryCreateConnection(StartOut, ExecKnot->GetInputPin()));
+	TestEqual(TEXT("ExecReroute adopts PC_Exec pin category"), ExecKnot->GetOutputPin()->PinType.PinCategory, UEdGraphSchema_K2::PC_Exec);
+	TestTrue(TEXT("ExecReroute -> Node0 connects"), Schema->TryCreateConnection(ExecKnot->GetOutputPin(), Node0In));
+	TestTrue(TEXT("Node0 -> Node1 connects"), Schema->TryCreateConnection(Node0Out, Node1In));
+	TestTrue(TEXT("Node1 -> Output connects"), Schema->TryCreateConnection(Node1Out, OutputIn));
+
+	// Wire a data pin through 2 chained reroutes if Node0 has an output pin compatible with a Node1 input pin,
+	// or test double-click reroute insertion on the exec wire between Node0 and Node1.
+	Schema->OnPinConnectionDoubleCicked(Node0Out, Node1In, FVector2f(250.f, 50.f));
+
+	int32 RerouteCount = 0;
+	for (UEdGraphNode* N : Fixture.Graph->Nodes)
+	{
+		if (N && N->IsA<UComposableCameraRerouteGraphNode>())
+		{
+			++RerouteCount;
+		}
+	}
+	TestEqual(TEXT("Double-clicking wire inserted a second reroute node"), RerouteCount, 2);
+
+	Fixture.Graph->SyncToTypeAsset();
+	if (TestEqual(TEXT("ExecutionOrder transparently traverses both reroute nodes"), Fixture.Asset->ExecutionOrder.Num(), 2))
+	{
+		TestEqual(TEXT("ExecutionOrder[0] == Node 0"), Fixture.Asset->ExecutionOrder[0], 0);
+		TestEqual(TEXT("ExecutionOrder[1] == Node 1"), Fixture.Asset->ExecutionOrder[1], 1);
+	}
+
+	// Verify reroute cycle rejection.
+	UComposableCameraRerouteGraphNode* KnotA = NewObject<UComposableCameraRerouteGraphNode>(Fixture.Graph);
+	KnotA->CreateNewGuid(); KnotA->AllocateDefaultPins(); Fixture.Graph->AddNode(KnotA, false, false);
+	UComposableCameraRerouteGraphNode* KnotB = NewObject<UComposableCameraRerouteGraphNode>(Fixture.Graph);
+	KnotB->CreateNewGuid(); KnotB->AllocateDefaultPins(); Fixture.Graph->AddNode(KnotB, false, false);
+	TestTrue(TEXT("KnotA -> KnotB allowed"), Schema->TryCreateConnection(KnotA->GetOutputPin(), KnotB->GetInputPin()));
+	TestFalse(TEXT("KnotB -> KnotA cycle rejected"), Schema->TryCreateConnection(KnotB->GetOutputPin(), KnotA->GetInputPin()));
 
 	return true;
 }

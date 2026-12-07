@@ -196,24 +196,18 @@ void UComposableCameraNodeGraphNode::PrepareForCopying()
 	CopyPastePinOverrides = RuntimePinOverrides;
 }
 
+void UComposableCameraNodeGraphNode::ClearCopyPasteCargo()
+{
+	CopyPasteNodeTemplate = nullptr;
+	CopyPastePinOverrides.Empty();
+}
+
 void UComposableCameraNodeGraphNode::PostPasteNode()
 {
 	Super::PostPasteNode();
 
-	// Adopt the copy-paste transport template as our live NodeTemplate.
-	// PrepareForCopying duplicated the original template into
-	// CopyPasteNodeTemplate (non-Transient, so it survived the clipboard
-	// round-trip); the Transient NodeTemplate was null after import. Move
-	// the transported template into NodeTemplate and reparent it under the
-	// owning TypeAsset so SyncToTypeAsset picks it up as a new entry in
-	// NodeTemplates (or ComputeNodeTemplates).
 	if (CopyPasteNodeTemplate)
 	{
-		// Find the TypeAsset we need to reparent the template under. The
-		// TypeAsset is the EdGraph's outer. If we can't resolve it, the
-		// paste is in an invalid context - abandon the template so
-		// SyncToTypeAsset skips this node (null templates are filtered out
-		// in SyncPhase_CollectGraphNodes).
 		UObject* TargetOuter = nullptr;
 		if (UEdGraph* Graph = GetGraph())
 		{
@@ -225,12 +219,9 @@ void UComposableCameraNodeGraphNode::PostPasteNode()
 			NodeTemplate = CopyPasteNodeTemplate;
 			CopyPasteNodeTemplate = nullptr;
 
-			// Reparent the template under the TypeAsset so it joins the same
-			// ownership pool as existing templates.
 			NodeTemplate->Rename(nullptr, TargetOuter,
 				REN_DontCreateRedirectors | REN_DoNotDirty);
 
-			// Restore the pin overrides that came along for the ride.
 			RuntimePinOverrides = MoveTemp(CopyPastePinOverrides);
 		}
 		else
@@ -243,8 +234,9 @@ void UComposableCameraNodeGraphNode::PostPasteNode()
 		CopyPastePinOverrides.Empty();
 	}
 
-	// Pasted nodes are brand-new - they don't correspond to any existing
-	// slot in NodeTemplates. SyncToTypeAsset will assign the real index.
+	// Pasted nodes get a fresh persistent template identity so they never collide with the source.
+	TemplateGuid = FGuid::NewGuid();
+	bIsComputeNode = NodeTemplate && NodeTemplate->IsA<UComposableCameraComputeNodeBase>();
 	NodeIndex = INDEX_NONE;
 }
 
@@ -252,14 +244,52 @@ void UComposableCameraNodeGraphNode::PostEditUndo()
 {
 	Super::PostEditUndo();
 
-	// After an undo/redo, RuntimePinOverrides has been rolled back to its
-	// previous serialized state, but the live Pins array may still reference
-	// UEdGraphPin objects that ReconstructPins() trashed on the way in/out of
-	// the transaction. Rebuild pins from scratch using the restored override
-	// state so the on-screen pin set matches what the user expects. The
-	// matching logic in ReconstructPins will carry any LinkedTo that the
-	// transaction restored onto the freshly-created pins, so wires on the
-	// other side reconnect at the same time.
+	// Re-hydrate Transient NodeTemplate / RuntimePinOverrides from OwningTypeAsset
+	// when undo restores a deleted graph node.
+	if (!NodeTemplate)
+	{
+		if (UComposableCameraNodeGraph* Graph = Cast<UComposableCameraNodeGraph>(GetGraph()))
+		{
+			if (UComposableCameraTypeAsset* TypeAsset = Graph->OwningTypeAsset)
+			{
+				if (bIsComputeNode)
+				{
+					int32 Idx = TemplateGuid.IsValid() ? TypeAsset->ComputeNodeTemplateGuids.IndexOfByKey(TemplateGuid) : INDEX_NONE;
+					if (Idx == INDEX_NONE && TypeAsset->ComputeNodeTemplates.IsValidIndex(NodeIndex))
+					{
+						Idx = NodeIndex;
+					}
+					if (TypeAsset->ComputeNodeTemplates.IsValidIndex(Idx))
+					{
+						NodeTemplate = TypeAsset->ComputeNodeTemplates[Idx];
+						NodeIndex = Idx;
+						if (TypeAsset->ComputeNodePinOverrides.IsValidIndex(Idx))
+						{
+							RuntimePinOverrides = TypeAsset->ComputeNodePinOverrides[Idx].Overrides;
+						}
+					}
+				}
+				else
+				{
+					int32 Idx = TemplateGuid.IsValid() ? TypeAsset->NodeTemplateGuids.IndexOfByKey(TemplateGuid) : INDEX_NONE;
+					if (Idx == INDEX_NONE && TypeAsset->NodeTemplates.IsValidIndex(NodeIndex))
+					{
+						Idx = NodeIndex;
+					}
+					if (TypeAsset->NodeTemplates.IsValidIndex(Idx))
+					{
+						NodeTemplate = TypeAsset->NodeTemplates[Idx];
+						NodeIndex = Idx;
+						if (TypeAsset->NodePinOverrides.IsValidIndex(Idx))
+						{
+							RuntimePinOverrides = TypeAsset->NodePinOverrides[Idx].Overrides;
+						}
+					}
+				}
+			}
+		}
+	}
+
 	ReconstructPins(false);
 
 	if (UEdGraph* Graph = GetGraph())

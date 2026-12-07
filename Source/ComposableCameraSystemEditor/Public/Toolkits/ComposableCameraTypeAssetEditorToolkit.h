@@ -148,6 +148,12 @@ private:
 	/** Whether Select All is currently meaningful. */
 	bool CanSelectAllNodes() const;
 
+	/** Create a comment box around selected nodes (bound to 'C' hotkey). */
+	void OnCreateComment();
+
+	/** Commit inline text edits on graph nodes (e.g. UEdGraphNode_Comment title edits). */
+	void OnNodeTitleCommitted(const FText& NewText, ETextCommit::Type CommitInfo, UEdGraphNode* NodeBeingChanged);
+
 	// Tab Spawners 
 
 	TSharedRef<SDockTab> SpawnTab_GraphEditor(const FSpawnTabArgs& Args);

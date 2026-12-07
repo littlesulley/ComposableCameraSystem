@@ -5,6 +5,8 @@
 #include "CoreMinimal.h"
 #include "Engine/DataTable.h"
 #include "Cameras/ComposableCameraCameraBase.h"
+#include "Nodes/ComposableCameraNodePinTypes.h"
+#include "StructUtils/PropertyBag.h"
 #include "ComposableCameraParameterTableRow.generated.h"
 
 class UComposableCameraTypeAsset;
@@ -34,17 +36,33 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraExposedParameterValues
 	GENERATED_BODY()
 
 	/**
-	 * Serialized per-parameter values keyed by the exposed parameter's FName.
-	 *
-	 * Not authored directly in the DataTable editor. The property-type
-	 * customization generates a widget per parameter based on the parent row's
-	 * selected CameraType and round-trips values through
-	 * FComposableCameraParameterBlock::ApplyStringValue at activation time.
-	 * Entries whose keys no longer correspond to any exposed parameter on the
-	 * current CameraType are auto-removed by the customization.
+	 * Sparse typed override storage backed by UE's FInstancedPropertyBag.
+	 * Only overridden parameters exist as properties in this bag; absent entries
+	 * fall back to the selected CameraType / ActionTemplate defaults.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Camera")
+	FInstancedPropertyBag PropertyBag;
+
+	/**
+	 * Legacy string-serialized parameter overrides retained for backward
+	 * compatibility with existing DataTable / MeshProfile assets. New editor
+	 * writes populate PropertyBag and clear the corresponding key here.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera")
 	TMap<FName, FString> Values;
+
+	/** True when PropertyBag holds an override for Name matching the requested pin type. */
+	bool HasTypedValue(
+		FName Name,
+		EComposableCameraPinType PinType,
+		const UScriptStruct* StructType = nullptr,
+		const UEnum* EnumType = nullptr) const;
+
+	/** True when either PropertyBag or legacy Values contains an override for Name. */
+	bool HasAnyOverride(FName Name) const;
+
+	/** True when neither PropertyBag nor legacy Values contains any entries. */
+	bool IsEmpty() const;
 };
 
 /**

@@ -10,7 +10,6 @@
 #include "Framework/Docking/TabManager.h"
 #include "LevelSequence.h"
 #include "MovieScene.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "Subsystems/AssetEditorSubsystem.h"
@@ -103,50 +102,6 @@ void FComposableCameraShotEditor::OpenForShot(FComposableCameraShot* Shot, UObje
 	if (const TSharedPtr<SShotEditorRoot> Live = GLiveRootWidget.Pin())
 	{
 		Live->SetActiveShot(Shot, HostObject);
-	}
-}
-
-void FComposableCameraShotEditor::OpenForShotSection(UMovieSceneComposableCameraShotSection* Section)
-{
-	if (!Section)
-	{
-		// Defensive - null section opens the placeholder "no shot loaded"
-		// rather than no-op'ing silently. Designer sees the editor "respond"
-		// to their click even if the underlying state is empty.
-		OpenForShot(nullptr, nullptr);
-		return;
-	}
-
-	// Swap the editor's active Shot FIRST, then open LS. `OpenEditorForAsset`
-	// can pump nested Slate ticks during Sequencer init / spawnable
-	// resolution, so the Shot Editor should already point at the requested
-	// section before those ticks can ask the root widget or viewport for
-	// active context.
-	FComposableCameraShot* Shot = Section->ResolveShotEditorShot();
-	UObject* Host = Section->ResolveShotEditorHost();
-	OpenForShot(Shot, Host);
-
-	// Now auto-open LS. Without a live `FSequencer` instance, the editor
-	// module's `OnSequencerCreated` cache is empty, which means
-	// `FShotTargetActorOverride` bindings can't resolve to actors and the
-	// preview Viewport renders empty (no proxy actors spawn - the
-	// effective shot's `Targets[i].Actor` stays None). `bFocusIfOpen=false`
-	// avoids stealing focus when the LS is already open in some hidden
-	// tab. When it ISN'T open, `OpenEditorForAsset` creates + focuses it.
-	if (UMovieScene* MovieScene = Section->GetTypedOuter<UMovieScene>())
-	{
-		if (ULevelSequence* LS = Cast<ULevelSequence>(MovieScene->GetOuter()))
-		{
-			if (UAssetEditorSubsystem* AssetEditor = GEditor
-					? GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()
-					: nullptr)
-			{
-				if (!AssetEditor->FindEditorForAsset(LS, /*bFocusIfOpen=*/false))
-				{
-					AssetEditor->OpenEditorForAsset(LS);
-				}
-			}
-		}
 	}
 }
 

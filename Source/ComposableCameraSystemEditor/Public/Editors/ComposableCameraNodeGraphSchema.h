@@ -83,6 +83,8 @@ public:
 
 	virtual void BreakNodeLinks(UEdGraphNode& TargetNode) const override;
 
+	virtual void OnPinConnectionDoubleCicked(UEdGraphPin* PinA, UEdGraphPin* PinB, const FVector2f& GraphPosition) const override;
+
 	// Context Menu 
 
 	virtual void GetGraphContextActions(FGraphContextMenuBuilder& ContextMenuBuilder) const override;

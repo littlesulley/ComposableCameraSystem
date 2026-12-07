@@ -186,7 +186,7 @@ namespace
 				*V.VariableName.ToString(),
 				*V.VariableGuid.ToString(EGuidFormats::DigitsWithHyphens),
 				static_cast<int32>(V.VariableType),
-				*V.InitialValueString,
+				*V.GetInitialValueAsString(),
 				V.bResetEveryFrame ? TEXT("true") : TEXT("false"));
 		}
 	}

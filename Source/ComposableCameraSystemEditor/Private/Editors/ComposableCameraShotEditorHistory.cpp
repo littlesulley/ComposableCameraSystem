@@ -12,7 +12,6 @@
 #include "MovieScene.h"
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
 #include "UObject/Package.h"
 
@@ -84,16 +83,6 @@ bool FShotEditorHistory::IsHostAvailable(UObject* Host)
 	{
 		const auto* Track = Instance->GetTypedOuter<UMovieSceneComposableCameraInstanceTrack>();
 		return IsValid(Track) && Track->Instance == Instance && Track->IsInMovieScene();
-	}
-	if (const auto* Section = Cast<UMovieSceneComposableCameraShotSection>(Host))
-	{
-		const auto* Track = Section->GetTypedOuter<UMovieSceneTrack>();
-		const auto* Scene = Track ? Track->GetTypedOuter<UMovieScene>() : nullptr;
-		if (!IsValid(Track) || !IsValid(Scene) || !Track->HasSection(*Section)) return false;
-		if (Scene->GetTracks().Contains(Track)) return true;
-		for (const FMovieSceneBinding& Binding : Scene->GetBindings())
-			if (Binding.GetTracks().Contains(Track)) return true;
-		return false;
 	}
 	if (const auto* Node = Cast<UComposableCameraCompositionFramingNode>(Host))
 	{

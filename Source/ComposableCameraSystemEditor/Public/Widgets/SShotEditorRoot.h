@@ -116,9 +116,9 @@ private:
 	TWeakObjectPtr<UMovieScene> HostNameScene;
 	FGuid HostNameSceneSignature;
 
-	/** "Shots in Sequence" dropdown - visible only when the active host is a
-	 * `UMovieSceneComposableCameraShotSection`. Lists every Shot section in
-	 * the host's parent LevelSequence so the designer can jump between them
+	/** "Shots in Sequence" dropdown - visible when the active host belongs to a
+	 * `UMovieSceneComposableCameraInstanceTrack`. Lists every Camera Instance track
+	 * in the host's parent LevelSequence so the designer can jump between them
 	 * without round-tripping through Sequencer. Hidden in the
 	 * CameraTypeAsset / standalone-ShotAsset case. See Section 14 of EditorDesignDoc. */
 	TSharedPtr<SComboButton> LSShotsCombo;
@@ -191,13 +191,11 @@ private:
 	FText BuildHostContextChain() const;
 	void RefreshHostName(bool bForce = false);
 
-	/** Build the dropdown panel listing every Shot section in the active
-	 * host's parent LevelSequence. The panel supports search, track grouping,
-	 * current-shot marking, and time/row suffixes. Row clicks route through
-	 * `FComposableCameraShotEditor::OpenForShotSection` so the standard
-	 * context-swap path runs (Section->ResolveShotEditorHost). Returns an
-	 * empty placeholder when the host isn't a Section or its LS is
-	 * unresolvable. */
+	/** Build the dropdown panel listing every Camera Instance track in the active
+	 * host's parent LevelSequence. The panel supports search, grouping,
+	 * current-instance marking, and time suffixes. Row clicks route through
+	 * `FComposableCameraShotEditor::OpenForCameraInstance`. Returns an
+	 * empty placeholder when no LevelSequence is resolved. */
 	TSharedRef<SWidget> BuildLSShotsMenu();
 
 	/** Build the dropdown menu listing the last 20 hosts the Shot Editor
@@ -205,8 +203,8 @@ private:
 	 * in the muted style and are non-interactive. */
 	TSharedRef<SWidget> BuildHistoryMenu();
 
-	/** Visibility predicate for `LSShotsCombo` - `EVisibility::Visible` only
-	 * when ActiveHost resolves to a `UMovieSceneComposableCameraShotSection`. */
+	/** Visibility predicate for `LSShotsCombo` - `EVisibility::Visible` when
+	 * ActiveHost belongs to a `UMovieSceneComposableCameraInstanceTrack`. */
 	EVisibility GetLSShotsComboVisibility() const;
 
 	/** Apply a mode change. Shared between SSegmentedControl's OnValueChanged

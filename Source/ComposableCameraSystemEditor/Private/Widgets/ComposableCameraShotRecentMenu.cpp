@@ -10,7 +10,6 @@
 #include "MovieScene.h"
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
 #include "Styling/SlateIconFinder.h"
 #include "UObject/Package.h"
@@ -28,24 +27,6 @@ FText SequenceContext(const UObject& Host)
 	const auto* Sequence = Host.GetTypedOuter<UMovieSceneSequence>();
 	return Sequence ? FText::Format(LOCTEXT("Sequence", "Sequence: {0}"), FText::FromString(Sequence->GetName()))
 		: LOCTEXT("UnknownSequence", "Sequence unavailable");
-}
-
-FText SectionTiming(const UMovieSceneComposableCameraShotSection& Section)
-{
-	const auto* Scene = Section.GetTypedOuter<UMovieScene>();
-	const TRange<FFrameNumber> Range = Section.GetRange();
-	FNumberFormattingOptions SecondsFormat;
-	SecondsFormat.SetMinimumFractionalDigits(2).SetMaximumFractionalDigits(2).SetUseGrouping(false);
-	const auto Bound = [&](bool bPresent, FFrameNumber Frame)
-	{
-		return bPresent && Scene
-			? FText::Format(LOCTEXT("Seconds", "{0} s"), FText::AsNumber(Scene->GetTickResolution().AsSeconds(FFrameTime(Frame)), &SecondsFormat))
-			: LOCTEXT("OpenBound", "Open");
-	};
-	return FText::Format(LOCTEXT("Timing", "{0} - {1}  |  Row {2}"),
-		Bound(Range.HasLowerBound(), Range.HasLowerBound() ? Range.GetLowerBoundValue() : FFrameNumber(0)),
-		Bound(Range.HasUpperBound(), Range.HasUpperBound() ? Range.GetUpperBoundValue() : FFrameNumber(0)),
-		FText::AsNumber(Section.GetRowIndex()));
 }
 }
 
@@ -72,30 +53,6 @@ FPresentation Describe(const UObject* Host, const FText& FallbackLabel)
 			const FGuid Binding = Track->FindObjectBindingGuid();
 			Result.Title = Scene && Binding.IsValid() ? Scene->GetObjectDisplayName(Binding) : Track->GetDisplayName();
 		}
-	}
-	else if (const auto* Section = Cast<UMovieSceneComposableCameraShotSection>(Host))
-	{
-		Result.Kind = LOCTEXT("SectionKind", "Section");
-		Result.Icon = FSlateIconFinder::FindIconForClass(ULevelSequence::StaticClass());
-		const bool bInline = Section->Source == EComposableCameraShotSource::Inline;
-		const FString AssetName = Section->ShotAssetRef.GetAssetName(); // Soft reference only; never load for a label.
-		Result.Title = !Section->ShotLabel.IsEmpty() ? FText::FromString(Section->ShotLabel)
-			: bInline ? FText::Format(LOCTEXT("InlineTitle", "Inline ({0})"), FText::AsNumber(Section->InlineShot.Targets.Num()))
-			: AssetName.IsEmpty() ? LOCTEXT("NoAsset", "No Shot asset") : FText::FromString(AssetName);
-		Result.Context = SequenceContext(*Section);
-		if (const auto* Track = Section->GetTypedOuter<UMovieSceneTrack>())
-		{
-			UMovieScene* Scene = Track->GetTypedOuter<UMovieScene>();
-			const FGuid Binding = Track->FindObjectBindingGuid();
-			const FText TrackContext = Scene && Binding.IsValid()
-				? FText::Format(LOCTEXT("BoundTrack", "{0} / {1}"), Scene->GetObjectDisplayName(Binding), Track->GetDisplayName())
-				: Track->GetDisplayName();
-			Result.Context = FText::Format(LOCTEXT("SectionContext", "{0} / {1}"), Result.Context, TrackContext);
-		}
-		Result.Detail = FText::Format(LOCTEXT("SectionDetail", "{0}  |  {1}"), SectionTiming(*Section),
-			bInline ? LOCTEXT("InlineSource", "Inline")
-				: FText::Format(LOCTEXT("AssetSource", "Asset reference: {0}"),
-					AssetName.IsEmpty() ? LOCTEXT("NoAsset", "No Shot asset") : FText::FromString(AssetName)));
 	}
 	else if (const auto* Asset = Cast<UComposableCameraShotAsset>(Host))
 	{

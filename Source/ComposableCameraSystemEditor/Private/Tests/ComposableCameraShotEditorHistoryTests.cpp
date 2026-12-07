@@ -10,8 +10,6 @@
 #include "MovieScene.h"
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
-#include "MovieScene/MovieSceneComposableCameraShotTrack.h"
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
@@ -92,24 +90,6 @@ bool FShotEditorHistoryValidityTest::RunTest(const FString&)
 	History.PruneUnavailable();
 	TestTrue(TEXT("Deleted binding removes instance entry"), History.GetEntries().IsEmpty());
 
-	// Legacy sections need both section membership and track membership.
-	const FGuid LegacyBinding = Scene->AddPossessable(TEXT("Legacy"), AActor::StaticClass());
-	auto* LegacyTrack = Scene->AddTrack<UMovieSceneComposableCameraShotTrack>(LegacyBinding);
-	if (!LegacyTrack) return false;
-	auto* Section = LegacyTrack->CreateNewSection();
-	LegacyTrack->AddSection(*Section);
-	History.Push(Section, FText::FromString(TEXT("Legacy section")));
-	TestEqual(TEXT("Valid legacy section included"), History.GetEntries().Num(), 1);
-	LegacyTrack->RemoveSection(*Section);
-	History.PruneUnavailable();
-	TestTrue(TEXT("Removed section pruned before GC"), History.GetEntries().IsEmpty());
-	LegacyTrack->AddSection(*Section); // Equivalent ownership restoration after Undo.
-	TestTrue(TEXT("Restored section can be reopened"), FShotEditorHistory::IsHostAvailable(Section));
-	History.Push(Section, FText::FromString(TEXT("Restored section")));
-	Scene->RemoveTrack(*LegacyTrack);
-	History.PruneUnavailable();
-	TestTrue(TEXT("Removed legacy track prunes its section"), History.GetEntries().IsEmpty());
-
 	TStrongObjectPtr<UComposableCameraTypeAsset> Type(NewObject<UComposableCameraTypeAsset>(Package.Get(), TEXT("Type"), RF_Public));
 	auto* Node = NewObject<UComposableCameraCompositionFramingNode>(Type.Get());
 	Type->NodeTemplates.Add(Node);
@@ -169,49 +149,6 @@ bool FShotEditorRecentPresentationTest::RunTest(const FString&)
 	const auto RenamedInfo = Describe(InstanceTrack->Instance, StaleLabel);
 	TestEqual(TEXT("Full renamed title is retained for Slate ellipsis"), RenamedInfo.Title.ToString(), LongName);
 	TestTrue(TEXT("Long title remains complete in tooltip"), RenamedInfo.ToolTip.ToString().Contains(LongName));
-
-	auto* ShotTrack = Scene->AddTrack<UMovieSceneComposableCameraShotTrack>(Binding);
-	if (!TestNotNull(TEXT("Shot track created"), ShotTrack)) return false;
-	auto* Section = CastChecked<UMovieSceneComposableCameraShotSection>(ShotTrack->CreateNewSection());
-	ShotTrack->AddSection(*Section);
-	Section->Source = EComposableCameraShotSource::Inline;
-	Section->ShotLabel = TEXT("Close up");
-	Section->SetRange(TRange<FFrameNumber>(120, 360));
-	Section->SetRowIndex(3);
-	const FGuid BeforeSectionDescription = Scene->GetSignature();
-	const auto SectionInfo = Describe(Section, StaleLabel);
-	TestTrue(TEXT("Section binding label lookup does not edit the Scene"), Scene->GetSignature() == BeforeSectionDescription);
-	TestEqual(TEXT("Section title honors the live authored label"), SectionInfo.Title.ToString(), FString(TEXT("Close up")));
-	TestFalse(TEXT("Section differs from instance even in the same binding"), SectionInfo.Kind.EqualTo(InstanceInfo.Kind));
-	TestTrue(TEXT("Section context includes its binding"), SectionInfo.Context.ToString().Contains(LongName));
-	FNumberFormattingOptions Seconds;
-	Seconds.SetMinimumFractionalDigits(2).SetMaximumFractionalDigits(2).SetUseGrouping(false);
-	TestTrue(TEXT("Start is seconds at Scene tick resolution"), SectionInfo.Detail.ToString().Contains(FText::AsNumber(2.0, &Seconds).ToString()));
-	TestTrue(TEXT("End is seconds at Scene tick resolution"), SectionInfo.Detail.ToString().Contains(FText::AsNumber(6.0, &Seconds).ToString()));
-	Section->SetRowIndex(4);
-	TestFalse(TEXT("Different rows disambiguate equal names and ranges"), SectionInfo.Detail.EqualTo(Describe(Section, StaleLabel).Detail));
-	Section->SetRange(TRange<FFrameNumber>(TRangeBound<FFrameNumber>::Inclusive(120), TRangeBound<FFrameNumber>::Open()));
-	const auto OpenInfo = Describe(Section, StaleLabel);
-	TestTrue(TEXT("Open end keeps the finite start"), OpenInfo.Detail.ToString().Contains(FText::AsNumber(2.0, &Seconds).ToString()));
-	TestFalse(TEXT("Open end does not retain the previous finite end"), OpenInfo.Detail.ToString().Contains(FText::AsNumber(6.0, &Seconds).ToString()));
-	Section->ShotLabel.Empty();
-	Section->Source = EComposableCameraShotSource::AssetReference;
-	Section->ShotAssetRef = AssetB.Get();
-	TestEqual(TEXT("Unlabelled reference uses its asset name"), Describe(Section, StaleLabel).Title.ToString(), FString(TEXT("SharedShot")));
-	const auto ReferenceInfo = Describe(Section, StaleLabel);
-	TestFalse(TEXT("Source mode is explicit in section details"), ReferenceInfo.Detail.EqualTo(OpenInfo.Detail));
-	Section->ShotLabel = TEXT("Renamed section");
-	const auto LabelledReference = Describe(Section, StaleLabel);
-	TestEqual(TEXT("Section rename replaces the old caption"), LabelledReference.Title.ToString(), FString(TEXT("Renamed section")));
-	TestTrue(TEXT("Authored title does not hide its source asset"), LabelledReference.Detail.ToString().Contains(TEXT("SharedShot")));
-	Section->ShotAssetRef = TSoftObjectPtr<UComposableCameraShotAsset>(FSoftObjectPath(Root + TEXT("/Unloaded.UnloadedShot")));
-	TestTrue(TEXT("Unloaded reference is described by path"), Describe(Section, StaleLabel).Detail.ToString().Contains(TEXT("UnloadedShot")));
-	TestFalse(TEXT("Description never loads the referenced asset"), Section->ShotAssetRef.IsValid());
-	Section->ShotLabel.Empty();
-	Section->ShotAssetRef.Reset();
-	TestFalse(TEXT("Missing reference has an explanatory title"), Describe(Section, StaleLabel).Title.IsEmpty());
-	Section->Source = EComposableCameraShotSource::Inline;
-	TestFalse(TEXT("Unlabelled inline section has a title"), Describe(Section, StaleLabel).Title.IsEmpty());
 
 	TStrongObjectPtr<UComposableCameraTypeAsset> Type(NewObject<UComposableCameraTypeAsset>(PackageA.Get(), TEXT("CT_Composition"), RF_Public));
 	auto* Node = NewObject<UComposableCameraCompositionFramingNode>(Type.Get(), TEXT("FramingA"));

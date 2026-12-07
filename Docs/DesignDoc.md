@@ -238,7 +238,19 @@ Build / PostLoad compiles the asset into an immutable `FComposableCameraCompiled
   (falling back to UObject `TickNode` only when Modifiers, Node Actions, or PIE
   LiveEdit overrides touch that node).
 
-Editor graph data is transient. Durable state lives on the asset.
+`EditorGraph` is persisted editor-only (`#if WITH_EDITORONLY_DATA`, stripped on
+cook) to retain `UEdGraphNode_Comment` boxes, `UComposableCameraRerouteGraphNode`
+knots, and exact visual layout across save/load; runtime evaluation never reads
+`EditorGraph`. Graph nodes keep `NodeTemplate` and `RuntimePinOverrides`
+`Transient` and re-hydrate via stable persistent `TemplateGuid`s
+(`NodeTemplateGuids` / `ComputeNodeTemplateGuids`), while legacy assets whose
+serialized `EditorGraph` is null hydrate cleanly via `RebuildFromTypeAsset`.
+
+`FComposableCameraExposedParameterValues` (used by `ParameterTableRow` and
+`MeshProfile`) and `FComposableCameraInternalVariable` store typed values in UE
+`FInstancedPropertyBag` (`PropertyBag` / `InitialValueBag`) so activation reads
+typed memory directly without string parsing; legacy string fields (`Values` /
+`InitialValueString`) remain as lossless read/PostLoad migration fallbacks.
 
 Native asset validation (2026-11-20) uses the same const
 `CollectBuildMessages` collector as the type editor's Build command. Build
@@ -790,9 +802,11 @@ Authored Cut references retain output-cleanup protection; locked Cuts remain pro
 Prototype root Instance Tracks are reparented under their existing output binding
 in an undoable editor upgrade; native animation is preserved. Adding a parameter
 lane for a prototype channel transfers its ranges/keys by value. Legacy
-ShotTrack/ShotSection, existing ShotAssets and component property tracks remain
-supported; they are not migrated. The legacy Shot menu is excluded from managed
-instance bindings to avoid a second camera driver.
+`UMovieSceneComposableCameraShotTrack` / `ShotSection` / `LevelSequenceShotActor`
+classes have been retired; Sequencer cameras run exclusively on
+`UMovieSceneComposableCameraInstanceTrack` + `AComposableCameraLevelSequenceActor`,
+while `UComposableCameraShotAsset`, `FComposableCameraShot`, and the Shot Editor
+remain active authoring surfaces.
 
 Implemented but not IDE/runtime verified: native binding hierarchy, parameter
 Track/Section + controls, native value/key/curve editing, sampled Shot Editor,
@@ -1387,7 +1401,8 @@ the index. Constrained simplification remains a replaceable bake optimization.
 - Bulk Patch cleanup does not depend on public handle lifetime.
 - Synchronous callbacks cannot invalidate an evaluation pass's owned objects or
   make its cleanup operate on a different instance through a stale index.
-- Graph assets are durable source. `EditorGraph` is transient.
+- Runtime asset data is cooked truth; `EditorGraph` is editor-only persisted
+  visual state re-hydrated from `NodeTemplates` via persistent `TemplateGuid`.
 - Runtime data-block slot shape and byte bounds must both be valid.
 - Generic POD Struct parameters retain their source UScriptStruct and require an
   exact match with the destination type. Equal byte sizes are not compatibility.

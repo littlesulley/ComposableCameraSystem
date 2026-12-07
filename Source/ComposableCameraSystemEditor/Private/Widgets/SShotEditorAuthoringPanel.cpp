@@ -26,7 +26,6 @@
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "Modules/ModuleManager.h"
 #include "Misc/TransactionObjectEvent.h"
 #include "Misc/MessageDialog.h"
@@ -832,19 +831,7 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SequenceActions()
 					.OnError_Lambda([this](const FText& Error) { Message = Error; })]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
 				[SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("DragIntoSequenceHint",
-					"Or drag this button onto the timeline. The new Camera Cut replaces overlapping cuts."))]]
-			+ SVerticalBox::Slot().AutoHeight()
-			[SNew(SBox).Visibility_Lambda([this]() { return Session->GetInstanceValues() ? EVisibility::Collapsed : EVisibility::Visible; })
-			[SNew(SVerticalBox)
-				+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)
-				[SequenceAction(LOCTEXT("CreateSequence", "Add Shot to Sequence"), SNew(SButton)
-					.IsEnabled_Lambda([this]() { return Session->GetShot() != nullptr; })
-					.OnClicked_Lambda([this]() { return CreateSequenceShot(false); }))]
-				+ SVerticalBox::Slot().AutoHeight()
-				[SequenceAction(LOCTEXT("Dialogue", "Create Dialogue Set"), SNew(SButton)
-					.IsEnabled_Lambda([this]() { const auto* Shot = Session->GetShot(); return Shot && Shot->Targets.Num() == 2; })
-					.ToolTipText(LOCTEXT("DialogueTip", "Requires two subjects. Creates a two-shot and two reverse shoulder clips."))
-					.OnClicked_Lambda([this]() { return CreateSequenceShot(true); }))]]]]
+					"Or drag this button onto the timeline. The new Camera Cut replaces overlapping cuts."))]]]
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(SVerticalBox).Tag(FName(TEXT("ShotEditor.BoundActions")))
 				.Visibility_Lambda([this]() { return GetBoundClip() ? EVisibility::Visible : EVisibility::Collapsed; })
@@ -882,27 +869,13 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SequenceActions()
 						&& Scene && !Scene->IsReadOnly() && (!Seq || !Seq->IsReadOnly()) && !Session->IsEditing()
 						&& GEditor && !GEditor->IsTransactionActive();
 				})
-				.OnClicked(this, &SShotEditorAuthoringPanel::DuplicateAtPlayhead))]
-			+ SVerticalBox::Slot().AutoHeight()
-			[SNew(SBox).Padding(0.f, 8.f, 0.f, 0.f)
-				.Visibility_Lambda([this]() { return Session->GetSection() ? EVisibility::Visible : EVisibility::Collapsed; })
-				[SequenceAction(LOCTEXT("Duplicate", "Duplicate after current"), SNew(SButton)
-					.IsEnabled_Lambda([this]() { return Session->GetSection() && Session->CanEdit() && Session->GetSequencer().IsValid(); })
-					.OnClicked(this, &SShotEditorAuthoringPanel::DuplicateShot))]]])];
+				.OnClicked(this, &SShotEditorAuthoringPanel::DuplicateAtPlayhead))]])];
 }
 
 UMovieSceneSection* SShotEditorAuthoringPanel::GetBoundClip() const
 {
 	if (Session->IsSequenceDraft()) return nullptr;
-	UMovieSceneSection* Clip = Session->GetSection();
-	if (Clip)
-	{
-		const auto* Track = Clip->GetTypedOuter<UMovieSceneTrack>();
-		const auto* Scene = Clip->GetTypedOuter<UMovieScene>();
-		const auto* Binding = Scene && Track ? Scene->FindBinding(Track->FindObjectBindingGuid()) : nullptr;
-		return Track && Track->HasSection(*Clip) && Scene && (Scene->GetTracks().Contains(Track)
-			|| (Binding && Binding->GetTracks().Contains(Track))) ? Clip : nullptr;
-	}
+	UMovieSceneSection* Clip = nullptr;
 	if (const auto* Track = Session->GetInstanceTrack(); Track && Track->IsInMovieScene())
 	{
 		if (const auto Sequencer = Session->GetSequencer())
@@ -1053,39 +1026,7 @@ FReply SShotEditorAuthoringPanel::DuplicateAtPlayhead()
 			Session->Bind(Copy->Instance->bComposition ? &Copy->Instance->Shot : nullptr, Copy->Instance);
 		}
 	}
-	else if (auto* Legacy = Session->GetSection())
-	{
-		if (auto* Copy = DuplicateInSequence(Sequencer.ToSharedRef(), *Legacy, Reason, Start))
-			Session->Bind(Copy->ResolveShotEditorShot(), Copy);
-	}
 	SetMessage(Reason);
-	return FReply::Handled();
-}
-FReply SShotEditorAuthoringPanel::DuplicateShot()
-{
-	if (auto Sequencer = Session->GetSequencer(); Sequencer && Session->GetSection())
-	{
-		FString Reason;
-		if (auto* Section = DuplicateInSequence(Sequencer.ToSharedRef(), *Session->GetSection(), Reason)) FComposableCameraShotEditor::OpenForShotSection(Section);
-		else SetMessage(Reason);
-	}
-	return FReply::Handled();
-}
-FReply SShotEditorAuthoringPanel::CreateSequenceShot(bool bDialogue)
-{
-	ULevelSequence* TargetSequence = Cast<ULevelSequence>(Session->GetSequence());
-	if (!TargetSequence) TargetSequence = Sequence.LoadSynchronous();
-	if (!TargetSequence || !Session->GetShot()) { SetMessage(TEXT("Open a Level Sequence and assign subjects first.")); return FReply::Handled(); }
-	GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(TargetSequence);
-	auto Sequencer = FModuleManager::LoadModuleChecked<FComposableCameraSystemEditorModule>("ComposableCameraSystemEditor").FindOpenSequencerForSequence(TargetSequence);
-	if (!Sequencer) { SetMessage(TEXT("The selected sequence is not open.")); return FReply::Handled(); }
-	if (Sequencer->GetFocusedMovieSceneSequence() != TargetSequence) { SetMessage(TEXT("Focus the selected sequence in Sequencer before adding a shot.")); return FReply::Handled(); }
-	FComposableCameraShot Shot = *Session->GetShot();
-	for (int32 Index = 0; Index < Shot.Targets.Num(); ++Index) Shot.Targets[Index].Target.Actor = Session->ResolveTarget(Index);
-	FString Reason;
-	if (auto* Section = CreateInSequence(Sequencer.ToSharedRef(), Shot, LOCTEXT("LegacyShotName", "Camera Shot"), GetClipDuration(), bDialogue, true, Session->GetSection(), Reason))
-		{ FComposableCameraShotEditor::OpenForShotSection(Section); Message = LOCTEXT("Created", "Created and bound. Scrub or play to inspect the shot."); }
-	else SetMessage(Reason);
 	return FReply::Handled();
 }
 #undef LOCTEXT_NAMESPACE

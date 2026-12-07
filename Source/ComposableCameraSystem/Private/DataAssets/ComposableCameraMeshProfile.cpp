@@ -9,6 +9,7 @@
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "DataAssets/ComposableCameraModifierDataAsset.h"
+#include "LevelSequence/ComposableCameraExposedBagUtils.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceStorageActor.h"
@@ -156,6 +157,12 @@ void FComposableCameraMeshActionConfig::BuildParameterBlock(
 				}
 			}
 			UE_LOG(LogComposableCameraSystem, Warning, TEXT("Mesh Action parameter '%s' has an incompatible runtime binding; keeping asset default."), *Name.ToString());
+			continue;
+		}
+		if (Parameters.HasTypedValue(Name, PinType, StructType, EnumType))
+		{
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+				Parameters.PropertyBag, Name, PinType, StructType, EnumType, OutParameters);
 			continue;
 		}
 		if (const FString* Value = Parameters.Values.Find(Name))

@@ -13,7 +13,6 @@
 #include "ISequencer.h"
 #include "MovieScene.h"
 #include "MovieSceneCommonHelpers.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "MovieSceneSequence.h"
 #include "PropertyCustomizationHelpers.h"
 #include "Widgets/Input/SComboButton.h"

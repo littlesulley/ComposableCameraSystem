@@ -80,7 +80,7 @@ void UComposableCameraInstanceData::InitializeFromType(UComposableCameraTypeAsse
 	for (const FComposableCameraExposedParameter& Parameter : Type->ExposedParameters)
 		Camera.Parameters.SetValueSerializedString(Parameter.ParameterName, Type->GetExposedParameterDefaultValue(Parameter));
 	for (const FComposableCameraInternalVariable& Variable : Type->ExposedVariables)
-		Camera.Variables.SetValueSerializedString(Variable.VariableName, Variable.InitialValueString);
+		Camera.Variables.SetValueSerializedString(Variable.VariableName, Variable.GetInitialValueAsString());
 	RefreshTypeInterface();
 	RefreshSubjectSlots();
 }
@@ -279,7 +279,7 @@ bool UComposableCameraInstanceData::RefreshTypeInterface()
 			Candidate.Parameters.SetValueSerializedString(Parameter.ParameterName, Camera.TypeAsset->GetExposedParameterDefaultValue(Parameter));
 	for (const auto& Variable : Camera.TypeAsset->ExposedVariables)
 		if (!Camera.Variables.FindPropertyDescByName(Variable.VariableName))
-			Candidate.Variables.SetValueSerializedString(Variable.VariableName, Variable.InitialValueString);
+			Candidate.Variables.SetValueSerializedString(Variable.VariableName, Variable.GetInitialValueAsString());
 	Camera.Parameters = MoveTemp(Candidate.Parameters);
 	Camera.Variables = MoveTemp(Candidate.Variables);
 	// Sequence Actor identity always comes from Subjects, including newly added inputs.

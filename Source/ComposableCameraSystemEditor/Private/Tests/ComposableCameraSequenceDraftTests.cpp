@@ -11,9 +11,7 @@
 #include "Widgets/ComposableCameraShotEditorStyle.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
-#include "MovieScene/MovieSceneComposableCameraShotTrack.h"
 #include "LevelSequence/ComposableCameraLevelSequenceActor.h"
-#include "LevelSequence/ComposableCameraLevelSequenceShotActor.h"
 #include "CineCameraComponent.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
@@ -179,10 +177,7 @@ bool FCameraSequenceDraftTest::RunTest(const FString&)
 	if (TestNotNull(TEXT("Preview transfers to managed output"), Camera))
 	{
 		TestTrue(TEXT("Output uses generic LSActor"), Camera->GetOwner()->IsA<AComposableCameraLevelSequenceActor>());
-		TestFalse(TEXT("No specialized ShotActor"), Camera->GetOwner()->IsA<AComposableCameraLevelSequenceShotActor>());
 	}
-	for (const auto& Binding : Scene->GetBindings())
-		for (const auto* Child : Binding.GetTracks()) TestFalse(TEXT("Draft never creates a legacy Shot Track"), Child->IsA<UMovieSceneComposableCameraShotTrack>());
 	const FGuid OutputGuid = Track->FindObjectBindingGuid();
 	TestTrue(TEXT("Creation can undo"), GEditor->UndoTransaction());
 	TestNull(TEXT("Undo removes generated output binding"), Scene->FindBinding(OutputGuid));

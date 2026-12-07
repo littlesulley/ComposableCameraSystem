@@ -23,8 +23,14 @@
 #include "Widgets/ComposableCameraShotViewportDisplayUtils.h"
 #include "Widgets/ComposableCameraShotViewportOverlayUtils.h"
 #include "Math/ComposableCameraShotSolver.h"
+#include "ISequencer.h"
+#include "ISequencerModule.h"
+#include "LevelSequence.h"
+#include "Modules/ModuleManager.h"
 #include "MovieScene.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
+#include "MovieScene/ComposableCameraInstanceData.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "Editors/ComposableCameraShotEditorViewportClient.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SExpandableArea.h"
@@ -788,10 +794,24 @@ bool FShotEditorOrbitControlTest::RunTest(const FString&)
 	Panel->SelectCreateForTesting(); Client->StartHandleDrag(Hit, 100, 100);
 	TestFalse(TEXT("Create rejects retained Follow control"), Client->IsEditingGesture());
 	Panel->SelectLookAtForTesting(false);
-	TStrongObjectPtr<UMovieScene> Scene(NewObject<UMovieScene>());
-	TStrongObjectPtr<UMovieSceneComposableCameraShotSection> Section(NewObject<UMovieSceneComposableCameraShotSection>(Scene.Get()));
-	Section->InlineShot.Placement.Mode = EShotPlacementMode::AnchorOrbit; Section->SetIsLocked(true);
-	Session->Bind(&Section->InlineShot, Section.Get()); Preview->SetActiveShot(&Section->InlineShot, Section.Get());
+	TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>(GetTransientPackage(), NAME_None, RF_Transactional));
+	Sequence->Initialize();
+	UMovieScene* Scene = Sequence->GetMovieScene();
+	auto* Track = Scene->AddTrack<UMovieSceneComposableCameraInstanceTrack>();
+	FComposableCameraShot OrbitShot;
+	OrbitShot.Placement.Mode = EShotPlacementMode::AnchorOrbit;
+	Track->Instance->InitializeFromShot(OrbitShot);
+	auto* Section = CastChecked<UMovieSceneComposableCameraInstanceSection>(Track->CreateNewSection());
+	Section->SetRange(TRange<FFrameNumber>(0, 100));
+	Track->AddSection(*Section);
+	FSequencerInitParams SeqParams;
+	SeqParams.RootSequence = Sequence.Get();
+	SeqParams.ViewParams.UniqueName = TEXT("ShotParameterPanelLockedOrbitTest");
+	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(SeqParams);
+	ON_SCOPE_EXIT { Sequencer->Close(); };
+	Sequencer->SetLocalTimeDirectly(FFrameTime(0));
+	Section->SetIsLocked(true);
+	Session->Bind(&Track->Instance->Shot, Track->Instance); Preview->SetActiveShot(Session->GetShot(), Track->Instance);
 	Client->StartHandleDrag(Hit, 100, 100);
 	TestFalse(TEXT("Locked section rejects orbit writes"), Client->IsEditingGesture());
 	Section->SetIsLocked(false); Scene->SetReadOnly(true);

@@ -8,7 +8,9 @@
 #include "Editors/ComposableCameraStartGraphNode.h"
 #include "Editors/ComposableCameraBeginPlayStartGraphNode.h"
 #include "Editors/ComposableCameraOutputGraphNode.h"
+#include "Editors/ComposableCameraRerouteGraphNode.h"
 #include "Editors/ComposableCameraVariableGraphNode.h"
+#include "EdGraphNode_Comment.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
@@ -60,14 +62,53 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 			LOCTEXT("SameDirection", "Cannot connect two pins of the same direction."));
 	}
 
-	// Execution pin handling 
+	const bool bOutputIsWildcard = OutputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard;
+	const bool bInputIsWildcard = InputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard;
+
+	// Reject reroute-to-reroute cycles.
+	if (Cast<UComposableCameraRerouteGraphNode>(OutputPin->GetOwningNode())
+		&& Cast<UComposableCameraRerouteGraphNode>(InputPin->GetOwningNode()))
+	{
+		TSet<const UEdGraphNode*> Visited;
+		TArray<const UEdGraphNode*> Stack;
+		Stack.Add(InputPin->GetOwningNode());
+		while (!Stack.IsEmpty())
+		{
+			const UEdGraphNode* Curr = Stack.Pop();
+			if (Curr == OutputPin->GetOwningNode())
+			{
+				return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
+					LOCTEXT("RerouteCycle", "Cannot create a cycle between reroute nodes."));
+			}
+			if (Visited.Contains(Curr))
+			{
+				continue;
+			}
+			Visited.Add(Curr);
+			if (const UComposableCameraRerouteGraphNode* Knot = Cast<UComposableCameraRerouteGraphNode>(Curr))
+			{
+				if (const UEdGraphPin* Out = Knot->GetOutputPin())
+				{
+					for (const UEdGraphPin* Linked : Out->LinkedTo)
+					{
+						if (Linked && Linked->GetOwningNode())
+						{
+							Stack.Add(Linked->GetOwningNode());
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Execution pin handling
 	const bool bIsExecConnection =
 		OutputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec;
 	const bool bTargetIsExec =
 		InputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec;
 
-	// Exec pins can only connect to other exec pins.
-	if (bIsExecConnection != bTargetIsExec)
+	// Exec pins can only connect to other exec pins (or a wildcard reroute).
+	if (!bOutputIsWildcard && !bInputIsWildcard && bIsExecConnection != bTargetIsExec)
 	{
 		return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
 			LOCTEXT("ExecMismatch", "Cannot connect execution pins to data pins."));
@@ -118,21 +159,13 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 	}
 
 	// For exec connections: allow freely (no forward-only constraint, no type check).
-	if (bIsExecConnection)
+	if (bIsExecConnection || bTargetIsExec)
 	{
 		return FPinConnectionResponse(CONNECT_RESPONSE_BREAK_OTHERS_AB,
 			LOCTEXT("ExecConnectionAllowed", ""));
 	}
 
-	// Data pin handling 
-	//
-	// Data flow is no longer constrained by node order. Execution order is
-	// expressed purely through the exec pin chain (Start -> ... ->Output).
-	// Data pins may connect in any direction as long as types are compatible
-	// - the same model used by MetaSound / Niagara / Blueprint function graphs.
-
-	// Disallow variable-node variable-node wires. Variable nodes must wire
-	// into camera node pins to have any effect on the data flow.
+	// Data pin handling
 	const bool bSourceIsVariableNode =
 		OutputPin->GetOwningNode()->IsA<UComposableCameraVariableGraphNode>();
 	const bool bTargetIsVariableNode =
@@ -145,8 +178,8 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 
 	const bool bTargetIsOutputNode = InputPin->GetOwningNode()->IsA<UComposableCameraOutputGraphNode>();
 
-	// Enforce type compatibility.
-	if (!ArePinTypesCompatible(OutputPin->PinType, InputPin->PinType))
+	// Enforce type compatibility (wildcard reroute pins accept any pin type).
+	if (!bOutputIsWildcard && !bInputIsWildcard && !ArePinTypesCompatible(OutputPin->PinType, InputPin->PinType))
 	{
 		return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
 			LOCTEXT("TypeMismatch", "Pin types are not compatible."));
@@ -199,18 +232,15 @@ bool UComposableCameraNodeGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGr
 
 	OutputPin->MakeLinkTo(InputPin);
 
-	// Sync the graph changes back to the type asset, then notify Slate so
-	// the freshly-computed validation state (e.g. a now-satisfied Required
-	// pin) is reflected in the node widgets.
-	//
-	// Why both calls matter: SyncToTypeAsset rebuilds PinConnections and
-	// calls ApplyBuildMessagesToGraphNodes, which writes fresh
-	// bHasCompilerMessage / ErrorMsg / ErrorType values onto each
-	// UEdGraphNode. BUT the visible "WARNING!" banner is a Slate child
-	// widget constructed in SGraphNode::UpdateErrorInfo, invoked only
-	// from UpdateGraphNode, which is itself triggered by NotifyGraphChanged.
-	// Skip the notify and Slate keeps the stale pre-connect banner even
-	// though the underlying node state is already clean.
+	if (UComposableCameraRerouteGraphNode* OutKnot = Cast<UComposableCameraRerouteGraphNode>(OutputPin->GetOwningNode()))
+	{
+		OutKnot->PropagatePinType();
+	}
+	if (UComposableCameraRerouteGraphNode* InKnot = Cast<UComposableCameraRerouteGraphNode>(InputPin->GetOwningNode()))
+	{
+		InKnot->PropagatePinType();
+	}
+
 	if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(OutputPin->GetOwningNode()->GetGraph()))
 	{
 		NodeGraph->SyncAndNotifyGraphChanged();
@@ -221,15 +251,24 @@ bool UComposableCameraNodeGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGr
 
 void UComposableCameraNodeGraphSchema::BreakSinglePinLink(UEdGraphPin* SourcePin, UEdGraphPin* TargetPin) const
 {
-	// Do the actual unlink via the base implementation so we don't
-	// duplicate UE's "remove from both pins' LinkedTo arrays" logic.
 	Super::BreakSinglePinLink(SourcePin, TargetPin);
 
-	// Then sync + notify so both TypeAsset::PinConnections and Slate's
-	// error / validation widgets catch up. Either endpoint's graph is fine
-	// to resolve from - we prefer SourcePin for symmetry with
-	// TryCreateConnection's OutputPin path.
-	UEdGraphPin* AnyPin = SourcePin ? SourcePin: TargetPin;
+	if (SourcePin)
+	{
+		if (UComposableCameraRerouteGraphNode* Knot = Cast<UComposableCameraRerouteGraphNode>(SourcePin->GetOwningNode()))
+		{
+			Knot->PropagatePinType();
+		}
+	}
+	if (TargetPin)
+	{
+		if (UComposableCameraRerouteGraphNode* Knot = Cast<UComposableCameraRerouteGraphNode>(TargetPin->GetOwningNode()))
+		{
+			Knot->PropagatePinType();
+		}
+	}
+
+	UEdGraphPin* AnyPin = SourcePin ? SourcePin : TargetPin;
 	if (AnyPin && AnyPin->GetOwningNode())
 	{
 		if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(AnyPin->GetOwningNode()->GetGraph()))
@@ -241,7 +280,28 @@ void UComposableCameraNodeGraphSchema::BreakSinglePinLink(UEdGraphPin* SourcePin
 
 void UComposableCameraNodeGraphSchema::BreakPinLinks(UEdGraphPin& TargetPin, bool bSendsNodeNotification) const
 {
+	TArray<UComposableCameraRerouteGraphNode*> AffectedKnots;
+	if (UComposableCameraRerouteGraphNode* SelfKnot = Cast<UComposableCameraRerouteGraphNode>(TargetPin.GetOwningNode()))
+	{
+		AffectedKnots.Add(SelfKnot);
+	}
+	for (UEdGraphPin* Linked : TargetPin.LinkedTo)
+	{
+		if (Linked)
+		{
+			if (UComposableCameraRerouteGraphNode* LinkedKnot = Cast<UComposableCameraRerouteGraphNode>(Linked->GetOwningNode()))
+			{
+				AffectedKnots.AddUnique(LinkedKnot);
+			}
+		}
+	}
+
 	Super::BreakPinLinks(TargetPin, bSendsNodeNotification);
+
+	for (UComposableCameraRerouteGraphNode* Knot : AffectedKnots)
+	{
+		Knot->PropagatePinType();
+	}
 
 	if (TargetPin.GetOwningNode())
 	{
@@ -254,9 +314,79 @@ void UComposableCameraNodeGraphSchema::BreakPinLinks(UEdGraphPin& TargetPin, boo
 
 void UComposableCameraNodeGraphSchema::BreakNodeLinks(UEdGraphNode& TargetNode) const
 {
+	TArray<UComposableCameraRerouteGraphNode*> AffectedKnots;
+	if (UComposableCameraRerouteGraphNode* SelfKnot = Cast<UComposableCameraRerouteGraphNode>(&TargetNode))
+	{
+		AffectedKnots.Add(SelfKnot);
+	}
+	for (UEdGraphPin* Pin : TargetNode.Pins)
+	{
+		if (!Pin) continue;
+		for (UEdGraphPin* Linked : Pin->LinkedTo)
+		{
+			if (Linked)
+			{
+				if (UComposableCameraRerouteGraphNode* LinkedKnot = Cast<UComposableCameraRerouteGraphNode>(Linked->GetOwningNode()))
+				{
+					AffectedKnots.AddUnique(LinkedKnot);
+				}
+			}
+		}
+	}
+
 	Super::BreakNodeLinks(TargetNode);
 
+	for (UComposableCameraRerouteGraphNode* Knot : AffectedKnots)
+	{
+		Knot->PropagatePinType();
+	}
+
 	if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(TargetNode.GetGraph()))
+	{
+		NodeGraph->SyncAndNotifyGraphChanged();
+	}
+}
+
+void UComposableCameraNodeGraphSchema::OnPinConnectionDoubleCicked(
+	UEdGraphPin* PinA,
+	UEdGraphPin* PinB,
+	const FVector2f& GraphPosition) const
+{
+	if (!PinA || !PinB || !PinA->GetOwningNode() || !PinB->GetOwningNode())
+	{
+		return;
+	}
+	UEdGraph* Graph = PinA->GetOwningNode()->GetGraph();
+	if (!Graph)
+	{
+		return;
+	}
+
+	UEdGraphPin* OutputPin = (PinA->Direction == EGPD_Output) ? PinA : PinB;
+	UEdGraphPin* InputPin = (PinA->Direction == EGPD_Input) ? PinA : PinB;
+	if (OutputPin->Direction != EGPD_Output || InputPin->Direction != EGPD_Input)
+	{
+		return;
+	}
+
+	const FScopedTransaction Transaction(LOCTEXT("InsertRerouteNode", "Insert Reroute Node"));
+	Graph->Modify();
+	OutputPin->Modify();
+	InputPin->Modify();
+
+	UComposableCameraRerouteGraphNode* Reroute = NewObject<UComposableCameraRerouteGraphNode>(Graph, NAME_None, RF_Transactional);
+	Reroute->CreateNewGuid();
+	Reroute->NodePosX = FMath::RoundToInt(GraphPosition.X);
+	Reroute->NodePosY = FMath::RoundToInt(GraphPosition.Y);
+	Reroute->AllocateDefaultPins();
+	Graph->AddNode(Reroute, /*bFromUI=*/true, /*bSelectNewNode=*/true);
+
+	OutputPin->BreakLinkTo(InputPin);
+	OutputPin->MakeLinkTo(Reroute->GetInputPin());
+	Reroute->GetOutputPin()->MakeLinkTo(InputPin);
+	Reroute->PropagatePinType();
+
+	if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(Graph))
 	{
 		NodeGraph->SyncAndNotifyGraphChanged();
 	}
@@ -413,6 +543,89 @@ void UComposableCameraNodeGraphSchema::GetGraphContextActions(FGraphContextMenuB
 	if (TypeAsset)
 	{
 		BuildVariablePaletteActions(ContextMenuBuilder, TypeAsset);
+	}
+
+	struct FComposableCameraNodeGraphSchemaAction_NewReroute : public FEdGraphSchemaAction
+	{
+		FComposableCameraNodeGraphSchemaAction_NewReroute()
+			: FEdGraphSchemaAction(
+				LOCTEXT("UtilityCategory", "Utilities"),
+				LOCTEXT("AddRerouteAction", "Add Reroute Node..."),
+				LOCTEXT("AddRerouteTooltip", "Add a reroute knot node to organize wires."),
+				0)
+		{
+		}
+
+		virtual UEdGraphNode* PerformAction(UEdGraph* ParentGraph, UEdGraphPin* FromPin,
+			const FVector2D Location, bool bSelectNewNode = true) override
+		{
+			if (!ParentGraph)
+			{
+				return nullptr;
+			}
+			const FScopedTransaction Transaction(LOCTEXT("AddRerouteTransaction", "Add Reroute Node"));
+			ParentGraph->Modify();
+			UComposableCameraRerouteGraphNode* Reroute = NewObject<UComposableCameraRerouteGraphNode>(ParentGraph, NAME_None, RF_Transactional);
+			Reroute->CreateNewGuid();
+			Reroute->NodePosX = FMath::RoundToInt(Location.X);
+			Reroute->NodePosY = FMath::RoundToInt(Location.Y);
+			Reroute->AllocateDefaultPins();
+			ParentGraph->AddNode(Reroute, /*bFromUI=*/true, bSelectNewNode);
+			if (FromPin)
+			{
+				UEdGraphPin* TargetPin = (FromPin->Direction == EGPD_Output) ? Reroute->GetInputPin() : Reroute->GetOutputPin();
+				if (TargetPin)
+				{
+					ParentGraph->GetSchema()->TryCreateConnection(FromPin, TargetPin);
+				}
+			}
+			return Reroute;
+		}
+	};
+
+	struct FComposableCameraNodeGraphSchemaAction_NewComment : public FEdGraphSchemaAction
+	{
+		FComposableCameraNodeGraphSchemaAction_NewComment()
+			: FEdGraphSchemaAction(
+				LOCTEXT("UtilityCategory", "Utilities"),
+				LOCTEXT("AddCommentAction", "Add Comment..."),
+				LOCTEXT("AddCommentTooltip", "Add a comment box to annotate and group nodes."),
+				0)
+		{
+		}
+
+		virtual UEdGraphNode* PerformAction(UEdGraph* ParentGraph, UEdGraphPin* /*FromPin*/,
+			const FVector2D Location, bool bSelectNewNode = true) override
+		{
+			if (!ParentGraph)
+			{
+				return nullptr;
+			}
+			const FScopedTransaction Transaction(LOCTEXT("AddCommentTransaction", "Add Comment"));
+			ParentGraph->Modify();
+			UEdGraphNode_Comment* CommentNode = NewObject<UEdGraphNode_Comment>(ParentGraph, NAME_None, RF_Transactional);
+			CommentNode->CreateNewGuid();
+			CommentNode->NodePosX = FMath::RoundToInt(Location.X);
+			CommentNode->NodePosY = FMath::RoundToInt(Location.Y);
+			CommentNode->NodeWidth = 400;
+			CommentNode->NodeHeight = 200;
+			CommentNode->NodeComment = TEXT("Comment");
+			ParentGraph->AddNode(CommentNode, /*bFromUI=*/true, bSelectNewNode);
+			if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(ParentGraph))
+			{
+				if (NodeGraph->OwningTypeAsset)
+				{
+					NodeGraph->OwningTypeAsset->MarkPackageDirty();
+				}
+			}
+			return CommentNode;
+		}
+	};
+
+	ContextMenuBuilder.AddAction(MakeShared<FComposableCameraNodeGraphSchemaAction_NewReroute>());
+	if (!ContextMenuBuilder.FromPin)
+	{
+		ContextMenuBuilder.AddAction(MakeShared<FComposableCameraNodeGraphSchemaAction_NewComment>());
 	}
 }
 
@@ -1045,6 +1258,18 @@ UEdGraphNode* UComposableCameraNodeGraphSchema::AddNodeToGraph(UEdGraph* Graph, 
 	UComposableCameraNodeGraphNode* GraphNode = NewObject<UComposableCameraNodeGraphNode>(Graph, NAME_None, RF_Transactional);
 	GraphNode->NodeTemplate = NewNodeTemplate;
 	GraphNode->NodeIndex = NewNodeIndex;
+	GraphNode->bIsComputeNode = bIsComputeClass;
+	GraphNode->TemplateGuid = FGuid::NewGuid();
+	if (bIsComputeClass)
+	{
+		TypeAsset->ComputeNodeTemplateGuids.SetNum(TypeAsset->ComputeNodeTemplates.Num());
+		TypeAsset->ComputeNodeTemplateGuids[NewNodeIndex] = GraphNode->TemplateGuid;
+	}
+	else
+	{
+		TypeAsset->NodeTemplateGuids.SetNum(TypeAsset->NodeTemplates.Num());
+		TypeAsset->NodeTemplateGuids[NewNodeIndex] = GraphNode->TemplateGuid;
+	}
 	GraphNode->CreateNewGuid();
 	GraphNode->NodePosX = Location.X;
 	GraphNode->NodePosY = Location.Y;
@@ -1083,6 +1308,41 @@ EComposableCameraGraphChain UComposableCameraNodeGraphSchema::ClassifyChainForNo
 	if (Node->IsA<UComposableCameraBeginPlayStartGraphNode>())
 	{
 		return EComposableCameraGraphChain::Compute;
+	}
+
+	if (const UComposableCameraRerouteGraphNode* Reroute = Cast<UComposableCameraRerouteGraphNode>(Node))
+	{
+		TSet<const UEdGraphNode*> Visited;
+		TArray<const UComposableCameraRerouteGraphNode*> Stack;
+		Stack.Add(Reroute);
+		Visited.Add(Reroute);
+		while (!Stack.IsEmpty())
+		{
+			const UComposableCameraRerouteGraphNode* Curr = Stack.Pop();
+			for (const UEdGraphPin* Pin : { Curr->GetInputPin(), Curr->GetOutputPin() })
+			{
+				if (!Pin) continue;
+				for (const UEdGraphPin* Linked : Pin->LinkedTo)
+				{
+					const UEdGraphNode* Neighbor = Linked ? Linked->GetOwningNode() : nullptr;
+					if (!Neighbor || Visited.Contains(Neighbor)) continue;
+					Visited.Add(Neighbor);
+					if (const UComposableCameraRerouteGraphNode* NeighborKnot = Cast<UComposableCameraRerouteGraphNode>(Neighbor))
+					{
+						Stack.Add(NeighborKnot);
+					}
+					else
+					{
+						const EComposableCameraGraphChain NeighborChain = ClassifyChainForNode(Neighbor);
+						if (NeighborChain != EComposableCameraGraphChain::Unclassified)
+						{
+							return NeighborChain;
+						}
+					}
+				}
+			}
+		}
+		return EComposableCameraGraphChain::Unclassified;
 	}
 
 	if (const UComposableCameraNodeGraphNode* CameraGraphNode = Cast<UComposableCameraNodeGraphNode>(Node))

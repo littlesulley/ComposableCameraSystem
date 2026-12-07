@@ -19,7 +19,6 @@
 #include "Math/ComposableCameraMath.h"
 #include "Math/ComposableCameraShotSolver.h"
 #include "Modules/ModuleManager.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "MovieSceneObjectBindingID.h"
 #include "MovieSceneSequence.h"
 #include "PreviewScene.h"
@@ -48,25 +47,9 @@ namespace
 	const TCHAR* const kCapsuleFallbackMeshPath = TEXT("/Engine/BasicShapes/Cylinder.Cylinder");
 
 
-	FProperty* ResolveShotEditorProperty(UObject* Host, FComposableCameraShot* Shot)
+	FProperty* ResolveShotEditorProperty(UObject* Host, FComposableCameraShot* /*Shot*/)
 	{
-		if (!Host)
-		{
-			return nullptr;
-		}
-		if (UMovieSceneComposableCameraShotSection* Section =
-				Cast<UMovieSceneComposableCameraShotSection>(Host))
-		{
-			if (Shot == &Section->InlineShot)
-			{
-				return Section->GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UMovieSceneComposableCameraShotSection, InlineShot));
-			}
-			if (Shot == &Section->ShotOverrides)
-			{
-				return Section->GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UMovieSceneComposableCameraShotSection, ShotOverrides));
-			}
-		}
-		return Host->GetClass()->FindPropertyByName(TEXT("Shot"));
+		return Host ? Host->GetClass()->FindPropertyByName(TEXT("Shot")) : nullptr;
 	}
 }
 
@@ -1016,65 +999,6 @@ AActor* FComposableCameraShotEditorViewportClient::ResolveSourceActorForTargetIn
 		return nullptr;
 	}
 
-	// Per-section TargetActorOverrides take precedence over the Shot's
-	// authored TSoftObjectPtr<AActor>. Only meaningful when the host is a
-	// UMovieSceneComposableCameraShotSection - for ShotAsset / direct
-	// CompositionFramingNode hosts, no override mechanism applies.
-	if (UObject* Host = ActiveHost.Get())
-	{
-		if (UMovieSceneComposableCameraShotSection* Section = Cast<UMovieSceneComposableCameraShotSection>(Host))
-		{
-			for (const FComposableCameraShotTargetActorOverride& Override: Section->TargetActorOverrides)
-			{
-				if (Override.TargetIndex != TargetIndex || !Override.Binding.IsValid())
-				{
-					continue;
-				}
-
-				// Locate the open Sequencer for this section's owning
-				// sequence. Without an open Sequencer there's no playback
-				// context to resolve binding GUIDs against - fall through
-				// to the Shot's authored placeholder. Same edge case as
-				// "user closed the Sequencer window before opening the
-				// Shot Editor".
-				UMovieSceneSequence* Sequence = Section->GetTypedOuter<UMovieSceneSequence>();
-				if (!Sequence)
-				{
-					continue;
-				}
-
-				FComposableCameraSystemEditorModule& EditorModule =
-					FModuleManager::GetModuleChecked<FComposableCameraSystemEditorModule>("ComposableCameraSystemEditor");
-				const TSharedPtr<ISequencer> OpenSequencer = EditorModule.FindOpenSequencerForSequence(Sequence);
-				if (!OpenSequencer.IsValid())
-				{
-					continue;
-				}
-
-				// FindBoundObjects walks the sequence instance's binding map.
-				// Possessables resolve immediately to their level-world actor;
-				// Spawnables resolve only while their binding's section is
-				// active in the timeline (so user must scrub the playhead
-				// inside the spawnable's range to see it in the preview).
-				// FocusedTemplateID handles sub-sequences correctly (binding
-				// GUIDs are namespaced per-sub-sequence).
-				const TArrayView<TWeakObjectPtr<>> Bound =
-					OpenSequencer->FindBoundObjects(Override.Binding.GetGuid(), OpenSequencer->GetFocusedTemplateID());
-				for (TWeakObjectPtr<UObject> Weak: Bound)
-				{
-					if (AActor* Actor = Cast<AActor>(Weak.Get()))
-					{
-						return Actor;
-					}
-				}
-				// Override entry exists but binding doesn't resolve this
-				// frame - fall back to placeholder so the proxy doesn't
-				// flicker between live actor and cylinder.
-				break;
-			}
-		}
-	}
-
 	// Authored runtime actor / placeholder.
 	if (AActor* AuthoredActor = ActiveShot->Targets[TargetIndex].Target.Actor.Get())
 	{
@@ -1139,27 +1063,11 @@ bool FComposableCameraShotEditorViewportClient::EnsureEffectiveShotCache() const
 
 	// Keep one resolved value buffer per frame. Read-only HUD cards borrow it;
 	// solver and existing callers still receive independent mutable copies.
-	if (UMovieSceneComposableCameraShotSection* Section =
-			Cast<UMovieSceneComposableCameraShotSection>(ActiveHost.Get()))
-	{
-		if (!Section->BuildEffectiveShotWithoutBindings(CachedEffectiveShot))
-		{
-			bEffectiveShotCacheValid = true;
-			bEffectiveShotCacheBuiltOk = false;
-			return false;
-		}
-	}
-	else
-	{
-		CachedEffectiveShot = *ActiveShot;
-	}
+	CachedEffectiveShot = *ActiveShot;
 	for (int32 i = 0; i < CachedEffectiveShot.Targets.Num(); ++i)
 	{
 		bool bExplicitBinding = false;
 		if (const auto Session = AuthoringSession.Pin()) bExplicitBinding = Session->GetTargetBinding(i).IsValid();
-		if (const auto* Section = Cast<UMovieSceneComposableCameraShotSection>(ActiveHost.Get()))
-			for (const auto& Override : Section->TargetActorOverrides)
-				bExplicitBinding |= Override.TargetIndex == i && Override.Binding.IsValid();
 		CachedEffectiveShot.Targets[i].Target.Actor.Reset();
 		// `ResolveSourceActorForTargetIndex` already encapsulates the
 		// override->placeholder -> null fallback chain. Assigning a raw

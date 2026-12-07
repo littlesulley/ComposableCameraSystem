@@ -7,7 +7,7 @@
 #include "DataAssets/ComposableCameraShot.h"
 #include "DataAssets/ComposableCameraShotTarget.h"
 #include "DataAssets/ComposableCameraTargetInfo.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
+#include "MovieScene/ComposableCameraInstanceData.h"
 #include "MovieScene.h"
 #include "MovieSceneSequence.h"
 
@@ -26,23 +26,19 @@
 
 namespace
 {
-UMovieSceneComposableCameraShotSection* ResolveLabelSection(const TSharedPtr<IPropertyHandle>& Item,
+UComposableCameraInstanceData* ResolveLabelInstance(const TSharedPtr<IPropertyHandle>& Item,
 	TWeakObjectPtr<UObject> Host)
 {
-	if (Host.IsValid()) return Cast<UMovieSceneComposableCameraShotSection>(Host.Get());
+	if (Host.IsValid()) return Cast<UComposableCameraInstanceData>(Host.Get());
 	TArray<UObject*> Outers;
 	Item->GetOuterObjects(Outers);
-	// Struct-only generators receive an explicit host. Never borrow another open
-	// Shot Editor's global host, and never choose one arbitrary multi-edit source.
-	return Outers.Num() == 1 ? Cast<UMovieSceneComposableCameraShotSection>(Outers[0]) : nullptr;
+	return Outers.Num() == 1 ? Cast<UComposableCameraInstanceData>(Outers[0]) : nullptr;
 }
 
-UMovieScene* ResolveBindingScene(UMovieSceneComposableCameraShotSection& Section, const FMovieSceneObjectBindingID& Binding)
+UMovieScene* ResolveBindingScene(UComposableCameraInstanceData& Instance, const FMovieSceneObjectBindingID& Binding)
 {
-	UMovieSceneSequence* Source = Section.GetTypedOuter<UMovieSceneSequence>();
+	UMovieSceneSequence* Source = Instance.GetTypedOuter<UMovieSceneSequence>();
 	if (!Source) return nullptr;
-	// A local binding's authored name survives closing Sequencer or despawning
-	// its actor. Cross-sequence names must come from their actual sequence.
 	if (Binding == FMovieSceneObjectBindingID(UE::MovieScene::FRelativeObjectBindingID(Binding.GetGuid())))
 		return Source->GetMovieScene();
 	const auto* Module = FModuleManager::GetModulePtr<FComposableCameraSystemEditorModule>(TEXT("ComposableCameraSystemEditor"));
@@ -109,16 +105,25 @@ FText FShotTargetIndexCombo::FormatTargetEntryLabel(const TSharedPtr<IPropertyHa
 
 	FText Identity = LOCTEXT("UnsetIdentity", "unset");
 	bool bHasBinding = false;
-	if (UMovieSceneComposableCameraShotSection* Section = ResolveLabelSection(ItemHandle, Host))
+	if (UComposableCameraInstanceData* Instance = ResolveLabelInstance(ItemHandle, Host))
 	{
-		for (const auto& Override : Section->TargetActorOverrides)
+		if (Instance->Shot.Targets.IsValidIndex(Idx) && Instance->Shot.Targets[Idx].SubjectId.IsValid())
 		{
-			if (Override.TargetIndex != Idx || !Override.Binding.IsValid()) continue;
-			bHasBinding = true;
-			Identity = LOCTEXT("UnresolvedBinding", "unresolved binding");
-			if (UMovieScene* Scene = ResolveBindingScene(*Section, Override.Binding); Scene && Scene->FindBinding(Override.Binding.GetGuid()))
-				Identity = Scene->GetObjectDisplayName(Override.Binding.GetGuid());
-			break;
+			const FName ExpectedInput(*(TEXT("Shot.Targets.")
+				+ Instance->Shot.Targets[Idx].SubjectId.ToString(EGuidFormats::Digits)
+				+ TEXT(".Target.Actor")), FNAME_Find);
+			if (!ExpectedInput.IsNone())
+			{
+				for (const FComposableCameraInstanceBinding& Slot : Instance->Subjects)
+				{
+					if (Slot.Input != ExpectedInput || !Slot.Binding.IsValid()) continue;
+					bHasBinding = true;
+					Identity = LOCTEXT("UnresolvedBinding", "unresolved binding");
+					if (UMovieScene* Scene = ResolveBindingScene(*Instance, Slot.Binding); Scene && Scene->FindBinding(Slot.Binding.GetGuid()))
+						Identity = Scene->GetObjectDisplayName(Slot.Binding.GetGuid());
+					break;
+				}
+			}
 		}
 	}
 	FString ActorLabel;

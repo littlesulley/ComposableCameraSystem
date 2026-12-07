@@ -8,6 +8,7 @@
 #include "Editors/ComposableCameraNodeGraphNode.h"
 #include "Editors/ComposableCameraNodeGraphSchema.h"
 #include "Editors/ComposableCameraOutputGraphNode.h"
+#include "Editors/ComposableCameraRerouteGraphNode.h"
 #include "Editors/ComposableCameraStartGraphNode.h"
 #include "Editors/ComposableCameraVariableGraphNode.h"
 #include "Logging/TokenizedMessage.h"
@@ -17,9 +18,277 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraNodeGraph"
 
+namespace ComposableCameraNodeGraphPrivate
+{
+	/** Walk backwards from a data input pin through any chain of reroute nodes to
+	 *  return the real non-reroute source output pin (or nullptr on dangling/cycle). */
+	static UEdGraphPin* ResolveSourcePinThroughReroutes(UEdGraphPin* InputPin)
+	{
+		if (!InputPin || InputPin->LinkedTo.IsEmpty() || !InputPin->LinkedTo[0])
+		{
+			return nullptr;
+		}
+		TSet<const UEdGraphNode*> Visited;
+		UEdGraphPin* Current = InputPin->LinkedTo[0];
+		while (Current && Current->GetOwningNode())
+		{
+			const UComposableCameraRerouteGraphNode* Reroute =
+				Cast<UComposableCameraRerouteGraphNode>(Current->GetOwningNode());
+			if (!Reroute)
+			{
+				return Current;
+			}
+			if (Visited.Contains(Reroute))
+			{
+				return nullptr;
+			}
+			Visited.Add(Reroute);
+			UEdGraphPin* RerouteIn = Reroute->GetInputPin();
+			if (!RerouteIn || RerouteIn->LinkedTo.IsEmpty() || !RerouteIn->LinkedTo[0])
+			{
+				return nullptr;
+			}
+			Current = RerouteIn->LinkedTo[0];
+		}
+		return nullptr;
+	}
+
+	/** Walk forward from a data output pin through any branching tree of reroute
+	 *  nodes to collect every real non-reroute target input pin. */
+	static void CollectTargetPinsThroughReroutes(UEdGraphPin* OutputPin, TArray<UEdGraphPin*>& OutTargetPins)
+	{
+		if (!OutputPin)
+		{
+			return;
+		}
+		TSet<const UEdGraphNode*> Visited;
+		TArray<UEdGraphPin*> Stack;
+		Stack.Add(OutputPin);
+		while (!Stack.IsEmpty())
+		{
+			UEdGraphPin* Current = Stack.Pop();
+			for (UEdGraphPin* Linked : Current->LinkedTo)
+			{
+				if (!Linked || !Linked->GetOwningNode())
+				{
+					continue;
+				}
+				if (const UComposableCameraRerouteGraphNode* Reroute =
+					Cast<UComposableCameraRerouteGraphNode>(Linked->GetOwningNode()))
+				{
+					if (!Visited.Contains(Reroute))
+					{
+						Visited.Add(Reroute);
+						if (UEdGraphPin* RerouteOut = Reroute->GetOutputPin())
+						{
+							Stack.Add(RerouteOut);
+						}
+					}
+				}
+				else
+				{
+					OutTargetPins.Add(Linked);
+				}
+			}
+		}
+	}
+
+	/** Walk forward from an exec output pin through any chain of reroute nodes
+	 *  to find the next real non-reroute exec node (or nullptr on dangling/cycle). */
+	static UEdGraphNode* ResolveNextExecNodeThroughReroutes(UEdGraphPin* ExecOutPin)
+	{
+		if (!ExecOutPin || ExecOutPin->LinkedTo.IsEmpty() || !ExecOutPin->LinkedTo[0])
+		{
+			return nullptr;
+		}
+		TSet<const UEdGraphNode*> Visited;
+		UEdGraphNode* NextNode = ExecOutPin->LinkedTo[0]->GetOwningNode();
+		while (NextNode)
+		{
+			const UComposableCameraRerouteGraphNode* Reroute = Cast<UComposableCameraRerouteGraphNode>(NextNode);
+			if (!Reroute)
+			{
+				return NextNode;
+			}
+			if (Visited.Contains(Reroute))
+			{
+				return nullptr;
+			}
+			Visited.Add(Reroute);
+			UEdGraphPin* RerouteOut = Reroute->GetOutputPin();
+			if (!RerouteOut || RerouteOut->LinkedTo.IsEmpty() || !RerouteOut->LinkedTo[0])
+			{
+				return nullptr;
+			}
+			NextNode = RerouteOut->LinkedTo[0]->GetOwningNode();
+		}
+		return nullptr;
+	}
+}
+
 UComposableCameraNodeGraph::UComposableCameraNodeGraph()
 {
 	Schema = UComposableCameraNodeGraphSchema::StaticClass();
+}
+
+void UComposableCameraNodeGraph::PostLoad()
+{
+	Super::PostLoad();
+
+	if (!OwningTypeAsset)
+	{
+		OwningTypeAsset = Cast<UComposableCameraTypeAsset>(GetOuter());
+	}
+	if (OwningTypeAsset)
+	{
+		OwningTypeAsset->ConditionalPostLoad();
+		HydrateFromTypeAsset();
+	}
+}
+
+bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
+{
+	if (!OwningTypeAsset)
+	{
+		OwningTypeAsset = Cast<UComposableCameraTypeAsset>(GetOuter());
+	}
+	if (!OwningTypeAsset)
+	{
+		return false;
+	}
+
+	OwningTypeAsset->EnsureTemplateGuids();
+
+	// Empty graph with no nodes at all cannot be hydrated (legacy or freshly created).
+	if (Nodes.IsEmpty())
+	{
+		return false;
+	}
+
+	bool bHasStart = false;
+	bool bHasOutput = false;
+	for (const UEdGraphNode* Node : Nodes)
+	{
+		if (Cast<UComposableCameraStartGraphNode>(Node)) { bHasStart = true; }
+		if (Cast<UComposableCameraOutputGraphNode>(Node)) { bHasOutput = true; }
+	}
+	if (!bHasStart || !bHasOutput)
+	{
+		return false;
+	}
+
+	TMap<FGuid, int32> CameraGuidToIndex;
+	CameraGuidToIndex.Reserve(OwningTypeAsset->NodeTemplates.Num());
+	for (int32 i = 0; i < OwningTypeAsset->NodeTemplates.Num(); ++i)
+	{
+		if (OwningTypeAsset->NodeTemplateGuids.IsValidIndex(i) && OwningTypeAsset->NodeTemplateGuids[i].IsValid())
+		{
+			CameraGuidToIndex.Add(OwningTypeAsset->NodeTemplateGuids[i], i);
+		}
+	}
+
+	TMap<FGuid, int32> ComputeGuidToIndex;
+	ComputeGuidToIndex.Reserve(OwningTypeAsset->ComputeNodeTemplates.Num());
+	for (int32 i = 0; i < OwningTypeAsset->ComputeNodeTemplates.Num(); ++i)
+	{
+		if (OwningTypeAsset->ComputeNodeTemplateGuids.IsValidIndex(i) && OwningTypeAsset->ComputeNodeTemplateGuids[i].IsValid())
+		{
+			ComputeGuidToIndex.Add(OwningTypeAsset->ComputeNodeTemplateGuids[i], i);
+		}
+	}
+
+	TSet<int32> HydratedCameraIndices;
+	TSet<int32> HydratedComputeIndices;
+	bool bAnyUnresolved = false;
+
+	for (UEdGraphNode* EdNode : Nodes)
+	{
+		if (UComposableCameraRerouteGraphNode* Reroute = Cast<UComposableCameraRerouteGraphNode>(EdNode))
+		{
+			Reroute->PropagatePinType();
+			continue;
+		}
+
+		UComposableCameraNodeGraphNode* GraphNode = Cast<UComposableCameraNodeGraphNode>(EdNode);
+		if (!GraphNode)
+		{
+			continue;
+		}
+
+		GraphNode->ClearCopyPasteCargo();
+
+		if (GraphNode->bIsComputeNode)
+		{
+			int32 Idx = INDEX_NONE;
+			if (const int32* Found = GraphNode->TemplateGuid.IsValid() ? ComputeGuidToIndex.Find(GraphNode->TemplateGuid) : nullptr)
+			{
+				Idx = *Found;
+			}
+			else if (OwningTypeAsset->ComputeNodeTemplates.IsValidIndex(GraphNode->NodeIndex) && !HydratedComputeIndices.Contains(GraphNode->NodeIndex))
+			{
+				Idx = GraphNode->NodeIndex;
+			}
+
+			if (OwningTypeAsset->ComputeNodeTemplates.IsValidIndex(Idx) && OwningTypeAsset->ComputeNodeTemplates[Idx])
+			{
+				GraphNode->NodeTemplate = OwningTypeAsset->ComputeNodeTemplates[Idx];
+				GraphNode->NodeIndex = Idx;
+				GraphNode->TemplateGuid = OwningTypeAsset->ComputeNodeTemplateGuids[Idx];
+				GraphNode->RuntimePinOverrides = OwningTypeAsset->ComputeNodePinOverrides.IsValidIndex(Idx)
+					? OwningTypeAsset->ComputeNodePinOverrides[Idx].Overrides
+					: TArray<FComposableCameraPinOverride>();
+				HydratedComputeIndices.Add(Idx);
+			}
+			else
+			{
+				bAnyUnresolved = true;
+			}
+		}
+		else
+		{
+			int32 Idx = INDEX_NONE;
+			if (const int32* Found = GraphNode->TemplateGuid.IsValid() ? CameraGuidToIndex.Find(GraphNode->TemplateGuid) : nullptr)
+			{
+				Idx = *Found;
+			}
+			else if (OwningTypeAsset->NodeTemplates.IsValidIndex(GraphNode->NodeIndex) && !HydratedCameraIndices.Contains(GraphNode->NodeIndex))
+			{
+				Idx = GraphNode->NodeIndex;
+			}
+
+			if (OwningTypeAsset->NodeTemplates.IsValidIndex(Idx) && OwningTypeAsset->NodeTemplates[Idx])
+			{
+				GraphNode->NodeTemplate = OwningTypeAsset->NodeTemplates[Idx];
+				GraphNode->NodeIndex = Idx;
+				GraphNode->TemplateGuid = OwningTypeAsset->NodeTemplateGuids[Idx];
+				GraphNode->RuntimePinOverrides = OwningTypeAsset->NodePinOverrides.IsValidIndex(Idx)
+					? OwningTypeAsset->NodePinOverrides[Idx].Overrides
+					: TArray<FComposableCameraPinOverride>();
+				HydratedCameraIndices.Add(Idx);
+			}
+			else
+			{
+				bAnyUnresolved = true;
+			}
+		}
+	}
+
+	// Verify every non-null template on OwningTypeAsset is present in the graph.
+	int32 ExpectedCameraCount = 0;
+	for (const auto& T : OwningTypeAsset->NodeTemplates) { if (T) { ++ExpectedCameraCount; } }
+	int32 ExpectedComputeCount = 0;
+	for (const auto& T : OwningTypeAsset->ComputeNodeTemplates) { if (T) { ++ExpectedComputeCount; } }
+
+	if (bAnyUnresolved
+		|| HydratedCameraIndices.Num() != ExpectedCameraCount
+		|| HydratedComputeIndices.Num() != ExpectedComputeCount)
+	{
+		return false;
+	}
+
+	OwningTypeAsset->Build(/*bLogResult=*/false);
+	ApplyBuildMessagesToGraphNodes();
+	return true;
 }
 
 void UComposableCameraNodeGraph::MarkPinContextMenuRequested()
@@ -120,8 +389,10 @@ TSentinelNode* UComposableCameraNodeGraph::CreateSentinelGraphNode(const FVector
 template <typename TNodeTemplate>
 void UComposableCameraNodeGraph::RebuildChainGraphNodes(
 	TConstArrayView<TObjectPtr<TNodeTemplate>> Templates,
+	TConstArrayView<FGuid> SavedGuids,
 	TConstArrayView<FVector2D> SavedPositions,
 	TConstArrayView<FComposableCameraNodeTemplatePinOverrides> SavedOverrides,
+	bool bIsCompute,
 	float FallbackY,
 	TArray<UComposableCameraNodeGraphNode*>& OutCreatedGraphNodes)
 {
@@ -142,6 +413,10 @@ void UComposableCameraNodeGraph::RebuildChainGraphNodes(
 		UComposableCameraNodeGraphNode* GraphNode = NewObject<UComposableCameraNodeGraphNode>(this, NAME_None, RF_Transactional);
 		GraphNode->NodeTemplate = NodeTemplate;
 		GraphNode->NodeIndex = i;
+		GraphNode->bIsComputeNode = bIsCompute;
+		GraphNode->TemplateGuid = (SavedGuids.IsValidIndex(i) && SavedGuids[i].IsValid())
+			? SavedGuids[i]
+			: FGuid::NewGuid();
 		GraphNode->CreateNewGuid();
 
 		if (bUseSavedLayout)
@@ -179,6 +454,7 @@ void UComposableCameraNodeGraph::RebuildFromTypeAsset()
 	}
 	TGuardValue<bool> RebuildGuard(bIsRebuildingFromTypeAsset, true);
 
+	OwningTypeAsset->EnsureTemplateGuids();
 	Modify();
 
 	RebuildPhase_RemoveAllGraphNodes();
@@ -191,16 +467,20 @@ void UComposableCameraNodeGraph::RebuildFromTypeAsset()
 	TArray<UComposableCameraNodeGraphNode*> CreatedGraphNodes;
 	RebuildChainGraphNodes<UComposableCameraCameraNodeBase>(
 		OwningTypeAsset->NodeTemplates,
+		OwningTypeAsset->NodeTemplateGuids,
 		OwningTypeAsset->NodeTemplatePositions,
 		OwningTypeAsset->NodePinOverrides,
+		/*bIsCompute=*/false,
 		/*FallbackY=*/0.0f,
 		CreatedGraphNodes);
 
 	TArray<UComposableCameraNodeGraphNode*> CreatedComputeGraphNodes;
 	RebuildChainGraphNodes<UComposableCameraComputeNodeBase>(
 		OwningTypeAsset->ComputeNodeTemplates,
+		OwningTypeAsset->ComputeNodeTemplateGuids,
 		OwningTypeAsset->ComputeNodeTemplatePositions,
 		OwningTypeAsset->ComputeNodePinOverrides,
+		/*bIsCompute=*/true,
 		/*FallbackY=*/400.0f,
 		CreatedComputeGraphNodes);
 
@@ -449,22 +729,58 @@ void UComposableCameraNodeGraph::SyncPhase_CollectGraphNodes(
 		}
 	}
 
-	auto VisualLess = [](const UComposableCameraNodeGraphNode& A, const UComposableCameraNodeGraphNode& B)
+	// Preserve stable template array ordering by persistent TemplateGuid (falling
+	// back to existing NodeIndex, then creation order in Nodes). Dragging a node
+	// vertically or horizontally never permutes NodeTemplates indices.
+	TMap<FGuid, int32> OldCameraOrder;
+	TMap<FGuid, int32> OldComputeOrder;
+	if (OwningTypeAsset)
 	{
-		if (A.NodePosY != B.NodePosY)
+		for (int32 i = 0; i < OwningTypeAsset->NodeTemplateGuids.Num(); ++i)
 		{
-			return A.NodePosY < B.NodePosY;
+			if (OwningTypeAsset->NodeTemplateGuids[i].IsValid())
+			{
+				OldCameraOrder.Add(OwningTypeAsset->NodeTemplateGuids[i], i);
+			}
 		}
-		if (A.NodePosX != B.NodePosX)
+		for (int32 i = 0; i < OwningTypeAsset->ComputeNodeTemplateGuids.Num(); ++i)
 		{
-			return A.NodePosX < B.NodePosX;
+			if (OwningTypeAsset->ComputeNodeTemplateGuids[i].IsValid())
+			{
+				OldComputeOrder.Add(OwningTypeAsset->ComputeNodeTemplateGuids[i], i);
+			}
 		}
-		const int32 IndexA = (A.NodeIndex == INDEX_NONE) ? MAX_int32 : A.NodeIndex;
-		const int32 IndexB = (B.NodeIndex == INDEX_NONE) ? MAX_int32 : B.NodeIndex;
-		return IndexA < IndexB;
+	}
+
+	auto StableOrderSort = [](TArray<UComposableCameraNodeGraphNode*>& List, const TMap<FGuid, int32>& OldOrder)
+	{
+		TMap<const UComposableCameraNodeGraphNode*, int32> AppearanceOrder;
+		AppearanceOrder.Reserve(List.Num());
+		for (int32 i = 0; i < List.Num(); ++i)
+		{
+			AppearanceOrder.Add(List[i], i);
+		}
+		auto OrderKey = [&OldOrder](const UComposableCameraNodeGraphNode& N) -> int32
+		{
+			if (const int32* SavedIdx = N.TemplateGuid.IsValid() ? OldOrder.Find(N.TemplateGuid) : nullptr)
+			{
+				return *SavedIdx;
+			}
+			return (N.NodeIndex != INDEX_NONE) ? N.NodeIndex : MAX_int32;
+		};
+		List.Sort([&OrderKey, &AppearanceOrder](const UComposableCameraNodeGraphNode& A, const UComposableCameraNodeGraphNode& B)
+		{
+			const int32 KeyA = OrderKey(A);
+			const int32 KeyB = OrderKey(B);
+			if (KeyA != KeyB)
+			{
+				return KeyA < KeyB;
+			}
+			return AppearanceOrder.FindRef(&A) < AppearanceOrder.FindRef(&B);
+		});
 	};
-	OutCameraGraphNodes.Sort(VisualLess);
-	OutComputeGraphNodes.Sort(VisualLess);
+	StableOrderSort(OutCameraGraphNodes, OldCameraOrder);
+	StableOrderSort(OutComputeGraphNodes, OldComputeOrder);
 }
 
 void UComposableCameraNodeGraph::SyncPhase_SnapshotOldTemplateIndices(TMap<int32, UComposableCameraCameraNodeBase*>& OutOldIndexToTemplate) const
@@ -485,19 +801,30 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildNodeTemplatesAndPositions(
 	TMap<const UComposableCameraCameraNodeBase*, int32>& OutTemplateToNewIndex)
 {
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> NewTemplates;
+	TArray<FGuid> NewTemplateGuids;
 	TArray<FVector2D> NewTemplatePositions;
 	NewTemplates.Reserve(GraphNodes.Num());
+	NewTemplateGuids.Reserve(GraphNodes.Num());
 	NewTemplatePositions.Reserve(GraphNodes.Num());
+	TSet<FGuid> SeenGuids;
 
 	for (UComposableCameraNodeGraphNode* GraphNode : GraphNodes)
 	{
 		const int32 NewIndex = NewTemplates.Num();
+		if (!GraphNode->TemplateGuid.IsValid() || SeenGuids.Contains(GraphNode->TemplateGuid))
+		{
+			GraphNode->TemplateGuid = FGuid::NewGuid();
+		}
+		SeenGuids.Add(GraphNode->TemplateGuid);
+		GraphNode->bIsComputeNode = false;
 		GraphNode->NodeIndex = NewIndex;
 		OutTemplateToNewIndex.Add(GraphNode->NodeTemplate, NewIndex);
 		NewTemplates.Add(GraphNode->NodeTemplate);
+		NewTemplateGuids.Add(GraphNode->TemplateGuid);
 		NewTemplatePositions.Add(FVector2D(GraphNode->NodePosX, GraphNode->NodePosY));
 	}
 	OwningTypeAsset->NodeTemplates = MoveTemp(NewTemplates);
+	OwningTypeAsset->NodeTemplateGuids = MoveTemp(NewTemplateGuids);
 	OwningTypeAsset->NodeTemplatePositions = MoveTemp(NewTemplatePositions);
 
 	if (StartNode)
@@ -515,9 +842,12 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildComputeTemplatesAndPositions(
 	const UComposableCameraBeginPlayStartGraphNode* BeginPlayStartNode)
 {
 	TArray<TObjectPtr<UComposableCameraComputeNodeBase>> NewComputeTemplates;
+	TArray<FGuid> NewComputeGuids;
 	TArray<FVector2D> NewComputePositions;
 	NewComputeTemplates.Reserve(ComputeGraphNodes.Num());
+	NewComputeGuids.Reserve(ComputeGraphNodes.Num());
 	NewComputePositions.Reserve(ComputeGraphNodes.Num());
+	TSet<FGuid> SeenGuids;
 
 	for (UComposableCameraNodeGraphNode* ComputeGraphNode : ComputeGraphNodes)
 	{
@@ -527,11 +857,19 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildComputeTemplatesAndPositions(
 			TEXT("Compute graph node bucket contained a non-compute NodeTemplate in SyncPhase_RebuildComputeTemplatesAndPositions"));
 
 		const int32 NewIndex = NewComputeTemplates.Num();
+		if (!ComputeGraphNode->TemplateGuid.IsValid() || SeenGuids.Contains(ComputeGraphNode->TemplateGuid))
+		{
+			ComputeGraphNode->TemplateGuid = FGuid::NewGuid();
+		}
+		SeenGuids.Add(ComputeGraphNode->TemplateGuid);
+		ComputeGraphNode->bIsComputeNode = true;
 		ComputeGraphNode->NodeIndex = NewIndex;
 		NewComputeTemplates.Add(ComputeTemplate);
+		NewComputeGuids.Add(ComputeGraphNode->TemplateGuid);
 		NewComputePositions.Add(FVector2D(ComputeGraphNode->NodePosX, ComputeGraphNode->NodePosY));
 	}
 	OwningTypeAsset->ComputeNodeTemplates = MoveTemp(NewComputeTemplates);
+	OwningTypeAsset->ComputeNodeTemplateGuids = MoveTemp(NewComputeGuids);
 	OwningTypeAsset->ComputeNodeTemplatePositions = MoveTemp(NewComputePositions);
 
 	if (BeginPlayStartNode)
@@ -561,7 +899,7 @@ void UComposableCameraNodeGraph::SyncChainPinConnections(
 				continue;
 			}
 
-			UEdGraphPin* LinkedOutputPin = InputPin->LinkedTo[0];
+			UEdGraphPin* LinkedOutputPin = ComposableCameraNodeGraphPrivate::ResolveSourcePinThroughReroutes(InputPin);
 			if (!LinkedOutputPin)
 			{
 				continue;
@@ -602,9 +940,7 @@ void UComposableCameraNodeGraph::SyncChainExecution(
 	OutExecutionOrder.Empty();
 	OutFullExecChain.Empty();
 
-	UEdGraphNode* NextExecNode = (StartExecOutPin && StartExecOutPin->LinkedTo.Num() > 0 && StartExecOutPin->LinkedTo[0])
-		? StartExecOutPin->LinkedTo[0]->GetOwningNode()
-		: nullptr;
+	UEdGraphNode* NextExecNode = ComposableCameraNodeGraphPrivate::ResolveNextExecNodeThroughReroutes(StartExecOutPin);
 
 	TSet<UEdGraphNode*> VisitedExecNodes;
 
@@ -656,9 +992,8 @@ void UComposableCameraNodeGraph::SyncChainExecution(
 
 			if (UEdGraphPin* ValuePin = VarExecNode->FindPin(UComposableCameraVariableGraphNode::PN_Value, EGPD_Input))
 			{
-				if (ValuePin->LinkedTo.Num() > 0 && ValuePin->LinkedTo[0])
+				if (UEdGraphPin* SourcePin = ComposableCameraNodeGraphPrivate::ResolveSourcePinThroughReroutes(ValuePin))
 				{
-					UEdGraphPin* SourcePin = ValuePin->LinkedTo[0];
 					if (const UComposableCameraNodeGraphNode* SourceNode =
 						Cast<UComposableCameraNodeGraphNode>(SourcePin->GetOwningNode()))
 					{
@@ -680,11 +1015,7 @@ void UComposableCameraNodeGraph::SyncChainExecution(
 			break;
 		}
 
-		if (!ExecOutPin || ExecOutPin->LinkedTo.Num() == 0 || !ExecOutPin->LinkedTo[0])
-		{
-			break;
-		}
-		NextExecNode = ExecOutPin->LinkedTo[0]->GetOwningNode();
+		NextExecNode = ComposableCameraNodeGraphPrivate::ResolveNextExecNodeThroughReroutes(ExecOutPin);
 	}
 }
 
@@ -712,7 +1043,20 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildVariableNodeRecords(const TArr
 
 		if (UEdGraphPin* ValuePin = VarNode->FindPin(UComposableCameraVariableGraphNode::PN_Value))
 		{
-			for (UEdGraphPin* LinkedPin : ValuePin->LinkedTo)
+			TArray<UEdGraphPin*> ResolvedPins;
+			if (Record.bIsSetter)
+			{
+				if (UEdGraphPin* SrcPin = ComposableCameraNodeGraphPrivate::ResolveSourcePinThroughReroutes(ValuePin))
+				{
+					ResolvedPins.Add(SrcPin);
+				}
+			}
+			else
+			{
+				ComposableCameraNodeGraphPrivate::CollectTargetPinsThroughReroutes(ValuePin, ResolvedPins);
+			}
+
+			for (UEdGraphPin* LinkedPin : ResolvedPins)
 			{
 				if (!LinkedPin)
 				{

@@ -502,6 +502,10 @@ bool FComposableCameraLiveEditSession::ApplyToAsset(FString& Reason)
 	auto* Asset = SourceAsset.Get();
 	if (!Asset || !HasChanges()) { Reason = TEXT("No pending changes or source asset unavailable"); return false; }
 	auto* Graph = Cast<UComposableCameraNodeGraph>(Asset->EditorGraph);
+	if (Graph)
+	{
+		Graph->HydrateFromTypeAsset();
+	}
 	TArray<TStrongObjectPtr<UComposableCameraCameraNodeBase>> Candidates;
 	Candidates.SetNum(Nodes.Num());
 	for (int32 Index = 0; Index < Nodes.Num(); ++Index)
@@ -533,7 +537,7 @@ bool FComposableCameraLiveEditSession::ApplyToAsset(FString& Reason)
 	}
 	if (!Graph)
 	{
-		Graph = NewObject<UComposableCameraNodeGraph>(Asset, NAME_None, RF_Transactional | RF_Transient);
+		Graph = NewObject<UComposableCameraNodeGraph>(Asset, NAME_None, RF_Transactional);
 		Graph->Schema = UComposableCameraNodeGraphSchema::StaticClass();
 		Graph->OwningTypeAsset = Asset;
 		Asset->EditorGraph = Graph;

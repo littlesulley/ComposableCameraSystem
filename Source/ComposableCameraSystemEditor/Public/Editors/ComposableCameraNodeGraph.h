@@ -35,6 +35,7 @@ class COMPOSABLECAMERASYSTEMEDITOR_API UComposableCameraNodeGraph : public UEdGr
 
 public:
 	UComposableCameraNodeGraph();
+	virtual void PostLoad() override;
 
 	/** The camera type asset that owns this graph. */
 	UPROPERTY()
@@ -55,6 +56,13 @@ public:
 	/** Coalescing depth counter for Details property-change rebuild cascades. */
 	int32 DetailsRebuildScopeDepth = 0;
 	bool bPendingSyncDuringDetailsRebuild = false;
+
+	/** Hydrate Transient NodeTemplate and RuntimePinOverrides pointers on a persisted
+	 *  EditorGraph from OwningTypeAsset via TemplateGuid (preserving Comments, Reroutes,
+	 *  and exact layout without calling RemoveNode or dirtying the package). Returns
+	 *  false when the persisted graph is empty or missing templates so the caller can
+	 *  fall back to RebuildFromTypeAsset. */
+	bool HydrateFromTypeAsset();
 
 	/** Rebuild live UEdGraph nodes and wires from OwningTypeAsset's durable serialized arrays. */
 	void RebuildFromTypeAsset();
@@ -134,8 +142,10 @@ private:
 	template <typename TNodeTemplate>
 	void RebuildChainGraphNodes(
 		TConstArrayView<TObjectPtr<TNodeTemplate>> Templates,
+		TConstArrayView<FGuid> SavedGuids,
 		TConstArrayView<FVector2D> SavedPositions,
 		TConstArrayView<FComposableCameraNodeTemplatePinOverrides> SavedOverrides,
+		bool bIsCompute,
 		float FallbackY,
 		TArray<UComposableCameraNodeGraphNode*>& OutCreatedGraphNodes);
 

@@ -1,12 +1,19 @@
 // Copyright 2026 Sulley. All Rights Reserved.
+#include "DataAssets/ComposableCameraShotAsset.h"
 #include "Editor.h"
 #include "Editors/ComposableCameraShotAuthoringSession.h"
 #include "Editors/ComposableCameraShotEditorViewportClient.h"
 #include "InputKeyEventArgs.h"
+#include "ISequencer.h"
+#include "ISequencerModule.h"
+#include "LevelSequence.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/ScopeExit.h"
+#include "Modules/ModuleManager.h"
 #include "MovieScene.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
+#include "MovieScene/ComposableCameraInstanceData.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
@@ -21,11 +28,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FShotEditorPreviewCompatibilityTest,
 bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 {
 	if (!GEditor || GEditor->IsTransactionActive()) return false;
-	TStrongObjectPtr<UMovieScene> Scene(NewObject<UMovieScene>());
-	TStrongObjectPtr<UMovieSceneComposableCameraShotSection> Section(
-		NewObject<UMovieSceneComposableCameraShotSection>(Scene.Get(), NAME_None, RF_Transactional));
-	Section->Source = EComposableCameraShotSource::Inline;
-	FComposableCameraShot& Shot = Section->InlineShot;
+	TStrongObjectPtr<UComposableCameraShotAsset> Asset(
+		NewObject<UComposableCameraShotAsset>(GetTransientPackage(), NAME_None, RF_Transactional));
+	FComposableCameraShot& Shot = Asset->Shot;
 	Shot.Placement.Mode = EShotPlacementMode::AnchorOrbit;
 	Shot.Placement.BasisFrame = EShotPlacementBasisFrame::World;
 	Shot.Placement.PlacementAnchor.Mode = EShotAnchorMode::FixedWorldPosition;
@@ -40,11 +45,11 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 	Shot.Lens.Aperture = 3.f;
 	Shot.Roll = 17.f;
 	auto Session = MakeShared<FComposableCameraShotAuthoringSession>();
-	Session->Bind(&Shot, Section.Get()); Session->bUseLevelWorld = false;
+	Session->Bind(&Shot, Asset.Get()); Session->bUseLevelWorld = false;
 	const auto Panel = SNew(SShotEditorAuthoringPanel).Session(Session);
 	const auto Follow = Panel->GetFollowPanelForTesting();
 	const auto Preview = SNew(SShotEditorViewport);
-	Preview->SetAuthoringSession(Session); Preview->SetActiveShot(&Shot, Section.Get());
+	Preview->SetAuthoringSession(Session); Preview->SetActiveShot(&Shot, Asset.Get());
 	const auto Client = Preview->GetClientForTesting();
 	if (!TestTrue(TEXT("Production preview has native viewport"), Client.IsValid() && Client->Viewport)) return false;
 	int32 Commits = 0, Modified = 0, Structural = 0;
@@ -53,9 +58,9 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 		if (bStructural) { ++Structural; Panel->Refresh(); Follow->RefreshSource(); }
 	};
 	const auto ChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddLambda(
-		[&](UObject* Object, FPropertyChangedEvent&) { if (Object == Section.Get()) ++Commits; });
+		[&](UObject* Object, FPropertyChangedEvent&) { if (Object == Asset.Get()) ++Commits; });
 	const auto ModifiedHandle = FCoreUObjectDelegates::OnObjectModified.AddLambda(
-		[&](UObject* Object) { if (Object == Section.Get()) ++Modified; });
+		[&](UObject* Object) { if (Object == Asset.Get()) ++Modified; });
 	ON_SCOPE_EXIT
 	{
 		Client->EndDrag(); Client->EndRollDrag();
@@ -140,8 +145,27 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 	TestFalse(TEXT("Guides retain display toggle"), Client->GetShowCompositionGuides());
 	Client->SetShowDiagnosticHud(true); Client->SetShowCompositionGuides(true);
 
-	const float LockedRoll = Shot.Roll;
-	const float LockedDistance = Shot.Placement.Distance;
+	TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>(GetTransientPackage(), NAME_None, RF_Transactional));
+	Sequence->Initialize();
+	UMovieScene* Scene = Sequence->GetMovieScene();
+	auto* Track = Scene->AddTrack<UMovieSceneComposableCameraInstanceTrack>();
+	Track->Instance->InitializeFromShot(Shot);
+	auto* Section = CastChecked<UMovieSceneComposableCameraInstanceSection>(Track->CreateNewSection());
+	Section->SetRange(TRange<FFrameNumber>(0, 100));
+	Track->AddSection(*Section);
+	FSequencerInitParams SeqParams;
+	SeqParams.RootSequence = Sequence.Get();
+	SeqParams.ViewParams.UniqueName = TEXT("ShotPreviewCompatibilityLockedTest");
+	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(SeqParams);
+	ON_SCOPE_EXIT { Sequencer->Close(); };
+	Sequencer->SetLocalTimeDirectly(FFrameTime(0));
+	Session->Bind(&Track->Instance->Shot, Track->Instance);
+	Preview->SetActiveShot(Session->GetShot(), Track->Instance);
+	FComposableCameraShot* LiveShot = Session->GetShot();
+	if (!TestNotNull(TEXT("Instance track resolves editable shot"), LiveShot)) return false;
+
+	const float LockedRoll = LiveShot->Roll;
+	const float LockedDistance = LiveShot->Placement.Distance;
 	for (const bool bSequenceReadOnly : { false, true })
 	{
 		Section->SetIsLocked(!bSequenceReadOnly); Scene->SetReadOnly(bSequenceReadOnly);
@@ -149,24 +173,26 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 		{
 			Client->SetMode(Mode); Client->StartRollDrag(); Client->ApplyRollDrag(999);
 			TestFalse(TEXT("Every mode rejects Roll on locked source"), Client->IsEditingGesture());
-			TestEqual(TEXT("Locked Roll stays unchanged"), Shot.Roll, LockedRoll);
+			TestEqual(TEXT("Locked Roll stays unchanged"), LiveShot->Roll, LockedRoll);
 			TestFalse(TEXT("Locked source rejects distance authoring"), Client->TryAdjustDistanceFromMouseWheel(true));
 			TestFalse(TEXT("Locked source rejects reverse-solve"), Client->ReverseSolveCurrentCameraToShot());
 			if (Mode != EShotEditorMode::Free)
 				TestTrue(TEXT("Read-only Compose consumes wheel without writing"), Mouse(EKeys::MouseScrollUp, IE_Pressed));
-			TestEqual(TEXT("Locked distance stays unchanged"), Shot.Placement.Distance, LockedDistance);
+			TestEqual(TEXT("Locked distance stays unchanged"), LiveShot->Placement.Distance, LockedDistance);
 		}
 		Section->SetIsLocked(false); Scene->SetReadOnly(false);
 	}
 	Client->SetMode(EShotEditorMode::Free); Client->StartRollDrag();
 	Client->ApplyRollDrag(Client->RollDragLastMouseX + 20);
-	const float BeforeLock = Shot.Roll;
+	const float BeforeLock = LiveShot->Roll;
 	Section->SetIsLocked(true); Client->ApplyRollDrag(Client->RollDragLastMouseX + 20);
 	TestFalse(TEXT("Lock during capture closes writer"), Client->IsEditingGesture());
-	TestEqual(TEXT("Lock during capture prevents next write"), Shot.Roll, BeforeLock);
+	TestEqual(TEXT("Lock during capture prevents next write"), LiveShot->Roll, BeforeLock);
 	Section->SetIsLocked(false);
 	TestTrue(TEXT("Partial gesture remains one Undo"), GEditor->UndoTransaction());
-	TestEqual(TEXT("Partial gesture Undo restores previous Roll"), Shot.Roll, LockedRoll);
+	Session->Tick();
+	LiveShot = Session->GetShot();
+	TestEqual(TEXT("Partial gesture Undo restores previous Roll"), LiveShot->Roll, LockedRoll);
 	Client->SetMode(EShotEditorMode::Drag); Client->StartRollDrag();
 	Client->ApplyRollDrag(Client->RollDragLastMouseX + 10);
 	Section->SetIsLocked(true);

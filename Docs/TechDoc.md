@@ -3702,6 +3702,18 @@ Editor technique:
   actor details. Its PIE companion is rendering-only and never changes data.
 - Geometry optimization must consume authoring data and emit runtime data. It
   must not round-trip simplified geometry back into authoring state.
+- `FInstancedPropertyBag` is not a `BlueprintType` — never add `BlueprintReadWrite`
+  to a `UPROPERTY` of type `FInstancedPropertyBag` inside a `BlueprintType`
+  `USTRUCT` (UHT fails with `not supported by blueprint`). Use `UPROPERTY(EditAnywhere, Category = "...")`.
+- Persisting `UComposableCameraTypeAsset::EditorGraph` is safe only because
+  `UComposableCameraNodeGraphNode::NodeTemplate` and `RuntimePinOverrides` stay
+  `Transient` (re-hydrated via `TemplateGuid` on `PostLoad` / `EnsureEditorGraph`)
+  and `CopyPasteNodeTemplate` cargo is cleared immediately after
+  `FEdGraphUtilities::ExportNodesToText` in `CopySelectedNodes`.
+- Custom non-`UK2Node` reroute nodes (`UComposableCameraRerouteGraphNode`) render
+  with Unreal's native knot widget by overriding `UEdGraphNode::ShouldDrawNodeAsControlPointOnly(0, 1)`
+  and `GetPassThroughPin`; wire double-click insertion overrides
+  `UEdGraphSchema::OnPinConnectionDoubleCicked(UEdGraphPin*, UEdGraphPin*, const FVector2f&)`.
 
 ## 24. Maintenance Rule
 

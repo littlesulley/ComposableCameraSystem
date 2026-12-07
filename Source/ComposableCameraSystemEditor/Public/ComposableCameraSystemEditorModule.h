@@ -89,7 +89,6 @@ private:
  * on module shutdown to avoid Sequencer double-registering on hot-reload. */
  FDelegateHandle LevelSequenceComponentTrackEditorHandle;
  FDelegateHandle PatchTrackEditorHandle;
- FDelegateHandle ShotTrackEditorHandle;
  FDelegateHandle CameraInstanceTrackEditorHandle;
 
  /** Sequencer creation callback - adds the new instance to ActiveSequencers

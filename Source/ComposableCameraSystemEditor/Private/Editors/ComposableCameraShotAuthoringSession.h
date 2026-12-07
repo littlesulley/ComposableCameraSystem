@@ -14,7 +14,6 @@ class UComposableCameraInstanceData;
 class FScopedTransaction;
 class UComposableCameraShotAsset;
 class UCineCameraComponent;
-class UMovieSceneComposableCameraShotSection;
 class UMovieSceneSequence;
 class FTransactionObjectEvent;
 struct FPropertyChangedEvent;
@@ -39,7 +38,6 @@ public:
 	bool CanEdit() const;
 	void RequestPreview() { bPreviewPending = true; }
 	UObject* GetHost() const { return Host.Get(); }
-	UMovieSceneComposableCameraShotSection* GetSection() const;
 	UMovieSceneComposableCameraInstanceTrack* GetInstanceTrack() const;
 	UComposableCameraInstanceData* GetInstanceValues() const;
 	bool IsGenericInstance() const;
@@ -102,7 +100,6 @@ private:
 	TUniquePtr<FComposableCameraInstanceDraftPreview> DraftPreview;
 	FDelegateHandle PropertyChangedHandle;
 	FDelegateHandle ObjectTransactedHandle;
-	FComposableCameraShot PreviewScratch;
 	bool bPreviewPending = false;
 	bool bGestureChanged = false;
 	bool bStructuralChange = false;

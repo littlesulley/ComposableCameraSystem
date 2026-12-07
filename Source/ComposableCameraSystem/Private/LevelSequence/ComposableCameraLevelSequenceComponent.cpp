@@ -19,7 +19,6 @@
 #include "LevelSequenceActor.h"
 #include "LevelSequencePlayer.h"
 #include "MovieScene/MovieSceneComposableCameraPatchSection.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "MovieScene.h"
 #include "MovieSceneSequencePlayer.h"
 #include "MovieSceneSpawnableAnnotation.h"
@@ -339,11 +338,6 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 		TypeAssetReference.TypeAsset->ApplyParameterInputs(*InternalEvaluator->OwnedRuntimeDataBlock, ReusableEvaluationBlock);
 	}
 
-	if (SequencerShotOverrides.Num() > 0)
-	{
-		ApplyActiveSequencerShotOverride();
-	}
-
 	FComposableCameraPose Pose = InternalEvaluator->TickEvaluator(DeltaTime);
 
 	// Sequencer patch overlay pass. Runs in all worlds (Editor preview AND
@@ -513,10 +507,6 @@ void UComposableCameraLevelSequenceComponent::DestroyInternalCamera()
 		}
 	}
 	SequencerPatchOverlays.Reset();
-
-	SequencerShotOverrides.Reset();
-	LastActivePrimarySection = nullptr;
-	LastActiveSecondarySection = nullptr;
 }
 
 void UComposableCameraLevelSequenceComponent::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
@@ -537,18 +527,6 @@ void UComposableCameraLevelSequenceComponent::AddReferencedObjects(UObject* InTh
 		Collector.AddPropertyReferencesWithStructARO(
 			FComposableCameraParameterBlock::StaticStruct(),
 			&Pair.Value.LatestParameters);
-	}
-
-	// `SequencerShotOverrides` is also non-UPROPERTY (same TWeakObjectPtr-key
-	// reflection constraint). Walk each entry's reflected USTRUCT graph so
-	// the inner `EnterTransition` TObjectPtr and any UObject references
-	// inside the `Shot` (FShotTarget actor refs) stay GC-pinned for the
-	// lifetime of the entry.
-	for (TPair<TWeakObjectPtr<UMovieSceneComposableCameraShotSection>, FComposableCameraSequencerShotEntry>& Pair : This->SequencerShotOverrides)
-	{
-		Collector.AddPropertyReferencesWithStructARO(
-			FComposableCameraSequencerShotEntry::StaticStruct(),
-			&Pair.Value);
 	}
 
 	Super::AddReferencedObjects(InThis, Collector);
@@ -588,34 +566,9 @@ EComposableCameraTraceProjectionStatus UComposableCameraLevelSequenceComponent::
 	// Section is driving the LS Component this frame.
 	OutputCineCameraComponent->SetWorldLocationAndRotation(Pose.Position, Pose.Rotation);
 
-	// Managed instance outputs own their optics. The following legacy gate applies
-	// to manually placed LS actors; instance outputs are also enabled below.
-	// Lens fields (FOV / Aperture / FocusDistance) project onto the
-	// CineCamera ONLY when a Sequencer Shot Section is
-	// actively overriding the framing this frame. I.e.
-	// `SequencerShotOverrides.Num() > 0`. The pose then carries the
-	// solver's resolved Lens.* values from the active Shot's
-	// `FShotPlacement` / `FShotLens` / `FShotFocus` authoring (per
-	// `ApplySolverResultToPose` in `CompositionFramingNode.cpp`), and
-	// the user's Shot Editor edits flow through to the rendered camera.
-	//
-	// Outside Section ranges the LS Component still ticks (per
-	// `SetEvaluationEnabled` semantics), and `CompositionFramingNode`
-	// still produces a pose with `PhysicalCameraBlendWeight = 1` from
-	// the node's default-authored Shot. But those Lens values are
-	// meaningless context (no Section asked for them) and writing them
-	// here would clobber the designer-authored CineCamera optics
-	// (recently made editable via the `OutputCineCameraComponent`
-	// UPROPERTY). The Section-active check keeps free-standing LSActors
-	// from stealing CineCam optic authoring, while Shot Sections still get
-	// expected "Shot.Lens flows to CineCam" behaviour.
-	//
-	// Patch overlay path (`ApplySequencerPatchOverlays` above) writes a
-	// FOV separately for DollyZoom etc.; that path still works because
-	// it runs BEFORE `ProjectPoseToCineCamera` and modifies `Pose` in
-	// place. The FOV we read here is already the patched one.
-	const bool bSectionDriven = (SequencerShotOverrides.Num() > 0);
-	if (bCameraInstanceDriven || (bSectionDriven && Pose.PhysicalCameraBlendWeight > 0.f))
+	// Managed instance outputs own their optics; free-standing LS actors leave
+	// designer-authored CineCamera optics untouched unless driven by CameraInstance.
+	if (bCameraInstanceDriven)
 	{
 		// FOV: dual-mode resolution per invariant #15. `FocalLength < 0`
 		// is the sentinel `CompositionFramingNode::ApplySolverResultToPose`
@@ -876,243 +829,6 @@ void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 			SortedKeys.Num(),
 			*InOutPose.Position.ToCompactString(),
 			TargetFOV);
-	}
-}
-
-void UComposableCameraLevelSequenceComponent::SetSequencerShotOverride(
-	UMovieSceneComposableCameraShotSection* Section,
-	const FComposableCameraSequencerShotEntry& InEntry)
-{
-	if (!Section)
-	{
-		return;
-	}
-
-	// First-frame-of-section detection BEFORE FindOrAdd so we can tell a
-	// genuinely-new override apart from a per-frame refresh of an existing one.
-	const bool bIsNewEntry = (SequencerShotOverrides.Find(Section) == nullptr);
-
-	// Whole-struct copy so the EnterTransition TObjectPtr inside the entry
-	// is correctly tracked through TMap relocations (the prior field-by-field
-	// assignment pattern was fine for a POD-y struct; once the struct holds
-	// UPROPERTY-tracked TObjectPtrs, copy-assign is safer than partial writes).
-	FComposableCameraSequencerShotEntry& Entry = SequencerShotOverrides.FindOrAdd(Section);
-	Entry = InEntry;
-
-	// First-frame-of-section fix.
-	//
-	// TrackInstance::OnAnimate can push a Shot override after this component
-	// has already ticked for the frame. Re-run once at zero delta when a
-	// section first appears so the CineCamera receives the authored Shot pose
-	// before the cut renders. Steady-state frames use TickComponent only.
-	if (bIsNewEntry && bEvaluationEnabled)
-	{
-		// `EvaluateOnce` would short-circuit through `TickCamera`'s
-		// per-frame memoization if an earlier evaluation already ticked the
-		// camera this frame (cached pose may have been solved against an empty
-		// override map and is exactly the bad pose we're trying to
-		// replace). LSComp's InternalCamera lives outside the snapshot
-		// DAG, so bypassing the cache here is safe. See
-		// `AComposableCameraCameraBase::InvalidateTickCache` doc.
-		if (InternalEvaluator.IsValid())
-		{
-			InternalEvaluator->InvalidateTickCache();
-		}
-		bEvaluateNextTickWithZeroDelta = false;
-		EvaluateOnce(0.f);
-	}
-}
-
-void UComposableCameraLevelSequenceComponent::RemoveSequencerShotOverride(
-	UMovieSceneComposableCameraShotSection* Section)
-{
-	if (!Section)
-	{
-		return;
-	}
-
-	const bool bRemovedPrimary = (LastActivePrimarySection.Get() == Section);
-	const bool bRemovedSecondary = (LastActiveSecondarySection.Get() == Section);
-	SequencerShotOverrides.Remove(Section);
-
-	// TickComponent only calls ApplyActiveSequencerShotOverride while the
-	// override map is non-empty, so the "empty map clears primary tracker"
-	// branch inside ApplyActiveSequencerShotOverride is not guaranteed to
-	// run. Clear here too: re-entering the same Section after a gap must
-	// look like a fresh cut so framing-zone prior state is reseeded and the
-	// first frame solves against the authored ScreenPosition.
-	if (bRemovedPrimary || SequencerShotOverrides.Num() == 0)
-	{
-		LastActivePrimarySection = nullptr;
-	}
-	if (bRemovedSecondary || SequencerShotOverrides.Num() == 0)
-	{
-		LastActiveSecondarySection = nullptr;
-	}
-}
-
-#if WITH_EDITOR
-bool UComposableCameraLevelSequenceComponent::RefreshShotEditorPreview(
-	UMovieSceneComposableCameraShotSection* Section, const FComposableCameraShot& EffectiveShot)
-{
-	FComposableCameraSequencerShotEntry* Entry = SequencerShotOverrides.Find(Section);
-	if (!Entry || !bEvaluationEnabled || !InternalEvaluator.IsValid())
-	{
-		return false;
-	}
-	Entry->Shot = EffectiveShot;
-	InternalEvaluator->InvalidateTickCache();
-	EvaluateOnce(0.f);
-	return true;
-}
-#endif
-
-void UComposableCameraLevelSequenceComponent::ApplyActiveSequencerShotOverride()
-{
-	if (!InternalEvaluator.IsValid())
-	{
-		return;
-	}
-
-	// Collect valid entries sorted ascending by RowIndex.
-	// Lowest RowIndex (Sequencer's "top row") = primary / outgoing.
-	// Next-lowest RowIndex = secondary / incoming for the active overlap.
-	// Third+ entries are silently dropped; only primary + one secondary
-	// overlap participate in the blend.
-	//
-	// Stale entries (section GC'd) are pruned in the same pass to keep
-	// the map tight.
-	TArray<TWeakObjectPtr<UMovieSceneComposableCameraShotSection>> ToPrune;
-	struct FSortedEntry
-	{
-		UMovieSceneComposableCameraShotSection*       Section;
-		const FComposableCameraSequencerShotEntry*    Entry;
-	};
-	TArray<FSortedEntry, TInlineAllocator<4>> SortedEntries;
-	for (const TPair<TWeakObjectPtr<UMovieSceneComposableCameraShotSection>, FComposableCameraSequencerShotEntry>& Pair : SequencerShotOverrides)
-	{
-		if (!Pair.Key.IsValid())
-		{
-			ToPrune.Add(Pair.Key);
-			continue;
-		}
-		SortedEntries.Add({ Pair.Key.Get(), &Pair.Value });
-	}
-	for (const TWeakObjectPtr<UMovieSceneComposableCameraShotSection>& Stale : ToPrune)
-	{
-		SequencerShotOverrides.Remove(Stale);
-	}
-
-	if (SortedEntries.Num() == 0)
-	{
-		// No active overrides. Clear the primary-section tracker so the
-		// next override that arrives is treated as a fresh cut. Without
-		// this, the gap-between-sections case would compare the new
-		// section against the last one before the gap and (if they match)
-		// fail to reseed even though the camera held its last pose
-		// across the gap.
-		LastActivePrimarySection = nullptr;
-		LastActiveSecondarySection = nullptr;
-		return;
-	}
-
-	SortedEntries.Sort([](const FSortedEntry& A, const FSortedEntry& B)
-	{
-		return A.Entry->RowIndex < B.Entry->RowIndex;
-	});
-
-	const FComposableCameraSequencerShotEntry* Primary = SortedEntries[0].Entry;
-	const FComposableCameraSequencerShotEntry* Secondary =
-		SortedEntries.Num() >= 2 ? SortedEntries[1].Entry : nullptr;
-	UMovieSceneComposableCameraShotSection* PrimarySection = SortedEntries[0].Section;
-	UMovieSceneComposableCameraShotSection* SecondarySection =
-		SortedEntries.Num() >= 2 ? SortedEntries[1].Section : nullptr;
-
-	// Find the first UComposableCameraCompositionFramingNode on the
-	// InternalCamera's CameraNodes array. The DefaultShotTypeAsset bootstrap
-	// guarantees exactly one CompositionFramingNode for the
-	// AComposableCameraLevelSequenceShotActor flow; this "first found" rule
-	// only matters when a power user pairs the generic LSActor with a custom
-	// TypeAsset that contains multiple framing nodes (push to first; their
-	// problem to architect around).
-	UComposableCameraCompositionFramingNode* Framing = CachedFramingNode.Get();
-	if (!Framing)
-	{
-		for (UComposableCameraCameraNodeBase* Node : InternalEvaluator->CameraNodes)
-		{
-			if (UComposableCameraCompositionFramingNode* Cast0 = Cast<UComposableCameraCompositionFramingNode>(Node))
-			{
-				Framing = Cast0;
-				CachedFramingNode = Cast0;
-				break;
-			}
-		}
-	}
-
-	if (!Framing)
-	{
-		UE_LOG(LogComposableCameraSystem, Verbose,
-			TEXT("LS '%s': active Shot override but InternalCamera has no UComposableCameraCompositionFramingNode. Silent skip."),
-			GetOwner() ? *GetOwner()->GetName() : TEXT("<no owner>"));
-		return;
-	}
-
-	// Push the effective render aspect to the framing node BEFORE pushing
-	// shot data, so the next OnTickNode's solver sees the up-to-date value.
-	// `GetEffectiveAspectRatioForCineCamera` resolves through:
-	//   - CineCam->bConstrainAspectRatio == true->CineCam->AspectRatio
-	//     (filmback letterbox; renderer always crops to this regardless of
-	//     viewport shape, solver must match for anchor screen positions to
-	//     land where designers expect).
-	//   - CineCam->bConstrainAspectRatio == false ->live viewport aspect,
-	//     resolved through `TryGetEffectiveViewportSize` (game viewport in
-	//     PIE, editor active viewport during scrub via the new
-	//     `FGetActiveEditorViewport` hook). Tracks the level viewport in
-	//     real time so resizing the viewport repositions anchors correctly.
-	const float EffectiveAspect =
-		UE::ComposableCameras::GetEffectiveAspectRatioForCineCamera(OutputCineCameraComponent);
-	Framing->SetExternalAspectRatioOverride(EffectiveAspect);
-
-	// Detect primary/secondary Section identity changes. If current primary
-	// was last frame's secondary, this is the authored overlap handoff
-	// (A+B->B) and the framing node should promote secondary prior state.
-	// A changed secondary reseeds its own prior cache (A+B->A+C).
-	// Otherwise a changed primary is a true hard cut and should reseed.
-	const bool bPrimaryChanged = (LastActivePrimarySection.Get() != PrimarySection);
-	UMovieSceneComposableCameraShotSection* LastSecondarySection = LastActiveSecondarySection.Get();
-	const bool bPrimaryWasPreviousSecondary =
-		bPrimaryChanged && LastSecondarySection == PrimarySection;
-	const bool bSecondaryChanged = (LastSecondarySection != SecondarySection);
-	LastActivePrimarySection = PrimarySection;
-	LastActiveSecondarySection = SecondarySection;
-
-	// Push (Primary, Secondary?, Transition?, Alpha) tuple to the framing
-	// node. The node's `SetActiveShotsFromSequencer` decides whether to run
-	// the two-solver blend (F.4) based on whether secondary + transition
-	// are both non-null. When `Secondary->EnterTransition` is null, the
-	// node treats it as a hard cut. Primary is the sole solver input
-	// throughout the overlap.
-	if (Secondary)
-	{
-		Framing->SetActiveShotsFromSequencer(
-			Primary->Shot,
-			&Secondary->Shot,
-			Secondary->EnterTransition,
-			Secondary->BlendAlpha,
-			bPrimaryChanged,
-			bPrimaryWasPreviousSecondary,
-			bSecondaryChanged);
-	}
-	else
-	{
-		Framing->SetActiveShotsFromSequencer(
-			Primary->Shot,
-			/*InSecondaryShot=*/nullptr,
-			/*InTransition=*/nullptr,
-			/*InAlpha=*/0.0f,
-			bPrimaryChanged,
-			bPrimaryWasPreviousSecondary,
-			bSecondaryChanged);
 	}
 }
 

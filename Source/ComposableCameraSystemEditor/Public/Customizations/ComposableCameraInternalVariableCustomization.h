@@ -37,14 +37,18 @@ public:
 
 private:
 	TSharedRef<SWidget> BuildTypedDefaultValueWidget(
-		TSharedPtr<IPropertyHandle> InitialValueHandle,
+		TSharedPtr<IPropertyHandle> VarHandle,
+		TSharedPtr<IPropertyHandle> BagHandle,
+		TSharedPtr<IPropertyHandle> LegacyStringHandle,
 		EComposableCameraPinType PinType,
 		UScriptStruct* StructType,
 		UEnum* EnumType);
 
 	void BuildStructDefaultValueRows(
 		IDetailChildrenBuilder& ChildBuilder,
-		TSharedPtr<IPropertyHandle> InitialValueHandle,
+		TSharedPtr<IPropertyHandle> VarHandle,
+		TSharedPtr<IPropertyHandle> BagHandle,
+		TSharedPtr<IPropertyHandle> LegacyStringHandle,
 		UScriptStruct* InStructType);
 
 	static TSharedRef<SWidget> BuildEnumTypePicker(TSharedPtr<IPropertyHandle> EnumTypeHandle);

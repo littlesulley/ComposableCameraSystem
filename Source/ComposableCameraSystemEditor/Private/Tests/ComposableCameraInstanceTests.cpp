@@ -12,7 +12,6 @@
 #include "ISequencerTrackEditor.h"
 #include "LevelSequence.h"
 #include "LevelSequence/ComposableCameraLevelSequenceActor.h"
-#include "LevelSequence/ComposableCameraLevelSequenceShotActor.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/ScopeExit.h"
 #include "Modules/ModuleManager.h"
@@ -20,8 +19,6 @@
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
-#include "MovieScene/MovieSceneComposableCameraShotTrack.h"
 #include "Nodes/ComposableCameraLensNode.h"
 #include "Sections/MovieSceneSpawnSection.h"
 #include "Sequencer/ComposableCameraInstanceTrackEditor.h"
@@ -230,7 +227,6 @@ bool FCameraInstanceAssetDropOwnershipTest::RunTest(const FString&)
 	Sequence->Initialize();
 	UMovieScene* Scene = Sequence->GetMovieScene();
 	const FGuid Possessed = Scene->AddPossessable(TEXT("Existing LS Camera"), AComposableCameraLevelSequenceActor::StaticClass());
-	const FGuid ShotActor = Scene->AddPossessable(TEXT("Existing Shot Camera"), AComposableCameraLevelSequenceShotActor::StaticClass());
 	TStrongObjectPtr<AComposableCameraLevelSequenceActor> Template(NewObject<AComposableCameraLevelSequenceActor>(Scene, NAME_None, RF_Transient | RF_ArchetypeObject));
 	const FGuid Spawned = Scene->AddSpawnable(TEXT("Inactive LS Camera"), *Template.Get());
 	// The fixture deliberately has no playback world. Keep this binding inactive
@@ -241,40 +237,23 @@ bool FCameraInstanceAssetDropOwnershipTest::RunTest(const FString&)
 	SpawnSection->SetRange(TRange<FFrameNumber>::All());
 	SpawnSection->GetChannel().SetDefault(false);
 	SpawnTrack->AddSection(*SpawnSection);
-	auto* LegacyTrack = Scene->AddTrack<UMovieSceneComposableCameraShotTrack>(Possessed);
-	auto* ExistingSection = CastChecked<UMovieSceneComposableCameraShotSection>(LegacyTrack->CreateNewSection());
-	ExistingSection->InlineShot.Lens.ManualFOV = 57.f;
-	LegacyTrack->AddSection(*ExistingSection);
-	TStrongObjectPtr<UComposableCameraShotAsset> Preset(NewObject<UComposableCameraShotAsset>());
-	TStrongObjectPtr<UComposableCameraTypeAsset> Type(NewObject<UComposableCameraTypeAsset>());
 	TStrongObjectPtr<UComposableCameraPatchTypeAsset> Patch(NewObject<UComposableCameraPatchTypeAsset>());
 	FSequencerInitParams Params;
 	Params.RootSequence = Sequence.Get();
 	Params.ViewParams.UniqueName = TEXT("CameraInstanceAssetDropRegression");
 	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Params);
 	ON_SCOPE_EXIT { Sequencer->Close(); };
-	const auto LegacyEditor = Sequencer->GetTrackEditor(LegacyTrack);
 	TStrongObjectPtr<UMovieSceneComposableCameraInstanceTrack> InstanceType(NewObject<UMovieSceneComposableCameraInstanceTrack>(Scene));
 	const auto InstanceEditor = Sequencer->GetTrackEditor(InstanceType.Get());
-	if (!TestTrue(TEXT("Both current and legacy track editors remain registered"), LegacyEditor.IsValid() && InstanceEditor.IsValid())) return false;
+	if (!TestTrue(TEXT("Instance track editor is registered"), InstanceEditor.IsValid())) return false;
 
-	// Invoke the real registered legacy handler on an editable Sequence. Before the
-	// fix it returned true for LSActor targets and appended/created a legacy Section,
-	// becoming a second consumer after the Instance editor in Sequencer's dispatch.
-	const FGuid Targets[] = { FGuid(), Possessed, ShotActor, Spawned };
+	const FGuid Targets[] = { FGuid(), Possessed, Spawned };
 	const int32 BindingCount = Scene->GetBindings().Num();
 	const int32 RootTrackCount = Scene->GetTracks().Num();
 	for (const FGuid Target : Targets)
 	{
-		TestFalse(TEXT("Legacy editor never consumes a ShotAsset drop"), LegacyEditor->HandleAssetAdded(Preset.Get(), Target));
-		TestFalse(TEXT("Legacy editor never consumes a CameraType drop"), LegacyEditor->HandleAssetAdded(Type.Get(), Target));
-		TestFalse(TEXT("Legacy editor leaves Patch drops to Patch editor"), LegacyEditor->HandleAssetAdded(Patch.Get(), Target));
-		TestFalse(TEXT("Instance editor also leaves Patch subclasses to Patch editor"), InstanceEditor->HandleAssetAdded(Patch.Get(), Target));
+		TestFalse(TEXT("Instance editor leaves Patch subclasses to Patch editor"), InstanceEditor->HandleAssetAdded(Patch.Get(), Target));
 	}
-	TestEqual(TEXT("Drops leave existing legacy Sections intact"), LegacyTrack->GetAllSections().Num(), 1);
-	TestEqual(TEXT("Legacy configuration stays editable and unchanged"), ExistingSection->InlineShot.Lens.ManualFOV, 57.f);
-	TestNull(TEXT("Drop does not create a legacy Track on another Possessable"), Scene->FindTrack<UMovieSceneComposableCameraShotTrack>(ShotActor));
-	TestNull(TEXT("Drop does not create a legacy Track on an inactive Spawnable"), Scene->FindTrack<UMovieSceneComposableCameraShotTrack>(Spawned));
 	TestEqual(TEXT("Declined handlers do not create bindings"), Scene->GetBindings().Num(), BindingCount);
 	TestEqual(TEXT("Declined handlers do not create root tracks"), Scene->GetTracks().Num(), RootTrackCount);
 	return true;

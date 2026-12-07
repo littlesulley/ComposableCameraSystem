@@ -55,11 +55,18 @@ public:
 	UPROPERTY(Transient)
 	TObjectPtr<UComposableCameraCameraNodeBase> NodeTemplate;
 
-	/** Index of this node in the type asset's NodeTemplates array.
-	 * This is the durable identity for the GraphNode - NodeTemplate above
-	 * is recovered from this index on every editor open. */
+	/** Index of this node in the type asset's NodeTemplates / ComputeNodeTemplates array. */
 	UPROPERTY()
 	int32 NodeIndex = INDEX_NONE;
+
+	/** Stable persistent GUID linking this graph node to its template in
+	 *  OwningTypeAsset->NodeTemplateGuids / ComputeNodeTemplateGuids. */
+	UPROPERTY()
+	FGuid TemplateGuid;
+
+	/** True when this graph node represents a compute node in ComputeNodeTemplates. */
+	UPROPERTY()
+	bool bIsComputeNode = false;
 
 	/** Cached copy of this instance's pin overrides, loaded on rebuild from
 	 * OwningTypeAsset->NodePinOverrides[NodeIndex] and pushed back on sync.
@@ -120,6 +127,10 @@ public:
 	virtual bool CanDuplicateNode() const override { return true; }
 	virtual void PrepareForCopying() override;
 	virtual void PostPasteNode() override;
+
+	/** Clear transient copy/paste transport fields after clipboard export or hydration
+	 *  so duplicated templates never get serialized with a persisted EditorGraph. */
+	void ClearCopyPasteCargo();
 
 	/** After an undo or redo has restored RuntimePinOverrides (and the other
 	 * side of any broken wires), rebuild our Pins array so the live UEdGraphPin

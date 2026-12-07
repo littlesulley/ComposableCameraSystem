@@ -9,6 +9,7 @@
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
+#include "StructUtils/PropertyBag.h"
 #include "ComposableCameraTypeAsset.generated.h"
 
 class UComposableCameraCameraNodeBase;
@@ -177,7 +178,13 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraInternalVariable
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Variable")
 	TObjectPtr<UEnum> EnumType = nullptr;
 
-	/** Initial value at camera instantiation (serialized string). */
+	/** Typed initial value at camera instantiation backed by UE's FInstancedPropertyBag.
+	 *  Stores a single property named InitialValuePropertyName matching (VariableType, StructType, EnumType). */
+	UPROPERTY(EditAnywhere, Category = "Variable")
+	FInstancedPropertyBag InitialValueBag;
+
+	/** Legacy string-serialized initial value retained for backward compatibility
+	 *  with existing assets and tests. Auto-migrated into InitialValueBag in PostLoad. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Variable")
 	FString InitialValueString;
 
@@ -188,6 +195,20 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraInternalVariable
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Variable")
 	FText Tooltip;
+
+	static const FName InitialValuePropertyName;
+
+	/** True when InitialValueBag holds a typed property matching (VariableType, StructType, EnumType). */
+	bool HasTypedInitialValue() const;
+
+	/** Migrate non-empty legacy InitialValueString into InitialValueBag and clear InitialValueString on success. */
+	bool MigrateLegacyInitialValueString();
+
+	/** Export the effective initial value as a string (reads InitialValueBag first, falls back to InitialValueString). */
+	FString GetInitialValueAsString() const;
+
+	/** Copy the effective initial value into OutBlock under VariableName (typed bag first, zero string parsing). */
+	bool CopyInitialValueIntoBlock(FComposableCameraParameterBlock& OutBlock, FString* OutError = nullptr) const;
 };
 
 /**
@@ -539,47 +560,24 @@ public:
 	FVector2D BeginPlayStartNodePosition = FVector2D(-300.0, 400.0);
 
 
-	/** EdGraph for the visual node editor. Created lazily by the editor toolkit.
+	/** Stable persistent GUIDs parallel to NodeTemplates (NodeTemplateGuids[i] identifies NodeTemplates[i]).
+	 *  Preserves template identity and array order across visual node drags and persisted EditorGraph hydration. */
+	UPROPERTY()
+	TArray<FGuid> NodeTemplateGuids;
+
+	/** Stable persistent GUIDs parallel to ComputeNodeTemplates. */
+	UPROPERTY()
+	TArray<FGuid> ComputeNodeTemplateGuids;
+
+	/** Persisted editor visual graph (EditorOnly, stripped on cook).
 	 *
-	 *  MUST be Transient. The editor graph is a pure derived view. Every single
-	 *  thing it contains (graph nodes, pin wires, layout, variable graph nodes,
-	 *  exec chain) is reconstructed from scratch by
-	 *  UComposableCameraNodeGraph::RebuildFromTypeAsset on every editor open,
-	 *  reading from this TypeAsset's durable fields (NodeTemplates, PinConnections,
-	 *  ExecutionOrder, FullExecChain, VariableNodes, OutputConnection*,
-	 *  ExposedParameters). Serializing the EditorGraph adds zero value and creates
-	 *  multiple failure modes that were observed as "all content I created is
-	 *  gone on reopen":
-	 *
-	 *    1. DefaultToInstanced cross-outer collisions between
-	 *       GraphNode->NodeTemplate and TypeAsset->NodeTemplates. Because
-	 *       UComposableCameraCameraNodeBase is declared with DefaultToInstanced,
-	 *       UHT implicitly promotes any TObjectPtr<UComposableCameraCameraNodeBase>
-	 *       property to Instanced. So the GraphNode's serializer tries to
-	 *       export NodeTemplate inline under itself, colliding with the
-	 *       TypeAsset's NodeTemplates array export of the same object. See
-	 *       ComposableCameraNodeGraphNode.h and EditorDesignDoc Section 8 "Gotcha".
-	 *
-	 *    2. Re-entrancy hazards on load. RebuildFromTypeAsset starts by calling
-	 *       RemoveNode on every existing graph node; RemoveNode fires
-	 *       NotifyGraphChanged -> the toolkit's OnGraphChanged->SyncToTypeAsset,
-	 *       which walks the (partially-drained) Nodes array and writes the
-	 *       resulting empty NodeTemplates back to the TypeAsset, clobbering
-	 *       the freshly-loaded durable data.
-	 *
-	 *    3. Load-order hazards between the toolkit's EnsureEditorGraph calls,
-	 *       SGraphEditor's own handlers, and any property-change broadcasts
-	 *       that fire during initial layout restoration.
-	 *
-	 *  Marking this Transient means EnsureEditorGraph always takes the
-	 *  `if (!TypeAsset->EditorGraph)` branch on load and creates a fresh empty
-	 *  graph. RebuildFromTypeAsset then fills it from the authoritative durable
-	 *  state. No serialization of graph nodes ever happens, so none of the
-	 *  above hazards can occur.
-	 *
-	 *  IMPORTANT: this is a UPROPERTY flag change. Live Coding will NOT pick
-	 *  this up. You must do a full editor restart after changing it. */
-	UPROPERTY(Transient)
+	 *  Persists UEdGraphNode_Comment boxes, UComposableCameraRerouteGraphNode knots,
+	 *  and exact graph layout natively across save/load. Safe from DefaultToInstanced
+	 *  cross-outer collisions because UComposableCameraNodeGraphNode::NodeTemplate and
+	 *  RuntimePinOverrides are Transient and re-hydrated on load via TemplateGuid
+	 *  against NodeTemplates / ComputeNodeTemplates. Legacy assets whose serialized
+	 *  EditorGraph is null hydrate cleanly via RebuildFromTypeAsset on first open. */
+	UPROPERTY()
 	TObjectPtr<UEdGraph> EditorGraph;
 
 	/** Last build status. */
@@ -690,6 +688,10 @@ public:
 	 *  identify variables by GUID so renames in the Details panel don't orphan
 	 *  existing graph nodes. Safe to call multiple times. */
 	void EnsureExposedVariableGuids();
+
+	/** Ensure NodeTemplateGuids and ComputeNodeTemplateGuids match template counts
+	 *  with valid, unique GUIDs. Called on PostLoad, PreSave, and editor graph hydration. */
+	void EnsureTemplateGuids();
 
 	/**
 	 * Return a name that does not collide with any existing entry in

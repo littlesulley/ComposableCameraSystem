@@ -113,13 +113,25 @@ Editor graph edit
        -> VariableNodes
        -> editor positions
 
-Asset open / rebuild
-  -> RebuildFromTypeAsset
-       -> recreate transient graph
-       -> restore nodes, pins, wires, positions, selection-safe identity
+Asset open / load
+  -> if EditorGraph persisted & valid: HydrateFromTypeAsset (rebind Transient
+       NodeTemplate + RuntimePinOverrides via TemplateGuid; preserves Comments,
+       Reroutes, and layout without dirtying package)
+  -> else (legacy asset with null EditorGraph): RebuildFromTypeAsset
+       -> reconstruct graph from durable asset arrays
 ```
 
-`EditorGraph` is transient. Do not rely on it for serialized truth.
+`EditorGraph` is persisted under `#if WITH_EDITORONLY_DATA` (stripped on cook)
+while `UComposableCameraNodeGraphNode::NodeTemplate` and `RuntimePinOverrides`
+remain `Transient` to avoid `DefaultToInstanced` cross-outer export collisions.
+`CopyPasteNodeTemplate` cargo is cleared immediately after clipboard export and
+during hydration so copied templates never serialize into saved assets.
+`UComposableCameraTypeAsset::NodeTemplateGuids` / `ComputeNodeTemplateGuids`
+maintain stable template identity and array order across vertical/horizontal
+drags (no visual-position re-indexing). `UEdGraphNode_Comment` (bound to `C`
+and right-click palette) and `UComposableCameraRerouteGraphNode` (double-click
+wire or right-click palette, transparently bypassed during `SyncToTypeAsset`
+for both data and exec wires) persist natively.
 `UComposableCameraNodeGraph` unifies Camera and Compute chain sync/rebuild
 phases through parameterized chain helpers (`SyncChainPinConnections`,
 `SyncChainExecution`, `SyncChainPinOverrides`, `RebuildChainGraphNodes`,
@@ -2220,7 +2232,8 @@ Layers remains visualization-only and does not enable automatic runtime detectio
 - `SyncToTypeAsset` and `RebuildFromTypeAsset` must stay inverse enough for
   save/load stability.
 - Graph node GUIDs are durable identity.
-- Runtime asset data, not transient graph data, is saved truth.
+- Runtime asset data is cooked truth; persisted `EditorGraph` is editor-only
+  visual state hydrated via `TemplateGuid` with `Transient` template pointers.
 - Modifier application-mode authoring never enters the Camera Type graph
   round-trip.
 - Build messages must point to authorable fixes.

@@ -5,6 +5,27 @@
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
+#include "LevelSequence/ComposableCameraExposedBagUtils.h"
+
+bool FComposableCameraExposedParameterValues::HasTypedValue(
+	FName Name,
+	EComposableCameraPinType PinType,
+	const UScriptStruct* StructType,
+	const UEnum* EnumType) const
+{
+	const FPropertyBagPropertyDesc* Desc = PropertyBag.FindPropertyDescByName(Name);
+	return Desc && UE::ComposableCameras::ExposedBag::MatchesPinType(*Desc, PinType, StructType, EnumType);
+}
+
+bool FComposableCameraExposedParameterValues::HasAnyOverride(FName Name) const
+{
+	return PropertyBag.FindPropertyDescByName(Name) != nullptr || Values.Contains(Name);
+}
+
+bool FComposableCameraExposedParameterValues::IsEmpty() const
+{
+	return PropertyBag.GetNumPropertiesInBag() == 0 && Values.IsEmpty();
+}
 
 void FComposableCameraParameterTableRow::BuildParameterBlock(
 	const UComposableCameraTypeAsset& TypeAsset,
@@ -24,6 +45,18 @@ void FComposableCameraParameterTableRow::BuildParameterBlock(
 	for (const FComposableCameraExposedParameter& Parameter : Exposed)
 	{
 		KnownNames.Add(Parameter.ParameterName);
+
+		if (Parameters.HasTypedValue(Parameter.ParameterName, Parameter.PinType, Parameter.StructType, Parameter.EnumType))
+		{
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+				Parameters.PropertyBag,
+				Parameter.ParameterName,
+				Parameter.PinType,
+				Parameter.StructType,
+				Parameter.EnumType,
+				OutParameters);
+			continue;
+		}
 
 		const FString* AuthoredValue = Parameters.Values.Find(Parameter.ParameterName);
 		const FString DefaultValue = TypeAsset.GetExposedParameterDefaultValue(Parameter);
@@ -77,47 +110,55 @@ void FComposableCameraParameterTableRow::BuildParameterBlock(
 
 		KnownNames.Add(Variable.VariableName);
 
-		const FString* AuthoredValue = Parameters.Values.Find(Variable.VariableName);
-		const FString& ValueString = AuthoredValue
-			? *AuthoredValue
-			: Variable.InitialValueString;
-		if (ValueString.IsEmpty())
+		if (Parameters.HasTypedValue(Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType))
 		{
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+				Parameters.PropertyBag,
+				Variable.VariableName,
+				Variable.VariableType,
+				Variable.StructType,
+				Variable.EnumType,
+				OutParameters);
 			continue;
 		}
 
-		FString ParseError;
-		const bool bParsed = FComposableCameraParameterBlock::ApplyStringValue(
-			OutParameters,
-			Variable.VariableName,
-			Variable.VariableType,
-			Variable.StructType,
-			Variable.EnumType,
-			ValueString,
-			&ParseError);
-		if (!bParsed)
+		if (const FString* AuthoredValue = Parameters.Values.Find(Variable.VariableName))
+		{
+			if (AuthoredValue->IsEmpty())
+			{
+				continue;
+			}
+
+			FString ParseError;
+			const bool bParsed = FComposableCameraParameterBlock::ApplyStringValue(
+				OutParameters,
+				Variable.VariableName,
+				Variable.VariableType,
+				Variable.StructType,
+				Variable.EnumType,
+				*AuthoredValue,
+				&ParseError);
+			if (!bParsed)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning, TEXT(
+					"Camera activation source '%s': exposed variable '%s' parse failed (%s). "
+					"Falling back to variable initial value."),
+					*SourceDescription,
+					*Variable.VariableName.ToString(),
+					*ParseError);
+				Variable.CopyInitialValueIntoBlock(OutParameters);
+			}
+			continue;
+		}
+
+		FString InitError;
+		if (!Variable.CopyInitialValueIntoBlock(OutParameters, &InitError) && !InitError.IsEmpty())
 		{
 			UE_LOG(LogComposableCameraSystem, Warning, TEXT(
-				"Camera activation source '%s': exposed variable '%s' parse failed (%s). "
-				"Falling back to InitialValueString."),
+				"Camera activation source '%s': exposed variable '%s' initial value parse failed (%s)."),
 				*SourceDescription,
 				*Variable.VariableName.ToString(),
-				*ParseError);
-
-			if (AuthoredValue
-				&& !Variable.InitialValueString.IsEmpty()
-				&& !Variable.InitialValueString.Equals(ValueString))
-			{
-				FString FallbackError;
-				FComposableCameraParameterBlock::ApplyStringValue(
-					OutParameters,
-					Variable.VariableName,
-					Variable.VariableType,
-					Variable.StructType,
-					Variable.EnumType,
-					Variable.InitialValueString,
-					&FallbackError);
-			}
+				*InitError);
 		}
 	}
 
@@ -130,6 +171,21 @@ void FComposableCameraParameterTableRow::BuildParameterBlock(
 				*SourceDescription,
 				*Entry.Key.ToString(),
 				*TypeAsset.GetName());
+		}
+	}
+
+	if (const UPropertyBag* BagStruct = Parameters.PropertyBag.GetPropertyBagStruct())
+	{
+		for (const FPropertyBagPropertyDesc& Desc : BagStruct->GetPropertyDescs())
+		{
+			if (!KnownNames.Contains(Desc.Name))
+			{
+				UE_LOG(LogComposableCameraSystem, Verbose, TEXT(
+					"Camera activation source '%s': orphaned PropertyBag entry '%s' is not present on CameraType '%s'."),
+					*SourceDescription,
+					*Desc.Name.ToString(),
+					*TypeAsset.GetName());
+			}
 		}
 	}
 }

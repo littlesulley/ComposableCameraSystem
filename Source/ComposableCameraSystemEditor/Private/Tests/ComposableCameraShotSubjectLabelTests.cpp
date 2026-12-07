@@ -12,11 +12,16 @@
 #include "GameFramework/Actor.h"
 #include "IDetailTreeNode.h"
 #include "IPropertyRowGenerator.h"
+#include "ISequencer.h"
+#include "ISequencerModule.h"
 #include "LevelSequence.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "Modules/ModuleManager.h"
 #include "MovieScene.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
+#include "MovieScene/ComposableCameraInstanceData.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "PropertyEditorModule.h"
 #include "PropertyHandle.h"
 #include "UObject/StrongObjectPtr.h"
@@ -109,18 +114,22 @@ bool FShotEditorSubjectIndexLabelsTest::RunTest(const FString&)
 	TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>());
 	Sequence->Initialize();
 	UMovieScene* Scene = Sequence->GetMovieScene();
-	TStrongObjectPtr<UMovieSceneComposableCameraShotSection> Section(NewObject<UMovieSceneComposableCameraShotSection>(Scene));
-	auto& Shot = Section->InlineShot;
-	Shot.Targets.SetNum(2);
-	Shot.Placement.Mode = EShotPlacementMode::AnchorOrbit;
-	Shot.Placement.BasisFrame = EShotPlacementBasisFrame::TwoTargetAxis;
-	Shot.Placement.BasisActorIndex = 0;
-	Shot.Placement.BasisSecondaryTargetIndex = 1;
-	Shot.Placement.PlacementAnchor.TargetIndex = 0;
-	Shot.Aim.Mode = EShotAimMode::LookAtAnchor;
-	Shot.Aim.AimAnchor.TargetIndex = 1;
-	Shot.Focus.Mode = EShotFocusMode::FollowCustomAnchor;
-	Shot.Focus.FocusAnchor.TargetIndex = 1;
+	auto* Track = Scene->AddTrack<UMovieSceneComposableCameraInstanceTrack>();
+	FComposableCameraShot InitShot;
+	InitShot.Targets.SetNum(2);
+	InitShot.Placement.Mode = EShotPlacementMode::AnchorOrbit;
+	InitShot.Placement.BasisFrame = EShotPlacementBasisFrame::TwoTargetAxis;
+	InitShot.Placement.BasisActorIndex = 0;
+	InitShot.Placement.BasisSecondaryTargetIndex = 1;
+	InitShot.Placement.PlacementAnchor.TargetIndex = 0;
+	InitShot.Aim.Mode = EShotAimMode::LookAtAnchor;
+	InitShot.Aim.AimAnchor.TargetIndex = 1;
+	InitShot.Focus.Mode = EShotFocusMode::FollowCustomAnchor;
+	InitShot.Focus.FocusAnchor.TargetIndex = 1;
+	Track->Instance->InitializeFromShot(InitShot);
+	auto* Section = CastChecked<UMovieSceneComposableCameraInstanceSection>(Track->CreateNewSection());
+	Section->SetRange(TRange<FFrameNumber>(0, 100));
+	Track->AddSection(*Section);
 	// Actor references stay empty for bound sequence subjects. An inactive
 	// Spawnable has authored metadata without any live playback actor.
 	const FGuid Hero = Scene->AddPossessable(TEXT("Hero Binding"), AActor::StaticClass());
@@ -128,12 +137,25 @@ bool FShotEditorSubjectIndexLabelsTest::RunTest(const FString&)
 	const FGuid Companion = Scene->AddSpawnable(TEXT("Companion Spawn"), *SpawnTemplate.Get());
 	for (int32 Index = 0; Index < 2; ++Index)
 	{
-		auto& Override = Section->TargetActorOverrides.AddDefaulted_GetRef();
-		Override.TargetIndex = Index;
-		Override.Binding = UE::MovieScene::FRelativeObjectBindingID(Index == 0 ? Hero : Companion);
+		const FName InputPath(*FString::Printf(TEXT("Shot.Targets.%s.Target.Actor"),
+			*Track->Instance->Shot.Targets[Index].SubjectId.ToString(EGuidFormats::Digits)));
+		for (auto& Slot : Track->Instance->Subjects)
+		{
+			if (Slot.Input == InputPath)
+			{
+				Slot.Binding = UE::MovieScene::FRelativeObjectBindingID(Index == 0 ? Hero : Companion);
+			}
+		}
 	}
+	FSequencerInitParams SeqParams;
+	SeqParams.RootSequence = Sequence.Get();
+	SeqParams.ViewParams.UniqueName = TEXT("SubjectIndexLabelsRegression");
+	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(SeqParams);
+	ON_SCOPE_EXIT { Sequencer->Close(); };
+	Sequencer->SetLocalTimeDirectly(FFrameTime(0));
 	const auto Session = MakeShared<FComposableCameraShotAuthoringSession>();
-	Session->Bind(&Shot, Section.Get());
+	Session->Bind(&Track->Instance->Shot, Track->Instance);
+	FComposableCameraShot& Shot = *Session->GetShot();
 	const auto Follow = SNew(SShotEditorParameterPanel).Session(Session).Section(EShotEditorParameterSection::Follow);
 	const auto Aim = SNew(SShotEditorParameterPanel).Session(Session).Section(EShotEditorParameterSection::LookAt);
 	const auto Focus = SNew(SShotEditorParameterPanel).Session(Session).Section(EShotEditorParameterSection::LensFocus);
@@ -160,42 +182,55 @@ bool FShotEditorSubjectIndexLabelsTest::RunTest(const FString&)
 	const auto WeightedWidget = Follow->RevealProperty(TEXT("Placement.PlacementAnchor.WeightedTargets"));
 	if (TestTrue(TEXT("Production weighted-entry group is reachable"), WeightedWidget.IsValid()))
 	{
-		TestTrue(TEXT("Weighted index zero retains the Section host"), ContainsSubjectLabel(WeightedWidget.ToSharedRef(), TEXT("Subject A (Hero Renamed)")));
-		TestTrue(TEXT("Weighted index one retains the Section host"), ContainsSubjectLabel(WeightedWidget.ToSharedRef(), TEXT("Subject B (Companion Spawn)")));
+		TestTrue(TEXT("Weighted index zero retains the Instance host"), ContainsSubjectLabel(WeightedWidget.ToSharedRef(), TEXT("Subject A (Hero Renamed)")));
+		TestTrue(TEXT("Weighted index one retains the Instance host"), ContainsSubjectLabel(WeightedWidget.ToSharedRef(), TEXT("Subject B (Companion Spawn)")));
 	}
 
 	FPropertyRowGeneratorArgs Args;
 	const auto Generator = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor")).CreatePropertyRowGenerator(Args);
-	Generator->SetObjects({ Section.Get() });
+	Generator->SetObjects({ Track->Instance });
 	const auto Placement = FindSubjectLabelHandle(Generator->GetRootTreeNodes(), GET_MEMBER_NAME_CHECKED(FComposableCameraShot, Placement));
-	if (!TestTrue(TEXT("Normal Section Details supplies the Shot property tree"), Placement.IsValid())) return false;
+	if (!TestTrue(TEXT("Normal Instance Details supplies the Shot property tree"), Placement.IsValid())) return false;
 	const auto Anchor = Placement->GetChildHandle(GET_MEMBER_NAME_CHECKED(FShotPlacement, PlacementAnchor));
 	const auto IndexHandle = Anchor ? Anchor->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraAnchorSpec, TargetIndex)) : nullptr;
-	if (!TestTrue(TEXT("Normal Section Details supplies a target-index handle"), IndexHandle.IsValid())) return false;
+	if (!TestTrue(TEXT("Normal Instance Details supplies a target-index handle"), IndexHandle.IsValid())) return false;
 	const auto Targets = FShotTargetIndexCombo::ResolveTargetsArrayUpwards(IndexHandle);
-	TestTrue(TEXT("Normal Details discovers its own Section, without global editor context"),
+	TestTrue(TEXT("Normal Details discovers its own InstanceData, without global editor context"),
 		FShotTargetIndexCombo::FormatTargetEntryLabel(Targets, 0).ToString().Contains(TEXT("Hero Renamed")));
 	FMenuBuilder Menu(true, nullptr);
-	FShotTargetIndexCombo::BuildIndexMenu(Menu, IndexHandle, Targets, Section.Get());
+	FShotTargetIndexCombo::BuildIndexMenu(Menu, IndexHandle, Targets, Track->Instance);
 	const auto MenuWidget = Menu.MakeWidget();
 	TestTrue(TEXT("Actual index menu names Subject A"), ContainsSubjectLabel(MenuWidget, TEXT("Subject A (Hero Renamed)")));
 	TestTrue(TEXT("Actual index menu names Subject B"), ContainsSubjectLabel(MenuWidget, TEXT("Subject B (Companion Spawn)")));
-	TestTrue(TEXT("Out-of-range indices keep their invalid marker"), FShotTargetIndexCombo::FormatTargetEntryLabel(Targets, 12, Section.Get()).ToString().Contains(TEXT("invalid")));
+	TestTrue(TEXT("Out-of-range indices keep their invalid marker"), FShotTargetIndexCombo::FormatTargetEntryLabel(Targets, 12, Track->Instance).ToString().Contains(TEXT("invalid")));
 	TestTrue(TEXT("Fixture can remove the authored Spawnable binding"), Scene->RemoveSpawnable(Companion));
 	TestTrue(TEXT("A deleted binding stays explicit rather than becoming an unrelated actor"),
-		FShotTargetIndexCombo::FormatTargetEntryLabel(Targets, 1, Section.Get()).ToString().Contains(TEXT("unresolved binding")));
+		FShotTargetIndexCombo::FormatTargetEntryLabel(Targets, 1, Track->Instance).ToString().Contains(TEXT("unresolved binding")));
 
 	TStrongObjectPtr<ULevelSequence> OtherSequence(NewObject<ULevelSequence>());
 	OtherSequence->Initialize();
-	TStrongObjectPtr<UMovieSceneComposableCameraShotSection> OtherSection(NewObject<UMovieSceneComposableCameraShotSection>(OtherSequence->GetMovieScene()));
-	OtherSection->InlineShot.Targets.SetNum(1);
+	auto* OtherTrack = OtherSequence->GetMovieScene()->AddTrack<UMovieSceneComposableCameraInstanceTrack>();
+	FComposableCameraShot OtherShot;
+	OtherShot.Targets.SetNum(1);
+	OtherTrack->Instance->InitializeFromShot(OtherShot);
+	auto* OtherSection = CastChecked<UMovieSceneComposableCameraInstanceSection>(OtherTrack->CreateNewSection());
+	OtherSection->SetRange(TRange<FFrameNumber>(0, 100));
+	OtherTrack->AddSection(*OtherSection);
 	const FGuid OtherGuid = OtherSequence->GetMovieScene()->AddPossessable(TEXT("Other Shot Hero"), AActor::StaticClass());
-	auto& OtherOverride = OtherSection->TargetActorOverrides.AddDefaulted_GetRef();
-	OtherOverride.Binding = UE::MovieScene::FRelativeObjectBindingID(OtherGuid);
-	Session->Bind(&OtherSection->InlineShot, OtherSection.Get());
+	if (!OtherTrack->Instance->Subjects.IsEmpty())
+	{
+		OtherTrack->Instance->Subjects[0].Binding = UE::MovieScene::FRelativeObjectBindingID(OtherGuid);
+	}
+	FSequencerInitParams OtherSeqParams;
+	OtherSeqParams.RootSequence = OtherSequence.Get();
+	OtherSeqParams.ViewParams.UniqueName = TEXT("SubjectIndexLabelsOtherRegression");
+	const auto OtherSequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(OtherSeqParams);
+	ON_SCOPE_EXIT { OtherSequencer->Close(); };
+	OtherSequencer->SetLocalTimeDirectly(FFrameTime(0));
+	Session->Bind(&OtherTrack->Instance->Shot, OtherTrack->Instance);
 	Follow->RefreshForTesting();
 	TestTrue(TEXT("Source rebind refreshes the customization's explicit host"), ContainsSubjectLabel(Follow, TEXT("Other Shot Hero")));
-	TestFalse(TEXT("Source rebind does not borrow the previous Section's name"), ContainsSubjectLabel(Follow, TEXT("Hero Renamed")));
+	TestFalse(TEXT("Source rebind does not borrow the previous Instance's name"), ContainsSubjectLabel(Follow, TEXT("Hero Renamed")));
 
 	TStrongObjectPtr<UComposableCameraShotAsset> Asset(NewObject<UComposableCameraShotAsset>());
 	Asset->Shot.Targets.SetNum(3);
@@ -221,7 +256,7 @@ bool FShotEditorSubjectIndexLabelsTest::RunTest(const FString&)
 	Follow->RefreshForTesting();
 	Asset->Shot.Placement.PlacementAnchor.TargetIndex = 3;
 	TestTrue(TEXT("Retained Follow page can name a newly appended empty role"), ContainsSubjectLabel(Follow, TEXT("Subject D (unset)")));
-	TestTrue(TEXT("Metadata reads preserve the original actor binding identity"), Section->TargetActorOverrides[0].Binding.GetGuid() == Hero);
+	TestTrue(TEXT("Metadata reads preserve the original actor binding identity"), Track->Instance->Subjects[0].Binding.GetGuid() == Hero);
 	return true;
 }
 #endif

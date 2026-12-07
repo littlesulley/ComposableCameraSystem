@@ -14,8 +14,7 @@
 #include "Misc/AutomationTest.h"
 #include "ScopedTransaction.h"
 #include "MovieScene.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
-#include "MovieScene/MovieSceneComposableCameraShotTrack.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Sections/MovieSceneSpawnSection.h"
 #include "Sequencer/ComposableCameraShotAuthoring.h"
@@ -92,19 +91,16 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FShotSubjectReorderTest,
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FShotSubjectReorderTest::RunTest(const FString&)
 {
-	TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>()); Sequence->Initialize();
-	auto* Track = NewObject<UMovieSceneComposableCameraShotTrack>(Sequence->GetMovieScene());
-	auto* Section = NewObject<UMovieSceneComposableCameraShotSection>(Track);
-	FComposableCameraShot& Shot = Section->InlineShot; Shot.Targets.SetNum(3);
+	TStrongObjectPtr<UComposableCameraShotAsset> Asset(NewObject<UComposableCameraShotAsset>(GetTransientPackage(), NAME_None, RF_Transactional));
+	FComposableCameraShot& Shot = Asset->Shot; Shot.Targets.SetNum(3);
 	Shot.Placement.PlacementAnchor.TargetIndex = 0;
 	Shot.Aim.AimAnchor.TargetIndex = 2;
 	Shot.Focus.FocusAnchor.TargetIndex = 1;
 	Shot.Placement.BasisActorIndex = 0; Shot.Placement.BasisSecondaryTargetIndex = 2;
 	Shot.Aim.AimAnchor.WeightedTargets.AddDefaulted_GetRef().TargetIndex = 1;
-	const FGuid ActorA = FGuid::NewGuid(); const FGuid ActorB = FGuid::NewGuid();
-	auto& BindingA = Section->TargetActorOverrides.AddDefaulted_GetRef(); BindingA.TargetIndex = 0; BindingA.Binding = UE::MovieScene::FRelativeObjectBindingID(ActorA);
-	auto& BindingB = Section->TargetActorOverrides.AddDefaulted_GetRef(); BindingB.TargetIndex = 2; BindingB.Binding = UE::MovieScene::FRelativeObjectBindingID(ActorB);
-	FComposableCameraShotAuthoringSession Session; Session.Bind(&Shot, Section);
+	const FGuid Subject0 = FGuid::NewGuid(); Shot.Targets[0].SubjectId = Subject0;
+	const FGuid Subject2 = FGuid::NewGuid(); Shot.Targets[2].SubjectId = Subject2;
+	FComposableCameraShotAuthoringSession Session; Session.Bind(&Shot, Asset.Get());
 	TestTrue(TEXT("Move first subject to end"), Session.MoveTarget(0, 2));
 	TestEqual(TEXT("Placement retains same subject"), Shot.Placement.PlacementAnchor.TargetIndex, 2);
 	TestEqual(TEXT("Aim retains same subject"), Shot.Aim.AimAnchor.TargetIndex, 1);
@@ -112,8 +108,8 @@ bool FShotSubjectReorderTest::RunTest(const FString&)
 	TestEqual(TEXT("Stored centroid indices remap even when inactive"), Shot.Aim.AimAnchor.WeightedTargets[0].TargetIndex, 0);
 	TestEqual(TEXT("Pair basis start remaps"), Shot.Placement.BasisActorIndex, 2);
 	TestEqual(TEXT("Pair basis end remaps"), Shot.Placement.BasisSecondaryTargetIndex, 1);
-	TestEqual(TEXT("Binding A follows actor"), Section->TargetActorOverrides[0].TargetIndex, 2);
-	TestTrue(TEXT("Binding identity survives reorder"), Section->TargetActorOverrides[0].Binding.GetGuid() == ActorA);
+	TestTrue(TEXT("Subject 0 GUID followed to slot 2"), Shot.Targets[2].SubjectId == Subject0);
+	TestTrue(TEXT("Subject 2 GUID shifted to slot 1"), Shot.Targets[1].SubjectId == Subject2);
 	TestFalse(TEXT("Invalid move leaves data unchanged"), Session.MoveTarget(99, 0));
 	return true;
 }
@@ -249,81 +245,6 @@ bool FShotSubjectRemovalTest::RunTest(const FString&)
 	TestFalse(TEXT("Empty list has no delete action"), Session.CanRemoveTarget(0));
 	TestTrue(TEXT("Empty list can add again"), Session.AddTarget(nullptr, Reason));
 	TestEqual(TEXT("Re-add creates one empty slot"), Shot.Targets.Num(), 1);
-
-	for (const EComposableCameraShotSource Source : { EComposableCameraShotSource::Inline, EComposableCameraShotSource::AssetReference })
-	{
-		TStrongObjectPtr<UMovieScene> Scene(NewObject<UMovieScene>());
-		TStrongObjectPtr<UMovieSceneComposableCameraShotSection> Section(NewObject<UMovieSceneComposableCameraShotSection>(Scene.Get(), NAME_None, RF_Transactional));
-		TStrongObjectPtr<UComposableCameraShotAsset> Preset(NewObject<UComposableCameraShotAsset>());
-		Preset->Shot.Targets.SetNum(3); Section->Source = Source;
-		if (Source == EComposableCameraShotSource::Inline) Section->InlineShot = Preset->Shot;
-		else { Section->ShotAssetRef = Preset.Get(); Section->RefreshShotOverridesFromSource(); }
-		FGuid IDs[3] = { FGuid::NewGuid(), FGuid::NewGuid(), FGuid::NewGuid() };
-		for (int32 Index = 0; Index < 3; ++Index)
-		{
-			auto& Override = Section->TargetActorOverrides.AddDefaulted_GetRef();
-			Override.TargetIndex = Index; Override.Binding = UE::MovieScene::FRelativeObjectBindingID(IDs[Index]);
-		}
-		Section->TargetActorOverrides.AddDefaulted_GetRef().TargetIndex = 99;
-		FComposableCameraShotAuthoringSession SectionSession; SectionSession.Bind(Section->ResolveShotEditorShot(), Section.Get());
-		TestTrue(TEXT("Section removal needs no open Sequencer"), SectionSession.RemoveTarget(1, Reason));
-		if (!TestEqual(TEXT("Section keeps surviving overrides only"), Section->TargetActorOverrides.Num(), 2)) return false;
-		TestTrue(TEXT("Earlier binding remains"), Section->TargetActorOverrides[0].Binding.GetGuid() == IDs[0]);
-		TestTrue(TEXT("Later binding identity shifts with subject"), Section->TargetActorOverrides[1].Binding.GetGuid() == IDs[2] && Section->TargetActorOverrides[1].TargetIndex == 1);
-		TestEqual(TEXT("Shared preset stays unchanged"), Preset->Shot.Targets.Num(), 3);
-		TestTrue(TEXT("Section removal is one Undo"), GEditor->UndoTransaction());
-		TestEqual(TEXT("Section Undo restores subjects"), SectionSession.GetShot()->Targets.Num(), 3);
-		TestEqual(TEXT("Section Undo restores all overrides"), Section->TargetActorOverrides.Num(), 4);
-		TestTrue(TEXT("Section removal is one Redo"), GEditor->RedoTransaction());
-		TestEqual(TEXT("Section Redo reapplies subjects"), SectionSession.GetShot()->Targets.Num(), 2);
-		Section->SetIsLocked(true);
-		TestFalse(TEXT("Locked Section refuses delete"), SectionSession.RemoveTarget(0, Reason));
-		Section->SetIsLocked(false); Scene->SetReadOnly(true);
-		TestFalse(TEXT("Read-only sequence refuses delete"), SectionSession.RemoveTarget(0, Reason));
-	}
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FShotSectionSubjectAppendTest,
-	"ComposableCameraSystem.ShotAuthoring.SectionSubjectAppend",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-bool FShotSectionSubjectAppendTest::RunTest(const FString&)
-{
-	if (!GEditor || GEditor->IsTransactionActive()) return false;
-	TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>()); Sequence->Initialize();
-	auto* Track = NewObject<UMovieSceneComposableCameraShotTrack>(Sequence->GetMovieScene());
-	auto* Section = NewObject<UMovieSceneComposableCameraShotSection>(Track, NAME_None, RF_Transactional);
-	TStrongObjectPtr<UComposableCameraShotAsset> Preset(NewObject<UComposableCameraShotAsset>());
-	Preset->Shot.Targets.SetNum(2); Preset->Shot.Placement.Distance = 432.f;
-	Section->Source = EComposableCameraShotSource::AssetReference;
-	Section->ShotAssetRef = Preset.Get(); Section->RefreshShotOverridesFromSource();
-	const FGuid Original = FGuid::NewGuid(); const FGuid Stale = FGuid::NewGuid();
-	auto& Existing = Section->TargetActorOverrides.AddDefaulted_GetRef(); Existing.TargetIndex = 0; Existing.Binding = UE::MovieScene::FRelativeObjectBindingID(Original);
-	auto& OutOfRange = Section->TargetActorOverrides.AddDefaulted_GetRef(); OutOfRange.TargetIndex = 2; OutOfRange.Binding = UE::MovieScene::FRelativeObjectBindingID(Stale);
-	FComposableCameraShotAuthoringSession Session; Session.Bind(&Section->ShotOverrides, Section);
-	FString Reason;
-	if (!TestTrue(TEXT("Section can append an empty slot without open Sequencer"), Session.AddTarget(nullptr, Reason))) return false;
-	TestEqual(TEXT("Section local target count increases"), Session.GetShot()->Targets.Num(), 3);
-	TestEqual(TEXT("Shared preset is not edited"), Preset->Shot.Targets.Num(), 2);
-	TestEqual(TEXT("Existing local composition is kept"), Session.GetShot()->Placement.Distance, 432.f);
-	TestEqual(TEXT("Stale future-slot override is removed"), Section->TargetActorOverrides.Num(), 1);
-	TestTrue(TEXT("Existing binding identity is kept"), Section->TargetActorOverrides[0].Binding.GetGuid() == Original);
-	TestEqual(TEXT("Existing binding target index is kept"), Section->TargetActorOverrides[0].TargetIndex, 0);
-	TestNull(TEXT("New empty slot does not inherit stale binding"), Session.ResolveTarget(2));
-	TestTrue(TEXT("Section append can undo once"), GEditor->UndoTransaction());
-	TestEqual(TEXT("Undo restores local count"), Session.GetShot()->Targets.Num(), 2);
-	TestEqual(TEXT("Undo restores complete binding list"), Section->TargetActorOverrides.Num(), 2);
-	TestTrue(TEXT("Section append can redo once"), GEditor->RedoTransaction());
-	TestEqual(TEXT("Redo restores local added slot"), Session.GetShot()->Targets.Num(), 3);
-	Sequence->GetMovieScene()->SetReadOnly(true);
-	TestFalse(TEXT("Read-only sequence rejects append"), Session.AddTarget(nullptr, Reason));
-	Sequence->GetMovieScene()->SetReadOnly(false); Section->SetIsLocked(true);
-	TestFalse(TEXT("Locked section rejects append"), Session.AddTarget(nullptr, Reason));
-	Section->SetIsLocked(false);
-	FTemplateTestWorld Fixture;
-	TestFalse(TEXT("Actor append needs the owning Sequencer focused"), Session.AddTarget(Fixture.Actor(FVector::ZeroVector), Reason));
-	TestEqual(TEXT("Binding preflight failure leaves target count intact"), Session.GetShot()->Targets.Num(), 3);
-	TestEqual(TEXT("Binding preflight failure leaves old binding intact"), Section->TargetActorOverrides.Num(), 1);
 	return true;
 }
 
@@ -352,37 +273,6 @@ bool FShotInteractiveSourceTest::RunTest(const FString&)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FShotLocalPresetTest,
-	"ComposableCameraSystem.ShotAuthoring.SectionLocalPreset",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-bool FShotLocalPresetTest::RunTest(const FString&)
-{
-	FTemplateTestWorld Fixture;
-	TStrongObjectPtr<ULevelSequence> Sequence(NewObject<ULevelSequence>()); Sequence->Initialize();
-	auto* Track = NewObject<UMovieSceneComposableCameraShotTrack>(Sequence->GetMovieScene());
-	auto* Section = NewObject<UMovieSceneComposableCameraShotSection>(Track);
-	TStrongObjectPtr<UComposableCameraShotAsset> Preset(NewObject<UComposableCameraShotAsset>());
-	Preset->Shot.Targets.SetNum(2); Preset->Shot.Placement.Distance = 123.f;
-	Preset->Shot.Targets[0].Target.Actor = Fixture.Actor(FVector::ZeroVector);
-	Section->Source = EComposableCameraShotSource::AssetReference; Section->ShotAssetRef = Preset.Get(); Section->RefreshShotOverridesFromSource();
-	Section->ShotOverrides.Targets[0].Target.BoneName = TEXT("head");
-	const FGuid Subject = FGuid::NewGuid(); auto& Binding = Section->TargetActorOverrides.AddDefaulted_GetRef(); Binding.Binding = UE::MovieScene::FRelativeObjectBindingID(Subject);
-	FComposableCameraShotAuthoringSession Session; Session.Bind(&Section->ShotOverrides, Section);
-	TestNull(TEXT("Missing explicit sequence binding never previews the preset's actor"), Session.ResolveTarget(0));
-	Session.BeginEdit(FText::FromString(TEXT("Local Edit"))); Session.GetShot()->Placement.Distance = 456.f; Session.Changed(); Session.EndEdit();
-	TestEqual(TEXT("Section edit leaves shared preset unchanged"), Preset->Shot.Placement.Distance, 123.f);
-	FString Reason; TestTrue(TEXT("Restore matching preset"), Session.ApplyPreset(Preset.Get(), Reason));
-	TestEqual(TEXT("Restore composition"), Section->ShotOverrides.Placement.Distance, 123.f);
-	TestTrue(TEXT("Restore keeps local bone selection"), Section->ShotOverrides.Targets[0].Target.BoneName == FName(TEXT("head")));
-	TestTrue(TEXT("Restore keeps local binding"), Section->TargetActorOverrides[0].Binding.GetGuid() == Subject);
-	Sequence->GetMovieScene()->SetReadOnly(true);
-	TestFalse(TEXT("Read-only sequence disables editing"), Session.CanEdit());
-	TestFalse(TEXT("Read-only source rejects preset"), Session.ApplyPreset(Preset.Get(), Reason));
-	Sequence->GetMovieScene()->SetReadOnly(false); Section->Source = EComposableCameraShotSource::Inline;
-	TestTrue(TEXT("Source adapter re-resolves Inline instead of old override pointer"), Session.GetShot() == &Section->InlineShot);
-	return true;
-}
-
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FShotSequenceRangeTest,
 	"ComposableCameraSystem.ShotAuthoring.PreserveCameraCuts",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -400,9 +290,9 @@ bool FShotSequenceRangeTest::RunTest(const FString&)
 	TestFalse(TEXT("Other camera cannot overwrite an existing cut"), CanCreateRange(*Scene, CameraB, Requested, Reason));
 	TestTrue(TEXT("Current camera can add shot inside a covering cut"), CanCreateRange(*Scene, CameraA, Requested, Reason));
 	TestFalse(TEXT("Partial overlap cannot resize existing cut"), CanCreateRange(*Scene, CameraA, TRange<FFrameNumber>(FFrameNumber(90), FFrameNumber(110)), Reason));
-	auto* Track = Scene->AddTrack<UMovieSceneComposableCameraShotTrack>(CameraA);
+	auto* Track = Scene->AddTrack<UMovieSceneComposableCameraInstanceTrack>(CameraA);
 	auto* Shot = Track->CreateNewSection(); Shot->SetRange(Requested); Track->AddSection(*Shot);
-	TestFalse(TEXT("Cannot overwrite another Shot on same camera"), CanCreateRange(*Scene, CameraA, Requested, Reason));
+	TestFalse(TEXT("Cannot overwrite another clip on same camera"), CanCreateRange(*Scene, CameraA, Requested, Reason));
 	TestTrue(TEXT("Adjacent range can append a shot"), CanCreateRange(*Scene, CameraA, TRange<FFrameNumber>(FFrameNumber(20), FFrameNumber(30)), Reason));
 	Scene->SetReadOnly(true);
 	TestFalse(TEXT("Read-only sequence refuses creation"), CanCreateRange(*Scene, CameraA, TRange<FFrameNumber>(FFrameNumber(20), FFrameNumber(30)), Reason));

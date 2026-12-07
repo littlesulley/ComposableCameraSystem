@@ -24,8 +24,10 @@
 #include "Widgets/SComposableCameraRuntimePreviewer.h"
 
 #include "EdGraph/EdGraph.h"
+#include "EdGraphNode_Comment.h"
 #include "EdGraphUtilities.h"
 #include "Editor.h"
+#include "GraphEditorActions.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "SNodePanel.h"
 #include "Framework/Docking/LayoutExtender.h"
@@ -241,6 +243,8 @@ TSharedRef<SDockTab> FComposableCameraTypeAssetEditorToolkit::SpawnTab_GraphEdit
 		SGraphEditor::FOnSelectionChanged::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::OnGraphSelectionChanged);
 	GraphEvents.OnNodeDoubleClicked =
 		FSingleNodeEvent::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::OnGraphNodeDoubleClicked);
+	GraphEvents.OnTextCommitted =
+		FOnNodeTextCommitted::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::OnNodeTitleCommitted);
 
 	GraphEditorWidget = SNew(SGraphEditor)
 		.AdditionalCommands(GraphEditorCommands)
@@ -543,27 +547,28 @@ void FComposableCameraTypeAssetEditorToolkit::EnsureEditorGraph()
 	UPackage* Package = TypeAsset->GetOutermost();
 	const bool bWasDirty = Package && Package->IsDirty();
 
+	bool bNeedsRebuild = false;
 	if (!TypeAsset->EditorGraph)
 	{
 		UComposableCameraNodeGraph* NewGraph = NewObject<UComposableCameraNodeGraph>(TypeAsset, NAME_None, RF_Transactional);
 		NewGraph->Schema = UComposableCameraNodeGraphSchema::StaticClass();
 		NewGraph->OwningTypeAsset = TypeAsset;
 		TypeAsset->EditorGraph = NewGraph;
+		bNeedsRebuild = true;
 	}
 
 	NodeGraph = Cast<UComposableCameraNodeGraph>(TypeAsset->EditorGraph);
 	if (NodeGraph)
 	{
 		NodeGraph->AddToRoot(); // Keep alive while editor is open.
-
-		// Rebuild visual state from the serialized data.
 		NodeGraph->OwningTypeAsset = TypeAsset;
-		NodeGraph->RebuildFromTypeAsset();
+
+		if (bNeedsRebuild || !NodeGraph->HydrateFromTypeAsset())
+		{
+			NodeGraph->RebuildFromTypeAsset();
+		}
 	}
 
-	// Restore the package's pre-existing dirty state. The graph creation and
-	// rebuild are not user edits - they're internal reconstruction of
-	// transient state from the durable serialized data.
 	if (Package && !bWasDirty)
 	{
 		Package->SetDirtyFlag(false);
@@ -826,6 +831,9 @@ void FComposableCameraTypeAssetEditorToolkit::CreateGraphEditorCommands()
 	GraphEditorCommands->MapAction(FGenericCommands::Get().SelectAll,
 		FExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::SelectAllNodes),
 		FCanExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::CanSelectAllNodes));
+
+	GraphEditorCommands->MapAction(FGraphEditorCommands::Get().CreateComment,
+		FExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::OnCreateComment));
 }
 
 void FComposableCameraTypeAssetEditorToolkit::DeleteSelectedNodes()
@@ -908,6 +916,16 @@ void FComposableCameraTypeAssetEditorToolkit::CopySelectedNodes()
 	FString ExportedText;
 	FEdGraphUtilities::ExportNodesToText(SelectedNodes, /*out*/ ExportedText);
 	FPlatformApplicationMisc::ClipboardCopy(*ExportedText);
+
+	// Clear copy/paste cargo immediately after clipboard export so duplicated
+	// templates never linger on source nodes when the persisted EditorGraph is saved.
+	for (UObject* NodeObj : SelectedNodes)
+	{
+		if (UComposableCameraNodeGraphNode* CameraNode = Cast<UComposableCameraNodeGraphNode>(NodeObj))
+		{
+			CameraNode->ClearCopyPasteCargo();
+		}
+	}
 }
 
 bool FComposableCameraTypeAssetEditorToolkit::CanCopySelectedNodes() const
@@ -1060,6 +1078,60 @@ void FComposableCameraTypeAssetEditorToolkit::SelectAllNodes()
 bool FComposableCameraTypeAssetEditorToolkit::CanSelectAllNodes() const
 {
 	return GraphEditorWidget.IsValid();
+}
+
+void FComposableCameraTypeAssetEditorToolkit::OnCreateComment()
+{
+	if (!GraphEditorWidget.IsValid() || !NodeGraph)
+	{
+		return;
+	}
+
+	const FScopedTransaction Transaction(LOCTEXT("CreateCommentTransaction", "Create Comment"));
+	NodeGraph->Modify();
+
+	UEdGraphNode_Comment* CommentNode = NewObject<UEdGraphNode_Comment>(NodeGraph, NAME_None, RF_Transactional);
+	CommentNode->CreateNewGuid();
+
+	FSlateRect Bounds;
+	if (GraphEditorWidget->GetBoundsForSelectedNodes(Bounds, 50.0f))
+	{
+		CommentNode->SetBounds(Bounds);
+	}
+	else
+	{
+		const FVector2f PasteLoc = GraphEditorWidget->GetPasteLocation2f();
+		CommentNode->NodePosX = FMath::RoundToInt(PasteLoc.X);
+		CommentNode->NodePosY = FMath::RoundToInt(PasteLoc.Y);
+		CommentNode->NodeWidth = 400;
+		CommentNode->NodeHeight = 200;
+	}
+	CommentNode->NodeComment = TEXT("Comment");
+
+	NodeGraph->AddNode(CommentNode, /*bFromUI=*/true, /*bSelectNewNode=*/true);
+	if (TypeAsset)
+	{
+		TypeAsset->MarkPackageDirty();
+	}
+}
+
+void FComposableCameraTypeAssetEditorToolkit::OnNodeTitleCommitted(
+	const FText& NewText,
+	ETextCommit::Type /*CommitInfo*/,
+	UEdGraphNode* NodeBeingChanged)
+{
+	if (!NodeBeingChanged)
+	{
+		return;
+	}
+
+	const FScopedTransaction Transaction(LOCTEXT("RenameGraphNode", "Rename Node"));
+	NodeBeingChanged->Modify();
+	NodeBeingChanged->OnRenameNode(NewText.ToString());
+	if (TypeAsset)
+	{
+		TypeAsset->MarkPackageDirty();
+	}
 }
 
 // Build 

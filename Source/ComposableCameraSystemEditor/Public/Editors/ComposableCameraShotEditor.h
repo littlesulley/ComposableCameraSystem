@@ -9,7 +9,6 @@ class UObject;
 class SShotEditorRoot;
 class SDockTab;
 class FSpawnTabArgs;
-class UMovieSceneComposableCameraShotSection;
 class UMovieSceneComposableCameraInstanceTrack;
 class ISequencer;
 
@@ -70,20 +69,6 @@ public:
 	 */
 	static void OpenForShot(FComposableCameraShot* Shot, UObject* HostObject);
 
-	/**
-	 * Sequencer-driven entry - open the Shot Editor for a `UMovieSceneComposableCameraShotSection`.
-	 * Resolves the section's editable Shot:
-	 * - Inline -> host = the Section itself, Shot = `&Section->InlineShot`.
-	 * - AssetReference + valid asset -> host = the Section itself,
-	 * Shot = `&Section->ShotOverrides` seeded from the asset.
-	 * - AssetReference + null/unresolved asset -> still opens the editor
-	 * with (nullptr Shot, nullptr host), which falls through to the
-	 * "no shot loaded" placeholder so the user knows their click landed.
-	 *
-	 * Used by the Sequencer selection sync (single-click on a Shot Section
-	 * auto-swaps the editor's context).
-	 */
-	static void OpenForShotSection(UMovieSceneComposableCameraShotSection* Section);
 	/** Open the Sequence instance at the current playhead, sharing quick-page and parameter values. */
 	static void OpenForCameraInstance(UMovieSceneComposableCameraInstanceTrack* Track);
 	static void OpenForSequenceDraft(TSharedRef<ISequencer> Sequencer);

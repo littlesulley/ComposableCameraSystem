@@ -26,7 +26,6 @@
 #include "Customizations/ComposableCameraShotAnchorIndexCustomization.h"
 #include "Customizations/ComposableCameraShotLayerModeCustomization.h"
 #include "Customizations/ComposableCameraShotPlacementCustomization.h"
-#include "Customizations/ComposableCameraShotSectionDetails.h"
 #include "Customizations/ComposableCameraTargetInfoCustomization.h"
 #include "Customizations/ComposableCameraTypeAssetReferenceCustomization.h"
 #include "EditorHooks/EditorHooks.h"
@@ -36,7 +35,6 @@
 #include "Editors/ComposableCameraSystemEditWindow.h"
 #include "Sequencer/ComposableCameraLevelSequenceComponentTrackEditor.h"
 #include "Sequencer/ComposableCameraPatchTrackEditor.h"
-#include "Sequencer/ComposableCameraShotTrackEditor.h"
 #include "Sequencer/ComposableCameraInstanceTrackEditor.h"
 #include "Sequencer/ComposableCameraSequencerViewport.h"
 #include "Editors/ComposableCameraInstanceEditorSession.h"
@@ -366,7 +364,6 @@ void FComposableCameraSystemEditorModule::RegisterDetailsCustomizations()
 	FComposableCameraTypeAssetReferenceCustomization::Register(PropertyEditorModule);
 	FComposableCameraPatchTypeAssetCustomization::Register(PropertyEditorModule);
 	FComposableCameraPatchSectionDetails::Register(PropertyEditorModule);
-	FComposableCameraShotSectionDetails::Register(PropertyEditorModule);
 	FComposableCameraTargetInfoCustomization::Register(PropertyEditorModule);
 	FShotPlacementCustomization::Register(PropertyEditorModule);
 	FShotLayerModeCustomization::Register(PropertyEditorModule);
@@ -387,7 +384,6 @@ void FComposableCameraSystemEditorModule::UnregisterDetailsCustomizations()
 		FComposableCameraTypeAssetReferenceCustomization::Unregister(*PropertyEditorModule);
 		FComposableCameraPatchTypeAssetCustomization::Unregister(*PropertyEditorModule);
 		FComposableCameraPatchSectionDetails::Unregister(*PropertyEditorModule);
-		FComposableCameraShotSectionDetails::Unregister(*PropertyEditorModule);
 		FComposableCameraTargetInfoCustomization::Unregister(*PropertyEditorModule);
 		FShotPlacementCustomization::Unregister(*PropertyEditorModule);
 		FShotLayerModeCustomization::Unregister(*PropertyEditorModule);
@@ -438,8 +434,6 @@ void FComposableCameraSystemEditorModule::RegisterSequencerTrackEditor()
 		&FComposableCameraLevelSequenceComponentTrackEditor::CreateTrackEditor));
 	PatchTrackEditorHandle = SequencerModule.RegisterTrackEditor(FOnCreateTrackEditor::CreateStatic(
 		&FComposableCameraPatchTrackEditor::CreateTrackEditor));
-	ShotTrackEditorHandle = SequencerModule.RegisterTrackEditor(FOnCreateTrackEditor::CreateStatic(
-		&FComposableCameraShotTrackEditor::CreateTrackEditor));
 }
 
 void FComposableCameraSystemEditorModule::UnregisterSequencerTrackEditor()
@@ -465,14 +459,6 @@ void FComposableCameraSystemEditorModule::UnregisterSequencerTrackEditor()
 			SequencerModule->UnRegisterTrackEditor(PatchTrackEditorHandle);
 		}
 		PatchTrackEditorHandle.Reset();
-	}
-	if (ShotTrackEditorHandle.IsValid())
-	{
-		if (SequencerModule)
-		{
-			SequencerModule->UnRegisterTrackEditor(ShotTrackEditorHandle);
-		}
-		ShotTrackEditorHandle.Reset();
 	}
 }
 

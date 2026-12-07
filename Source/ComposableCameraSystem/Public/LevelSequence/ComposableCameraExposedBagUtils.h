@@ -38,13 +38,10 @@ namespace UE::ComposableCameras::ExposedBag
 
 	/**
 	 * Copy a single bag value (keyed by Name) into OutBlock via the matching
-	 * FComposableCameraParameterBlock typed setter. If the bag has no value
+	 * FComposableCameraParameterBlock typed setter. If TargetBlockName is set,
+	 * stores under TargetBlockName instead of Name. If the bag has no value
 	 * for Name, the block is left untouched and the camera will fall back to
 	 * the node's authored default during ApplyParameterBlock.
-	 *
-	 * Centralised for the same reason as AddDescIfSupported above. Keeping
-	 * one canonical shape for "bag ->parameter block" guarantees any future
-	 * pin-type addition flows uniformly through every consumer.
 	 */
 	COMPOSABLECAMERASYSTEM_API void CopyBagValueIntoBlock(
 		const FInstancedPropertyBag& Bag,
@@ -52,5 +49,40 @@ namespace UE::ComposableCameras::ExposedBag
 		EComposableCameraPinType PinType,
 		const UScriptStruct* StructType,
 		const UEnum* EnumType,
-		FComposableCameraParameterBlock& OutBlock);
+		FComposableCameraParameterBlock& OutBlock,
+		FName TargetBlockName = NAME_None);
+
+	/** Returns true when Desc's stored bag type and metadata match the requested pin type. */
+	COMPOSABLECAMERASYSTEM_API bool MatchesPinType(
+		const FPropertyBagPropertyDesc& Desc,
+		EComposableCameraPinType PinType,
+		const UScriptStruct* StructType,
+		const UEnum* EnumType);
+
+	/**
+	 * Ensure Bag contains a property named Name matching (PinType, StructType, EnumType)
+	 * and populate it from ValueString using the canonical ApplyStringValue parser.
+	 * Empty ValueString leaves the typed property default-initialized and succeeds.
+	 */
+	COMPOSABLECAMERASYSTEM_API bool SetBagValueFromString(
+		FInstancedPropertyBag& Bag,
+		FName Name,
+		EComposableCameraPinType PinType,
+		const UScriptStruct* StructType,
+		const UEnum* EnumType,
+		const FString& ValueString,
+		FString* OutError = nullptr);
+
+	/**
+	 * Export a typed property from Bag into Unreal's ExportText string format
+	 * (or asset path / "None" for Object/Actor, or enum entry name for Enum).
+	 * Returns false if Name is missing or its stored type does not match.
+	 */
+	COMPOSABLECAMERASYSTEM_API bool CopyBagValueToString(
+		const FInstancedPropertyBag& Bag,
+		FName Name,
+		EComposableCameraPinType PinType,
+		const UScriptStruct* StructType,
+		const UEnum* EnumType,
+		FString& OutString);
 }

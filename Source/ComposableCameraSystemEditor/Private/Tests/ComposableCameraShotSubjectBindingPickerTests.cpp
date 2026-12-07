@@ -8,12 +8,18 @@
 #include "Editor.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/Actor.h"
+#include "ISequencer.h"
+#include "ISequencerModule.h"
 #include "LevelSequence.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
+#include "Modules/ModuleManager.h"
 #include "MovieScene.h"
 #include "MovieSceneBindingReferences.h"
 #include "MovieSceneSequence.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
+#include "MovieScene/ComposableCameraInstanceData.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Widgets/Text/STextBlock.h"
 
@@ -71,12 +77,19 @@ bool FShotEditorSubjectBindingPickerTest::RunTest(const FString&)
 	Preset->Shot.Targets[0].ManualBoundsExtent = FVector(12, 23, 34);
 	Preset->Shot.Targets[0].BoundsContributionWeight = .35f;
 	Preset->Shot.Targets[0].CachedAutoBoundsExtent = FVector(99);
-	TStrongObjectPtr<UMovieSceneComposableCameraShotSection> Section(NewObject<UMovieSceneComposableCameraShotSection>(Scene, NAME_None, RF_Transactional));
-	Section->Source = EComposableCameraShotSource::AssetReference;
-	Section->ShotAssetRef = Preset.Get();
-	Section->RefreshShotOverridesFromSource();
+	auto* Track = Scene->AddTrack<UMovieSceneComposableCameraInstanceTrack>();
+	Track->Instance->InitializeFromShot(Preset->Shot);
+	auto* Section = CastChecked<UMovieSceneComposableCameraInstanceSection>(Track->CreateNewSection());
+	Section->SetRange(TRange<FFrameNumber>(0, 100));
+	Track->AddSection(*Section);
+	FSequencerInitParams SeqParams;
+	SeqParams.RootSequence = Sequence.Get();
+	SeqParams.ViewParams.UniqueName = TEXT("SubjectBindingPickerRegression");
+	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(SeqParams);
+	ON_SCOPE_EXIT { Sequencer->Close(); };
+	Sequencer->SetLocalTimeDirectly(FFrameTime(0));
 	const auto Session = MakeShared<FComposableCameraShotAuthoringSession>();
-	Session->Bind(&Section->ShotOverrides, Section.Get());
+	Session->Bind(&Track->Instance->Shot, Track->Instance);
 	const auto Panel = SNew(SShotEditorAuthoringPanel).Session(Session).PersistViewState(false);
 	const auto EditCard = Panel->GetSubjectCardForTesting(0);
 	if (!TestTrue(TEXT("Edit provides Subject cards"), EditCard.IsValid())) return false;
@@ -101,8 +114,10 @@ bool FShotEditorSubjectBindingPickerTest::RunTest(const FString&)
 	TestEqual(TEXT("Binding preserves framing weight"), Session->GetShot()->Targets[0].BoundsContributionWeight, .35f);
 	TestTrue(TEXT("Assignment invalidates bounds from the previous actor"), Session->GetShot()->Targets[0].CachedAutoBoundsExtent.IsZero());
 	TestTrue(TEXT("Binding assignment has an Undo step"), GEditor->UndoTransaction());
+	Session->Tick();
 	TestFalse(TEXT("One Undo clears the prior empty-slot assignment"), Session->GetTargetBinding(0).IsValid());
 	TestTrue(TEXT("Binding assignment can redo"), GEditor->RedoTransaction());
+	Session->Tick();
 	TestTrue(TEXT("Redo restores the same binding identity"), Session->GetTargetBinding(0).GetGuid() == Spawned);
 	Scene->SetObjectDisplayName(Spawned, FText::FromString(TEXT("Renamed Spawn Hero")));
 	TestTrue(TEXT("Retained selected label reads a renamed binding"), ContainsBindingPickerText(Picker.ToSharedRef(), TEXT("Renamed Spawn Hero")));
@@ -123,10 +138,10 @@ bool FShotEditorSubjectBindingPickerTest::RunTest(const FString&)
 	TestFalse(TEXT("Clear removes the Section override"), Session->GetTargetBinding(0).IsValid());
 	TestTrue(TEXT("Custom actor binding can be assigned without spawning"), Picker->ChooseBindingForTesting(CustomSpawned));
 	TestTrue(TEXT("Shared preset remains unchanged"), Preset->Shot.Targets[0].Target.Actor.IsNull() && Preset->Shot.Targets[0].Target.Offset.Equals(FVector(7, 8, 9)));
-	TestTrue(TEXT("Binding writes affect only the Section local copy"), Section->TargetActorOverrides.Num() == 1 && Session->GetHost() == Section.Get());
+	TestTrue(TEXT("Binding writes affect only the Instance local copy"), Track->Instance->Subjects.Num() == 1 && Session->GetHost() == Track->Instance);
 	Session->Bind(&Preset->Shot, Preset.Get());
 	TestFalse(TEXT("A menu opened on another host cannot edit the new source"), Picker->ChooseBindingForTesting(Possessed));
-	TestTrue(TEXT("Stale menu preserves the old Section binding"), Section->TargetActorOverrides[0].Binding.GetGuid() == CustomSpawned);
+	TestTrue(TEXT("Stale menu preserves the old Instance binding"), Track->Instance->Subjects[0].Binding.GetGuid() == CustomSpawned);
 	return true;
 }
 #endif

@@ -15,7 +15,6 @@
 #include "Misc/AutomationTest.h"
 #include "MovieScene.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
-#include "MovieScene/MovieSceneComposableCameraShotTrack.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Sections/MovieSceneSubSection.h"
 #include "SequencerSettings.h"
@@ -66,15 +65,15 @@ struct FSequencerViewportFixture
 		Cut->SetRange(TRange<FFrameNumber>(0, 300));
 		Cut->SetCameraBindingID(UE::MovieScene::FRelativeObjectBindingID(Binding));
 		Cuts->AddSection(*Cut);
-		// A legacy CCS section scopes the session; keep it inactive so this regression
-		// isolates native Camera Cut capture/restore from runtime Shot solving.
+		// An inactive CCS track scopes the session while isolating native
+		// Camera Cut capture/restore from runtime Shot solving.
 		if (bIncludeCCS)
 		{
-			UMovieSceneTrack* Shots = Scene->AddTrack(UMovieSceneComposableCameraShotTrack::StaticClass(), Binding);
-			UMovieSceneSection* Shot = Shots->CreateNewSection();
-			Shot->SetRange(TRange<FFrameNumber>(0, 300));
-			Shot->SetIsActive(false);
-			Shots->AddSection(*Shot);
+			UMovieSceneTrack* InstanceTrack = Scene->AddTrack(UMovieSceneComposableCameraInstanceTrack::StaticClass(), Binding);
+			UMovieSceneSection* InstanceSection = InstanceTrack->CreateNewSection();
+			InstanceSection->SetRange(TRange<FFrameNumber>(0, 300));
+			InstanceSection->SetIsActive(false);
+			InstanceTrack->AddSection(*InstanceSection);
 		}
 	}
 	void Open(bool bRestore = true)

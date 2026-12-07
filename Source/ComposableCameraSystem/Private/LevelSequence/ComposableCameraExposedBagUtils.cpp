@@ -33,42 +33,45 @@ namespace UE::ComposableCameras::ExposedBag
 		EComposableCameraPinType PinType,
 		const UScriptStruct* StructType,
 		const UEnum* EnumType,
-		FComposableCameraParameterBlock& OutBlock)
+		FComposableCameraParameterBlock& OutBlock,
+		FName TargetBlockName)
 	{
+		const FName BlockKey = TargetBlockName.IsNone() ? Name : TargetBlockName;
+
 		switch (PinType)
 		{
 		case EComposableCameraPinType::Bool:
 			if (auto R = Bag.GetValueBool(Name); R.HasValue())
 			{
-				OutBlock.SetBool(Name, R.GetValue());
+				OutBlock.SetBool(BlockKey, R.GetValue());
 			}
 			return;
 
 		case EComposableCameraPinType::Int32:
 			if (auto R = Bag.GetValueInt32(Name); R.HasValue())
 			{
-				OutBlock.SetInt32(Name, R.GetValue());
+				OutBlock.SetInt32(BlockKey, R.GetValue());
 			}
 			return;
 
 		case EComposableCameraPinType::Float:
 			if (auto R = Bag.GetValueFloat(Name); R.HasValue())
 			{
-				OutBlock.SetFloat(Name, R.GetValue());
+				OutBlock.SetFloat(BlockKey, R.GetValue());
 			}
 			return;
 
 		case EComposableCameraPinType::Double:
 			if (auto R = Bag.GetValueDouble(Name); R.HasValue())
 			{
-				OutBlock.SetDouble(Name, R.GetValue());
+				OutBlock.SetDouble(BlockKey, R.GetValue());
 			}
 			return;
 
 		case EComposableCameraPinType::Name:
 			if (auto R = Bag.GetValueName(Name); R.HasValue())
 			{
-				OutBlock.SetName(Name, R.GetValue());
+				OutBlock.SetName(BlockKey, R.GetValue());
 			}
 			return;
 
@@ -78,14 +81,14 @@ namespace UE::ComposableCameras::ExposedBag
 				FVector2D Value = *R.GetValue();
 				FComposableCameraParameterValue Entry;
 				Entry.Set<FVector2D>(EComposableCameraPinType::Vector2D, Value);
-				OutBlock.StoreValue(Name, MoveTemp(Entry));
+				OutBlock.StoreValue(BlockKey, MoveTemp(Entry));
 			}
 			return;
 
 		case EComposableCameraPinType::Vector3D:
 			if (auto R = Bag.GetValueStruct<FVector>(Name); R.HasValue())
 			{
-				OutBlock.SetVector(Name, *R.GetValue());
+				OutBlock.SetVector(BlockKey, *R.GetValue());
 			}
 			return;
 
@@ -95,21 +98,21 @@ namespace UE::ComposableCameras::ExposedBag
 				FVector4 Value = *R.GetValue();
 				FComposableCameraParameterValue Entry;
 				Entry.Set<FVector4>(EComposableCameraPinType::Vector4, Value);
-				OutBlock.StoreValue(Name, MoveTemp(Entry));
+				OutBlock.StoreValue(BlockKey, MoveTemp(Entry));
 			}
 			return;
 
 		case EComposableCameraPinType::Rotator:
 			if (auto R = Bag.GetValueStruct<FRotator>(Name); R.HasValue())
 			{
-				OutBlock.SetRotator(Name, *R.GetValue());
+				OutBlock.SetRotator(BlockKey, *R.GetValue());
 			}
 			return;
 
 		case EComposableCameraPinType::Transform:
 			if (auto R = Bag.GetValueStruct<FTransform>(Name); R.HasValue())
 			{
-				OutBlock.SetTransform(Name, *R.GetValue());
+				OutBlock.SetTransform(BlockKey, *R.GetValue());
 			}
 			return;
 
@@ -129,8 +132,6 @@ namespace UE::ComposableCameras::ExposedBag
 
 				if (IsBytewiseSafeStruct(StructType))
 				{
-					// POD path: bytes go into Entry.Data; StoreValue routes
-					// to the byte-array Values map.
 					const int32 Size = StructType->GetStructureSize();
 					if (Size > 0)
 					{
@@ -140,15 +141,12 @@ namespace UE::ComposableCameras::ExposedBag
 						Entry.Data.SetNumZeroed(Size);
 						StructType->InitializeStruct(Entry.Data.GetData());
 						StructType->CopyScriptStruct(Entry.Data.GetData(), View.GetMemory());
-						OutBlock.StoreValue(Name, MoveTemp(Entry));
+						OutBlock.StoreValue(BlockKey, MoveTemp(Entry));
 					}
 				}
 				else
 				{
-					// Non-POD: route through SetStruct so the FInstancedStruct
-					// path owns construction / destruction / GC traversal of
-					// embedded heap-owned members.
-					OutBlock.SetStruct(Name, StructType, View.GetMemory());
+					OutBlock.SetStruct(BlockKey, StructType, View.GetMemory());
 				}
 			}
 			return;
@@ -157,35 +155,241 @@ namespace UE::ComposableCameras::ExposedBag
 		case EComposableCameraPinType::Actor:
 			if (auto R = Bag.GetValueObject(Name, AActor::StaticClass()); R.HasValue())
 			{
-				OutBlock.SetActor(Name, Cast<AActor>(R.GetValue()));
+				OutBlock.SetActor(BlockKey, Cast<AActor>(R.GetValue()));
 			}
 			return;
 
 		case EComposableCameraPinType::Object:
 			if (auto R = Bag.GetValueObject(Name); R.HasValue())
 			{
-				OutBlock.SetObject(Name, R.GetValue());
+				OutBlock.SetObject(BlockKey, R.GetValue());
 			}
 			return;
 
 		case EComposableCameraPinType::Enum:
-			// The bag stores enums as a FByteProperty backed by EnumType (uint8).
-			// CCS's ParameterBlock normalizes all enums to int64 regardless of
-			// backing width; widen here so ApplyParameterBlock's narrow-cast
-			// path can write to any FEnumProperty (uint8 / int32 / int64).
 			if (EnumType)
 			{
 				if (auto R = Bag.GetValueEnum(Name, const_cast<UEnum*>(EnumType)); R.HasValue())
 				{
-					OutBlock.SetEnum(Name, static_cast<int64>(R.GetValue()));
+					OutBlock.SetEnum(BlockKey, static_cast<int64>(R.GetValue()));
 				}
 			}
 			return;
 
 		case EComposableCameraPinType::Delegate:
 		default:
-			// Delegates are not representable in the bag; nothing to copy.
 			return;
 		}
+	}
+
+	bool MatchesPinType(
+		const FPropertyBagPropertyDesc& Desc,
+		EComposableCameraPinType PinType,
+		const UScriptStruct* StructType,
+		const UEnum* EnumType)
+	{
+		EPropertyBagPropertyType ExpectedType = EPropertyBagPropertyType::None;
+		const UObject* ExpectedObj = nullptr;
+		if (!UE::ComposableCameras::PinTypeToPropertyBagType(PinType, StructType, EnumType, ExpectedType, ExpectedObj))
+		{
+			return false;
+		}
+		if (Desc.ValueType != ExpectedType || Desc.ContainerTypes.Num() > 0)
+		{
+			return false;
+		}
+		if (ExpectedType == EPropertyBagPropertyType::Object)
+		{
+			const UClass* StoredClass = Cast<UClass>(Desc.ValueTypeObject);
+			const UClass* TargetClass = Cast<UClass>(ExpectedObj);
+			return StoredClass && TargetClass && StoredClass->IsChildOf(TargetClass);
+		}
+		return Desc.ValueTypeObject == ExpectedObj;
+	}
+
+	bool SetBagValueFromString(
+		FInstancedPropertyBag& Bag,
+		FName Name,
+		EComposableCameraPinType PinType,
+		const UScriptStruct* StructType,
+		const UEnum* EnumType,
+		const FString& ValueString,
+		FString* OutError)
+	{
+		EPropertyBagPropertyType BagType = EPropertyBagPropertyType::None;
+		const UObject* ValueObj = nullptr;
+		if (!UE::ComposableCameras::PinTypeToPropertyBagType(PinType, StructType, EnumType, BagType, ValueObj))
+		{
+			if (OutError)
+			{
+				*OutError = TEXT("Pin type is not supported in FInstancedPropertyBag.");
+			}
+			return false;
+		}
+
+		const FPropertyBagPropertyDesc* Existing = Bag.FindPropertyDescByName(Name);
+		if (!Existing || !MatchesPinType(*Existing, PinType, StructType, EnumType))
+		{
+			Bag.AddProperty(Name, BagType, ValueObj, /*bOverwrite=*/true);
+		}
+
+		if (ValueString.IsEmpty())
+		{
+			return true;
+		}
+
+		FComposableCameraParameterBlock Scratch;
+		if (!FComposableCameraParameterBlock::ApplyStringValue(
+			Scratch, Name, PinType, const_cast<UScriptStruct*>(StructType), const_cast<UEnum*>(EnumType), ValueString, OutError))
+		{
+			return false;
+		}
+
+		switch (PinType)
+		{
+		case EComposableCameraPinType::Bool:
+		{
+			bool Val = false;
+			return Scratch.Get<bool>(Name, Val) && Bag.SetValueBool(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Int32:
+		{
+			int32 Val = 0;
+			return Scratch.Get<int32>(Name, Val) && Bag.SetValueInt32(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Float:
+		{
+			float Val = 0.f;
+			return Scratch.Get<float>(Name, Val) && Bag.SetValueFloat(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Double:
+		{
+			double Val = 0.0;
+			return Scratch.Get<double>(Name, Val) && Bag.SetValueDouble(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Name:
+		{
+			FName Val = NAME_None;
+			return Scratch.Get<FName>(Name, Val) && Bag.SetValueName(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Vector2D:
+		{
+			FVector2D Val = FVector2D::ZeroVector;
+			return Scratch.Get<FVector2D>(Name, Val) && Bag.SetValueStruct(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Vector3D:
+		{
+			FVector Val = FVector::ZeroVector;
+			return Scratch.Get<FVector>(Name, Val) && Bag.SetValueStruct(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Vector4:
+		{
+			FVector4 Val = FVector4(0, 0, 0, 0);
+			return Scratch.Get<FVector4>(Name, Val) && Bag.SetValueStruct(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Rotator:
+		{
+			FRotator Val = FRotator::ZeroRotator;
+			return Scratch.Get<FRotator>(Name, Val) && Bag.SetValueStruct(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Transform:
+		{
+			FTransform Val = FTransform::Identity;
+			return Scratch.Get<FTransform>(Name, Val) && Bag.SetValueStruct(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Struct:
+		{
+			if (!StructType)
+			{
+				return false;
+			}
+			if (const FInstancedStruct* NonPod = Scratch.StructValues.Find(Name))
+			{
+				return NonPod->IsValid()
+					&& NonPod->GetScriptStruct() == StructType
+					&& Bag.SetValueStruct(Name, FConstStructView(*NonPod)) == EPropertyBagResult::Success;
+			}
+			if (const FComposableCameraParameterValue* Pod = Scratch.Values.Find(Name))
+			{
+				return Pod->StructType == StructType
+					&& Pod->Data.Num() == StructType->GetStructureSize()
+					&& Bag.SetValueStruct(Name, FConstStructView(StructType, Pod->Data.GetData())) == EPropertyBagResult::Success;
+			}
+			return false;
+		}
+		case EComposableCameraPinType::Actor:
+		{
+			AActor* Val = nullptr;
+			return Scratch.Get<AActor*>(Name, Val) && Bag.SetValueObject(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Object:
+		{
+			UObject* Val = nullptr;
+			return Scratch.Get<UObject*>(Name, Val) && Bag.SetValueObject(Name, Val) == EPropertyBagResult::Success;
+		}
+		case EComposableCameraPinType::Enum:
+		{
+			int64 Val = 0;
+			if (!EnumType || !Scratch.Get<int64>(Name, Val))
+			{
+				return false;
+			}
+			if (Val < 0 || Val > MAX_uint8)
+			{
+				if (OutError)
+				{
+					*OutError = FString::Printf(TEXT("Enum value %lld exceeds uint8 bag storage."), Val);
+				}
+				return false;
+			}
+			return Bag.SetValueEnum(Name, static_cast<uint8>(Val), EnumType) == EPropertyBagResult::Success;
+		}
+		default:
+			return false;
+		}
+	}
+
+	bool CopyBagValueToString(
+		const FInstancedPropertyBag& Bag,
+		FName Name,
+		EComposableCameraPinType PinType,
+		const UScriptStruct* StructType,
+		const UEnum* EnumType,
+		FString& OutString)
+	{
+		const FPropertyBagPropertyDesc* Desc = Bag.FindPropertyDescByName(Name);
+		if (!Desc || !MatchesPinType(*Desc, PinType, StructType, EnumType))
+		{
+			return false;
+		}
+
+		if (PinType == EComposableCameraPinType::Object || PinType == EComposableCameraPinType::Actor)
+		{
+			if (auto R = Bag.GetValueObject(Name); R.HasValue())
+			{
+				const UObject* Obj = R.GetValue();
+				OutString = Obj ? Obj->GetPathName() : TEXT("None");
+				return true;
+			}
+			return false;
+		}
+
+		if (PinType == EComposableCameraPinType::Enum && EnumType)
+		{
+			if (auto R = Bag.GetValueEnum(Name, const_cast<UEnum*>(EnumType)); R.HasValue())
+			{
+				OutString = EnumType->GetNameStringByValue(static_cast<int64>(R.GetValue()));
+				return true;
+			}
+			return false;
+		}
+
+		TValueOrError<FString, EPropertyBagResult> Serialized = Bag.GetValueSerializedString(Name);
+		if (Serialized.HasValue())
+		{
+			OutString = Serialized.GetValue();
+			return true;
+		}
+		return false;
 	}
 }

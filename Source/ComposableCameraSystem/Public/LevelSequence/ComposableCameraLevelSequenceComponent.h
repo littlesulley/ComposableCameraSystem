@@ -18,7 +18,6 @@ class UComposableCameraInstanceData;
 class UMovieSceneComposableCameraInstanceTrack;
 class UMovieSceneSequencePlayer;
 class UMovieSceneComposableCameraPatchSection;
-class UMovieSceneComposableCameraShotSection;
 struct FComposableCameraEvaluator;
 struct FComposableCameraPose;
 
@@ -47,66 +46,6 @@ struct FComposableCameraSequencerPatchOverlay
 	/** Envelope alpha at the current frame, computed by the caller via
 	 *  PatchEnvelope::ComputeStatelessAlpha. 0 = no contribution, 1 = full. */
 	float Alpha = 0.f;
-};
-
-/**
- * Per-section Shot override state owned by
- * UComposableCameraLevelSequenceComponent::SequencerShotOverrides.
- *
- * Top-level USTRUCT (not nested) because UHT rejects USTRUCT-inside-UCLASS.
- * One entry per active Shot Section; map key is the section weak pointer.
- *
- * RowIndex + EnterTransition + BlendAlpha let `ApplyActiveSequencerShotOverride`
- * pick the two lowest RowIndex entries and blend the incoming higher-row
- * pose through its resolved transition.
- */
-USTRUCT()
-struct FComposableCameraSequencerShotEntry
-{
-	GENERATED_BODY()
-
-	/** Latest Shot data sampled from the section at the current playhead.
-	 *  Re-pushed every frame the section is in-range (cheap value copy -
-	 *  Shot's TArray<FShotTarget> is short and the rest is POD). */
-	UPROPERTY()
-	FComposableCameraShot Shot;
-
-	/** Section row index. Lowest index is primary / outgoing; the next-lowest
-	 *  overlapping row is secondary / incoming for the blend. */
-	int32 RowIndex = 0;
-
-	/**
-	 * Resolved EnterTransition asset for this section, loaded synchronously
-	 * by the TrackInstance from the section's `EnterTransition` soft-ref each
-	 * frame. Null if the section's EnterTransition is unset or fails to load -
-	 * the blender treats null as a hard cut (the incoming section's pose
-	 * snaps in at the boundary; no transition pose-blend pass runs).
-	 *
-	 * UPROPERTY-tracked TObjectPtr so the loaded asset stays referenced for
-	 * the lifetime of this entry (the soft-pointer load can otherwise be
-	 * GC'd between frames if no other reference exists).
-	 */
-	UPROPERTY()
-	TObjectPtr<UComposableCameraTransitionDataAsset> EnterTransition;
-
-	/**
-	 * Blend progress for this entry as the *incoming* (higher-row) side of
-	 * an overlap with the immediately-below RowIndex in-range peer. Range
-	 * [0, 1].
-	 *
-	 * Computed each frame by the TrackInstance:
-	 *   overlap_start = max(this.start, peer.start)   // intersection
-	 *   overlap_end   = min(this.end,   peer.end)
-	 *   BlendAlpha    = saturate( (CurrentFrame - overlap_start)
-	 *                            / (overlap_end - overlap_start) )
-	 *
-	 * Defaults to 1.0 when the entry has no lower-row overlapping peer (the
-	 * blender treats this as standalone, single-section write-through). The lower-row entry of an overlapping pair also keeps
-	 * BlendAlpha = 1.0. Only the *higher-row* (incoming) entry's BlendAlpha
-	 * is read by the blender; the lower-row entry's contribution is
-	 * implicitly (1 - higher_entry.BlendAlpha) and computed inside the blender.
-	 */
-	float BlendAlpha = 1.0f;
 };
 
 /**
@@ -302,30 +241,7 @@ public:
 	// final section). Camera holds last framing.
 	//
 	// 1-frame lag: TrackInstance::OnAnimate may run AFTER this component's
-	// TickComponent within a given frame, in which case the override applied
-	// is the previous frame's. Visually imperceptible during scrub /
-	// playback; see DesignDoc / handoff for the explicit accept-1-frame-lag
-	// design decision.
-
-	/** Push (or refresh) a Shot override for `Section`. Called every frame
-	 *  the section is in-range. The `InEntry` carries the resolved Shot,
-	 *  RowIndex, EnterTransition, and pre-computed BlendAlpha. The
-	 *  TrackInstance does the cross-section overlap analysis once per frame
-	 *  and the LSComponent blender just consumes the result. */
-	void SetSequencerShotOverride(
-		UMovieSceneComposableCameraShotSection* Section,
-		const FComposableCameraSequencerShotEntry& InEntry);
-
-	/** Remove a Shot override when the section leaves its range or the
-	 *  TrackInstance shuts down. Idempotent. */
-	void RemoveSequencerShotOverride(UMovieSceneComposableCameraShotSection* Section);
-
-#if WITH_EDITOR
-	/** Refresh only an already-active section, preserving overlap metadata. No Sequencer rebuild. */
-	bool RefreshShotEditorPreview(UMovieSceneComposableCameraShotSection* Section,
-		const FComposableCameraShot& EffectiveShot);
-#endif
-
+	/** Clear all active patch overlays (used when stopping or tearing down). */
 private:
 	/** Pure non-Actor internal evaluator constructed lazily on first evaluation (zero SpawnActor).
 	 *  Tracked via UComposableCameraLevelSequenceComponent::AddReferencedObjects. */
@@ -411,72 +327,11 @@ private:
 
 public:
 	/** Walk UObject references inside the non-UPROPERTY-reflected
-	 *  `SequencerPatchOverlays` map. The map keys are weak (intentional -
-	 *  see field doc above), so the TMap itself can't be UPROPERTY-tagged;
-	 *  this override surfaces each overlay's `Evaluator` actor and the
-	 *  UObject contents of its `LatestParameters` parameter block to GC.
-	 *  (Same override also walks `SequencerShotOverrides`. See
-	 *  `LSComponent.cpp::AddReferencedObjects` for the implementation.) */
+	 *  `SequencerPatchOverlays` map and `InternalEvaluator`. */
 	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
 
 private:
-	// --- Shot override storage --------------------------------------------
-
-	/**
-	 * Pick the top-row override (lowest RowIndex) and write its Shot into the
-	 * first found `UComposableCameraCompositionFramingNode` on the
-	 * InternalCamera's CameraNodes array. No-op when the map is empty (gap
-	 * between sections: CompositionFramingNode keeps last-written Shot).
-	 *
-	 * Called from TickComponent BEFORE `InternalCamera->TickCamera` so the
-	 * solver evaluates with the new Shot data on the same frame.
-	 */
-	void ApplyActiveSequencerShotOverride();
-
-	/**
-	 * Run one full evaluation pass (parameter block sync ->Shot override
-	 * apply ->InternalCamera TickCamera ->patch overlays->CineCamera
-	 * projection). Identical to a `TickComponent` body sans the
-	 * `Super::TickComponent` / evaluation guard. Used by TickComponent and by
-	 * the Shot override first-entry path, where Sequencer has already pushed
-	 * the current Section data and the CineCamera must be re-projected before
-	 * the cut renders.
-	 *
-	 * `DeltaTime <= 0` is the standard "first-frame snap" signal -
-	 * downstream solvers (IIR damping, scrub-aware nodes) treat it
-	 * as "use authored values, don't damp", which matches the cut-as-cut
-	 * design intent.
-	 */
+	/** Run one full evaluation pass (parameter block sync -> InternalEvaluator
+	 *  TickEvaluator -> patch overlays -> CineCamera projection). */
 	void EvaluateOnce(float DeltaTime);
-
-	/** Active Shot overrides keyed by Section. Held by `TWeakObjectPtr` to
-	 *  tolerate GC of the section between frames (a common case during
-	 *  Sequencer hot-reload / asset reimport).
-	 *
-	 *  **Not UPROPERTY**. Same constraint as `SequencerPatchOverlays`
-	 *  above: TMap with `TWeakObjectPtr` keys cannot be UHT-reflected. The
-	 *  inner `FComposableCameraSequencerShotEntry`'s UObject references
-	 *  (`EnterTransition` TObjectPtr; `Shot` containing FShotTarget
-	 *  TSoftObjectPtr / TObjectPtr resolved to actors) are walked manually
-	 *  in `AddReferencedObjects` via `AddPropertyReferencesWithStructARO`
-	 *  per entry, so reflection's blindness to the outer TMap doesn't
-	 *  leave the resolved transition / target actors GC-blind. */
-	TMap<TWeakObjectPtr<UMovieSceneComposableCameraShotSection>, FComposableCameraSequencerShotEntry> SequencerShotOverrides;
-
-	/** Last frame's resolved *primary* Section (lowest RowIndex among the
-	 *  active overrides). `ApplyActiveSequencerShotOverride` compares this
-	 *  to the current frame's primary; mismatch = section transition.
-	 *  The framing node either reseeds its primary prior state for a true
-	 *  hard cut, or promotes the previous secondary prior when the incoming
-	 *  Section becomes the new primary after an authored overlap. */
-	UPROPERTY(Transient)
-	TWeakObjectPtr<UMovieSceneComposableCameraShotSection> LastActivePrimarySection;
-
-	/** Last frame's resolved *secondary* Section (next-lowest RowIndex).
-	 *  Used to recognize the normal overlap exit A+B->B, where B should
-	 *  inherit the secondary prior cache instead of hard-seeding as a fresh
-	 *  primary on the first post-blend frame. Also detects secondary swaps
-	 *  like A+B->A+C so C starts from its own authored pose. */
-	UPROPERTY(Transient)
-	TWeakObjectPtr<UMovieSceneComposableCameraShotSection> LastActiveSecondarySection;
 };

@@ -29,7 +29,6 @@
 #include "LevelSequence.h"
 #include "Modules/ModuleManager.h"
 #include "MovieScene.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "MovieSceneSection.h"
 #include "MovieSceneTrack.h"
 #include "MovieSceneBinding.h"
@@ -441,66 +440,33 @@ void SShotEditorRoot::NotifyPostChange(const FPropertyChangedEvent& PropertyChan
 
 namespace
 {
-	/** Section title resolver - mirrors `FComposableCameraShotSectionInterface::GetSectionTitle`'s
-	 * format ("Inline (N)" / asset name / "(no asset)") so the header label
-	 * reads identically to what Sequencer renders on the section. Replicated
-	 * here rather than going through the SectionInterface because (a) we
-	 * don't have a Painter context to construct one and (b) the label needs
-	 * to be cheap (called every context swap + every menu rebuild). */
-	FString ResolveShotSectionTitle(const UMovieSceneComposableCameraShotSection& Section)
+	FString BuildInstanceTimeSuffix(const UMovieSceneComposableCameraInstanceTrack& Track)
 	{
-		if (!Section.ShotLabel.IsEmpty()) return Section.ShotLabel;
-		if (Section.Source == EComposableCameraShotSource::Inline)
-		{
-			return FString::Printf(TEXT("Inline (%d)"),
-				Section.InlineShot.Targets.Num());
-		}
-		const FString AssetName = Section.ShotAssetRef.GetAssetName();
-		return AssetName.IsEmpty() ? FString(TEXT("(no asset)")) : AssetName;
-	}
-
-	/** Walk a Section's outer chain to its parent LevelSequence. Returns
-	 * null when the chain is broken (Section orphaned mid-edit). */
-	ULevelSequence* ResolveLevelSequenceForSection(const UMovieSceneSection* Section)
-	{
-		if (!Section)
-		{
-			return nullptr;
-		}
-		const UMovieScene* MovieScene = Section->GetTypedOuter<UMovieScene>();
-		return MovieScene ? Cast<ULevelSequence>(MovieScene->GetOuter()) : nullptr;
-	}
-
-	/** Build the "(StartSec - EndSec, Row N)" disambiguation suffix used by
-	 * both the header context label and the LS-shots dropdown entries. The
-	 * suffix lets multiple same-titled sections (e.g. several Inline shots
-	 * on different rows / time windows in one LevelSequence) read
-	 * unambiguously in either surface. Falls back to "(Unbounded, Row N)"
-	 * for sections without closed bounds, or an empty string when the
-	 * parent MovieScene is unresolvable. */
-	FString BuildSectionTimeRowSuffix(const UMovieSceneComposableCameraShotSection& Section)
-	{
-		const UMovieScene* MovieScene = Section.GetTypedOuter<UMovieScene>();
+		const UMovieScene* MovieScene = Track.GetTypedOuter<UMovieScene>();
 		if (!MovieScene)
 		{
 			return FString();
 		}
+		const TArray<UMovieSceneSection*>& Sections = Track.GetAllSections();
+		if (Sections.IsEmpty() || !Sections[0])
+		{
+			return TEXT("(No active clip)");
+		}
 		const FFrameRate TickResolution = MovieScene->GetTickResolution();
-		const TRange<FFrameNumber> Range = Section.GetRange();
+		const TRange<FFrameNumber> Range = Sections[0]->GetRange();
 		if (Range.HasLowerBound() && Range.HasUpperBound())
 		{
 			const double StartSec = TickResolution.AsSeconds(FFrameTime(Range.GetLowerBoundValue()));
 			const double EndSec = TickResolution.AsSeconds(FFrameTime(Range.GetUpperBoundValue()));
-			return FString::Printf(TEXT("(%.2fs - %.2fs, Row %d)"),
-				StartSec, EndSec, Section.GetRowIndex());
+			return FString::Printf(TEXT("(%.2fs - %.2fs)"), StartSec, EndSec);
 		}
-		return FString::Printf(TEXT("(Unbounded, Row %d)"), Section.GetRowIndex());
+		return TEXT("(Unbounded)");
 	}
 
 	struct FLSShotMenuEntry
 	{
-		TWeakObjectPtr<UMovieSceneComposableCameraShotSection> Section;
-		FString TrackLabel;
+		TWeakObjectPtr<UMovieSceneComposableCameraInstanceTrack> Track;
+		FString GroupLabel;
 		FString TitleLabel;
 		FString TimeRowSuffix;
 		bool bIsCurrent = false;
@@ -538,25 +504,6 @@ FText SShotEditorRoot::BuildHostContextChain() const
 		return LOCTEXT("ActiveHostStaleLabel", "Host destroyed");
 	}
 
-	// Section host -> "{LS} -> {Track} -> {Section} (start - end, Row N)".
-	// The trailing time/row suffix matches the LS-shots dropdown so the
-	// header reads unambiguously when the LevelSequence holds multiple
-	// same-titled sections, AND so the snapshot pushed to FShotEditorHistory
-	// (which captures whatever this function returns) carries the
-	// disambiguation through to the Recent menu as well.
-	if (const UMovieSceneComposableCameraShotSection* Section =
-			Cast<UMovieSceneComposableCameraShotSection>(Host))
-	{
-		const UMovieSceneTrack* Track = Section->GetTypedOuter<UMovieSceneTrack>();
-		const ULevelSequence* LS = ResolveLevelSequenceForSection(Section);
-		const FString LSName = LS ? LS->GetName() : FString(TEXT("?"));
-		const FString TrackName = Track ? Track->GetDisplayName().ToString() : FString(TEXT("?"));
-		const FString SectionTitle = ResolveShotSectionTitle(*Section);
-		const FString Suffix = BuildSectionTimeRowSuffix(*Section);
-		return FText::FromString(FString::Printf(TEXT("%s -> %s -> %s %s"),
-			*LSName, *TrackName, *SectionTitle, *Suffix));
-	}
-
 	// Standalone ShotAsset host -> just the asset name (no parent chain
 	// makes sense - the asset is the endpoint).
 	if (const UComposableCameraShotAsset* ShotAsset = Cast<UComposableCameraShotAsset>(Host))
@@ -589,19 +536,15 @@ FText SShotEditorRoot::BuildHostContextChain() const
 
 EVisibility SShotEditorRoot::GetLSShotsComboVisibility() const
 {
-	// Only meaningful when the host is a Sequencer Shot Section - for
-	// CameraTypeAsset / standalone-ShotAsset hosts there's no sibling list
-	// to enumerate. Collapsed (not Hidden) so the layout reclaims the space.
-	return Cast<UMovieSceneComposableCameraShotSection>(ActiveHost.Get())
-		? EVisibility::Visible: EVisibility::Collapsed;
+	return AuthoringSession && AuthoringSession->GetInstanceTrack()
+		? EVisibility::Visible : EVisibility::Collapsed;
 }
 
 TSharedRef<SWidget> SShotEditorRoot::BuildLSShotsMenu()
 {
-	UMovieSceneComposableCameraShotSection* CurrentSection =
-		Cast<UMovieSceneComposableCameraShotSection>(ActiveHost.Get());
-	const ULevelSequence* LS = ResolveLevelSequenceForSection(CurrentSection);
-	const UMovieScene* MovieScene = LS ? LS->GetMovieScene() : nullptr;
+	UMovieSceneComposableCameraInstanceTrack* CurrentTrack =
+		AuthoringSession ? AuthoringSession->GetInstanceTrack() : nullptr;
+	UMovieScene* MovieScene = CurrentTrack ? CurrentTrack->GetTypedOuter<UMovieScene>() : nullptr;
 	if (!MovieScene)
 	{
 		return SNew(SBox)
@@ -612,67 +555,43 @@ TSharedRef<SWidget> SShotEditorRoot::BuildLSShotsMenu()
 				.ColorAndOpacity(FSlateColor::UseSubduedForeground())];
 	}
 
-	// Walk every Shot section in the MovieScene. Shot tracks live under
-	// object bindings (FMovieSceneBinding) since `FComposableCameraShotTrackEditor`
-	// extends `BuildObjectBindingTrackMenu`, but we also scan root tracks
-	// defensively so future-routing changes don't silently empty the menu.
 	TSharedRef<TArray<FLSShotMenuEntry>> Entries = MakeShared<TArray<FLSShotMenuEntry>>();
-	TSet<const UMovieSceneComposableCameraShotSection*> SeenSections;
-	auto AddShotEntry =
-		[Entries, &SeenSections, CurrentSection](UMovieSceneComposableCameraShotSection* Section,
-			const FString& TrackLabel)
+	TSet<const UMovieSceneComposableCameraInstanceTrack*> SeenTracks;
+	auto AddTrackEntry = [Entries, &SeenTracks, CurrentTrack, MovieScene](UMovieSceneComposableCameraInstanceTrack* Track)
 	{
-		if (!Section || SeenSections.Contains(Section))
+		if (!Track || SeenTracks.Contains(Track))
 		{
 			return;
 		}
-
-		SeenSections.Add(Section);
+		SeenTracks.Add(Track);
+		const FGuid Binding = Track->FindObjectBindingGuid();
+		const FString CameraName = Binding.IsValid()
+			? MovieScene->GetObjectDisplayName(Binding).ToString()
+			: Track->GetDisplayName().ToString();
 		FLSShotMenuEntry Entry;
-		Entry.Section = Section;
-		Entry.TrackLabel = TrackLabel;
-		Entry.TitleLabel = ResolveShotSectionTitle(*Section);
-		Entry.TimeRowSuffix = BuildSectionTimeRowSuffix(*Section);
-		Entry.bIsCurrent = (Section == CurrentSection);
+		Entry.Track = Track;
+		Entry.GroupLabel = Track->Instance && Track->Instance->bComposition ? TEXT("Composition Shots") : TEXT("Camera Instances");
+		Entry.TitleLabel = CameraName;
+		Entry.TimeRowSuffix = BuildInstanceTimeSuffix(*Track);
+		Entry.bIsCurrent = (Track == CurrentTrack);
 		Entries->Add(MoveTemp(Entry));
 	};
 
-	for (const FMovieSceneBinding& Binding: MovieScene->GetBindings())
+	for (const FMovieSceneBinding& Binding : MovieScene->GetBindings())
 	{
-		for (UMovieSceneTrack* Track: Binding.GetTracks())
+		for (UMovieSceneTrack* Track : Binding.GetTracks())
 		{
-			if (!Track)
-			{
-				continue;
-			}
-			const FString TrackLabel = Track->GetDisplayName().ToString();
-			for (UMovieSceneSection* Sec: Track->GetAllSections())
-			{
-				AddShotEntry(Cast<UMovieSceneComposableCameraShotSection>(Sec),
-					TrackLabel);
-			}
+			AddTrackEntry(Cast<UMovieSceneComposableCameraInstanceTrack>(Track));
 		}
 	}
-
-	// Defensive scan of root-level tracks. Currently no Shot tracks live
-	// here, but covering this branch keeps the menu honest if track routing
-	// ever changes.
-	for (UMovieSceneTrack* Track: MovieScene->GetTracks())
+	for (UMovieSceneTrack* Track : MovieScene->GetTracks())
 	{
-		if (!Track)
-		{
-			continue;
-		}
-		const FString TrackLabel = Track->GetDisplayName().ToString();
-		for (UMovieSceneSection* Sec: Track->GetAllSections())
-		{
-			AddShotEntry(Cast<UMovieSceneComposableCameraShotSection>(Sec),
-				TrackLabel);
-		}
+		AddTrackEntry(Cast<UMovieSceneComposableCameraInstanceTrack>(Track));
 	}
 
 	TSharedRef<FString> SearchText = MakeShared<FString>();
 	TSharedRef<TSharedPtr<SScrollBox>> ResultsBoxRef = MakeShared<TSharedPtr<SScrollBox>>();
+	TWeakPtr<SShotEditorRoot> WeakSelf = SharedThis(this);
 
 	auto AddEmptyRow = [ResultsBoxRef](const FText& Message)
 	{
@@ -687,7 +606,7 @@ TSharedRef<SWidget> SShotEditorRoot::BuildLSShotsMenu()
 				.ColorAndOpacity(FSlateColor::UseSubduedForeground())];
 	};
 
-	auto RebuildResults = [this, Entries, SearchText, ResultsBoxRef, AddEmptyRow]()
+	auto RebuildResults = [WeakSelf, Entries, SearchText, ResultsBoxRef, AddEmptyRow]()
 	{
 		using ComposableCameraSystem::ShotEditorMenu::MatchesSearchFilter;
 
@@ -699,30 +618,30 @@ TSharedRef<SWidget> SShotEditorRoot::BuildLSShotsMenu()
 		(*ResultsBoxRef)->ClearChildren();
 		if (Entries->Num() == 0)
 		{
-			AddEmptyRow(LOCTEXT("LSShotsEmpty", "No Shot sections in this LevelSequence."));
+			AddEmptyRow(LOCTEXT("LSShotsEmpty", "No Camera Instances in this LevelSequence."));
 			return;
 		}
 
-		FString LastTrackLabel;
+		FString LastGroupLabel;
 		bool bAnyVisible = false;
-		for (const FLSShotMenuEntry& Entry: *Entries)
+		for (const FLSShotMenuEntry& Entry : *Entries)
 		{
-			if (!MatchesSearchFilter(Entry.TrackLabel, Entry.TitleLabel, Entry.TimeRowSuffix, *SearchText))
+			if (!MatchesSearchFilter(Entry.GroupLabel, Entry.TitleLabel, Entry.TimeRowSuffix, *SearchText))
 			{
 				continue;
 			}
 
-			if (LastTrackLabel != Entry.TrackLabel)
+			if (LastGroupLabel != Entry.GroupLabel)
 			{
-				LastTrackLabel = Entry.TrackLabel;
+				LastGroupLabel = Entry.GroupLabel;
 				(*ResultsBoxRef)->AddSlot()
-					.Padding(8.f, bAnyVisible ? 8.f: 2.f, 8.f, 2.f)
+					.Padding(8.f, bAnyVisible ? 8.f : 2.f, 8.f, 2.f)
 					[SNew(STextBlock)
-						.Text(FText::FromString(Entry.TrackLabel))
+						.Text(FText::FromString(Entry.GroupLabel))
 						.ColorAndOpacity(FSlateColor::UseSubduedForeground())];
 			}
 
-			const TWeakObjectPtr<UMovieSceneComposableCameraShotSection> WeakSection = Entry.Section;
+			const TWeakObjectPtr<UMovieSceneComposableCameraInstanceTrack> WeakTrack = Entry.Track;
 			const bool bIsCurrent = Entry.bIsCurrent;
 			const FSlateColor TitleColor = bIsCurrent
 				? FSlateColor(FLinearColor(1.f, 0.95f, 0.55f, 1.f))
@@ -733,19 +652,19 @@ TSharedRef<SWidget> SShotEditorRoot::BuildLSShotsMenu()
 				[SNew(SButton)
 					.ButtonStyle(&FAppStyle::Get().GetWidgetStyle<FButtonStyle>("SimpleButton"))
 					.ContentPadding(FMargin(6.f, 4.f))
-					.OnClicked_Lambda([this, WeakSection, bIsCurrent]() -> FReply
+					.OnClicked_Lambda([WeakSelf, WeakTrack, bIsCurrent]() -> FReply
 					{
 						if (bIsCurrent)
 						{
 							return FReply::Handled();
 						}
-						if (UMovieSceneComposableCameraShotSection* Live = WeakSection.Get())
+						if (UMovieSceneComposableCameraInstanceTrack* Live = WeakTrack.Get())
 						{
-							if (LSShotsCombo.IsValid())
+							if (const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin(); Self && Self->LSShotsCombo.IsValid())
 							{
-								LSShotsCombo->SetIsOpen(false);
+								Self->LSShotsCombo->SetIsOpen(false);
 							}
-							FComposableCameraShotEditor::OpenForShotSection(Live);
+							FComposableCameraShotEditor::OpenForCameraInstance(Live);
 						}
 						return FReply::Handled();
 					})
@@ -756,7 +675,7 @@ TSharedRef<SWidget> SShotEditorRoot::BuildLSShotsMenu()
 						.Padding(0.f, 0.f, 6.f, 0.f)
 						[SNew(SImage)
 							.Image(FAppStyle::GetBrush("Icons.Check"))
-							.Visibility(bIsCurrent ? EVisibility::Visible: EVisibility::Hidden)]
+							.Visibility(bIsCurrent ? EVisibility::Visible : EVisibility::Hidden)]
 
 						+ SHorizontalBox::Slot()
 						.FillWidth(1.f)
@@ -778,7 +697,7 @@ TSharedRef<SWidget> SShotEditorRoot::BuildLSShotsMenu()
 
 		if (!bAnyVisible)
 		{
-			AddEmptyRow(LOCTEXT("LSShotsNoMatches", "No matching shots."));
+			AddEmptyRow(LOCTEXT("LSShotsNoMatches", "No matching cameras."));
 		}
 	};
 
@@ -850,16 +769,6 @@ TSharedRef<SWidget> SShotEditorRoot::BuildHistoryMenu()
 					if (const auto* Values = Cast<UComposableCameraInstanceData>(Host))
 					{
 						FComposableCameraShotEditor::OpenForCameraInstance(Values->GetTypedOuter<UMovieSceneComposableCameraInstanceTrack>());
-						return;
-					}
-					// Section host runs through OpenForShotSection so the
-					// per-section Inline / AssetReference resolution stays
-					// in one place; other host shapes resolve their own
-					// `Shot` UPROPERTY directly.
-					if (UMovieSceneComposableCameraShotSection* Section =
-							Cast<UMovieSceneComposableCameraShotSection>(Host))
-					{
-						FComposableCameraShotEditor::OpenForShotSection(Section);
 						return;
 					}
 					FComposableCameraShot* Shot = nullptr;
@@ -1055,7 +964,7 @@ TSharedRef<SWidget> SShotEditorRoot::BuildHeaderArea()
 					{
 						const auto* Host = AuthoringSession->GetHost();
 						if (AuthoringSession->IsSequenceDraft()) return LOCTEXT("StateDraft", "Draft");
-						if (AuthoringSession->GetInstanceTrack() || AuthoringSession->GetSection()) return LOCTEXT("StateInSequence", "In Sequence");
+						if (AuthoringSession->GetInstanceTrack()) return LOCTEXT("StateInSequence", "In Sequence");
 						if (Host && Host->HasAnyFlags(RF_Transient)) return LOCTEXT("StateDraft", "Draft");
 						return LOCTEXT("StateAsset", "Asset");
 					})]]

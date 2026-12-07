@@ -149,8 +149,6 @@ private:
 	TSharedPtr<ISequencer> OpenClipSequencer();
 	float GetClipDuration() const;
 	FReply NewSequenceDraft();
-	FReply CreateSequenceShot(bool bDialogue);
-	FReply DuplicateShot();
 	FReply GoToClip();
 	FReply SetCameraCut();
 	FReply DuplicateAtPlayhead();

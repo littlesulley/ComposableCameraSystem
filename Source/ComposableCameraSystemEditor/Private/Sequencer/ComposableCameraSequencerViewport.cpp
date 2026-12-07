@@ -11,7 +11,6 @@
 #include "MovieScene.h"
 #include "MovieSceneSequence.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
 #include "Sections/MovieSceneSubSection.h"
 
 namespace ComposableCameraSystem::SequencerViewport
@@ -42,8 +41,7 @@ bool UsesComposableCameras(UMovieSceneSequence* Sequence, TSet<UMovieSceneSequen
 	for (UMovieSceneSection* Section : Scene->GetAllSections())
 	{
 		if (!Section) continue;
-		if (Section->IsA<UMovieSceneComposableCameraShotSection>()
-			|| Section->IsA<UMovieSceneComposableCameraInstanceSection>()) return true;
+		if (Section->IsA<UMovieSceneComposableCameraInstanceSection>()) return true;
 		if (const auto* SubSection = Cast<UMovieSceneSubSection>(Section))
 		{
 			if (UsesComposableCameras(SubSection->GetSequence(), Visited)) return true;

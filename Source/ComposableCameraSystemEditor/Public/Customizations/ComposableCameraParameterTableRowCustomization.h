@@ -58,10 +58,26 @@ private:
 	void RequestRefresh();
 
 	bool IsParameterOverridden(FName ParameterName) const;
-	void OnOverrideToggled(ECheckBoxState NewState, FName ParameterName, FString DefaultValue);
+	void OnOverrideToggled(
+		ECheckBoxState NewState,
+		FName ParameterName,
+		EComposableCameraPinType PinType,
+		UScriptStruct* StructType,
+		UEnum* EnumType,
+		FString DefaultValue);
 
-	FString GetParameterString(FName ParameterName, const FString& DefaultValue) const;
-	void SetParameterString(FName ParameterName, const FString& NewValue);
+	FString GetParameterString(
+		FName ParameterName,
+		EComposableCameraPinType PinType,
+		UScriptStruct* StructType,
+		UEnum* EnumType,
+		const FString& DefaultValue) const;
+	void SetParameterString(
+		FName ParameterName,
+		EComposableCameraPinType PinType,
+		UScriptStruct* StructType,
+		UEnum* EnumType,
+		const FString& NewValue);
 
 	TSharedRef<SWidget> BuildTypedValueWidget(
 		FName ParameterName,
@@ -83,6 +99,7 @@ private:
 	TSharedPtr<IPropertyHandle> CameraTypeHandle;
 	TSharedPtr<IPropertyHandle> PatchAssetHandle;
 	TSharedPtr<IPropertyHandle> ActionAssetHandle;
+	TSharedPtr<IPropertyHandle> PropertyBagHandle;
 	TSharedPtr<IPropertyHandle> ValuesHandle;
 	TSharedPtr<IPropertyUtilities> PropertyUtilities;
 

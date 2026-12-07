@@ -4,6 +4,7 @@
 
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraParameterBlock.h"
+#include "LevelSequence/ComposableCameraExposedBagUtils.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraMathNodes.h"
@@ -14,6 +15,73 @@
 #include "UObject/ObjectSaveContext.h"
 #include "DataAssets/ComposableCameraAssetValidation.h"
 #endif
+
+const FName FComposableCameraInternalVariable::InitialValuePropertyName(TEXT("InitialValue"));
+
+bool FComposableCameraInternalVariable::HasTypedInitialValue() const
+{
+	const FPropertyBagPropertyDesc* Desc = InitialValueBag.FindPropertyDescByName(InitialValuePropertyName);
+	return Desc && UE::ComposableCameras::ExposedBag::MatchesPinType(*Desc, VariableType, StructType, EnumType);
+}
+
+bool FComposableCameraInternalVariable::MigrateLegacyInitialValueString()
+{
+	if (HasTypedInitialValue() || InitialValueString.IsEmpty())
+	{
+		return false;
+	}
+
+	if (UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+		InitialValueBag, InitialValuePropertyName, VariableType, StructType, EnumType, InitialValueString))
+	{
+		InitialValueString.Reset();
+		return true;
+	}
+	return false;
+}
+
+FString FComposableCameraInternalVariable::GetInitialValueAsString() const
+{
+	FString Out;
+	if (UE::ComposableCameras::ExposedBag::CopyBagValueToString(
+		InitialValueBag, InitialValuePropertyName, VariableType, StructType, EnumType, Out))
+	{
+		return Out;
+	}
+	return InitialValueString;
+}
+
+bool FComposableCameraInternalVariable::CopyInitialValueIntoBlock(
+	FComposableCameraParameterBlock& OutBlock,
+	FString* OutError) const
+{
+	if (HasTypedInitialValue())
+	{
+		UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+			InitialValueBag,
+			InitialValuePropertyName,
+			VariableType,
+			StructType,
+			EnumType,
+			OutBlock,
+			VariableName);
+		return true;
+	}
+
+	if (InitialValueString.IsEmpty())
+	{
+		return false;
+	}
+
+	return FComposableCameraParameterBlock::ApplyStringValue(
+		OutBlock,
+		VariableName,
+		VariableType,
+		StructType,
+		EnumType,
+		InitialValueString,
+		OutError);
+}
 
 namespace ComposableCameraTypeAssetPrivate
 {
@@ -67,21 +135,14 @@ namespace ComposableCameraTypeAssetPrivate
 		int32 DestSize,
 		const TCHAR* OwnerName)
 	{
-		if (Var.InitialValueString.IsEmpty() || DestSize <= 0)
+		if (DestSize <= 0 || (!Var.HasTypedInitialValue() && Var.InitialValueString.IsEmpty()))
 		{
 			return;
 		}
 
 		FComposableCameraParameterBlock Scratch;
 		FString ParseError;
-		const bool bOk = FComposableCameraParameterBlock::ApplyStringValue(
-			Scratch,
-			Var.VariableName,
-			Var.VariableType,
-			Var.StructType,
-			Var.EnumType,
-			Var.InitialValueString,
-			&ParseError);
+		const bool bOk = Var.CopyInitialValueIntoBlock(Scratch, &ParseError);
 
 		if (!bOk)
 		{
@@ -91,12 +152,6 @@ namespace ComposableCameraTypeAssetPrivate
 			return;
 		}
 
-		// CopyRawTo is a no-op on PinType / exact-size mismatch, so a stale
-		// InitialValueString from a previous type never corrupts an unrelated
-		// slot. Pass the variable's currently-expected PinType so a row whose
-		// authored value was the right SIZE but the wrong TYPE (e.g., Int32
-		// 4 B serialized into what is now a Float 4 B slot) also gets rejected
-		// instead of silently delivering wrong-shape bytes.
 		CopyParameterIntoByteSlot(Scratch, Var.VariableName, DataBlock, Offset,
 			DestSize, Var.VariableType, Var.StructType);
 	}
@@ -1395,7 +1450,7 @@ uint64 UComposableCameraTypeAsset::ComputeAuthoringFingerprint() const
 			Mix(static_cast<uint64>(V.VariableType));
 			Mix(reinterpret_cast<UPTRINT>(V.StructType.Get()));
 			Mix(reinterpret_cast<UPTRINT>(V.EnumType.Get()));
-			Mix(GetTypeHash(V.InitialValueString));
+			Mix(GetTypeHash(V.GetInitialValueAsString()));
 		}
 	};
 	MixVars(InternalVariables);
@@ -1992,18 +2047,17 @@ void UComposableCameraTypeAsset::ApplyParameterBlockInternal(
 	{
 		if (DataBlock.IsStructSlotOffset(Offset))
 		{
-			// Non-POD: parse InitialValueString through the central parser
-			// (which produces an FInstancedStruct in Scratch.StructValues),
-			// then CopyScriptStruct into the destination slot's owned memory.
+			if (!Var.HasTypedInitialValue() && Var.InitialValueString.IsEmpty())
+			{
+				return;
+			}
 			FComposableCameraParameterBlock Scratch;
 			FString ParseError;
-			const bool bOk = FComposableCameraParameterBlock::ApplyStringValue(
-				Scratch, Var.VariableName, Var.VariableType, Var.StructType,
-				Var.EnumType, Var.InitialValueString, &ParseError);
+			const bool bOk = Var.CopyInitialValueIntoBlock(Scratch, &ParseError);
 			if (!bOk)
 			{
 				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("ApplyParameterBlock: [%s] InitialValueString for variable '%s' failed to parse (%s). Slot left default-initialized."),
+					TEXT("ApplyParameterBlock: [%s] initial value for variable '%s' failed to apply (%s). Slot left default-initialized."),
 					*GetName(), *Var.VariableName.ToString(), *ParseError);
 				return;
 			}
@@ -2278,6 +2332,7 @@ void UComposableCameraTypeAsset::RebuildCompiledVariableReads()
 
 void UComposableCameraTypeAsset::PreSave(FObjectPreSaveContext SaveContext)
 {
+	EnsureTemplateGuids();
 	RebuildCompiledVariableReads();
 	Super::PreSave(SaveContext);
 }
@@ -3022,6 +3077,28 @@ void UComposableCameraTypeAsset::EnsureInternalVariableGuids()
 	}
 }
 
+void UComposableCameraTypeAsset::EnsureTemplateGuids()
+{
+#if WITH_EDITORONLY_DATA
+	auto EnsureArray = [](TArray<FGuid>& Guids, int32 TargetCount)
+	{
+		Guids.SetNum(TargetCount);
+		TSet<FGuid> Seen;
+		Seen.Reserve(TargetCount);
+		for (FGuid& Id : Guids)
+		{
+			if (!Id.IsValid() || Seen.Contains(Id))
+			{
+				Id = FGuid::NewGuid();
+			}
+			Seen.Add(Id);
+		}
+	};
+	EnsureArray(NodeTemplateGuids, NodeTemplates.Num());
+	EnsureArray(ComputeNodeTemplateGuids, ComputeNodeTemplates.Num());
+#endif
+}
+
 void UComposableCameraTypeAsset::EnsureExposedVariableGuids()
 {
 	// Mirror of EnsureInternalVariableGuids(). ExposedVariables share the
@@ -3270,9 +3347,19 @@ void UComposableCameraTypeAsset::PostLoad()
 		CameraTag = FGameplayTag::EmptyTag;
 	}
 
+	for (FComposableCameraInternalVariable& Var : InternalVariables)
+	{
+		Var.MigrateLegacyInitialValueString();
+	}
+	for (FComposableCameraInternalVariable& Var : ExposedVariables)
+	{
+		Var.MigrateLegacyInitialValueString();
+	}
+
 #if WITH_EDITOR
 	EnsureInternalVariableGuids();
 	EnsureExposedVariableGuids();
+	EnsureTemplateGuids();
 	DeduplicateExposedNames();
 	RebuildCompiledVariableReads();
 #endif

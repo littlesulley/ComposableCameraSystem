@@ -22,8 +22,6 @@
 #include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "MovieScene.h"
 #include "MovieSceneCommonHelpers.h"
-#include "MovieScene/MovieSceneComposableCameraShotSection.h"
-#include "MovieScene/MovieSceneComposableCameraShotTrack.h"
 #include "MovieSceneSequence.h"
 #include "LevelSequence.h"
 #include "Modules/ModuleManager.h"
@@ -166,18 +164,9 @@ FComposableCameraShot* FComposableCameraShotAuthoringSession::GetShot() const
 		auto* Values = InstanceEditor->GetValues();
 		return Values && Values->bComposition && GetInstanceTrack() && GetInstanceTrack()->IsInMovieScene() ? &Values->Shot : nullptr;
 	}
-	if (UMovieSceneComposableCameraShotSection* Section = Cast<UMovieSceneComposableCameraShotSection>(Object))
-	{
-		return Section->ResolveShotEditorShot();
-	}
 	FStructProperty* Property = FindFProperty<FStructProperty>(Object->GetClass(), ShotProperty);
 	return Property && Property->Struct == FComposableCameraShot::StaticStruct()
 		? Property->ContainerPtrToValuePtr<FComposableCameraShot>(Object) : LegacyShot;
-}
-
-UMovieSceneComposableCameraShotSection* FComposableCameraShotAuthoringSession::GetSection() const
-{
-	return Cast<UMovieSceneComposableCameraShotSection>(Host.Get());
 }
 
 UMovieSceneComposableCameraInstanceTrack* FComposableCameraShotAuthoringSession::GetInstanceTrack() const
@@ -311,12 +300,6 @@ bool FComposableCameraShotAuthoringSession::CanEdit() const
 		return DraftSequence && DraftSequence->GetMovieScene() && !DraftSequence->GetMovieScene()->IsReadOnly()
 			&& Seq && !Seq->IsReadOnly() && Seq->GetFocusedMovieSceneSequence() == DraftSequence;
 	}
-	if (!GetShot()) return false;
-	if (const auto* Section = GetSection())
-	{
-		const UMovieScene* Scene = Section->GetTypedOuter<UMovieScene>();
-		return Scene && !Scene->IsReadOnly() && !Section->IsLocked();
-	}
 	return GetShot() != nullptr;
 }
 
@@ -324,8 +307,7 @@ UMovieSceneSequence* FComposableCameraShotAuthoringSession::GetSequence() const
 {
 	if (IsSequenceDraft()) return DraftSequence;
 	if (auto* Track = GetInstanceTrack()) return Track->GetTypedOuter<UMovieSceneSequence>();
-	UMovieSceneComposableCameraShotSection* Section = GetSection();
-	return Section ? Section->GetTypedOuter<UMovieSceneSequence>() : nullptr;
+	return nullptr;
 }
 
 TSharedPtr<ISequencer> FComposableCameraShotAuthoringSession::GetSequencer() const
@@ -357,22 +339,6 @@ AActor* FComposableCameraShotAuthoringSession::ResolveTarget(int32 Index) const
 				if (auto* Actor = Cast<AActor>(Object.Get())) return Actor;
 		return nullptr;
 	}
-	if (UMovieSceneComposableCameraShotSection* Section = GetSection())
-	{
-		for (const FComposableCameraShotTargetActorOverride& Override : Section->TargetActorOverrides)
-		{
-			if (Override.TargetIndex != Index || !Override.Binding.IsValid()) continue;
-			if (TSharedPtr<ISequencer> Sequencer = GetSequencer())
-			{
-				const FMovieSceneSequenceID SourceID = Sequencer->GetFocusedMovieSceneSequence() == GetSequence() ? Sequencer->GetFocusedTemplateID() : MovieSceneSequenceID::Root;
-				for (TWeakObjectPtr<UObject> Object : Override.Binding.ResolveBoundObjects(SourceID, *Sequencer))
-				{
-					if (AActor* Actor = Cast<AActor>(Object.Get())) return Actor;
-				}
-			}
-			return nullptr; // An unresolved explicit binding never silently previews an unrelated placeholder.
-		}
-	}
 	return Shot->Targets[Index].Target.Actor.Get();
 }
 
@@ -386,21 +352,15 @@ UCineCameraComponent* FComposableCameraShotAuthoringSession::GetOutputCamera() c
 		const auto Seq = GetSequencer();
 		return Track->IsInMovieScene() && Seq && UMovieSceneComposableCameraInstanceTrack::FindActiveSection(*Track, Seq->GetLocalTime().Time) ? GetConfiguredCamera(false) : nullptr;
 	}
-	UMovieSceneComposableCameraShotSection* Section = GetSection();
-	TSharedPtr<ISequencer> Sequencer = GetSequencer();
-	if (!Section || !Sequencer || Sequencer->GetFocusedMovieSceneSequence() != GetSequence()
-		|| !Section->IsActive() || !Section->GetRange().Contains(Sequencer->GetLocalTime().Time.FloorToFrame())) return nullptr;
-	return GetConfiguredCamera(false);
+	return nullptr;
 }
 
 UCineCameraComponent* FComposableCameraShotAuthoringSession::GetConfiguredCamera(bool bAllowTemplate) const
 {
 	if (IsSequenceDraft() && IsGenericInstance()) return DraftPreview ? DraftPreview->GetCamera(!bAllowTemplate) : nullptr;
-	UMovieSceneComposableCameraShotSection* Section = GetSection();
+	const UMovieSceneTrack* Track = GetInstanceTrack();
 	TSharedPtr<ISequencer> Sequencer = GetSequencer();
-	if ((!Section && !GetInstanceTrack()) || !Sequencer || Sequencer->GetFocusedMovieSceneSequence() != GetSequence()) return nullptr;
-	const UMovieSceneTrack* Track = GetInstanceTrack() ? GetInstanceTrack() : Section->GetTypedOuter<UMovieSceneTrack>();
-	if (!Track) return nullptr;
+	if (!Track || !Sequencer || Sequencer->GetFocusedMovieSceneSequence() != GetSequence()) return nullptr;
 	for (TWeakObjectPtr<UObject> Object : Sequencer->FindBoundObjects(Track->FindObjectBindingGuid(), Sequencer->GetFocusedTemplateID()))
 	{
 		if (AActor* Actor = Cast<AActor>(Object.Get()))
@@ -437,8 +397,6 @@ void FComposableCameraShotAuthoringSession::BeginEdit(const FText& Description)
 	{
 		Transaction = MakeUnique<FScopedTransaction>(Description);
 		EditingProperty = ShotProperty;
-		if (const auto* Section = GetSection()) EditingProperty = Section->Source == EComposableCameraShotSource::Inline
-			? GET_MEMBER_NAME_CHECKED(UMovieSceneComposableCameraShotSection, InlineShot) : GET_MEMBER_NAME_CHECKED(UMovieSceneComposableCameraShotSection, ShotOverrides);
 		SaveToTransactionBuffer(Host.Get(), false);
 		bGestureChanged = false;
 		bStructuralChange = false;
@@ -466,11 +424,7 @@ void FComposableCameraShotAuthoringSession::NotifyNativePropertyChange(const FPr
 
 	UObject* Object = Host.Get();
 	if (!Object) return;
-	FName PropertyName = ShotProperty;
-	if (const auto* Section = GetSection()) PropertyName = Section->Source == EComposableCameraShotSource::Inline
-		? GET_MEMBER_NAME_CHECKED(UMovieSceneComposableCameraShotSection, InlineShot)
-		: GET_MEMBER_NAME_CHECKED(UMovieSceneComposableCameraShotSection, ShotOverrides);
-	if (FProperty* Property = Object->GetClass()->FindPropertyByName(PropertyName))
+	if (FProperty* Property = Object->GetClass()->FindPropertyByName(ShotProperty))
 	{
 		// This outer event is our own native commit, not an external source replacement.
 		TGuardValue<bool> Guard(bNotifyingHost, true);
@@ -563,22 +517,6 @@ void FComposableCameraShotAuthoringSession::Tick()
 		}
 		return;
 	}
-	if (!bPreviewPending) return;
-	UMovieSceneComposableCameraShotSection* Section = GetSection();
-	TSharedPtr<ISequencer> Sequencer = GetSequencer();
-	if (!Section || !Sequencer || Sequencer->GetPlaybackStatus() == EMovieScenePlayerStatus::Playing) return;
-	if (Sequencer->GetFocusedMovieSceneSequence() != GetSequence()
-		|| !Section->IsActive() || !Section->GetRange().Contains(Sequencer->GetLocalTime().Time.FloorToFrame())) return;
-	UCineCameraComponent* Camera = GetOutputCamera();
-	UComposableCameraLevelSequenceComponent* Component = Camera && Camera->GetOwner()
-		? Camera->GetOwner()->FindComponentByClass<UComposableCameraLevelSequenceComponent>() : nullptr;
-	if (!Component || !Section->BuildEffectiveShotWithoutBindings(PreviewScratch)) return;
-	for (int32 Index = 0; Index < PreviewScratch.Targets.Num(); ++Index) PreviewScratch.Targets[Index].Target.Actor = ResolveTarget(Index);
-	if (Component->RefreshShotEditorPreview(Section, PreviewScratch))
-	{
-		bPreviewPending = false;
-		if (GEditor) GEditor->RedrawLevelEditingViewports(false);
-	}
 }
 
 namespace
@@ -641,7 +579,6 @@ bool FComposableCameraShotAuthoringSession::AppendTargets(TConstArrayView<AActor
 	if (GetHost() && !GetShot())
 	{ Reason = TEXT("The current source has no editable shot. Choose its asset or switch the section to Inline."); return false; }
 	if (GetShot() && !CanEdit()) { Reason = TEXT("The current shot or sequence is locked."); return false; }
-	UMovieSceneComposableCameraShotSection* Section = GetSection();
 	const TSharedPtr<ISequencer> Sequencer = GetSequence() ? GetSequencer() : nullptr;
 	// Validate every binding before creating any. Empty slots need no open Sequencer.
 	for (AActor* Actor : Actors)
@@ -672,26 +609,6 @@ bool FComposableCameraShotAuthoringSession::AppendTargets(TConstArrayView<AActor
 			InstanceBindings.Add(Binding);
 			Targets[Offset].Target.Actor.Reset();
 		}
-	}
-	TArray<FComposableCameraShotTargetActorOverride> Bindings;
-	if (Section)
-	{
-		Bindings.Reserve(Actors.Num());
-		for (int32 Offset = 0; Offset < Actors.Num(); ++Offset)
-		{
-			Targets[Offset].Target.Actor.Reset();
-			if (!Actors[Offset]) continue;
-			FMovieSceneObjectBindingID Binding;
-			if (!ResolveSubjectBinding(*Sequencer, Actors[Offset], true, Binding, Reason)) { AbortBindingEdit(); return false; }
-			auto& Override = Bindings.AddDefaulted_GetRef();
-			Override.TargetIndex = FirstIndex + Offset;
-			Override.Binding = Binding;
-		}
-		// An old out-of-range override must not attach itself to a newly added empty slot.
-		const int32 EndIndex = FirstIndex + Actors.Num();
-		Section->TargetActorOverrides.RemoveAll([FirstIndex, EndIndex](const auto& Override)
-			{ return Override.TargetIndex >= FirstIndex && Override.TargetIndex < EndIndex; });
-		Section->TargetActorOverrides.Append(MoveTemp(Bindings));
 	}
 	GetShot()->Targets.Append(MoveTemp(Targets));
 	if (auto* Values = GetInstanceValues())
@@ -725,16 +642,8 @@ bool FComposableCameraShotAuthoringSession::RemoveTarget(int32 Index, FString& R
 		Reason = TEXT("Choose an existing subject on an unlocked shot and finish the current edit gesture.");
 		return false;
 	}
-	const int32 OldCount = GetShot()->Targets.Num();
 	BeginEdit(LOCTEXT("RemoveSubject", "Remove Shot Subject"));
 	ComposableCameraSystem::ShotAuthoring::RemoveTarget(*GetShot(), Index);
-	if (auto* Section = GetSection())
-	{
-		Section->TargetActorOverrides.RemoveAll([Index, OldCount](const auto& Override)
-			{ return Override.TargetIndex == Index || Override.TargetIndex < 0 || Override.TargetIndex >= OldCount; });
-		for (auto& Override : Section->TargetActorOverrides)
-			if (Override.TargetIndex > Index) --Override.TargetIndex;
-	}
 	Changed(true);
 	EndEdit();
 	return true;
@@ -750,9 +659,6 @@ FMovieSceneObjectBindingID FComposableCameraShotAuthoringSession::GetTargetBindi
 			for (const auto& Subject : Values->Subjects) if (Subject.Input == Path) return Subject.Binding;
 		}
 	}
-	if (const auto* Section = GetSection())
-		for (const auto& Override : Section->TargetActorOverrides)
-			if (Override.TargetIndex == Index) return Override.Binding;
 	return FMovieSceneObjectBindingID();
 }
 
@@ -760,10 +666,10 @@ bool FComposableCameraShotAuthoringSession::SetTargetBinding(int32 Index, const 
 {
 	Reason.Reset();
 	if (!CanEdit()) { Reason = TEXT("The current shot or sequence is locked."); return false; }
-	UMovieSceneComposableCameraShotSection* Section = GetSection();
+	auto* Values = GetInstanceValues();
 	FComposableCameraShot* Shot = GetShot();
-	if ((!Section && !GetInstanceValues()) || !Shot || !Shot->Targets.IsValidIndex(Index))
-	{ Reason = TEXT("Choose a valid Subject in a Shot Section."); return false; }
+	if (!Values || !Shot || !Shot->Targets.IsValidIndex(Index))
+	{ Reason = TEXT("Choose a valid Subject in a Camera Instance."); return false; }
 	if (!GEditor || IsEditing() || GEditor->IsTransactionActive())
 	{ Reason = TEXT("Finish the current edit gesture before assigning subjects."); return false; }
 	// Inspect authored metadata, including UE5.6 custom Spawnable bindings.
@@ -772,40 +678,21 @@ bool FComposableCameraShotAuthoringSession::SetTargetBinding(int32 Index, const 
 	{
 		const UClass* Class = MovieSceneHelpers::GetBoundObjectClass(GetSequence(), BindingGuid);
 		if (!Class || !Class->IsChildOf(AActor::StaticClass()))
-		{ Reason = TEXT("Choose an actor binding from this Section's sequence."); return false; }
+		{ Reason = TEXT("Choose an actor binding from this Camera Instance's sequence."); return false; }
 	}
 	const FMovieSceneObjectBindingID Binding = UE::MovieScene::FRelativeObjectBindingID(BindingGuid);
 	if (GetTargetBinding(Index) == Binding && Shot->Targets[Index].Target.Actor.IsNull()) return true;
 	BeginEdit(LOCTEXT("SubjectBinding", "Set Shot Subject Binding"));
-	if (auto* Values = GetInstanceValues())
+	Values->EnsureSubjectIdentities(); Values->RefreshSubjectSlots();
+	const FName Path = FindSubjectActorInputName(Shot->Targets[Index].SubjectId);
+	if (!Path.IsNone())
 	{
-		Values->EnsureSubjectIdentities(); Values->RefreshSubjectSlots();
-		const FName Path = FindSubjectActorInputName(Shot->Targets[Index].SubjectId);
-		if (!Path.IsNone())
-		{
-			for (auto& Subject : Values->Subjects) if (Subject.Input == Path) Subject.Binding = Binding;
-		}
-		Shot->Targets[Index].Target.Actor.Reset();
-		Shot->Targets[Index].CachedBoundsMeshComponent.Reset();
-		Shot->Targets[Index].CachedBoundsSourceComponentName = NAME_None;
-		Shot->Targets[Index].CachedAutoBoundsExtent = FVector::ZeroVector;
-		Changed(true); EndEdit();
-		return true;
+		for (auto& Subject : Values->Subjects) if (Subject.Input == Path) Subject.Binding = Binding;
 	}
-	Section->TargetActorOverrides.RemoveAll([Index](const auto& Override) { return Override.TargetIndex == Index; });
-	if (BindingGuid.IsValid())
-	{
-		auto& Override = Section->TargetActorOverrides.AddDefaulted_GetRef();
-		Override.TargetIndex = Index;
-		Override.Binding = Binding;
-	}
-	// Preserve authored pivot, bounds and preview settings, as the Section's
-	// existing Bind Target Actors menu does. Only object identity/cache changes.
-	auto& Target = Shot->Targets[Index];
-	Target.Target.Actor.Reset();
-	Target.CachedBoundsMeshComponent.Reset();
-	Target.CachedBoundsSourceComponentName = NAME_None;
-	Target.CachedAutoBoundsExtent = FVector::ZeroVector;
+	Shot->Targets[Index].Target.Actor.Reset();
+	Shot->Targets[Index].CachedBoundsMeshComponent.Reset();
+	Shot->Targets[Index].CachedBoundsSourceComponentName = NAME_None;
+	Shot->Targets[Index].CachedAutoBoundsExtent = FVector::ZeroVector;
 	Changed(true);
 	EndEdit();
 	return true;
@@ -839,29 +726,8 @@ bool FComposableCameraShotAuthoringSession::SetTargetActor(int32 Index, AActor* 
 		Changed(true); EndEdit();
 		return true;
 	}
-	if (GetSection() && (!GetSequencer() || GetSequencer()->GetFocusedMovieSceneSequence() != GetSequence() || !Actor))
-	{
-		Reason = TEXT("Open the owning sequence and pick an actor to create its subject binding.");
-		return false;
-	}
-	if (GetSection())
-	{
-		if (!GEditor || GEditor->IsTransactionActive()) { Reason = TEXT("Finish the current edit gesture before assigning subjects."); return false; }
-		FMovieSceneObjectBindingID Binding;
-		if (!ResolveSubjectBinding(*GetSequencer(), Actor, false, Binding, Reason)) return false;
-	}
 	BeginEdit(LOCTEXT("Subject", "Set Shot Subject"));
-	if (UMovieSceneComposableCameraShotSection* Section = GetSection())
-	{
-		FMovieSceneObjectBindingID Binding;
-		if (!ResolveSubjectBinding(*GetSequencer(), Actor, true, Binding, Reason)) { AbortBindingEdit(); return false; }
-		Section->TargetActorOverrides.RemoveAll([Index](const auto& Override) { return Override.TargetIndex == Index; });
-		FComposableCameraShotTargetActorOverride& Override = Section->TargetActorOverrides.AddDefaulted_GetRef();
-		Override.TargetIndex = Index;
-		Override.Binding = Binding;
-	}
 	Shot->Targets[Index] = MakeTarget(Actor);
-	if (GetSection()) Shot->Targets[Index].Target.Actor.Reset();
 	Changed(true);
 	EndEdit();
 	return true;
@@ -873,16 +739,6 @@ bool FComposableCameraShotAuthoringSession::MoveTarget(int32 From, int32 To)
 	if (!CanEdit() || !Shot || !Shot->Targets.IsValidIndex(From) || !Shot->Targets.IsValidIndex(To) || From == To) return false;
 	BeginEdit(LOCTEXT("Move", "Reorder Shot Subjects"));
 	ComposableCameraSystem::ShotAuthoring::MoveTarget(*Shot, From, To);
-	if (UMovieSceneComposableCameraShotSection* Section = GetSection())
-	{
-		for (FComposableCameraShotTargetActorOverride& Override : Section->TargetActorOverrides)
-		{
-			int32& Index = Override.TargetIndex;
-			if (Index == From) Index = To;
-			else if (From < To && Index > From && Index <= To) --Index;
-			else if (To < From && Index >= To && Index < From) ++Index;
-		}
-	}
 	Changed(true);
 	EndEdit();
 	return true;
@@ -904,11 +760,6 @@ bool FComposableCameraShotAuthoringSession::ApplyPreset(UComposableCameraShotAss
 	{
 		Shot->Targets[Index].Target = ExistingTargets[Index].Target;
 		Shot->Targets[Index].SubjectId = ExistingTargets[Index].SubjectId;
-	}
-	if (UMovieSceneComposableCameraShotSection* Section = GetSection())
-	{
-		Section->TargetActorOverrides.RemoveAll([Shot](const auto& Override) { return !Shot->Targets.IsValidIndex(Override.TargetIndex); });
-		for (auto& Target : Shot->Targets) Target.Target.Actor.Reset();
 	}
 	if (ExistingTargets.IsEmpty()) bUseLevelWorld = false;
 	if (GetInstanceValues()) for (auto& Target : Shot->Targets) Target.Target.Actor.Reset();
