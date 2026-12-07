@@ -3,7 +3,9 @@
 #include "Nodes/ComposableCameraImpulseResolutionNode.h"
 
 #include "ComposableCameraSystemModule.h"
-#include "Components/SphereComponent.h"
+#include "Core/ComposableCameraPlayerCameraManager.h"
+#include "Engine/World.h"
+#include "GameFramework/WorldSettings.h"
 #include "Interpolator/ComposableCameraInterpolatorBase.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Utils/ComposableCameraImpulseShapeInterface.h"
@@ -46,19 +48,74 @@ void UComposableCameraImpulseResolutionNode::OnInitialize_Implementation()
 	Super::OnInitialize_Implementation();
 
 	Interpolator_T = Interpolator ? Interpolator->BuildVector3dInterpolator() : nullptr;
-	
-	Sphere = NewObject<USphereComponent>(GetOwningCamera());
-	Sphere->RegisterComponent();
-	Sphere->InitSphereRadius(10.0f);
-	Sphere->SetGenerateOverlapEvents(true);
-	Sphere->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
-	Sphere->SetCollisionResponseToAllChannels(ECR_Overlap);
-	Sphere->AttachToComponent(GetOwningCamera()->GetRootComponent(), FAttachmentTransformRules::KeepRelativeTransform);
+	OldVelocity = FVector::ZeroVector;
+
+	AActor* HostActor = OwningPlayerCameraManager.Get();
+	if (!IsValid(HostActor))
+	{
+		if (const UObject* CtxOwner = GetEvaluationContextOwner())
+		{
+			HostActor = const_cast<AActor*>(Cast<AActor>(CtxOwner));
+			if (!IsValid(HostActor))
+			{
+				HostActor = CtxOwner->GetTypedOuter<AActor>();
+			}
+		}
+	}
+	if (!IsValid(HostActor))
+	{
+		if (UWorld* World = GetWorld())
+		{
+			HostActor = World->GetWorldSettings();
+		}
+	}
+
+	if (IsValid(HostActor))
+	{
+		if (!IsValid(Sphere))
+		{
+			UComposableCameraImpulseSphereComponent* ImpulseSphere =
+				NewObject<UComposableCameraImpulseSphereComponent>(HostActor);
+			ImpulseSphere->OwningImpulseNode = this;
+			ImpulseSphere->SetAbsolute(true, true, true);
+			ImpulseSphere->InitSphereRadius(10.0f);
+			ImpulseSphere->SetGenerateOverlapEvents(true);
+			ImpulseSphere->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+			ImpulseSphere->SetCollisionResponseToAllChannels(ECR_Overlap);
+			if (USceneComponent* HostRoot = HostActor->GetRootComponent())
+			{
+				ImpulseSphere->AttachToComponent(
+					HostRoot,
+					FAttachmentTransformRules::KeepWorldTransform);
+			}
+			HostActor->AddOwnedComponent(ImpulseSphere);
+			ImpulseSphere->SetWorldLocation(GetEvaluatedCameraPose().Position);
+			ImpulseSphere->RegisterComponent();
+			Sphere = ImpulseSphere;
+		}
+		else
+		{
+			if (UComposableCameraImpulseSphereComponent* ImpulseSphere = Cast<UComposableCameraImpulseSphereComponent>(Sphere))
+			{
+				ImpulseSphere->OwningImpulseNode = this;
+			}
+			Sphere->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+		}
+	}
 }
 
 void UComposableCameraImpulseResolutionNode::OnTickNode_Implementation(float DeltaTime,
                                                                        const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
+	if (IsValid(Sphere))
+	{
+		if (Sphere->GetCollisionEnabled() == ECollisionEnabled::NoCollision)
+		{
+			Sphere->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+		}
+		Sphere->SetWorldLocation(CurrentCameraPose.Position, /*bSweep=*/false, nullptr, ETeleportType::TeleportPhysics);
+	}
+
 	FVector CombinedForce = FVector::ZeroVector;
 
 	// Iterate backwards so RemoveAtSwap-while-prune doesn't skip entries.
@@ -123,12 +180,28 @@ void UComposableCameraImpulseResolutionNode::OnLiveEditRefresh(FName PropertyNam
 }
 #endif
 
-void UComposableCameraImpulseResolutionNode::BeginDestroy()
+void UComposableCameraImpulseResolutionNode::OnEvaluationStopped()
 {
-	Super::BeginDestroy();
+	if (!IsGarbageCollecting() && IsValid(Sphere))
+	{
+		Sphere->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	}
+	Super::OnEvaluationStopped();
+}
 
-	if (Sphere)
+void UComposableCameraImpulseResolutionNode::OnTeardown()
+{
+	if (!IsGarbageCollecting() && IsValid(Sphere))
 	{
 		Sphere->DestroyComponent();
 	}
+	Sphere = nullptr;
+	ImpulseShapeActors.Reset();
+	Super::OnTeardown();
+}
+
+void UComposableCameraImpulseResolutionNode::BeginDestroy()
+{
+	Sphere = nullptr;
+	Super::BeginDestroy();
 }

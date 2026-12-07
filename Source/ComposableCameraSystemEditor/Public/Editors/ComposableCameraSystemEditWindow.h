@@ -6,7 +6,7 @@
 
 class FSpawnTabArgs;
 class SDockTab;
-class AComposableCameraCameraBase;
+class UComposableCameraInstance;
 
 /** Global dockable tools window. Registered for the editor module's lifetime. */
 class COMPOSABLECAMERASYSTEMEDITOR_API FComposableCameraSystemEditWindow
@@ -15,7 +15,7 @@ public:
 	static const FName TabId;
 	static void RegisterTabSpawner();
 	static void UnregisterTabSpawner();
-	static void OpenLiveEditing(AComposableCameraCameraBase* Camera);
+	static void OpenLiveEditing(UComposableCameraInstance* Camera);
 
 private:
 	static TSharedRef<SDockTab> SpawnTab(const FSpawnTabArgs& Args);

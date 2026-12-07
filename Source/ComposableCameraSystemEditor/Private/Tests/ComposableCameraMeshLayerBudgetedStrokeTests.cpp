@@ -147,7 +147,12 @@ bool FComposableCameraMeshContinuousEraseTest::RunTest(const FString&)
 		Mode.FinishStroke(true);
 		TestTrue(TEXT("Cancel restores the entire held stroke and revokes its derived work"), Data.Vertices == Original.Vertices && Data.Indices == Original.Indices
 			&& Mode.Settings->DocumentRevision == Mode.SavedRevision && !Mode.StrokeCoverage->HasPending()
-			&& !Mode.EditPreview->HasQueuedUpdates() && !GEditor->IsTransactionActive());
+			&& (!Mode.EditPreview->HasQueuedUpdates() || Mode.EditPreview->IsRestoringRevision()) && !GEditor->IsTransactionActive());
+		Mode.EditPreview->AdvanceQueuedUpdates(*World->PersistentLevel, FTransform::Identity, Mode.Settings->Layers, 0);
+		double RestoredHeight = 0;
+		TestTrue(TEXT("Restored saved revision display completes cleanly"), !Mode.EditPreview->HasQueuedUpdates()
+			&& StrokePreviewHeight(*Mode.EditPreview, FVector2D(25, 25), RestoredHeight)
+			&& FMath::IsNearlyEqual(RestoredHeight, VisualizationSurfaceOffset, 1.e-3));
 		Mode.Owner = nullptr; return true;
 	}();
 	World->DestroyWorld(false); return bResult;

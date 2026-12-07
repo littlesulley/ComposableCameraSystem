@@ -86,7 +86,7 @@ private:
 	void OnSequenceFinished();
 
 	UFUNCTION()
-	void CaptureContextOwner(AComposableCameraCameraBase* Camera);
+	void CaptureContextOwner(class UComposableCameraInstance* Camera);
 
 	/** Stop/destroy the player, then pop only the still-owned Context instance. */
 	void CleanUp(UComposableCameraTransitionDataAsset* PopTransition = nullptr);
@@ -112,7 +112,7 @@ private:
 
 	/** Only this Director instance may be popped by this action. */
 	TWeakObjectPtr<UComposableCameraDirector> OwnedContextDirector;
-	TWeakObjectPtr<AComposableCameraCameraBase> InitialCamera;
+	TWeakObjectPtr<class UComposableCameraInstance> InitialCamera;
 	bool bCapturingContext = false;
 	bool bCleaningUp = false;
 

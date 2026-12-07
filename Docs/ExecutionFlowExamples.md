@@ -1,10 +1,10 @@
 # Execution Flow Examples
 
-Updated: 2026-12-06
+Updated: 2026-12-07
 
 This file gives compact end-to-end flows. Keep examples current with source.
 
-## Review regression flows (2026-12-05; IDE verification pending)
+## Additional Edge-Case Flows
 
 ```text
 Mesh Update -> ExitLayer -> Pop temporary Context -> camera OnDestroyed
@@ -19,7 +19,7 @@ effects after the current operation. Owner EndPlay queues cleanup; a dead owner
 cannot be reactivated by a queued Update. State stays available to ARO throughout.
 
 ```text
-Construct camera -> ApplyParameterBlock -> Counter=authored initial value
+Construct camera -> InstantiateCompiledDataBlock -> Counter=authored initial value
 Legacy Sequencer frame -> ApplyParameterInputs -> supplied exposed values only
   -> Start chain updates Counter -> next frame continues from this state
 Rebuild camera -> new runtime block -> initialization runs again
@@ -49,7 +49,7 @@ because those operations can invoke callbacks. This flow only guarantees
 Context identity: UE's own preanimated camera restore can still affect the view
 target after external replacement, including before natural OnFinished fires.
 
-## Callback-safe Patch expiration (2026-12-02; IDE verification pending)
+## Callback-Safe Patch Expiration
 
 ```text
 Apply snapshots [P, R] in layer order
@@ -86,21 +86,20 @@ BP K2 node / Blueprint library
        -> target enter
        -> hard cut
   -> Director.ActivateNewCamera
-       -> SpawnActorDeferred(AComposableCameraCameraBase)
-       -> Initialize(PCM)
-       -> ConstructCameraFromTypeAsset
-            -> copy camera tag container
-            -> duplicate nodes
-            -> build runtime data block
-            -> apply parameter block
-            -> bind delegates
+       -> NewObject<UComposableCameraInstance>(Director) (zero SpawnActor)
+       -> Initialize(PCM) (binds evaluator + persistent actions)
+       -> ConstructCameraFromTypeAsset -> Evaluator.BuildFromTypeAsset
+            -> copy camera tag container & refresh trace label
+            -> duplicate active nodes (skipping unreferenced orphans)
+            -> InstantiateCompiledDataBlock (Memcpy pre-baked SeedStorage)
+            -> apply parameter block & bind delegates
             -> match modifier tag queries
             -> apply checked node overrides before node initialization
-            -> initialize nodes and resolve input pins
+            -> initialize nodes and resolve compiled input pin slices
        -> ApplyModifiers
             -> run Custom callbacks once against initialized pin values
             -> protect changed non-wired pin-backed fields
-       -> FinishSpawning
+       -> BeginPlayCamera -> Evaluator.BeginPlayEvaluator
   -> EvaluationTree.OnActivateNewCamera
        -> leaf if no old camera or no transition
        -> inner transition if blending
@@ -201,7 +200,7 @@ Stack [Gameplay, ReviewA], ReviewA blends A -> B
   -> source A retires -> external A.OnDestroyed handler pops ReviewA
   -> tree operation serial changes; interrupted cleanup stops writing
   -> Director evaluation returns the already computed pose
-  -> stack re-finds the original Director, finds it absent, skips LastPose write
+  -> stack re-finds the original Director, finds it absent
   -> auto-pop does not act on the replacement top
 ```
 
@@ -264,10 +263,10 @@ BP AddCameraPatch
   -> active context director
   -> PatchManager.AddPatch
        -> resolve override params + asset defaults
-       -> spawn transient evaluator camera
-       -> Initialize(nullptr)
-       -> ConstructCameraFromTypeAsset(patch asset)
-       -> register with owning PCM for evaluation-stop coordination only
+       -> construct non-Actor FComposableCameraEvaluator (zero SpawnActor)
+       -> Initialize(nullptr, Instance)
+       -> BuildFromTypeAsset(patch asset)
+       -> register weak evaluator with owning PCM for evaluation-stop coordination
        -> sorted insert by LayerIndex
        -> return handle
 ```
@@ -321,13 +320,13 @@ Component tick:
 
 ```text
 LSComponent.TickComponent
-  -> EnsureInternalCamera
+  -> EnsureInternalCamera (constructs FComposableCameraEvaluator if needed, zero SpawnActor)
   -> rebuild/apply type asset parameter and variable bags
   -> ApplyActiveSequencerShotOverride
        -> find first CompositionFramingNode
        -> push primary shot
        -> push secondary shot + incoming transition if overlap
-  -> InternalCamera.TickCamera
+  -> InternalEvaluator.TickEvaluator
        -> CompositionFramingNode runs shot solver
   -> Sequencer patch overlays
   -> ProjectPoseToCineCamera
@@ -346,9 +345,9 @@ Patch section in range
   -> PatchTrackInstance samples parameter channels/bags
   -> computes section envelope alpha
   -> LSComponent.SetSequencerPatchOverlay
-       -> spawn evaluator if needed
-       -> Initialize(nullptr)
-       -> ConstructCameraFromTypeAsset(patch asset)
+       -> construct FComposableCameraEvaluator if needed (zero SpawnActor)
+       -> Initialize(nullptr, this)
+       -> BuildFromTypeAsset(patch asset)
        -> store latest parameter block + alpha
 ```
 

@@ -4,20 +4,19 @@
 
 #include "CoreMinimal.h"
 #include "UObject/Object.h"
-#include "Core/ComposableCameraParameterBlock.h"
 #include "Patches/ComposableCameraPatchTypes.h"
 #include "ComposableCameraPatchInstance.generated.h"
 
-class AComposableCameraCameraBase;
+class UComposableCameraInstance;
+class FReferenceCollector;
 class UComposableCameraPatchTypeAsset;
-class UComposableCameraPatchHandle;
+struct FComposableCameraEvaluator;
 
 /**
  * Runtime per-Patch state, owned by UComposableCameraPatchManager.
  *
- * Holds the source asset reference, evaluator camera actor, layer / push
- * sequence ordering, schedule fields, envelope state, cached parameter block,
- * and back-link to the user-facing handle.
+ * Holds the source asset reference, non-Actor evaluator, layer / push
+ * sequence ordering, schedule fields, and envelope state.
  */
 UCLASS()
 class COMPOSABLECAMERASYSTEM_API UComposableCameraPatchInstance : public UObject
@@ -25,6 +24,8 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraPatchInstance : public UObject
 	GENERATED_BODY()
 
 public:
+	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
+
 	/** Source patch asset.
 	 *
 	 *  STRONG ref by design (not weak). The schedule's Condition channel - one of the two ways a Patch normally exits. Calls
@@ -51,9 +52,9 @@ public:
 	 *  compute it once when the instance is constructed. */
 	FString PatchAssetTraceName;
 
-	/** Patch evaluator camera spawned by AddPatch and built from the patch asset. */
-	UPROPERTY()
-	TObjectPtr<AComposableCameraCameraBase> Evaluator;
+	/** Non-Actor Patch evaluator built from the patch asset (zero SpawnActor).
+	 *  GC references inside Evaluator are walked via UComposableCameraPatchInstance::AddReferencedObjects. */
+	TSharedPtr<FComposableCameraEvaluator> Evaluator;
 
 	/** Effective composition order. Resolved from the asset default and the per-AddPatch
 	 *  override (Params.bOverrideLayerIndex true ->use Params.LayerIndex). */
@@ -108,11 +109,7 @@ public:
 	UPROPERTY()
 	float ExitStartAlpha = 1.f;
 
-	// --- Construction Inputs -----------------------------------------------
-
-	/** Latest parameter block applied to the evaluator. */
-	UPROPERTY()
-	FComposableCameraParameterBlock CachedParameters;
+	// --- Camera Change Tracking --------------------------------------------
 
 	/** RunningCamera observed on the owning Director at AddPatch time. When
 	 *  bExpireOnCameraChange is true, the schedule check compares this against
@@ -120,13 +117,5 @@ public:
 	 *  Exiting if they differ (per-patch tracking. A Patch born during camera
 	 *  A never treats its own birth as a "change"). */
 	UPROPERTY()
-	TWeakObjectPtr<AComposableCameraCameraBase> RunningCameraAtAdd;
-
-	// --- Handle Back-Link --------------------------------------------------
-
-	/** Back-link to the user-facing handle. Weak. The handle can be released by
-	 *  the caller while the instance is still alive (the instance keeps running
-	 *  until expiration; the caller has just opted out of further handle queries). */
-	UPROPERTY()
-	TWeakObjectPtr<UComposableCameraPatchHandle> Handle;
+	TWeakObjectPtr<UComposableCameraInstance> RunningCameraAtAdd;
 };

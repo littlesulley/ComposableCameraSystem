@@ -75,7 +75,7 @@ public:
 public:
 	// The driving transition.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Instanced, Category = "Transition")
-	UComposableCameraTransitionBase* DrivingTransition;
+	TObjectPtr<UComposableCameraTransitionBase> DrivingTransition { nullptr };
 	
 	// Feelers for dynamic occlusion detection.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Transition")
@@ -119,6 +119,4 @@ private:
 	// the array reuses its capacity across frames).
 	TArray<TWeakObjectPtr<AActor>> ActorsToIgnoreWeak;
 	TArray<AActor*> ResolvedActorsToIgnore;
-
-	EDrawDebugTrace::Type DrawDebugType;
 };

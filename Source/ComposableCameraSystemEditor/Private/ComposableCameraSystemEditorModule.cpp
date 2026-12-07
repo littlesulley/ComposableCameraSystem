@@ -62,15 +62,6 @@ void FComposableCameraSystemEditorModule::StartupModule()
 {
 	UMovieSceneComposableCameraInstanceSection::OnGetEditorValue.BindStatic(&FComposableCameraInstanceEditorSession::ReadEditorValue);
 #if WITH_EDITOR
-	FIsSimulatingInEditor::GetIsSimulatingInEditorDelegate.BindLambda([]() -> bool
-	{
-		if (GEditor)
-		{
-			return GEditor->bIsSimulatingInEditor;
-		}
-		return false;
-	});
-
 	// Editor active-viewport size resolver - lets `TryGetEffectiveViewportSize`
 	// (runtime module) return the actual editor-scrub viewport dimensions
 	// instead of falling back to 1920x1080. Without this, the Composition
@@ -195,7 +186,6 @@ void FComposableCameraSystemEditorModule::ShutdownModule()
 	UnregisterRewindDebuggerSupport();
 
 #if WITH_EDITOR
-	FIsSimulatingInEditor::GetIsSimulatingInEditorDelegate.Unbind();
 	FGetActiveEditorViewport::GetSizeDelegate.Unbind();
 	FGetEditorSequencerPlaybackDeltaTime::GetDeltaTimeDelegate.Unbind();
 #endif

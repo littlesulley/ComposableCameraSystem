@@ -273,7 +273,6 @@ private:
 	FVector DebugAxis { FVector::UpVector };
 	FVector DebugForward { FVector::ForwardVector };
 	FVector DebugRight { FVector::RightVector };
-	float DebugCurrentAngleDegrees { 0.f };
 	FVector DebugCurrentPosition { FVector::ZeroVector };
 #endif
 };

@@ -1,9 +1,9 @@
 // Copyright 2026 Sulley. All Rights Reserved.
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Bindings/MovieSceneSpawnableActorBinding.h"
 #include "CineCameraComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Core/ComposableCameraEvaluator.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "Debug/ComposableCameraDebugPanelData.h"
@@ -41,6 +41,7 @@
 #include "Sequencer/ComposableCameraInstanceDragDropOp.h"
 #include "Sequencer/ComposableCameraInstanceTrackEditor.h"
 #include "Tracks/MovieSceneSpawnTrack.h"
+#include "Tests/ComposableCameraTestSequencerSpawnRegister.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "Widgets/SShotEditorRoot.h"
@@ -183,22 +184,26 @@ bool FCameraInstanceColdResetTest::RunTest(const FString&)
 	Output->bCameraInstanceDriven = true;
 	DraftField(*Values.Get(), TEXT("Parameters.Subject")).WriteObject(Subject);
 	Output->EvaluateCameraInstance(*Values.Get(), 0.f, true);
-	const TWeakObjectPtr<AComposableCameraCameraBase> Initial = Output->GetInternalCamera();
+	FComposableCameraEvaluator* Initial = Output->GetInternalEvaluator();
+	if (!TestNotNull(TEXT("Initial evaluator exists"), Initial)) return false;
+	const uint64 InitialGen = Initial->GetResetGeneration();
 	Subject->SetActorLocation(FVector(100, 0, 0));
 	Output->EvaluateCameraInstance(*Values.Get(), .1f, false);
-	TestTrue(TEXT("Continuous playback retains evaluator"), Initial.Get() == Output->GetInternalCamera());
+	TestTrue(TEXT("Continuous playback retains evaluator and generation"),
+		Initial == Output->GetInternalEvaluator() && Output->GetInternalEvaluator()->GetResetGeneration() == InitialGen);
 	const float ContinuousX = Output->OutputCineCameraComponent->GetComponentLocation().X;
 	TestTrue(TEXT("Real damping retains history"), ContinuousX > 0.f && ContinuousX < 100.f);
 	TStrongObjectPtr<UMovieSceneComposableCameraPatchSection> Patch(NewObject<UMovieSceneComposableCameraPatchSection>());
 	Patch->PatchAsset = NewObject<UComposableCameraPatchTypeAsset>(Patch.Get());
 	Output->SetSequencerPatchOverlay(Patch.Get(), FComposableCameraParameterBlock(), 0.f);
 	Output->EvaluateCameraInstance(*Values.Get(), 0.f, true);
-	TestTrue(TEXT("Seek reconstructs stateful nodes"), Initial.Get() != Output->GetInternalCamera());
+	TestTrue(TEXT("Seek cold-resets stateful nodes in place"),
+		Initial == Output->GetInternalEvaluator() && Output->GetInternalEvaluator()->GetResetGeneration() > InitialGen);
 	TestTrue(TEXT("Cold start seeds the current Actor position"), FMath::IsNearlyEqual(Output->OutputCineCameraComponent->GetComponentLocation().X, 100.));
 	TArray<FComposableCameraPatchSnapshot> Patches; Output->BuildSequencerPatchSnapshot(Patches);
 	TestEqual(TEXT("Seek keeps Patch registration"), Patches.Num(), 1);
 	Output->ReleaseCameraInstance();
-	TestNull(TEXT("Release removes the evaluator"), Output->GetInternalCamera());
+	TestNull(TEXT("Release removes the evaluator"), Output->GetInternalEvaluator());
 	TestFalse(TEXT("Release clears output validity"), Output->HasCameraInstanceResult());
 	return true;
 }
@@ -217,7 +222,8 @@ bool FCameraInstanceSubjectComponentRefreshTest::RunTest(const FString&)
 	Sequence->Initialize();
 	auto* Scene = Sequence->GetMovieScene();
 	Scene->SetTickResolutionDirectly(FFrameRate(24, 1)); Scene->SetDisplayRate(FFrameRate(24, 1)); Scene->SetPlaybackRange(0, 100);
-	FSequencerInitParams Params; Params.RootSequence = Sequence.Get(); Params.PlaybackContext = World;
+	FSequencerInitParams Params; Params.RootSequence = Sequence.Get(); Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(World);
+	Params.SpawnRegister = MakeComposableCameraTestSpawnRegister();
 	Params.ViewParams.UniqueName = TEXT("SubjectComponentRefreshRegression");
 	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Params);
 	const auto PreviousAuto = Sequencer->GetAutoChangeMode();
@@ -244,14 +250,19 @@ bool FCameraInstanceSubjectComponentRefreshTest::RunTest(const FString&)
 	for (const auto Object : Track->OutputBinding.ResolveBoundObjects(Sequencer->GetFocusedTemplateID(), *Sequencer))
 		if (auto* Actor = Cast<AActor>(Object.Get())) Output = Actor->FindComponentByClass<UComposableCameraLevelSequenceComponent>();
 	if (!TestNotNull(TEXT("Native instance output exists without Shot Editor"), Output)
-		|| !TestNotNull(TEXT("Initial evaluator exists"), Output->GetInternalCamera())) return false;
-	const TWeakObjectPtr<AComposableCameraCameraBase> InitialEvaluator = Output->GetInternalCamera();
+		|| !TestNotNull(TEXT("Initial evaluator exists"), Output->GetInternalEvaluator())) return false;
+	FComposableCameraEvaluator* InitialEvaluator = Output->GetInternalEvaluator();
+	const uint64 InitialGen = InitialEvaluator->GetResetGeneration();
 	Mesh->SetRelativeLocation(FVector(100, 0, 0));
 	Sequencer->SetLocalTimeDirectly(FFrameTime(1)); Sequencer->ForceEvaluate();
 	const double DampedX = Output->OutputCineCameraComponent->GetComponentLocation().X;
-	TestTrue(TEXT("Advancing time retains damping history"), DampedX > 0. && DampedX < 100. && Output->GetInternalCamera() == InitialEvaluator.Get());
+	TestTrue(TEXT("Advancing time retains damping history"), DampedX > 0. && DampedX < 100.
+		&& Output->GetInternalEvaluator() == InitialEvaluator
+		&& Output->GetInternalEvaluator()->GetResetGeneration() == InitialGen);
 	Sequencer->ForceEvaluate();
-	TestTrue(TEXT("Unchanged repeated sample neither rebuilds nor advances damping"), Output->GetInternalCamera() == InitialEvaluator.Get()
+	TestTrue(TEXT("Unchanged repeated sample neither rebuilds nor advances damping"),
+		Output->GetInternalEvaluator() == InitialEvaluator
+		&& Output->GetInternalEvaluator()->GetResetGeneration() == InitialGen
 		&& FMath::IsNearlyEqual(Output->OutputCineCameraComponent->GetComponentLocation().X, DampedX));
 	const FGuid SceneSignature = Scene->GetSignature();
 	const FTransform ActorTransform = Subject->GetActorTransform();
@@ -267,11 +278,15 @@ bool FCameraInstanceSubjectComponentRefreshTest::RunTest(const FString&)
 	TestTrue(TEXT("Component edit changes neither Actor root nor Sequence signature"), Subject->GetActorTransform().Equals(ActorTransform)
 		&& Scene->GetSignature() == SceneSignature && !Sequencer->GetHandleToObject(Mesh, false).IsValid());
 	Sequencer->ForceEvaluate();
-	TestTrue(TEXT("Fixed-time component edit cold-samples the new socket position"), FMath::IsNearlyEqual(Output->OutputCineCameraComponent->GetComponentLocation().X, 200.)
-		&& Output->GetInternalCamera() != InitialEvaluator.Get());
-	const TWeakObjectPtr<AComposableCameraCameraBase> RefreshedEvaluator = Output->GetInternalCamera();
+	TestTrue(TEXT("Fixed-time component edit cold-samples the new socket position"),
+		FMath::IsNearlyEqual(Output->OutputCineCameraComponent->GetComponentLocation().X, 200.)
+		&& Output->GetInternalEvaluator() == InitialEvaluator
+		&& Output->GetInternalEvaluator()->GetResetGeneration() > InitialGen);
+	const uint64 RefreshedGen = Output->GetInternalEvaluator()->GetResetGeneration();
 	Sequencer->ForceEvaluate();
-	TestTrue(TEXT("Consumed property invalidation does not repeat"), Output->GetInternalCamera() == RefreshedEvaluator.Get());
+	TestTrue(TEXT("Consumed property invalidation does not repeat"),
+		Output->GetInternalEvaluator() == InitialEvaluator
+		&& Output->GetInternalEvaluator()->GetResetGeneration() == RefreshedGen);
 	TestTrue(TEXT("Component edit Undo"), GEditor->UndoTransaction()); Sequencer->ForceEvaluate();
 	TestTrue(TEXT("Undo refreshes the same-time socket position"), FMath::IsNearlyEqual(Output->OutputCineCameraComponent->GetComponentLocation().X, 100.));
 	TestTrue(TEXT("Component edit Redo"), GEditor->RedoTransaction()); Sequencer->ForceEvaluate();
@@ -282,11 +297,12 @@ bool FCameraInstanceSubjectComponentRefreshTest::RunTest(const FString&)
 	Sequence->BindPossessableObject(ReplacementBinding, *Replacement, World);
 	if (!ComposableCameraSystem::CameraInstanceAuthoring::SetSubjectBinding(*Track, TEXT("Parameters.Subject"), ReplacementBinding)) return false;
 	Sequencer->NotifyMovieSceneDataChanged(EMovieSceneDataChangeType::MovieSceneStructureItemsChanged); Sequencer->ForceEvaluate();
-	const TWeakObjectPtr<AComposableCameraCameraBase> ReplacementEvaluator = Output->GetInternalCamera();
+	const uint64 ReplacementGen = Output->GetInternalEvaluator()->GetResetGeneration();
 	FPropertyChangedEvent OldSubjectEvent(Location, EPropertyChangeType::ValueSet);
 	FCoreUObjectDelegates::OnObjectPropertyChanged.Broadcast(Mesh, OldSubjectEvent);
 	Sequencer->ForceEvaluate();
-	TestTrue(TEXT("An old Subject's component no longer invalidates the camera"), Output->GetInternalCamera() == ReplacementEvaluator.Get());
+	TestTrue(TEXT("An old Subject's component no longer invalidates the camera"),
+		Output->GetInternalEvaluator()->GetResetGeneration() == ReplacementGen);
 	return true;
 }
 
@@ -304,7 +320,8 @@ bool FCameraInstanceGenericDraftTest::RunTest(const FString&)
 	Sequence->Initialize();
 	auto* Scene = Sequence->GetMovieScene();
 	Scene->SetTickResolutionDirectly(FFrameRate(24, 1)); Scene->SetDisplayRate(FFrameRate(24, 1)); Scene->SetPlaybackRange(0, 100);
-	FSequencerInitParams Params; Params.RootSequence = Sequence.Get(); Params.PlaybackContext = World;
+	FSequencerInitParams Params; Params.RootSequence = Sequence.Get(); Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(World);
+	Params.SpawnRegister = MakeComposableCameraTestSpawnRegister();
 	Params.ViewParams.UniqueName = TEXT("GenericDraftRegression");
 	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Params);
 	const auto PreviousMode = Sequencer->GetAutoChangeMode(); Sequencer->SetAutoChangeMode(EAutoChangeMode::AutoKey);
@@ -421,9 +438,11 @@ bool FCameraInstanceGenericDraftTest::RunTest(const FString&)
 		{
 			TestTrue(TEXT("Bound same-time Actor changes refresh preview"), FMath::IsNearlyEqual(Camera->GetComponentLocation().X, 200.));
 			auto* Component = Camera->GetOwner()->FindComponentByClass<UComposableCameraLevelSequenceComponent>();
-			const TWeakObjectPtr<AComposableCameraCameraBase> Evaluator = Component->GetInternalCamera();
+			FComposableCameraEvaluator* Evaluator = Component->GetInternalEvaluator();
+			const uint64 GenBefore = Evaluator ? Evaluator->GetResetGeneration() : 0;
 			Sequencer->ForceEvaluate();
-			TestTrue(TEXT("Unchanged repeated time retains evaluator"), Component->GetInternalCamera() == Evaluator.Get());
+			TestTrue(TEXT("Unchanged repeated time retains evaluator"),
+				Component->GetInternalEvaluator() == Evaluator && Evaluator && Evaluator->GetResetGeneration() == GenBefore);
 		}
 		else AddError(TEXT("Bound preview must recover after moving the Actor."));
 	}

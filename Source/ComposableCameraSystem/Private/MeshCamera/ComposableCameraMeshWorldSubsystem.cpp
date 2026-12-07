@@ -5,6 +5,7 @@
 #include "Components/PrimitiveComponent.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
@@ -197,10 +198,7 @@ bool UComposableCameraMeshWorldSubsystem::ExecuteMutation(const FMutationRequest
 	switch (Request.Kind)
 	{
 	case EMutation::Update:
-		if (Request.Player.IsValid())
-			return UpdateMeshLayersInternal(Request.Player.Get(), Request.GroundHit, Request.QueryParams);
-		ClearMeshLayersInternal(Request.Player);
-		break;
+		return UpdateMeshLayersInternal(Request.Player.Get(), Request.GroundHit, Request.QueryParams);
 	case EMutation::Clear: ClearMeshLayersInternal(Request.Player); break;
 	case EMutation::RegisterStorage:
 		RegisterStorageActorInternal(Cast<AComposableCameraMeshSurfaceStorageActor>(Request.Actor.Get()));
@@ -787,14 +785,14 @@ void UComposableCameraMeshWorldSubsystem::EnterLayer(
 		TEXT("Mesh_%s_%s"),
 		*Layer.LayerName.ToString(),
 		*Layer.LayerId.ToString(EGuidFormats::Short)));
-	AComposableCameraCameraBase* PreviousCamera = CameraManager->GetRunningCamera();
+	UComposableCameraInstance* PreviousCamera = CameraManager->GetRunningCamera();
 	if (!UE::ComposableCameras::Mesh::ShouldCreateTemporaryCameraContext(
 		true,
 		!LayerState.OwnedCameraContextName.IsNone()))
 	{
 		return;
 	}
-	AComposableCameraCameraBase* ActivatedCamera =
+	UComposableCameraInstance* ActivatedCamera =
 		CameraManager->ActivateNewCameraFromTypeAssetInTemporaryContext(
 			CameraType,
 			TransitionOverride,

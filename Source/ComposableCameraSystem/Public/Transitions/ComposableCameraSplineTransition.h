@@ -40,7 +40,6 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraSplineTransition : public UCom
 	GENERATED_BODY()
 	
 public:
-	virtual void OnBeginPlay_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 	virtual FComposableCameraPose OnEvaluate_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 
 public:
@@ -89,24 +88,9 @@ public:
 
 #if !UE_BUILD_SHIPPING
 public:
-	// Gated on `CCS.Debug.Viewport.Transitions.Spline`. Draws the full
-	// spline curve as a 32-segment polyline in the accent color on top of
-	// the standard source/target/progress markers. Seeing the whole path
-	// is the whole point. This transition type's purpose is the shape.
 	virtual void DrawTransitionDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override;
+#endif
 
 private:
-	/**
-	 * Evaluate the current spline configuration at parameter t in [0, 1].
-	 * Used by both OnEvaluate (with `t = BlendWeight`) and DrawTransitionDebug
-	 * (to sample the whole curve). The two call sites must agree exactly or
-	 * the debug draw would lie about where the camera will go, so they share
-	 * one helper.
-	 *
-	 * @param t      Normalized curve parameter.
-	 * @param StartPos Spline start (source pose position for the active blend).
-	 * @param EndPos   Spline end   (target pose position for the active blend).
-	 */
 	FVector EvaluatePositionOnCurve(float t, const FVector& StartPos, const FVector& EndPos) const;
-#endif
 };

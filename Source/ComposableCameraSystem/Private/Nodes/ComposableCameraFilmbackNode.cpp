@@ -5,42 +5,20 @@
 void UComposableCameraFilmbackNode::OnTickNode_Implementation(float DeltaTime,
                                                               const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	// NOTE: Pin names must match UPROPERTY FNames verbatim (including the
-	// `b` prefix on bools) so the node Details customization pairs them into
-	// a single unified row. Dropping the `b` here would cause the Details
-	// panel to render the UPROPERTY row AND a plain-text SEditableTextBox
-	// fallback row for the pin, side by side. Exactly the "duplicate
-	// parameter" bug this node was fixed for.
-	const float PinSensorWidth   = GetInputPinValue<float>("SensorWidth");
-	const float PinSensorHeight  = GetInputPinValue<float>("SensorHeight");
-	const float PinSqueeze       = GetInputPinValue<float>("SqueezeFactor");
-	const float PinOverscan      = GetInputPinValue<float>("Overscan");
-	const bool  PinConstrainAR   = GetInputPinValue<bool>("bConstrainAspectRatio");
-	const bool  PinOverrideAxis  = GetInputPinValue<bool>("bOverrideAspectRatioAxisConstraint");
-	const int32 PinAxis          = GetInputPinValue<int32>("AspectRatioAxisConstraint");
+	// SensorWidth, SensorHeight, SqueezeFactor, Overscan, bConstrainAspectRatio, and
+	// bOverrideAspectRatioAxisConstraint match top-level UPROPERTY FNames and are
+	// auto-resolved by UComposableCameraCameraNodeBase::ResolveAllInputPins().
+	// AspectRatioAxisConstraint is declared as an Int32 pin (backing UPROPERTY is TEnumAsByte),
+	// so it is read explicitly through GetInputPinValue<int32>.
+	const int32 PinAxis = GetInputPinValue<int32>("AspectRatioAxisConstraint");
 
-	// Positive-sentinel fallback: sensor dimensions and squeeze must be > 0.
-	OutCameraPose.SensorWidth   = (PinSensorWidth  > 0.f) ? PinSensorWidth  : SensorWidth;
-	OutCameraPose.SensorHeight  = (PinSensorHeight > 0.f) ? PinSensorHeight : SensorHeight;
-	OutCameraPose.SqueezeFactor = (PinSqueeze      > 0.f) ? PinSqueeze      : SqueezeFactor;
+	OutCameraPose.SensorWidth   = SensorWidth;
+	OutCameraPose.SensorHeight  = SensorHeight;
+	OutCameraPose.SqueezeFactor = SqueezeFactor;
+	OutCameraPose.Overscan      = Overscan;
+	OutCameraPose.ConstrainAspectRatio              = bConstrainAspectRatio;
+	OutCameraPose.OverrideAspectRatioAxisConstraint = bOverrideAspectRatioAxisConstraint;
 
-	// Overscan: 0 is a valid "no overscan" value and is the UPROPERTY default.
-	// An unresolved pin also returns 0, so in either case writing 0 is correct.
-	// A wired non-zero pin overrides; otherwise the UPROPERTY value is used.
-	OutCameraPose.Overscan = (PinOverscan > 0.f) ? PinOverscan : Overscan;
-
-	// Bools: pin returns false when unresolved. To keep the UPROPERTY meaningful
-	// when no wire is attached, we OR the pin and UPROPERTY values. I.e. either
-	// path can set the flag to true. This matches the "pin overrides if truthy"
-	// convention used elsewhere; a wire that explicitly wants false should be
-	// achieved by setting the UPROPERTY to false and leaving the pin unwired.
-	OutCameraPose.ConstrainAspectRatio             = PinConstrainAR   || bConstrainAspectRatio;
-	OutCameraPose.OverrideAspectRatioAxisConstraint = PinOverrideAxis || bOverrideAspectRatioAxisConstraint;
-
-	// Enum axis: pin returning 0 (= AspectRatio_MaintainYFOV) is the engine default.
-	// If the pin resolves to a non-default value we assume intent; otherwise fall
-	// back to the UPROPERTY. Authors who deliberately want MaintainYFOV via a wire
-	// should set the UPROPERTY to the same value.
 	if (PinAxis > 0 && PinAxis < EAspectRatioAxisConstraint::AspectRatio_MAX)
 	{
 		OutCameraPose.AspectRatioAxisConstraint = static_cast<EAspectRatioAxisConstraint>(PinAxis);

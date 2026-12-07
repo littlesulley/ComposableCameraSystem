@@ -40,25 +40,6 @@ struct TSpringDamperInterpolatorTraits<FRotator>
 	}
 };
 
-template <>
-struct TSpringDamperInterpolatorTraits<FQuat>
-{
-	using IntermediateValueType = FVector;
-	
-	static TValueTypeWrapper<FVector> ConvertTo(TValueTypeWrapper<FQuat>& WrappedValue)
-	{
-		FRotator Rotation = WrappedValue.Value.Rotator().GetDenormalized();
-		FVector IntermediateValue { Rotation.Pitch, Rotation.Yaw, Rotation.Roll };
-		return IntermediateValue;
-	}
-
-	static TValueTypeWrapper<FQuat> ConvertFrom(TValueTypeWrapper<FVector>& WrappedValue)
-	{
-		FRotator IntermediateValue { WrappedValue.Value[0], WrappedValue.Value[1], WrappedValue.Value[2] };
-		return IntermediateValue.GetDenormalized().Quaternion();
-	}
-};
-
 /**
  * Spring damper interpolator. 
  */
@@ -86,17 +67,10 @@ class TSpringDamperInterpolator
 {
 public:
 	TSpringDamperInterpolator(const UComposableCameraSpringDamperInterpolator* Interpolator)
-		: TCameraInterpolator<TValueTypeWrapper<ValueType>>(Interpolator)
+		: TCameraInterpolator<TValueTypeWrapper<ValueType>>()
 		, SpringDamperInterpolator(Interpolator)
 		, Frequency(Interpolator->Frequency)
 		, DampRatio(Interpolator->DampRatio)
-	{}
-
-	TSpringDamperInterpolator(const float InFrequency, const float InDampRatio)
-		: TCameraInterpolator<TValueTypeWrapper<ValueType>>(nullptr)
-		, SpringDamperInterpolator(nullptr)
-		, Frequency(InFrequency)
-		, DampRatio(InDampRatio)
 	{}
 
 	using ConstValueType = typename TCameraInterpolator<TValueTypeWrapper<ValueType>>::ConstValueType;

@@ -2,7 +2,6 @@
 
 #include "LevelSequence/ComposableCameraTypeAssetReference.h"
 
-#include "ComposableCameraSystemModule.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "LevelSequence/ComposableCameraExposedBagUtils.h"
 

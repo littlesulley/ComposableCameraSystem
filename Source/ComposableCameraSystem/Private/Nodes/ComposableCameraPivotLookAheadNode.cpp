@@ -8,7 +8,6 @@
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace

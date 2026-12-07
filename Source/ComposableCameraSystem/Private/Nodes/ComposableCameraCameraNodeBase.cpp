@@ -2,7 +2,9 @@
 
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraEvaluator.h"
+#include "Core/ComposableCameraInstance.h"
+#include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "ComposableCameraSystemModule.h"
 #if WITH_EDITOR
@@ -80,10 +82,33 @@ namespace
 			ObjectProp->SetObjectPropertyValue(ValuePtr, WriteValue);
 		}
 	}
+
+	static bool HasBlueprintImplementedFunction(const UClass* NodeClass, FName FunctionName)
+	{
+		if (!NodeClass || NodeClass->HasAnyClassFlags(CLASS_Native))
+		{
+			return false;
+		}
+		const UFunction* Func = NodeClass->FindFunctionByName(FunctionName);
+		return Func && Func->GetOwnerClass() && !Func->GetOwnerClass()->HasAnyClassFlags(CLASS_Native);
+	}
 }
 
 namespace ComposableCameraSystem::Private
 {
+#if WITH_EDITORONLY_DATA
+	static uint64 ComputeClassChainLayoutHash(const UClass* Cls)
+	{
+		uint64 Hash = 0xCBF29CE484222325ULL;
+		for (; Cls; Cls = Cls->GetSuperClass())
+		{
+			Hash ^= reinterpret_cast<UPTRINT>(Cls) + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
+			Hash ^= static_cast<uint64>(Cls->FieldPathSerialNumber) + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
+		}
+		return Hash;
+	}
+#endif
+
 	/** Blueprint compilation rebuilds fields in the SAME UClass. Match the whole
 	 * inheritance chain before touching any cached FProperty or byte offset. */
 	struct FPinBindingCacheEntry
@@ -145,10 +170,73 @@ namespace ComposableCameraSystem::Private
 	}
 }
 
-void UComposableCameraCameraNodeBase::Initialize(AComposableCameraCameraBase* InOwningCamera, AComposableCameraPlayerCameraManager* InPlayerCameraManager)
+void UComposableCameraCameraNodeBase::PostInitProperties()
 {
+	Super::PostInitProperties();
+	CacheBlueprintDispatchFlags();
+#if CPUPROFILERTRACE_ENABLED
+	if (!HasAnyFlags(RF_ClassDefaultObject))
+	{
+		CachedNodeClassName = GetClass()->GetName();
+	}
+#endif
+}
+
+void UComposableCameraCameraNodeBase::CacheBlueprintDispatchFlags()
+{
+	const UClass* NodeClass = GetClass();
+	if (!NodeClass || NodeClass->HasAnyClassFlags(CLASS_Native))
+	{
+		bHasBlueprintFirstTickOverride = false;
+		bHasBlueprintTickOverride = false;
+		return;
+	}
+	static const FName NAME_OnFirstTickNode(TEXT("OnFirstTickNode"));
+	static const FName NAME_OnTickNode(TEXT("OnTickNode"));
+	bHasBlueprintFirstTickOverride = HasBlueprintImplementedFunction(NodeClass, NAME_OnFirstTickNode);
+	bHasBlueprintTickOverride = HasBlueprintImplementedFunction(NodeClass, NAME_OnTickNode);
+}
+
+UWorld* UComposableCameraCameraNodeBase::GetWorld() const
+{
+	if (HasAllFlags(RF_ClassDefaultObject))
+	{
+		return nullptr;
+	}
+	if (OwningEvaluator)
+	{
+		if (UWorld* EvalWorld = OwningEvaluator->GetWorld())
+		{
+			return EvalWorld;
+		}
+	}
+	if (IsValid(OwningPlayerCameraManager))
+	{
+		if (UWorld* PCMWorld = OwningPlayerCameraManager->GetWorld())
+		{
+			return PCMWorld;
+		}
+	}
+	return Super::GetWorld();
+}
+
+void UComposableCameraCameraNodeBase::Initialize(UComposableCameraInstance* InOwningCamera, AComposableCameraPlayerCameraManager* InPlayerCameraManager)
+{
+	InitializeForEvaluator(
+		InOwningCamera ? &InOwningCamera->GetEvaluator() : nullptr,
+		InOwningCamera,
+		InPlayerCameraManager);
+}
+
+void UComposableCameraCameraNodeBase::InitializeForEvaluator(
+	FComposableCameraEvaluator* InOwningEvaluator,
+	UComposableCameraInstance* InOwningCamera,
+	AComposableCameraPlayerCameraManager* InPlayerCameraManager)
+{
+	OwningEvaluator = InOwningEvaluator;
 	OwningCamera = InOwningCamera;
 	OwningPlayerCameraManager = InPlayerCameraManager;
+	CacheBlueprintDispatchFlags();
 #if CPUPROFILERTRACE_ENABLED
 	CachedNodeClassName = GetClass()->GetName();
 #endif
@@ -172,7 +260,7 @@ void UComposableCameraCameraNodeBase::Initialize(AComposableCameraCameraBase* In
 DECLARE_CYCLE_STAT(TEXT("Node TickNode"),            STAT_CCS_Node_TickNode,            STATGROUP_CCS);
 DECLARE_CYCLE_STAT(TEXT("Node ResolveAllInputPins"), STAT_CCS_Node_ResolveAllInputPins, STATGROUP_CCS);
 
-void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposableCameraPose CurrentCameraPose, FComposableCameraPose& OutCameraPose)
+void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
 	SCOPE_CYCLE_COUNTER(STAT_CCS_Node_TickNode);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_Node_TickNode);
@@ -192,18 +280,42 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 	SwapLiveEditValues();
 #endif
 
+	// Preserve non-aliasing contract when callers pass the same pose slot for Current and Out
+	// (e.g. TickNode(dt, NewCameraPose, NewCameraPose)), while avoiding any copy when distinct.
+	FComposableCameraPose InputPoseSnapshot;
+	const FComposableCameraPose& SafeCurrentPose = (&CurrentCameraPose == &OutCameraPose)
+		? (InputPoseSnapshot = CurrentCameraPose)
+		: CurrentCameraPose;
+
 	// OnFirstTickNode fires exactly once per activation, after pins are resolved
 	// but before the main tick. The correct place to seed state from live pin values.
 	if (!bHasHadFirstTick)
 	{
 		bHasHadFirstTick = true;
-		OnFirstTickNode();
+		if (bHasBlueprintFirstTickOverride)
+		{
+			OnFirstTickNode();
+		}
+		else
+		{
+			OnFirstTickNode_Implementation();
+		}
 	}
 
-	OnTickNode(DeltaTime, CurrentCameraPose, OutCameraPose);
+	if (bHasBlueprintTickOverride)
+	{
+		OnTickNode(DeltaTime, SafeCurrentPose, OutCameraPose);
+	}
+	else
+	{
+		OnTickNode_Implementation(DeltaTime, SafeCurrentPose, OutCameraPose);
+	}
 
 #if WITH_EDITOR
 	DebugPoseAfterTick = OutCameraPose;
+	// Never retain PostProcessPayload on non-UPROPERTY debug snapshots: avoids both
+	// GC-untracked UTexture/UMaterialInterface retention and PIE COW refcount inflation.
+	DebugPoseAfterTick.ClearPostProcessSettings();
 	bDebugWasTickedThisFrame = true;
 	SwapLiveEditValues(); // Restore the current driven layer; never restore a stale trial baseline.
 #endif
@@ -348,18 +460,73 @@ void UComposableCameraCameraNodeBase::RefreshLiveEditState(FName PropertyName)
 
 FGameplayTag UComposableCameraCameraNodeBase::GetOwningCameraTag() const
 {
-	if (!OwningCamera)
+	if (OwningEvaluator && !OwningEvaluator->CameraTags.IsEmpty())
 	{
-		return FGameplayTag::EmptyTag;
+		return OwningEvaluator->CameraTags.First();
 	}
-	return OwningCamera->CameraTags.IsEmpty()
-		? OwningCamera->CameraTag
-		: OwningCamera->CameraTags.First();
+	return FGameplayTag::EmptyTag;
 }
 
 FGameplayTagContainer UComposableCameraCameraNodeBase::GetOwningCameraTags() const
 {
-	return OwningCamera ? OwningCamera->CameraTags : FGameplayTagContainer();
+	return OwningEvaluator ? OwningEvaluator->CameraTags : FGameplayTagContainer();
+}
+
+FComposableCameraPose UComposableCameraCameraNodeBase::GetEvaluatedCameraPose() const
+{
+	return OwningEvaluator ? OwningEvaluator->CameraPose : FComposableCameraPose{};
+}
+
+void UComposableCameraCameraNodeBase::SetEvaluatedCameraPosePosition(const FVector& NewPosition)
+{
+	if (OwningEvaluator)
+	{
+		OwningEvaluator->CameraPose.Position = NewPosition;
+	}
+}
+
+bool UComposableCameraCameraNodeBase::SetEvaluatedInitialRotation(const FRotator& TargetRotation)
+{
+	if (OwningEvaluator)
+	{
+		OwningEvaluator->CameraPose.Rotation = TargetRotation;
+		OwningEvaluator->LastFrameCameraPose.Rotation = TargetRotation;
+		return true;
+	}
+	return false;
+}
+
+void UComposableCameraCameraNodeBase::SetLastTickFramingFailed(bool bFailed)
+{
+	if (OwningEvaluator)
+	{
+		OwningEvaluator->bLastTickFramingFailed = bFailed;
+	}
+}
+
+const UObject* UComposableCameraCameraNodeBase::GetEvaluationContextOwner() const
+{
+	if (OwningEvaluator)
+	{
+		if (const UObject* CtxOwner = OwningEvaluator->GetContextOwner())
+		{
+			return CtxOwner;
+		}
+	}
+	return GetOuter();
+}
+
+FComposableCameraLensViewConfig UComposableCameraCameraNodeBase::GetLensViewConfig() const
+{
+	return OwningEvaluator ? OwningEvaluator->LensViewConfig : FComposableCameraLensViewConfig{};
+}
+
+void UComposableCameraCameraNodeBase::SetLensViewConfig(const FComposableCameraLensViewConfig& InConfig)
+{
+	if (OwningEvaluator)
+	{
+		OwningEvaluator->LensViewConfig = InConfig;
+	}
 }
 
 void UComposableCameraCameraNodeBase::OnPreTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
@@ -462,12 +629,21 @@ TSharedRef<const FComposableCameraNodePinBindingTable> UComposableCameraCameraNo
 	using namespace ComposableCameraSystem::Private;
 
 	UClass* Class = GetClass();
+	if (CachedNativePinBindings.IsValid() && Class && Class->HasAnyClassFlags(CLASS_Native))
+	{
+		return CachedNativePinBindings.ToSharedRef();
+	}
+
 	const TWeakObjectPtr<UClass> ClassKey(Class);
 
 	{
 		FScopeLock Lock(&GPinBindingCacheCS);
 		if (const FPinBindingCacheEntry* Existing = GPinBindingCache.Find(ClassKey); Existing && Existing->MatchesLayout(Class))
 		{
+			if (Class && Class->HasAnyClassFlags(CLASS_Native))
+			{
+				CachedNativePinBindings = Existing->Table;
+			}
 			return Existing->Table;
 		}
 	}
@@ -557,7 +733,6 @@ TSharedRef<const FComposableCameraNodePinBindingTable> UComposableCameraCameraNo
 		Binding.PinName = Pin.PinName;
 		Binding.PinType = MappedType;
 		Binding.StructType = MappedStruct;
-		Binding.EnumType = MappedEnum;
 		// Keep the backing property for every type. Auto-resolution needs it
 		// only for complex dispatch, while in-place Modifier explicit pin reads
 		// also use it for primitive property access without reflection.
@@ -580,9 +755,40 @@ TSharedRef<const FComposableCameraNodePinBindingTable> UComposableCameraCameraNo
 			if (!It.Key().IsValid()) It.RemoveCurrent();
 		}
 		GPinBindingCache.Add(ClassKey, MoveTemp(NewEntry));
+		if (Class && Class->HasAnyClassFlags(CLASS_Native))
+		{
+			CachedNativePinBindings = NewTable;
+		}
 		return NewTable;
 	}
 }
+
+void UComposableCameraCameraNodeBase::SetCompiledPinSlices(
+	TConstArrayView<FComposableCameraCompiledPinCopyOp> InPinCopyOps,
+	TConstArrayView<FComposableCameraCompiledOutputPinSlot> InOutputPins)
+{
+	CompiledPinCopyOps = InPinCopyOps;
+	CompiledOutputPins = InOutputPins;
+	bHasCompiledPinSlices = true;
+#if WITH_EDITORONLY_DATA
+	const UClass* Cls = GetClass();
+	CompiledClassChainLayoutHash = (Cls && !Cls->HasAnyClassFlags(CLASS_Native))
+		? ComposableCameraSystem::Private::ComputeClassChainLayoutHash(Cls)
+		: 0;
+#endif
+}
+
+#if WITH_EDITORONLY_DATA
+bool UComposableCameraCameraNodeBase::MatchesCompiledClassLayout() const
+{
+	const UClass* Cls = GetClass();
+	if (!Cls || Cls->HasAnyClassFlags(CLASS_Native))
+	{
+		return true;
+	}
+	return ComposableCameraSystem::Private::ComputeClassChainLayoutHash(Cls) == CompiledClassChainLayoutHash;
+}
+#endif
 
 void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 {
@@ -591,6 +797,127 @@ void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 
 	if (!RuntimeDataBlock)
 	{
+		return;
+	}
+
+	const bool bUseCompiledFastPath = bHasCompiledPinSlices &&
+#if WITH_EDITORONLY_DATA
+		MatchesCompiledClassLayout() &&
+#endif
+#if WITH_EDITOR
+		RuntimeDataBlock->HasUnmodifiedCompiledBindings();
+#else
+		(RuntimeDataBlock->CompiledBindingMapCount != INDEX_NONE);
+#endif
+	if (bUseCompiledFastPath)
+	{
+		if (CompiledPinCopyOps.IsEmpty())
+		{
+			return;
+		}
+
+		uint8* const NodeBase = reinterpret_cast<uint8*>(this);
+		const int32 NodePropertiesSize = GetClass()->GetPropertiesSize();
+		const uint8* const StorageData = RuntimeDataBlock->Storage.GetData();
+		const int32 StorageSize = RuntimeDataBlock->Storage.Num();
+		const bool bHasModifierOverrides = !ModifierOverrideFieldOffsets.IsEmpty();
+
+		for (const FComposableCameraCompiledPinCopyOp& Op : CompiledPinCopyOps)
+		{
+			if (bHasModifierOverrides && ModifierOverrideFieldOffsets.Contains(Op.DestPropertyOffset))
+			{
+				continue;
+			}
+			const int32 RequiredDstBytes = Op.BackingProperty ? Op.BackingProperty->GetSize() : Op.ByteSize;
+			if (Op.DestPropertyOffset < 0 || RequiredDstBytes <= 0
+				|| NodePropertiesSize - Op.DestPropertyOffset < RequiredDstBytes)
+			{
+				continue;
+			}
+
+			void* const ValuePtr = NodeBase + Op.DestPropertyOffset;
+			switch (Op.PinType)
+			{
+			case EComposableCameraPinType::Bool:
+			{
+				if (Op.SourceDataOffset >= 0 && StorageSize - Op.SourceDataOffset >= static_cast<int32>(sizeof(bool)))
+				{
+					uint8 RawByte = 0;
+					FMemory::Memcpy(&RawByte, StorageData + Op.SourceDataOffset, sizeof(uint8));
+					const bool bVal = (RawByte != 0);
+					if (Op.bIsNativeBool)
+					{
+						*static_cast<bool*>(ValuePtr) = bVal;
+					}
+					else if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Op.BackingProperty))
+					{
+						BoolProp->SetPropertyValue(ValuePtr, bVal);
+					}
+				}
+				break;
+			}
+			case EComposableCameraPinType::Actor:
+			{
+				AActor* V = RuntimeDataBlock->ReadValue<AActor*>(Op.SourceDataOffset);
+				AssignObjectPropertyChecked(
+					CastField<FObjectPropertyBase>(Op.BackingProperty),
+					ValuePtr, V, TEXT("Actor"), Op.PinName);
+				break;
+			}
+			case EComposableCameraPinType::Object:
+			{
+				UObject* V = RuntimeDataBlock->ReadValue<UObject*>(Op.SourceDataOffset);
+				AssignObjectPropertyChecked(
+					CastField<FObjectPropertyBase>(Op.BackingProperty),
+					ValuePtr, V, TEXT("Object"), Op.PinName);
+				break;
+			}
+			case EComposableCameraPinType::Enum:
+			{
+				if (Op.SourceDataOffset >= 0 && StorageSize - Op.SourceDataOffset >= static_cast<int32>(sizeof(int64)))
+				{
+					int64 V = 0;
+					FMemory::Memcpy(&V, StorageData + Op.SourceDataOffset, sizeof(int64));
+					switch (Op.EnumDestWidth)
+					{
+					case 1: *static_cast<uint8*>(ValuePtr) = static_cast<uint8>(V); break;
+					case 2: *static_cast<int16*>(ValuePtr) = static_cast<int16>(V); break;
+					case 4: *static_cast<int32*>(ValuePtr) = static_cast<int32>(V); break;
+					case 8: *static_cast<int64*>(ValuePtr) = V; break;
+					default: ComposableCameraSystem::Private::WriteEnumInt64ToProperty(Op.BackingProperty, ValuePtr, V); break;
+					}
+				}
+				break;
+			}
+			case EComposableCameraPinType::Struct:
+			{
+				if (RuntimeDataBlock->IsStructSlotOffset(Op.SourceDataOffset))
+				{
+					const FStructProperty* StructProp = CastField<FStructProperty>(Op.BackingProperty);
+					if (StructProp && StructProp->Struct)
+					{
+						if (const FInstancedStruct* Slot = RuntimeDataBlock->TryGetStructSlot(Op.SourceDataOffset, StructProp->Struct))
+						{
+							StructProp->Struct->CopyScriptStruct(ValuePtr, Slot->GetMemory());
+						}
+					}
+				}
+				else if (Op.SourceDataOffset >= 0 && Op.ByteSize > 0 && StorageSize - Op.SourceDataOffset >= Op.ByteSize)
+				{
+					FMemory::Memcpy(ValuePtr, StorageData + Op.SourceDataOffset, Op.ByteSize);
+				}
+				break;
+			}
+			default:
+			{
+				if (Op.SourceDataOffset >= 0 && Op.ByteSize > 0 && StorageSize - Op.SourceDataOffset >= Op.ByteSize)
+				{
+					FMemory::Memcpy(ValuePtr, StorageData + Op.SourceDataOffset, Op.ByteSize);
+				}
+				break;
+			}
+			}
+		}
 		return;
 	}
 
@@ -621,7 +948,20 @@ void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 		switch (Binding.PinType)
 		{
 		case EComposableCameraPinType::Bool:
-			{ bool V; if (RuntimeDataBlock->TryResolveInputPin<bool>(RuntimeNodeIndex, Binding.PinName, V)) { *static_cast<bool*>(ValuePtr) = V; } }
+			{
+				bool V = false;
+				if (RuntimeDataBlock->TryResolveInputPin<bool>(RuntimeNodeIndex, Binding.PinName, V))
+				{
+					if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Binding.BackingProperty); BoolProp && !BoolProp->IsNativeBool())
+					{
+						BoolProp->SetPropertyValue(ValuePtr, V);
+					}
+					else
+					{
+						*static_cast<bool*>(ValuePtr) = V;
+					}
+				}
+			}
 			break;
 		case EComposableCameraPinType::Int32:
 			{ int32 V; if (RuntimeDataBlock->TryResolveInputPin<int32>(RuntimeNodeIndex, Binding.PinName, V)) { *static_cast<int32*>(ValuePtr) = V; } }

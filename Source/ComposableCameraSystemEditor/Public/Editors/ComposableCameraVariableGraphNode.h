@@ -151,13 +151,6 @@ public:
 	 */
 	void HandleVariableTypeConflictIfAny();
 
-	/**
-	 * Create a new variable with a unique suffix appended to VariableName
-	 * (e.g. "Speed_1"), then rebind this node to it. Used by the type
-	 * conflict dialog's "rename" option.
-	 */
-	void RenameWithUniqueSuffix();
-
 	// Runtime Debug State 
 
 	/** Transient debug state pushed by the toolkit's debug ticker during PIE. */

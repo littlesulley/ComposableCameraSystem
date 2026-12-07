@@ -16,28 +16,26 @@ public class ComposableCameraSystem : ModuleRules
                 "CinematicCamera",
                 "EngineCameras",
                 "EnhancedInput",
-                "ActorSequence",
                 "LevelSequence",
                 "MovieScene",
                 "GameplayTags",
                 "MovieSceneTracks",
-                "DeveloperSettings",
-                // FSlateApplication used by the debug panel's mouse-hover
-                // fallback when the DebugDrawService callback doesn't supply
-                // a PlayerController (it never does — engine passes nullptr).
-                "Slate",
-                "SlateCore",
-                // FPlatformApplicationMisc::ClipboardCopy — used by the
-                // CCS.Dump.* console commands to make bug-report pastes trivial.
-                "ApplicationCore"
+                "DeveloperSettings"
             }
 			);
 
-		// Editor-only: `FComposableCameraViewportDebug` needs `GEditor->bIsSimulatingInEditor`
-		// to auto-hide the viewport frustum gizmo while the player is possessing the camera.
-		// UnrealEd is editor-only; the dependency is conditional on the build target so
-		// shipping / cooked game targets still link cleanly without it.
 		PrivateDependencyModuleNames.Add("PhysicsCore");
+
+		if (Target.Configuration != UnrealTargetConfiguration.Shipping)
+		{
+			// Non-shipping debug HUD mouse hover (Slate/SlateCore) and CCS.Dump.* clipboard copy (ApplicationCore).
+			PrivateDependencyModuleNames.AddRange(
+				new string[] {
+					"Slate",
+					"SlateCore",
+					"ApplicationCore"
+				});
+		}
 
 		if (Target.bBuildEditor)
 		{

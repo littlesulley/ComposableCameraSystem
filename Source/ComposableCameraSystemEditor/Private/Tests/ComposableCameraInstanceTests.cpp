@@ -133,7 +133,8 @@ bool FCameraInstanceSubjectIdentityTest::RunTest(const FString&)
 	Scene->SetReadOnly(true);
 	TestFalse(TEXT("Read-only sequences reject binding changes"), ComposableCameraSystem::CameraInstanceAuthoring::SetSubjectBinding(*Fixture.Track, ActorPath, FGuid()));
 	Scene->SetReadOnly(false);
-	Data->Shot.Targets.Add(Data->Shot.Targets[1]);
+	const FComposableCameraShotTarget DuplicatedTarget = Data->Shot.Targets[1];
+	Data->Shot.Targets.Add(DuplicatedTarget);
 	Data->EnsureSubjectIdentities();
 	TestTrue(TEXT("Duplicating a subject allocates a new identity"), Data->Shot.Targets[2].SubjectId != Subject);
 	return true;

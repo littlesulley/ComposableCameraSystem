@@ -117,9 +117,6 @@ public:
 	FShotEditorDiagnostic GetPreviewDiagnostic() const { return ActiveShot && ActiveHost.IsValid() ? PreviewDiagnostic : FShotEditorDiagnostic{}; }
 	virtual UWorld* GetWorld() const override;
 
-	/** Diagnostic accessor. Returns nullptr while no Shot is bound. */
-	FComposableCameraShot* GetActiveShot() const { return ActiveShot; }
-
 	/** Viewport mode (Drag / Free - see EShotEditorMode in
 	 * SShotEditorViewport.h for semantics). */
 	void SetMode(EShotEditorMode InMode);
@@ -267,6 +264,12 @@ private:
 	/** The PreviewScene the SEditorViewport gave us. NOT owned - owner is the
 	 * SShotEditorViewport widget. */
 	FPreviewScene* PreviewScene = nullptr;
+
+	/** Soft paths already attempted via LoadSynchronous so missing assets do not stall Tick(). */
+	mutable TSet<FSoftObjectPath> AttemptedPreviewMeshLoads;
+
+	/** Cached fallback cylinder mesh for proxy actors. */
+	TWeakObjectPtr<UStaticMesh> CachedCapsuleFallbackMesh;
 
 	/** Active Shot pointer - raw, lives inside host UObject's UPROPERTY.
 	 * Mirrors SShotEditorRoot's ActiveShot; null when no Shot bound. */

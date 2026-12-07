@@ -2,7 +2,7 @@
 
 #include "Modifiers/ComposableCameraModifierBase.h"
 #include "Modifiers/ComposableCameraModifierTransition.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraModifierManager.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "Core/ComposableCameraTypeAssetInstantiator.h"
@@ -21,6 +21,8 @@
 #include "UObject/UnrealType.h"
 
 #define LOCTEXT_NAMESPACE "ComposableCameraModifierPropertyOverrideTests"
+
+using namespace ComposableCameraModifier;
 
 namespace ComposableCameraModifierTransitionTest
 {
@@ -53,7 +55,7 @@ namespace ComposableCameraModifierTransitionTest
 
 	struct FCameraAndNode
 	{
-		AComposableCameraCameraBase* Camera = nullptr;
+		UComposableCameraInstance* Camera = nullptr;
 		UComposableCameraModifierTestNode* Node = nullptr;
 	};
 
@@ -72,9 +74,7 @@ namespace ComposableCameraModifierTransitionTest
 			return Result;
 		}
 
-		Result.Camera = World->SpawnActor<AComposableCameraCameraBase>(
-			AComposableCameraCameraBase::StaticClass(),
-			FTransform::Identity);
+		Result.Camera = NewObject<UComposableCameraInstance>(World);
 		if (!Result.Camera)
 		{
 			return Result;
@@ -82,12 +82,12 @@ namespace ComposableCameraModifierTransitionTest
 
 		Result.Node =
 			NewObject<UComposableCameraModifierTestNode>(Result.Camera);
-		Result.Camera->CameraNodes.Add(Result.Node);
+		Result.Camera->GetCameraNodes().Add(Result.Node);
 		Result.Camera->Initialize(nullptr);
 		return Result;
 	}
 
-	static FModifierSpec MakeModifier(AComposableCameraCameraBase* Camera)
+	static FModifierSpec MakeModifier(UComposableCameraInstance* Camera)
 	{
 		FModifierSpec Result;
 		if (!Camera)
@@ -135,7 +135,7 @@ namespace ComposableCameraModifierTransitionTest
 	}
 
 	static void TickOnce(
-		AComposableCameraCameraBase* Camera,
+		UComposableCameraInstance* Camera,
 		float DeltaTime)
 	{
 		if (Camera)
@@ -430,19 +430,18 @@ bool FComposableCameraModifierCameraTagQueryTest::RunTest(const FString& Paramet
 
 	auto SpawnCameraWithOffsetNode = [World](FGameplayTag CameraTag)
 	{
-		AComposableCameraCameraBase* Camera =
-			World->SpawnActor<AComposableCameraCameraBase>(
-				AComposableCameraCameraBase::StaticClass(), FTransform::Identity);
+		UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 		if (Camera)
 		{
-			Camera->CameraTags.AddTag(CameraTag);
-			Camera->CameraNodes.Add(NewObject<UComposableCameraCameraOffsetNode>(Camera));
+			Camera->GetEvaluator().CameraTags.AddTag(CameraTag);
+			Camera->RefreshCameraTags();
+			Camera->GetCameraNodes().Add(NewObject<UComposableCameraCameraOffsetNode>(Camera));
 		}
 		return Camera;
 	};
 
-	AComposableCameraCameraBase* AdsCamera = SpawnCameraWithOffsetNode(AdsTag);
-	AComposableCameraCameraBase* ThirdPersonCamera = SpawnCameraWithOffsetNode(ThirdPersonTag);
+	UComposableCameraInstance* AdsCamera = SpawnCameraWithOffsetNode(AdsTag);
+	UComposableCameraInstance* ThirdPersonCamera = SpawnCameraWithOffsetNode(ThirdPersonTag);
 	TestNotNull("ADS camera spawned", AdsCamera);
 	TestNotNull("Third-person camera spawned", ThirdPersonCamera);
 
@@ -504,9 +503,7 @@ bool FComposableCameraModifierCameraTagQueryTest::RunTest(const FString& Paramet
 			Manager->GetModifierData().EffectiveModifiers.IsEmpty());
 	}
 
-	AComposableCameraCameraBase* TypeAssetCamera =
-		World->SpawnActor<AComposableCameraCameraBase>(
-			AComposableCameraCameraBase::StaticClass(), FTransform::Identity);
+	UComposableCameraInstance* TypeAssetCamera = NewObject<UComposableCameraInstance>(World);
 	UComposableCameraTypeAsset* TypeAsset = NewObject<UComposableCameraTypeAsset>(Manager);
 	TypeAsset->CameraTags.AddTag(AdsTag);
 	if (TypeAssetCamera)
@@ -514,9 +511,9 @@ bool FComposableCameraModifierCameraTagQueryTest::RunTest(const FString& Paramet
 		UE::ComposableCameras::ConstructCameraFromTypeAsset(
 			TypeAssetCamera, TypeAsset, FComposableCameraParameterBlock());
 		TestTrue("Type-asset construction copies the full camera tag container",
-			TypeAssetCamera->CameraTags.HasTagExact(AdsTag));
+			TypeAssetCamera->GetCameraTags().HasTagExact(AdsTag));
 		TestEqual("Type-asset construction refreshes the cached trace label",
-			TypeAssetCamera->CameraTagsTraceName, TypeAssetCamera->CameraTags.ToStringSimple());
+			TypeAssetCamera->GetEvaluator().CameraTagsTraceName, TypeAssetCamera->GetCameraTags().ToStringSimple());
 	}
 
 	GEngine->DestroyWorldContext(World);
@@ -678,10 +675,8 @@ bool FComposableCameraModifierPerPropertySelectionTest::RunTest(
 	const FComposableCameraModifierUpdateResult CustomRemovalResult =
 		Manager->GetModifierData().UpdateEffectiveModifiers(
 			CameraAndNode.Camera);
-	TestTrue("Equal-priority Custom removal prefers desired property Enter",
-		!CustomRemovalResult.bRequiresCameraReactivation
-			&& CustomRemovalResult.ModifierTransition
-				== ModifierC.Asset->OverrideEnterValueTransition.Get());
+	TestTrue("Equal-priority Custom removal prefers in-place update without camera reactivation",
+		!CustomRemovalResult.bRequiresCameraReactivation);
 	return true;
 }
 
@@ -759,12 +754,10 @@ bool FComposableCameraInPlaceModifierTransitionsLivePinValuesTest::RunTest(
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	AComposableCameraCameraBase* Camera =
-		World->SpawnActor<AComposableCameraCameraBase>(
-			AComposableCameraCameraBase::StaticClass(), FTransform::Identity);
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 	UComposableCameraCameraOffsetNode* Node =
 		NewObject<UComposableCameraCameraOffsetNode>(Camera);
-	Camera->CameraNodes.Add(Node);
+	Camera->GetCameraNodes().Add(Node);
 
 	FComposableCameraRuntimeDataBlock RuntimeData;
 	RuntimeData.Storage.SetNumZeroed(sizeof(FVector));
@@ -848,18 +841,16 @@ bool FComposableCameraInPlaceModifierAppliesToEveryMatchingNodeTest::RunTest(
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	AComposableCameraCameraBase* Camera =
-		World->SpawnActor<AComposableCameraCameraBase>(
-			AComposableCameraCameraBase::StaticClass(), FTransform::Identity);
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 	UComposableCameraCameraOffsetNode* NodeA =
 		NewObject<UComposableCameraCameraOffsetNode>(Camera);
 	UComposableCameraCameraOffsetNode* NodeB =
 		NewObject<UComposableCameraCameraOffsetNode>(Camera);
 	UComposableCameraPivotRotateNode* PivotNode =
 		NewObject<UComposableCameraPivotRotateNode>(Camera);
-	Camera->CameraNodes.Add(NodeA);
-	Camera->CameraNodes.Add(NodeB);
-	Camera->CameraNodes.Add(PivotNode);
+	Camera->GetCameraNodes().Add(NodeA);
+	Camera->GetCameraNodes().Add(NodeB);
+	Camera->GetCameraNodes().Add(PivotNode);
 
 	UComposableCameraNodeModifierDataAsset* Asset =
 		NewObject<UComposableCameraNodeModifierDataAsset>(Camera);

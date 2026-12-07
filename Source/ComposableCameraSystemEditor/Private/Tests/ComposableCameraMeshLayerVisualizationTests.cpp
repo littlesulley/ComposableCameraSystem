@@ -126,8 +126,9 @@ namespace
 				if (VisualizationPatchArea(Patch) <= 1.e-3) { continue; } // FVector3f cut roundoff.
 				for (int32 Index = 1; Index + 1 < Patch.LocalVertices.Num(); ++Index)
 				{
+					// Skip FVector3f-quantized collinear boundary slivers in polygon fan triangulation (matches patch threshold above).
 					if (FMath::Abs(FVector::CrossProduct(Patch.LocalVertices[Index] - Patch.LocalVertices[0],
-						Patch.LocalVertices[Index + 1] - Patch.LocalVertices[0]).Z) <= UE_DOUBLE_SMALL_NUMBER) { continue; }
+						Patch.LocalVertices[Index + 1] - Patch.LocalVertices[0]).Z) * 0.5 <= 1.e-3) { continue; }
 					const FVector Center = (Patch.LocalVertices[0] + Patch.LocalVertices[Index] + Patch.LocalVertices[Index + 1]) / 3.0;
 					if (!CellCoversPoint(Target, Patch.LayerIndex, Center)) { return false; }
 				}
@@ -1126,7 +1127,8 @@ bool FComposableCameraMeshLayerPIEProgressiveMeshTest::RunTest(const FString&)
 		TestEqual(TEXT("Only the document's first publication uses a small startup chunk"),
 			LaterTileChunks[0].Indices.Num(), PIEPreviewChunkTriangleCount * 3);
 		DestroyPIEPreviewActor(Preview.Get());
-		TestFalse(TEXT("Completed preview cleanup unregisters persistent chunks"), FirstComponent->IsRegistered());
+		const UDynamicMeshComponent* RawFirstComponent = FirstComponent.Get(/*bEvenIfPendingKill=*/true);
+		TestTrue(TEXT("Completed preview cleanup unregisters persistent chunks"), RawFirstComponent && !RawFirstComponent->IsRegistered());
 
 		Input = Source;
 		Projection.Begin(MoveTemp(Input));
@@ -1583,7 +1585,9 @@ bool FComposableCameraMeshBudgetedCoverageTest::RunTest(const FString&)
 	BuildAuthoringVisualization(Data, Layers, Full);
 	TestTrue(TEXT("Erase holes and exposed lower Layers match full coverage"), SameResolvedVisualization(Cached, Full));
 	const int32 FirstGrowth = Data.TriangleLayerIds.Num();
-	AddMeshVisualizationTriangle(Data, Layers[0].LayerId, 0.0f, FVector2D(100000, 100000)); Index.Append(Data, FirstGrowth);
+	AddMeshVisualizationTriangle(Data, Layers[0].LayerId, 0.0f, FVector2D(100000, 100000));
+	Data.TriangleShapeIds.SetNum(Data.TriangleLayerIds.Num());
+	Index.Append(Data, FirstGrowth);
 	const FBox2D Growth(FVector2D(100000, 100000), FVector2D(100100, 100100));
 	Update.Begin(Data, Layers, Cached, &Growth, &Index, FirstGrowth); Complete(); BuildAuthoringVisualization(Data, Layers, Full);
 	TestTrue(TEXT("Large growth keeps the exact full-regrid fallback"), Update.GetStats().bFullRebuild && SameResolvedVisualization(Cached, Full));

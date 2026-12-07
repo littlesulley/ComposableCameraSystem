@@ -1,6 +1,6 @@
 # ComposableCameraSystem Tech Notes
 
-Updated: 2026-12-06
+Updated: 2026-12-07
 
 Purpose: compact implementation reference. Keep this file current when code
 patterns, public APIs, hot-path rules, node catalogs, or gotchas change.
@@ -9,9 +9,13 @@ patterns, public APIs, hot-path rules, node catalogs, or gotchas change.
 
 Runtime module: `Source/ComposableCameraSystem`
 
-- `Core`: PCM, context stack, director, evaluation tree, runtime data block,
-  parameter block, type-asset instantiation.
-- `Cameras`: runtime camera actor and camera type asset interfaces.
+- `Core`: PCM, context stack, director, evaluation tree, unified non-Actor camera
+  evaluator (`FComposableCameraEvaluator`), lightweight Gameplay camera handle
+  (`UComposableCameraInstance`), compiled layout, runtime data block, parameter
+  block, type-asset instantiation.
+- `Cameras`: `FComposableCameraPose` (with pooled COW `PostProcessPayload`),
+  legacy non-spawned `AComposableCameraCameraBase` CDO schema, and camera type
+  asset interfaces.
 - `Nodes`: camera and compute node implementations.
 - `Transitions`: transition data asset and transition classes.
 - `Modifiers`: PCM-level modifier manager.
@@ -117,12 +121,19 @@ values.
 
 Maps:
 
-- `Values`: POD bytes or a canonical ObjectReference plus serialized format marker.
+- `Values`: POD bytes (`TArray<uint8, TInlineAllocator<96>>` — zero heap
+  allocation up to `FTransform` 96 B) or a canonical `ObjectReference` plus
+  serialized format marker.
 - Generic POD entries additionally retain a reflected `StructType` identity.
 - `ActorValues`.
 - `ObjectValues`.
 - `StructValues`.
 - `DelegateValues`.
+
+`Reserve(Num)` pre-sizes only `Values` so parallel maps stay zero-alloc until
+used, `RemoveValue` skips hash probes on empty maps, and `Reset()` clears all
+entries while retaining bucket capacity for zero-alloc per-frame Sequencer reuse
+(`UComposableCameraLevelSequenceComponent::ReusableEvaluationBlock`).
 
 The struct opts into manual reference collection. Keep that trait if maps or
 delegate targets change.
@@ -160,8 +171,9 @@ Blueprint wildcard setter caveat:
 
 ## 5. Type Asset Build
 
-`ApplyParameterBlock` is the initialization API: authored defaults and internal
-variables are applied once to a new block. `ApplyParameterInputs` is the runtime
+`InstantiateCompiledDataBlock` is the initialization API: pre-baked authored defaults
+and internal variables are copied from `SeedStorageWithVariables` and caller overrides
+are layered once on a new block. `ApplyParameterInputs` is the runtime
 update API: it writes only supplied exposed parameters/variables and never
 reinitializes internal variables. Legacy Sequencer camera and patch evaluators,
 plus active-Patch parameter updates, use the latter. Omitted inputs retain their
@@ -171,14 +183,14 @@ current value; an explicitly supplied typed null is still an update.
 
 Build responsibilities:
 
-- validate node templates.
-- assign and deduplicate node GUIDs.
-- build exposed parameter, internal variable, and exposed variable layouts.
-- build main and compute runtime data layouts.
-- build pin connection maps.
-- build full execution chains.
-- bind delegate pins.
-- apply parameter block values.
+- validate node templates and pin compatibility (`CollectBuildMessages`).
+- lower editor-only `VariableNodes` Get-wires into cooked `CompiledVariableReads` (`RebuildCompiledVariableReads`, also run in `PreSave` and `PostLoad`).
+- compile immutable `FComposableCameraCompiledLayout` (`GetCompiledLayout`):
+  - pre-parse all per-instance `DefaultValueOverride`, `InternalVariables`, and `ExposedVariables` strings into `SeedStorageWithVariables` / `SeedStructSlotsWithVariables`.
+  - pre-compute orphan-node bitmasks (`ActiveCameraNodeMask` / `ActiveComputeNodeMask`).
+  - fold 3-tier input-pin priority (`Wired/GetVar > Exposed > DefaultOverride`) into contiguous `FComposableCameraCompiledPinCopyOp` slices per node and output pins into `FComposableCameraCompiledOutputPinSlot` slices.
+  - pre-resolve `SetVariable` source/target offsets into `Copy*Slot` steps and lower stateless Math nodes (`Scalar`, `Clamp`, `Remap`, `Lerp`, `Select`, `FloatToDouble`, `DoubleToFloat`) into inline `FComposableCameraCompiledMathPayload` steps.
+  - in `WITH_EDITOR`, `ComputeAuthoringFingerprint()` automatically invalidates and recompiles `CachedCompiledLayout` if C++ tests or editor tools mutate asset arrays directly without calling `Build()`.
 
 Activation path:
 
@@ -188,10 +200,11 @@ Blueprint/K2/DataTable
   -> Director spawns camera
   -> Camera.Initialize
   -> ConstructCameraFromTypeAsset
-       -> duplicate node templates
-       -> build runtime data block
-       -> apply params/delegates
-       -> assign nodes/chains
+       -> fetch TypeAsset->GetCompiledLayout()
+       -> duplicate reachable node templates (via ActiveCameraNodeMask)
+       -> InstantiateCompiledDataBlock (Memcpy SeedStorageWithVariables + apply caller overrides)
+       -> apply delegate bindings
+       -> attach CompiledPinCopyOps / CompiledOutputPins slices & CompiledLayout
   -> modifiers
   -> FinishSpawning
   -> evaluation tree activation
@@ -265,13 +278,20 @@ immediate; null Replace preserves the legacy priority rule by selecting desired
 Enter when desired priority is at least previous priority, otherwise previous
 Exit. Duration zero expresses an explicitly immediate Replace.
 
-The in-place state duplicates one baseline node per affected runtime node and
-caches one binding per checked property. Binding construction performs all
-reflection and pin discovery. Per-frame work uses cached `FProperty*`, field
-offset, pin identity, blend kind, transition weight, and source/target node
-snapshots. Each binding also stores its current winning Modifier and asset, so
-one runtime node may be driven by several assets without sharing transition
-state. Multiple nodes of the same exact class receive separate states.
+The in-place state caches one binding per checked property without cloning whole
+camera nodes (`DuplicateObject` on nodes is never used). Instead, each binding
+stores compact per-property `FComposableCameraModifierPropertyValue` snapshots
+(`BaselineValue` and transition `SourceValue`, using 96-byte inline `PodBytes`
+for scalars/vectors/transforms/PODs, reflected `TObjectPtr<UObject>` /
+`FInstancedStruct` for objects/non-POD structs, and `TFieldPath`-guarded
+storage for rare generic properties). Binding construction performs all
+reflection and pin discovery, pre-classifying `EComposableCameraModifierValueKind`
+for direct `FieldOffset` reads and writes. Once a binding settles into
+`Phase == Active` (`Weight == 1.0`), `bTargetApplied` short-circuits steady-state
+per-frame writes and `OnModifierPropertyChanged` callbacks until the next
+transition edge. Each binding also stores its current winning Modifier and
+asset, so one runtime node may be driven by several assets without sharing
+transition state. Multiple nodes of the same exact class receive separate states.
 
 Pin-backed bindings register an in-place pin/property identity on the node.
 `ResolveAllInputPins` continues to skip the owned field, while explicit
@@ -306,8 +326,6 @@ calls `ReconcileInPlaceEffectiveModifiersFromAssets` with the
 `ReconcileInPlaceModifiersFromAssets(T_NodeModifier)` and
 `ReconcileInPlaceModifiers(T_NodeModifier, Transition)` signatures remain
 unambiguous source-compatibility paths for focused tests and external C++.
-`FComposableCameraModifierUpdateResult::ModifierTransition`
-remains only a compatibility summary and no longer drives PCM evaluation.
 Reflection, node duplication, and binding-array growth happen only on Modifier
 selection edges, never inside camera/node evaluation.
 
@@ -383,7 +401,7 @@ cold path and evicts dead class keys. Readers retain a shared table owner while
 using it. This protects the native table, not old FProperty memory across an
 arbitrary Blueprint compile. Normal unchanged-layout lookup does not allocate.
 
-`AComposableCameraCameraBase::TickCamera` is memoized per `GFrameCounter`.
+`FComposableCameraEvaluator::TickEvaluator` (forwarded by `UComposableCameraInstance::TickCamera`) is memoized per `GFrameCounter`.
 
 Camera tick:
 
@@ -587,8 +605,10 @@ If the subject actor cannot be captured or disappears, the transition returns
 the driving pose. If `DrivingTransition` is unset, it logs and falls back to the
 target pose.
 
-`UComposableCameraPathGuidedTransition` also uses the base cached PCM when it
-initializes its temporary intermediate camera. It must not ask the Blueprint
+`UComposableCameraPathGuidedTransition` uses the base cached PCM when it
+initializes its non-Actor `FComposableCameraEvaluator` (`Inertialized` mode) and
+evaluates `FSplineCurves` + `FTransform` directly in `Auto` mode (zero `SpawnActor`
+or transient `USplineComponent` creation). It must not ask the Blueprint
 library for player index 0, because the active PCM can belong to a different
 local player.
 
@@ -613,8 +633,8 @@ No transition callback selects pending entries by ContextName.
 
 ContextStack::Evaluate re-finds its evaluated entry by Director identity after
 Director::Evaluate returns. OnDestroyed can remove or reorder entries during
-tree cleanup. Only that surviving entry receives LastPose; auto-pop also checks
-that it remains top. Callback-added/reordered roots can finish cleanup on a later
+tree cleanup. Auto-pop checks that the evaluated entry survives and remains top.
+Callback-added/reordered roots can finish cleanup on a later
 pass. The stack does not recursively evaluate a new top in the same call.
 
 DemoteNonTopTransientContextsToPending snapshots weak Director identities in
@@ -631,9 +651,9 @@ Runtime path:
 ```text
 AddPatch
   -> resolve activation params from per-call overrides + asset defaults
-  -> spawn transient evaluator camera
-  -> Initialize(nullptr)
-  -> ConstructCameraFromTypeAsset
+  -> construct non-Actor FComposableCameraEvaluator (zero SpawnActor)
+  -> BindContext(nullptr, PatchInstance)
+  -> BuildFromTypeAsset
   -> insert by layer index
 
 Director::Evaluate
@@ -721,15 +741,15 @@ Main types:
 
 LS component rules:
 
-- Creates an internal transient `AComposableCameraCameraBase`.
-- Initializes with `Manager=nullptr`.
-- Suppresses actor tick.
+- Creates an internal non-Actor `FComposableCameraEvaluator` (`InternalEvaluator`, zero `SpawnActor`).
+- Initializes with `InManager=nullptr, InContextOwner=this`.
+- On discontinuous seek (`bReset=true`) with unchanged TypeAsset & `EvaluationRevision`, calls `InternalEvaluator->ResetState` in place (zero `SpawnActor`, zero `DuplicateObject`).
 - Rebuilds parameter/variable bags from the TypeAsset.
 - Reapplies bags to runtime data each tick.
-- Applies shot overrides before `TickCamera`.
-- Applies patch overlays after `TickCamera`.
+- Applies shot overrides before `TickEvaluator`.
+- Applies non-Actor patch overlay evaluators after `TickEvaluator`.
 - Projects final pose to `UCineCameraComponent`.
-- Destroys internal camera and overlay evaluators on unregister/end play.
+- Releases internal evaluator and overlay evaluators (`StopEvaluation` + `TeardownNodes`) on unregister/end play, and walks all evaluator references in `UComposableCameraLevelSequenceComponent::AddReferencedObjects`.
 
 Hot-path asset resolution:
 
@@ -737,9 +757,14 @@ Hot-path asset resolution:
 - Eval path does not call blocking `LoadSynchronous`.
 - Null cached transition means hard cut / no blend.
 
+Camera Instance Track (`UMovieSceneComposableCameraInstanceTrack`):
+
+- Stores `UComposableCameraInstanceData` (`FInstancedPropertyBag` defaults + `SubjectId`-keyed Sequencer bindings); sibling parameter tracks store native `Double`/`Integer`/`Bool` MovieScene channels via dynamic channel proxies.
+- Steady-state evaluation writes typed runtime slots directly without constructing temporary `FComposableCameraParameterBlock` maps; discontinuities (scrub/jump/backward play or editor Subject invalidation) trigger cold-sample state reset with `DeltaTime = 0`.
+
 ## 13. Shot Solver
 
-Core types:
+Core types (`Public/Math/ComposableCameraShotSolver.h` + `Private/Math/ComposableCameraShotSolver.cpp`):
 
 - `FComposableCameraTargetInfo`.
 - `FComposableCameraShotTarget`.
@@ -1150,7 +1175,7 @@ Rewind provider technique:
   thickness from `Thickness`, frustum scale from `Thickness` with a fallback of
   1.0, and plane center / normal / extents from `A`, `B`, and `Extent.X/Y`.
   The active-camera frustum synthesized by the extension uses scale 1.0 to
-  match `AComposableCameraCameraBase::DrawCameraDebug`; do not use the larger
+  match `FComposableCameraEvaluator::DrawDebug`; do not use the larger
   Blueprint camera helper scale. Rewind sphere labels are projected with
   `UCanvas::Project` and drawn with `FCanvasTextItem`; do not use
   `DrawDebugString` there because it writes through `AHUD::AddDebugText`, and
@@ -2075,6 +2100,17 @@ Assume these are hot:
 Rules:
 
 - No heap allocation unless pre-reserved or justified.
+- Never pass `FComposableCameraPose` by value; always pass by `const&` / `&`.
+  `FComposableCameraPose` stores post-process overrides in a pooled Copy-on-Write
+  `TSharedPtr<FPostProcessSettings>` (`EnsureMutablePostProcessSettings` /
+  `SetPostProcessSettings` / `GetPostProcessSettings`) so steady-state post-process
+  cameras and transitions do not allocate per frame and non-PP cameras pay zero cost.
+- Native C++ camera nodes and transitions dispatch `OnFirstTickNode_Implementation`,
+  `OnTickNode_Implementation`, `OnBeginPlay_Implementation`, and `OnEvaluate_Implementation`
+  directly via vtable using cached `PostInitProperties` flags; only Blueprint subclasses
+  use `ProcessEvent`.
+- Nodes that override `OnPreTick` or `OnPostTick` MUST also override `WantsPreTick()`
+  or `WantsPostTick()` to return `true`; `InitializeNodes` skips `PreTickNodes` / `PostTickNodes` registration otherwise.
 - No `LoadSynchronous`.
 - No FString formatting in per-frame loops.
 - No container mutation that can reallocate during iteration.
@@ -2121,8 +2157,20 @@ Rules:
 - Custom Modifier callbacks use the reserved `NAME_None` whole-node lane. They
   cannot safely participate in property composition because Blueprint side
   effects do not declare the fields they mutate.
-- A patch evaluator is a transient camera actor, not a node grafted into the
-  main camera.
+- All runtime camera evaluation (Gameplay `UComposableCameraInstance`,
+  `UComposableCameraPatchInstance`, `UComposableCameraLevelSequenceComponent`,
+  `UComposableCameraMixingCameraNode` children, and `UComposableCameraPathGuidedTransition`)
+  runs through `FComposableCameraEvaluator` with zero `World->SpawnActor<AComposableCameraCameraBase>`.
+  `UComposableCameraImpulseResolutionNode` hosts a `UComposableCameraImpulseSphereComponent`
+  on `PCM` / context `AActor` / `WorldSettings` (never on a spawned camera actor) and resolves
+  overlaps via `Cast<UComposableCameraImpulseSphereComponent>(OtherComp)`.
+- Nodes must not assume `GetOwningCamera()` (`UComposableCameraInstance*`) is non-null:
+  inside Patches, Level Sequence evaluators, `MixingCameraNode` children, and
+  `PathGuidedTransition`, nodes run directly under `FComposableCameraEvaluator`
+  (`GetOwningEvaluator() != nullptr`, `GetOwningCamera() == nullptr`). Use
+  `UComposableCameraCameraNodeBase` helpers (`GetWorld()`, `GetEvaluatedCameraPose()`,
+  `GetLensViewConfig()`, `SetLastTickFramingFailed()`, `GetOwningCameraTags()`)
+  instead of dereferencing `OwningCamera` directly.
 - Patch activation override booleans are semantic. Zero is a valid value.
 - Sequencer shot override can arrive after component tick; first-entry path must
   invalidate tick cache and evaluate at zero delta.
@@ -2202,9 +2250,9 @@ Rules:
 - Do not mix `TObjectPtr<T>` and raw `T*` in a conditional expression. Call
   `.Get()` first, or use explicit branches when returning `TSubclassOf<T>` from
   a `UClass*`. In UE 5.6, include `PropertyHandle.h` for `IPropertyHandle`.
-- Type-asset identity fields are copied after camera `Initialize()`. Any cache
+- Type-asset identity fields are copied after evaluator `Initialize()`. Any cache
   derived from `CameraTags` must refresh at the copy site; use
-  `AComposableCameraCameraBase::RefreshCameraTags()` rather than updating the
+  `FComposableCameraEvaluator::RefreshCameraTags()` rather than updating the
   container and cached trace label independently.
 - UE module dependencies are not linker-transitive. A module that directly
   calls exported `FGameplayTagContainer` / `FGameplayTagQuery` methods must list
@@ -2220,6 +2268,60 @@ Rules:
   be destroyed. Gate every shutdown-time `GLevelEditorModeTools()` access with
   `!IsEngineExitRequested()`; otherwise the accessor emits an ensure and
   recreates a mode manager during teardown.
+- NEVER call `AActor::Destroy()` or `UPrimitiveComponent::SetMaterial()` inside
+  `UObject::BeginDestroy()`. UE asserts `!IsGarbageCollecting()` inside
+  `UWorld::DestroyActor`, and companion UObjects may already be unreachable.
+  Use `UComposableCameraCameraNodeBase::OnTeardown()`,
+  `UComposableCameraTransitionBase::OnTransitionRetired()`, or
+  `!IsGarbageCollecting()` guards instead.
+- All runtime debug HUD/overlay TUs (`ComposableCameraDebugPanel.cpp`,
+  `ComposableCameraShotZoneOverlay.cpp`, `ComposableCameraDebugDumpCommands.cpp`)
+  must be wrapped in `#if !UE_BUILD_SHIPPING`; `Slate`, `SlateCore`, and
+  `ApplicationCore` belong only in non-Shipping `PrivateDependencyModuleNames`.
+- `TickNode(DeltaTime, CurrentCameraPose, OutCameraPose)` is frequently called
+  with the same `FComposableCameraPose` lvalue for both parameters (`TickNode(dt, Pose, Pose)`).
+  Keep the address-equality snapshot inside `TickNode` so `OnTickNode_Implementation`
+  never sees `CurrentCameraPose` alias `OutCameraPose`.
+- Any C++ node overriding `OnPreTick` or `OnPostTick` must also override
+  `WantsPreTick()` / `WantsPostTick()` to return `true`; opted-out nodes are excluded
+  from `Evaluator.PreTickNodes` / `Evaluator.PostTickNodes` at `InitializeNodes()`.
+- `UEdGraph` subclasses MUST initialize `Schema` in their C++ constructor
+  (`UComposableCameraNodeGraph::UComposableCameraNodeGraph()` sets
+  `Schema = UComposableCameraNodeGraphSchema::StaticClass()`). Any `SGraphNode`
+  instantiated over a `UEdGraph` with null `Schema` crashes in
+  `FNodeTextCache::SetCachedText` (`EdGraphNodeUtils.h:59`).
+- Headless Editor tests calling `ISequencerModule::CreateSequencer(Params)` MUST
+  assign `Params.SpawnRegister = MakeComposableCameraTestSpawnRegister()` AND
+  bind `Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(World)`
+  (via a `TAttribute<UObject*>::FGetter` delegate, NEVER a plain `UObject*`
+  value). In UE 5.6, `FSequencer::UpdateCachedPlaybackContextAndClient()` checks
+  `PlaybackContextAttribute.IsBound()` on every `ForceEvaluate()` and wipes
+  `CachedPlaybackContext` to `nullptr` when unbound.
+- Top-level `UPROPERTY(Category = InputParameters)` fields on camera nodes are
+  NOT auto-declared as pins by reflection (unlike `Instanced` subobject fields);
+  each input property that participates in `NodePinOverrides`, exposure, or
+  `LiveEdit` `ApplyToAsset` MUST be declared in `GetPinDeclarations_Implementation`
+  (use `bDefaultAsPin = false` for Details-only settings such as `Enum` mode
+  selectors).
+- In UE 5.6 (`ShouldAlwaysLoadPackageAsync`), `LoadPackage` resolves disk assets
+  via `FPackagePath::GetPackageFName()`, NOT unmounted `FPackagePath::FromLocalPath`
+  paths under `UserTempDir()`. Save/reload persistence tests must write temporary
+  packages under a mounted root (e.g., `/Game/__CCSTemp*`) and delete the file
+  on scope exit.
+- `TWeakObjectPtr::operator->()` calls `Get(/*bEvenIfPendingKill=*/false)` and
+  returns `nullptr` as soon as `DestroyActor()` marks an actor or its owned
+  components as Garbage. Use `WeakPtr.Get(/*bEvenIfPendingKill=*/true)` when
+  asserting post-destruction component unregistration before GC.
+- Test fixtures assigning `PC->PlayerCameraManager = PCM` MUST call
+  `PCM->InitializeFor(PC)` and clear `PC->PlayerCameraManager = nullptr` on
+  scope exit. Engine `FTSTicker` callbacks (`Nanite::FSkinningSceneExtension`)
+  query `GetPlayerViewPoint()` -> `FTViewTarget::CheckViewTarget(PCOwner)` and
+  assert `check(OwningController)` when `PCOwner` is null.
+- In UE 5.6, `SWidget::Prepass_Internal` updates `EnabledStateAttribute` only on
+  child widgets (never on a rootless `this`) and skips descending into
+  `EVisibility::Collapsed` subtrees. Wrap standalone widgets in `SBox` before
+  `SlatePrepass()`, and do not assert `IsEnabled()` on children inside a
+  `Collapsed` container.
 
 ## 22. Build and Verification
 
@@ -2696,8 +2798,11 @@ Editor technique:
   actor data remains applied, and prevents repeated no-op actor transactions.
   Editor-wide Undo and unrelated package dirty state are never reset.
 - `ComposableCameraMeshLayerShapes.cpp` validates simple outlines, removes
-  redundant collinear points, normalizes winding, and calls GeometryCore's
-  `PolygonTriangulation::TriangulateSimplePolygon(..., false)`. GeometryCore is
+  redundant collinear points, normalizes winding to CCW, and triangulates via
+  `TriangulatePreparedOutline` using an inclusive edge/diagonal containment test
+  (`PointInOrOnTriangle2D`, avoiding GeometryCore `PolygonTriangulation`'s strict
+  `TTriangle2::IsInside`, which clips across collinear reflex vertices and emits
+  degenerate triangles). GeometryCore remains
   an editor-private module dependency. Longest-edge subdivision preserves the
   outline and bounds sampling edges by ShapeSampleSpacing. A preflight limit of
   16384 leaves rejects excessive work before collision traces; outlines cap at
@@ -3018,7 +3123,10 @@ Editor technique:
   AdvancePainting runs once per GFrameCounter across viewports, with a shared soft
   4 ms budget for projection, clipping and ready preview publication. Samples run
   FIFO with no overwrite, interpolation or spacing change. FEraseGeometryBuild
-  yields between descending original candidates; index refresh and Shape masks
+  yields between descending original candidates for O(1) swap-removal while
+  buffering cut fragments and appending them in ascending original triangle order
+  at completion so same-Layer overlap precedence outside `ChangedBounds` matches
+  full rebuilds; index refresh and Shape masks
   finalize only after all candidates. Coverage is independently owned by
   FMeshLayerStrokeCoverage: completed source mutations capture compact new-triangle
   tails or indexed regional candidates in ascending original order, with full
@@ -3605,368 +3713,3 @@ Update this document when:
 - changing hot-path behavior.
 - discovering a new recurring gotcha.
 - making stale comments or docs materially wrong.
-
-## Camera Instance channel/storage techniques — 2026-10-12
-
-- Configuration belongs to UMovieSceneComposableCameraInstanceTrack.Instance.
-  Section Channels use native Double/Integer/Bool channels and a dynamic channel
-  proxy. Reallocation, duplication, loading and Undo must invalidate/rebuild the
-  proxy; never retain handles into the old TArray. MovieScene's base MoveSection
-  offsets keys through this proxy.
-- Channel paths are typed: number, integer, boolean or object. Numeric channels
-  reject nonfinite keys; integer channels reject values outside int32. A changed
-  field type preserves its old channel as an orphan instead of reinterpreting it.
-  Reflection recursively exposes editable struct leaves; arbitrary arrays, maps,
-  strings, delegate pins and 64-bit integer animation are not supported. Shot
-  Targets are the explicit array exception, addressed by stable SubjectId.
-  Read reflected element widths through FProperty::GetElementSize(); direct
-  ElementSize access is deprecated in UE5.6.
-- CopyConfiguration is for transient evaluation and shares the immutable type.
-  CopyForAuthoring duplicates the inline built-in type into its destination.
-  External CameraTypeAssets remain references. InitializeFromType explicitly
-  seeds authored input and exposed-variable defaults after creating bag layouts.
-- Evaluation copies and field addresses are allocated/refreshed on activation or
-  signature changes. Full FFrameTime preserves subframe samples. ApplyInputs uses
-  typed runtime-slot writes; struct copies validate type, size and storage range.
-  A variable-sized struct can allocate if its authored content grows. No temporary
-  ParameterBlock is built on the new steady-state path. Existing node evaluation
-  costs and binding-cache population still follow their existing contracts.
-- Camera TrackInstance entity Owner must be the activation Section (UE5.6's field type is
-  TObjectPtr<UMovieSceneSection>), not the Track. The runtime groups root inputs by
-  class; this evaluator separates them by owning Track and sequence instance.
-  Overlapping intervals of one instance choose latest start, then later serialized
-  Section order. This is deterministic arbitration, not instance blending.
-- Persist binding IDs. Resolve against the current FSequenceInstance each sample,
-  checking the field's object class. Never persist a spawned actor/template as a
-  Subject. Output component ownership must match the evaluated Track.
-- Editor output maintenance runs in the existing transaction and skips
-  GIsTransacting. Creation has a reentrancy guard because MakeNewSpawnable sends
-  structural notifications. Never call global UndoTransaction to roll back an
-  asset drop; remove only objects created by that attempt.
-- Asset drop handlers must be mutually exclusive. UE5.6 Sequencer.cpp,
-  FSequencer::OnHandleAssetDropped, calls every registered editor and checks
-  !bWasConsumed when another HandleAssetAdded returns true. Registration order
-  is not priority or short-circuiting. InstanceTrackEditor owns ShotAsset and
-  CameraTypeAsset drops, excluding Patch subclasses. Legacy ShotTrackEditor
-  inherits the base false handler; existing legacy Sections and explicit menus
-  stay supported. A selected LSActor binding must not revive the old drop path.
-
-- Native hierarchy uses MovieScene.AddGivenTrack to move prototype owner Tracks
-  under their output binding. Presence checks must scan bindings as well as root
-  Tracks. A parameter lane resolves its owner through the same binding, so native
-  duplication of the complete binding preserves parameter membership without a
-  second serialized owner pointer. No generated folder is needed.
-- UE5.6 UMovieScene::GetObjectDisplayName is non-const. Binding labels, including
-  the Shot Editor breadcrumb and both Recent instance/Section descriptions, must
-  retain the mutable Scene pointer returned by GetTypedOuter. Prefer an explicit
-  UMovieScene* here; a const widget/host does not make its Outer UObject const.
-  RecentPresentation checks that both label lookups leave the Scene signature unchanged.
-- Parameter Sections do not import camera-evaluator entities. The Activation
-  evaluator samples sibling lanes, after restoring cached numeric defaults.
-  Scene signatures include sibling Section edits. A muted lane or a time gap must
-  not retain previous-frame sampled values. Parameter Section paste retargets the
-  stored input to its destination lane; evaluation is restricted to that input.
-  Multi-input activation Sections cannot be pasted as a parameter Section.
-  Parameter CreateNewSection starts at TRange<FFrameNumber>::All(); AddInterval
-  keeps it for the first lane Section, while explicit additional intervals and
-  Activation still use five seconds. Do not overwrite the first parameter range
-  with Activation's range. PostLoad enables infinite-range UI support on old
-  parameter Sections without changing bounds. MakeParameterSectionInfinite is
-  explicit, transactional and key-preserving; migrated prototype ranges remain.
-- Scalar channel metadata bCanCollapseToTrack enables the engine's native value
-  editor/key/navigation widgets. BuildOutlinerEditWidget supplies the separate
-  Add column. Double keys use the engine AddKeyToChannel/GetInterpolationMode
-  helpers, also for Auto Key.
-- FComposableCameraInstanceEditorSession is an FGCObject with a weak owner and
-  Sequencer plus GC-tracked sampled/baseline buffers. Quick pages and generic
-  Details share it. Source invalidation copies configuration and compiles field
-  addresses/defaults; commits refresh caches after possible collection/bag edits.
-  Time-only Refresh restores cached numeric defaults, samples channels and updates
-  baseline scalars in place. It neither copies configuration nor gathers fields.
-  ERefreshResult distinguishes None/Values/Source; only Source routes to structural
-  OnChanged and Root's Details/page refresh. Native numeric widgets read property
-  handles on demand (UE5.6 SPropertyEditorNumeric::OnGetValue), so replacing their
-  trees to update a number is unnecessary and causes scrubbing stalls/flashing.
-  Source/history/collection refreshes may still allocate outside gestures.
-  ShotAuthoringSession updates the adapter's weak Sequencer before Refresh using
-  its cached live resolver. Bind-time capture alone goes stale after LS reopens,
-  leaving preview live but CanEdit false and parameter values frozen. Compare
-  connection identity; only a replacement invalidates Signature and PendingInputs.
-  Force the first sample even if MovieScene signature and playhead time match.
-  Do not call Bind every Tick: that allocates buffers and reintroduces UI rebuilds.
-  Interactive preview allocation is editor-only and never
-  enters runtime MovieScene OnAnimate. Runtime caches restore scalar defaults
-  without constructing bags each frame.
-- Pending manually edited animated values feed TMovieSceneExternalValue through
-  a runtime-declared/editor-bound delegate. Module shutdown unbinds it; session
-  destruction removes its non-UObject registry entry. Native keying calls Modify
-  first, so this lookup must not reject a value merely because the Section/Scene
-  signature changed. Gate by pending input, instance, focused Sequence and time.
-- Native double-channel AddOrUpdateKey also requires OnGetCurrentValueAndWeight
-  when an external value exists. These custom evaluator channels have no property
-  instantiator entity; default UE5.6 interrogation ensures on missing System or
-  property definition (BuiltInChannelEditors.cpp, lines 164/185). Supply the keyed
-  Section's existing curve sample and weight 1, so recomposition writes the pending
-  input exactly. Never return the pending value as the old sample. Capture a weak
-  Section/input identity, not an address into reallocatable Channels. Empty curves
-  use the engine's external-value fallback. Integer/bool native paths are unchanged.
-- Typed Subject paths persist stable IDs. View samples never serialize resolved
-  actors; preview resolves binding IDs into a separate temporary evaluation copy.
-  Applying a preset preserves existing SubjectId as well as target configuration.
-- Sequence drafts use a GC-tracked InstanceData and owning Sequence in the authoring
-  session, not a parallel Shot asset schema. GetInstanceValues includes both drafts
-  and sampled Track views; only InstanceEditor commits animation. Collection edits
-  assign stable IDs/slots before binding them, and previews resolve into copies.
-  GetSequence/GetSequencer must also handle drafts without a Track outer. An
-  explicit unresolved draft binding suppresses isolated placeholder substitution.
-- InstanceDragDropOp subclasses the native asset transport with FAssetData for its
-  loaded transient snapshot; it does not register/save an asset. FGCObject retains
-  snapshot and originating Sequence. Track-area OnAllowDrop/OnDrop receives pointer
-  frame; blank space bubbles to SSequencer's asset path and HandleAssetAdded. UE5.6
-  SlateApplication::RoutePointerUpEvent clears the active drag pointer before
-  dispatch, so resolve this payload through a weak operation registry keyed by
-  snapshot identity, not GetDragDroppingContent. Expired/cancelled operations cannot
-  authorize another transient object. Asset handlers remain mutually exclusive.
-- A true OnAllowDrop result must fill FSequencerDragDropParams::FrameRange with
-  both bounds. UE5.6 SSequencerTrackAreaView initially passes an unbounded default
-  and copies a handled result into DropFrameRange; STrackAreaView::OnPaint reads
-  both endpoints without testing whether they are open. Use MakeCreationRange
-  for hover and actual creation so duration, frame rounding and overflow checks
-  agree. Rejected own drags still consumed to prevent native asset fallback use
-  a bounded empty [Frame, Frame) interval, never TRange::All/default construction.
-  This preview contract is separate from intentionally unbounded parameter Sections.
-- Reject drops into a different focused Sequence before any mutation. Native
-  blank-area drops already own a transaction; reuse the instance creation service
-  without globally undoing a caller's transaction. After success, force evaluation
-  at the created start and rebind the originating session only if it still edits
-  the captured source. Camera Cuts within the inserted interval are replaced.
-- UE5.6 MakeNewSpawnable's legacy actor path calls StaticDuplicateObject with
-  RF_AllFlags. Passing an RF_Transient staging actor therefore yields a transient
-  MovieScene template: the GUID/Cut save, but the template is omitted and reopening
-  reports a missing object template. SpawnableTemplate::MakePersistent clears that
-  flag on the stored actor and its components, then marks the package dirty; it
-  never makes the staging/live actor persistent. Both instance and legacy Shot
-  creation use this helper, as does adoption of existing owned templates.
-  Ensure repairs a null legacy template only when the existing native binding,
-  local OutputBinding and unique owning Activation agree. Construct a transactional
-  generic LSActor template under MovieScene, restore the instance driver/owner/type,
-  and mark it as a spawnable template without changing the binding or Cuts. Do not
-  fall through to new-binding creation for this known saved-data defect.
-  CameraInstance.OutputPersistence saves a real package to an isolated OS temporary
-  file, loads distinct objects with package remapping and checks camera resolution,
-  Cut/owner identity and parameter keys. RepairMissingOutputTemplate
-  checks old transient normalization, null-template recovery, read-only refusal,
-  retained locked Cuts/lanes and Undo/Redo. Both require IDE-side execution.
-- CanReplaceCameraCut shares read-only preflight across hover/Create/Duplicate:
-  reject locked active overlaps before creating an output. ReplaceCameraCut uses
-  TRange::Difference to retain zero/one/two old fragments, duplicating the original
-  section for a right remainder. Preserve binding and outer-edge easing; clear
-  easing on new internal boundaries. Modify old sections/owners/track in the same
-  transaction. Release affected ManagedCut references so OnDataChanged cannot
-  restore the old Activation-sized range. Remainders are authored references and
-  participate in existing output-orphan protection. Native RemoveSection fills
-  gaps by default: temporarily disable auto-management, rebuild sorted membership,
-  then restore the preference. Never invoke gap filling during interval replacement.
-  References checked: UE5.6 MovieSceneCameraCutTrack.cpp RemoveSection/AddSection,
-  MovieSceneSection.cpp SplitSection and Core Math/Range.h Difference. No engine
-  code copied. CutOverwrite/CutOverwriteRanges cover real creation and draft drop,
-  duplication, bounds, locks, ownership and Undo/Redo; execution remains IDE-side.
-- Managed Cut synchronization compares notification-time snapshots of both section
-  identities and ranges. A Cut range edit that differs from Activation clears
-  ManagedCut with Owner.Modify in the existing gesture transaction. Cache the Cut
-  even for multi-Activation owners; only automatic following needs a single
-  Activation. An Activation range edit with an unchanged Cut adds its target to
-  a local pending-range map. Prune conflicts against each peer's proposed range
-  (or its current range if not moving) until no further move is rejected, then
-  apply the remaining ranges. This handles adjacent batch moves and propagates
-  blocked moves without depending on binding traversal order for valid batches.
-  Equal group moves retain management. Neither changed means no range write.
-  CacheManagedCuts records weak identities on open, focus changes, data changes
-  and Undo/Redo, including notifications outside transactions. It neither dirties
-  restored data nor adds an Undo entry, and does not scan from idle Tick/evaluation.
-  New section identities prime a baseline. Native Cut auto-arrange changes to
-  adjacent sections count as authored edits too. Cleared management persists in
-  the existing property; no new serialized field or asset migration is needed.
-  UE5.6 EditToolDragOperations.cpp notifies during drag and after EndTransaction;
-  Sequencer.cpp PostUndo notifies and broadcasts OnActivateSequence (also for Redo).
-  ManualCutEditing covers Set Camera Cut, repeated drag notifications, trims,
-  Undo/Redo, restored following and explicit reset. ManagedCutFollowing covers
-  group moves, Activation-only edits, conflicts and unrelated notifications.
-  ManagedCutBatchMove covers several owners in both directions and blocked
-  dependency chains; MultiActivationCutOwnership covers direct edits before and
-  after reducing an instance to one Activation, including Undo/Redo.
-  These tests still require IDE/editor execution.
-- CanSetCameraCut checks editable focused ownership, enabled finite unlocked
-  Activation, gesture/transaction guards and the shared locked-overlap preflight.
-  CameraInstanceOutput::HasOwnedOutput is read-only: local top-level binding and
-  template component must both belong to the instance. SetCameraCut reuses
-  ReplaceCameraCut inside one transaction, never calls Ensure, and notifies after
-  commit so automatic repair cannot widen the Cut-only transaction. Correct
-  managed range/binding with no active conflict returns before creating Undo.
-  CameraInstance.SetCameraCut covers missing Cut/track, output reuse, overwrite,
-  one Undo after repeated requests, Redo, locked/read-only/foreign/unbounded
-  rejection. ClipActions exercises the actual panel action outside Activation.
-- ShotSubjectBinding::Inspect is an editor-only read query. Retained rows supply
-  weak class/required metadata; inspection uses the current session binding ID
-  and source-focused template context. No property-bag reflection or cached live
-  Actor pointer is added to runtime evaluation. GetMessage handles every status.
-  Local metadata can be read without an open Sequencer; resolution requires focus.
-  IsBoundToAnySpawnable handles legacy and UE5.6 custom binding references, where
-  FindSpawnable alone is insufficient. Locate re-inspects on click, uses native
-  SelectObject plus the public Outliner model/view to expand/scroll, or native
-  editor Actor selection/framing. Cross-Sequence GUIDs cannot select local rows.
-  GenericDraft checks diagnostics, custom Spawnable classification, respawn,
-  read-only binding navigation, no seek/write, missing and foreign binding IDs.
-  SubjectBindingPicker retains offline label and old Section assignment coverage.
-  Engine references: MovieSceneCommonHelpers.h IsBoundToAnySpawnable, ISequencer.h
-  GetOutlinerViewWidget/SelectObject, Sequencer's public ObjectBindingModelStorageExtension.
-- AutoSizedAction remains for standalone creation actions, using native caption
-  desired size and minimum dimensions. Clip uses SequenceAction instead: fill the
-  shared vertical column, center a wrapping STextBlock, and keep a 28-unit minimum
-  height with equal content padding. Create and Navigate / Duplicate subheadings
-  organize actions without another Current Clip card. ClipActionAlignment arranges
-  the actual tagged rows at 180/300/420 units and 1x/1.5x/2x DPI; SequenceActionWidth
-  retains coverage for content-sized actions elsewhere.
-- SequenceDragButton retains its native SButton mouse/click/drag handlers with
-  an Add at Playhead caption, an Icons.DragHandle SImage in a 16-unit box and
-  six-unit content padding. The content row is hit-test invisible and inherits
-  foreground tint. A wrapping description below stays outside the drag target.
-- The drag row and button both require IsSequenceDraft; MakeOperation enforces
-  the same rule so a bound instance cannot start an insertion through input fallback.
-  GetBoundClip checks MovieScene membership, then chooses active/first Activation
-  (or the legacy Section). Go to Clip selects that Section and frames its range
-  without seeking. Bound actions collapse for drafts and removed clips.
-- Use native Spawnable/Possessable SetName when initializing managed bindings.
-  UE5.6 FObjectBindingModel::Rename writes those names; MovieScene's
-  ObjectsToDisplayNames override is read first and would mask later Rename.
-  ClearLegacyDisplayName removes only overrides on instance-owned bindings at
-  attachment and once per newly focused editable Scene in the track editor's idle
-  Tick. Load-time normalization avoids an extra Undo transaction/package dirty;
-  MarkAsChanged invalidates already-open view caches once. Existing native names,
-  including renames hidden under the old override, are preserved. No per-frame
-  binding scan or repeated name formatting is added.
-  Root caches the owning Scene/signature and updates its retained HostNameLabel on
-  source/Undo changes, not on seeks. Loaded Recent entries resolve the live binding
-  name on menu creation; no background asset loads or history reorder are needed.
-  CameraInstance.Rename calls the actual engine binding model Rename, checks
-  header/Recent/Undo/Redo and unchanged text identity during scrubbing, and exercises
-  stale-override normalization and subsequent native renames.
-- Shot Editor Recent validates ownership via FShotEditorHistory::IsHostAvailable,
-  not FSoftObjectPath::IsValid or weak-pointer lifetime alone. A removed Track,
-  Section, replaced InstanceData or graph node can remain alive for Undo. Asset
-  deletion also clears asset flags before collection. Menu-open PruneUnavailable
-  resolves cold paths (checking package existence before loading), removes invalid
-  entries and refreshes renamed paths. CanExecute checks only live ownership;
-  click resolution validates again. Never call pruning/loading from Tick or seek
-  callbacks. Scratch drafts are excluded, transient hosts are never persisted, and
-  Save uses contiguous indices even when skipping entries. RecentHistoryValidity
-  uses a private in-memory history so regression checks do not overwrite user recents.
-- Recent presentation lives in private Widgets/ComposableCameraShotRecentMenu.
-  Describe snapshots live host metadata on menu opening, without loading referenced
-  Shot assets or retaining UObject pointers. Never parse the saved breadcrumb into
-  fields: all four supported host kinds have different ownership and rename rules.
-  MakeEntry uses constrained Slate text with ellipsis and full-text tooltips;
-  FMenuBuilder's custom-content AddMenuEntry keeps native selection, keyboard and
-  CanExecute behavior. Width is 460 Slate units; native scrolling caps height at
-  520. The current-host marker is independent of the preserved newest-first order.
-  RecentPresentation covers live asset/binding names, same-name asset folders,
-  Section labels/source modes/time bounds/rows, node ownership and long tooltips.
-- DuplicateAtTime captures sibling parameter tracks before creating a new binding
-  invalidates the MovieScene binding array. It preflights range/key offsets in int64,
-  duplicates the Track-owned data, clears inherited OutputBinding/ManagedCut, and
-  creates a fresh output. Duplicate sibling lanes are attached to that binding.
-  Rebuild each copied channel proxy, then use native MoveSection for both bounds
-  and keys; temporarily unlock only the copies, restoring their original lock state.
-  Open bounds stay open; interpolation/defaults and stable Subject IDs survive.
-  All activation intervals move relative to the selected anchor. The anchor
-  interval gets a new Cut using the shared replacement policy. One transaction
-  owns the complete edit; failures remove only newly created objects, never undo
-  unrelated history. Navigation works in read-only scenes; duplication does not.
-  The source need not be active at the destination playhead. Copy authored data,
-  not the transient sampled/pending editing buffer.
-- Sequence metadata is read-only: no destination-change/duration-commit delegates
-  or camera-ownership toggle. GetClipDuration derives seconds from the legacy
-  Section or instance Activation range and tick resolution, falling back to the
-  first Activation outside all intervals, then five seconds for drafts/unbounded
-  sources. Display and insertion share that value. Clip consolidates the existing
-  actions with their source-specific visibility/enabling and no explanatory footer.
-
-Reference reads for draft transport: UE5.6 GameplayCamerasEditor ObjectTreeDragDropOp
-(decorated operation lifetime/feedback), Sequencer SSequencer and
-MVVM/Views/SSequencerTrackAreaView (two drop routes), SlateApplication pointer-up
-dispatch, and CoreUObject AssetData (loaded transient object transport). Engine
-files are read-only; gameplay-cameras-reference skill is absent from this workspace.
-
-Source-review tests: ComposableCameraSystem.CameraInstance.NativeChannels,
-SubjectIdentity, DuplicateOwnsData, GenericDefaultsAndInputs, AssetDropOwnership,
-NativeHierarchy, SampledEditing, GenericEditor, ScrubRetainsControls,
-NativeManualKey, InfiniteParameterSection, SequenceDraft, ClipActions and ShotEditor.SequenceActionWidth.
-ClipActions checks draft/bound/readonly action states, selection without seeking,
-independent output/configuration, retained Subject IDs, multiple activation offsets,
-unbounded curves, interpolation, Undo/Redo and rejection of key-time overflow.
-The new tests cover binding membership,
-parameter curves/gaps/muting, sampled Shot Editor reopening, Auto Key versus
-manual pending values, default/preset preservation and missing Subject bindings.
-ScrubRetainsControls exercises the real Root and deferred native generator ticks,
-checking current native handle values and retained row identities during forward
-and reverse scrubs, then collection refresh and Undo/Redo. GenericEditor also
-checks property-bag address stability and absence of structural seek notifications.
-NativeManualKey resolves a real bound managed actor and calls the native
-MovieSceneTools numeric keying entry, including Modify-before-capture, first key,
-existing-curve updates, Undo/Redo and coexistence with Auto Key. InfiniteParameterSection
-checks unbounded defaults and transactional conversion of existing bounded keys.
-Tests added, not executed. Successful drag dispatch, native key-button capture,
-output lifecycle and MRQ still require IDE/editor integration checks. This work
-does not certify first-frame Camera Cut/render ordering. The following ordinary-type
-extension adds source-interface checks and cold resets, still pending IDE execution.
-
-### Ordinary drafts, interface retention and cold resets — 2026-11-17
-
-- InstanceData.RefreshTypeInterface compares both candidate bags before migration:
-  name, value type, referenced type and container shape must survive. Keep old bags
-  and slots intact on any incompatible field. PostLoad uses this gate; never call
-  destructive RebuildBagsFromTypeAsset blindly on an existing instance. Additions
-  seed new fields only. UE5.6 MigrateToNewBagStruct copies by descriptor GUID, not
-  name: fresh layouts may generate fresh GUIDs. After validation, explicitly copy
-  old named properties with CopyCompleteValue into the candidate, then swap bags.
-  Actor references are cleared; Subjects remain authoritative.
-- TypeAsset's process-local revision advances on Build (also graph sync), property
-  changes and Undo. Evaluation/editor copies cache type+revision. InstanceData Undo
-  invalidates that cache because serialized bags can revert independently. Native
-  menus inspect a refreshed temporary copy; commits migrate defaults transactionally
-  before creating the first parameter lane for a newly exposed input. Adding sibling
-  lanes must not replace already-current bags while Commit holds default-field pointers.
-- GatherFields compiles required-Actor metadata alongside property/value pointers.
-  Runtime resolves binding objects into evaluation copies, clearing missing Actors;
-  it withholds output when a required Actor is unavailable. These checks do not add
-  per-frame reflection, strings or growing containers.
-- FComposableCameraInstanceTime shares sequence/subframe delta and repeated-time
-  handling. Stopped alone does not reset runtime samples. Jump/scrub/step, backwards
-  time and invalidation reset with dt=0. Generic reset reconstructs nodes, including
-  custom node state, rather than clearing only TickCamera's cache. This explicitly
-  allocates on discontinuities/authoring invalidation; continuous playback reuses
-  evaluators/bags/compiled fields. No checkpoint cache or warm-up replay is added.
-- In editor builds, the instance TrackInstance subscribes to OnObjectPropertyChanged
-  in OnInitialize and removes the subscription in OnDestroyed. A change on a
-  currently resolved Subject Actor or its subobject sets the existing bReset flag.
-  The next same-time evaluation cold-samples once; the callback does not call
-  ForceEvaluate. No new serialized state, per-frame scan or Shot Editor dependency
-  is added. This handles native Details/Undo notifications; runtime setters that
-  emit no editor property event are outside this invalidation hook.
-- Do not call DestroyInternalCamera for a same-instance seek: it clears Patch
-  registrations too. Reconstruct only the camera evaluator; full Release/teardown
-  owns overlay cleanup. Retain the output's original seed across activation gaps.
-- DraftPreview uses the existing generic LSActor/component, with transient flags,
-  editor hiding and disabled autonomous ticks. FGCObject holds Actor/Values; the
-  session releases it on insertion/source switch/focus loss/destruction. Subject
-  transforms and identity are cached; editor property changes invalidate preview.
-  Parameter edits invalidate only the evaluation copy, not source Type defaults.
-- Tests: CameraInstance.GenericDraft exercises real Create/Subjects/preview/drag/
-  Auto Key, inactive respawn, binding Undo/Redo and no pre-insertion LS writes;
-  InterfaceRetention covers additive defaults, deletion/type changes, load hook and
-  source Undo; ColdReset uses real pivot damping and verifies Patch registration
-  survives reconstruction. SubjectComponentRefresh uses a real bound camera and
-  an unbound skeletal component: fixed-time property edits, unchanged root/Scene
-  signature, repeated-sample damping stability, Undo/Redo and Subject replacement.
-  Existing GenericEditor and ScrubRetainsControls cover
-  stable sampled memory/rows. Compilation and execution remain IDE-side work.

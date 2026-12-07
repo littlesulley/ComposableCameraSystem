@@ -5,7 +5,6 @@
 #include "CoreMinimal.h"
 #include "ComposableCameraTransitionBase.h"
 #include "Curves/CurveFloat.h"
-#include "Kismet/KismetSystemLibrary.h"
 #include "Math/ComposableCameraMath.h"
 #include <type_traits>
 #include <utility>
@@ -100,68 +99,6 @@ private:
 
 		return { CurveValue, Weight };
 	}
-};
-
-struct ComposableCameraPositionalInertializer
-{
-public:
-	ComposableCameraPositionalInertializer() = default;
-	ComposableCameraPositionalInertializer(const ComposableCameraPositionalInertializer&) = default;
-	ComposableCameraPositionalInertializer(ComposableCameraPositionalInertializer&&) = default;
-	ComposableCameraPositionalInertializer& operator=(const ComposableCameraPositionalInertializer&) = default;
-	ComposableCameraPositionalInertializer& operator=(ComposableCameraPositionalInertializer&&) = default;
-	
-	ComposableCameraPositionalInertializer(
-		const FComposableCameraPose& LastSourceCameraPose,
-		const FComposableCameraPose& ThisSourceCameraPose,
-		const FComposableCameraPose& ThisTargetCameraPose,
-		float BlendTime,
-		float DeltaTime)
-	{
-		FVector LastSourceCameraPosition = LastSourceCameraPose.Position;
-		FVector ThisSourceCameraPosition = ThisSourceCameraPose.Position;
-		FVector ThisTargetCameraPosition = ThisTargetCameraPose.Position;
-		
-		FVector InitialDirection = ThisSourceCameraPosition - ThisTargetCameraPosition;
-		float InitialLength = InitialDirection.Length();
-		InitialDirection.Normalize();
-
-		FVector PreviousDirection = LastSourceCameraPosition - ThisTargetCameraPosition;
-		float PreviousLength = PreviousDirection.Dot(InitialDirection);
-		float InitialVelocity = (InitialLength - PreviousLength) / DeltaTime;
-
-		_InitialLength = InitialLength;
-		_InitialDirection = InitialDirection;
-		
-		float PositionInitialAcceleration = (-8.0 * InitialVelocity * BlendTime - 20.0 * InitialLength) / (BlendTime * BlendTime);
-		float PositionA = -(PositionInitialAcceleration * BlendTime * BlendTime + 6.0 * InitialVelocity * BlendTime + 12.0 * InitialLength) / (2.0 * FMath::Pow(BlendTime, 5.0));
-		float PositionB = (3.0 * PositionInitialAcceleration * BlendTime * BlendTime + 16.0 * InitialVelocity * BlendTime + 30.0 * InitialLength) / (2.0 * FMath::Pow(BlendTime, 4.0));
-		float PositionC = -(3.0 * PositionInitialAcceleration * BlendTime * BlendTime + 12.0 * InitialVelocity * BlendTime + 20.0 * InitialLength) / (2.0 * FMath::Pow(BlendTime, 3.0));
-		float PositionD = PositionInitialAcceleration / 2.0;
-		float PositionE = InitialVelocity;
-		float PositionF = InitialLength;
-		Poly = ComposableCameraPolynomial<5, float>{PositionA, PositionB, PositionC, PositionD, PositionE, PositionF};
-	}
-
-	FVector Evaluate(float BlendDuration, FVector TargetLocation)
-	{
-		// Hot path. Every active transition calls this each tick. Stray
-		// PrintString / FString-concat / GEngine-deref calls go here.
-		const float NewLength = Poly.Evaluate(BlendDuration);
-		return NewLength * _InitialDirection + TargetLocation;
-	}
-
-	FVector Evaluate(float BlendDuration, FVector TargetLocation, float BlendCurveValue, float BlendWeight)
-	{
-		float NewLength = Poly.Evaluate(BlendDuration);
-		NewLength = (1.f - BlendWeight) * NewLength + BlendWeight * (BlendCurveValue * _InitialLength);
-		return NewLength * _InitialDirection + TargetLocation;
-	}
-
-private:
-	float _InitialLength;
-	FVector _InitialDirection;
-	ComposableCameraPolynomial<5, float> Poly;
 };
 
 struct ComposableCameraIndependentPositionalInertializer
@@ -306,7 +243,7 @@ public:
 
 	// Additive curve used to change the "shape" of transition. Must be normalized into [0,1] for both x-axis and y-axis and f(0)=1, f(1)=0. 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Transition")
-	UCurveFloat* AdditiveCurve;
+	TObjectPtr<UCurveFloat> AdditiveCurve { nullptr };
 
 	// Weight controlling the overall contribution of AdditiveCurve.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Transition", meta = (EditCondition = "AdditiveCurve != nullptr"))

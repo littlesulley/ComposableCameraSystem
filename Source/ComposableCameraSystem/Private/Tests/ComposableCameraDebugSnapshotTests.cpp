@@ -1,6 +1,6 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraDebugSnapshot.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Core/ComposableCameraTypeAssetInstantiator.h"
@@ -33,14 +33,9 @@ namespace ComposableCameraDebugSnapshotTests
 			World->DestroyWorld(false);
 		}
 
-		AComposableCameraCameraBase* SpawnCamera() const
+		UComposableCameraInstance* SpawnCamera() const
 		{
-			const FTransform Transform = FTransform::Identity;
-			AComposableCameraCameraBase* Camera =
-				World->SpawnActorDeferred<AComposableCameraCameraBase>(
-					AComposableCameraCameraBase::StaticClass(), Transform);
-			Camera->FinishSpawning(Transform);
-			return Camera;
+			return NewObject<UComposableCameraInstance>(World);
 		}
 	};
 
@@ -75,13 +70,13 @@ bool FComposableCameraDebugSnapshotNodeParametersTest::RunTest(const FString& /*
 	Template->MinFoV = 35.f;
 	TypeAsset->NodeTemplates.Add(Template);
 
-	AComposableCameraCameraBase* Camera = TestWorld.SpawnCamera();
+	UComposableCameraInstance* Camera = TestWorld.SpawnCamera();
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(
 		Camera, TypeAsset, FComposableCameraParameterBlock());
 
 	// Test worlds can start with GFrameCounter matching the camera's zero
 	// sentinel. Force the first call down the real evaluation path.
-	Camera->LastTickedFrameCounter = TNumericLimits<uint64>::Max();
+	Camera->InvalidateTickCache();
 	(void)Camera->TickCamera(1.f / 60.f);
 
 	const FComposableCameraDebugSnapshot Snapshot = Camera->SnapshotDebugState();

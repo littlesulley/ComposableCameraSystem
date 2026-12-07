@@ -192,6 +192,8 @@ private:
 	 *  so the seed happens against the live upstream pose. Re-activation
 	 *  resets this via OnInitialize. */
 	bool bHasSeededSmoothing { false };
+	bool bSmoothingActive { false };
+	mutable bool bLoggedInvalidVolume { false };
 
 #if !UE_BUILD_SHIPPING
 	// --- Debug mirrors (populated by OnTickNode, consumed by DrawNodeDebug) ---
@@ -200,6 +202,5 @@ private:
 	mutable bool DebugHasResolvedVolume { false };
 	mutable bool DebugIsClamping { false };
 	mutable FVector DebugClampedPosition { FVector::ZeroVector };
-	mutable FVector DebugUpstreamPosition { FVector::ZeroVector };
 #endif
 };

@@ -4,11 +4,8 @@
 
 #include "CoreMinimal.h"
 #include "ComposableCameraCameraNodeBase.h"
-#include "Interpolator/ComposableCameraInterpolatorBase.h"
 #include "Utils/ComposableCameraActorInputSource.h"
 #include "ComposableCameraRotationConstraints.generated.h"
-
-class UComposableCameraInterpolatorBase;
 
 UENUM()
 enum class EComposableCameraRotationConstrainType : uint8

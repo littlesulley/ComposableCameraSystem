@@ -19,7 +19,6 @@ class UComposableCameraTypeAssetEditor: public UAssetEditor
 
 public:
 	void Initialize(TObjectPtr<UComposableCameraTypeAsset> InTypeAsset);
-	UComposableCameraTypeAsset* GetTypeAsset() const { return TypeAsset; }
 
 	virtual void GetObjectsToEdit(TArray<UObject*>& InObjectsToEdit) override;
 	virtual TSharedPtr<FBaseAssetToolkit> CreateToolkit() override;

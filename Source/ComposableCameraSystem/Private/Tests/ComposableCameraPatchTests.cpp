@@ -1,6 +1,7 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraEvaluator.h"
+#include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -26,8 +27,7 @@ bool FComposableCameraPatchExpireAllWithoutHandleTest::RunTest(const FString& /*
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	AComposableCameraCameraBase* Owner = World->SpawnActor<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(), FTransform::Identity);
+	UComposableCameraInstance* Owner = NewObject<UComposableCameraInstance>(World);
 	if (!TestNotNull(TEXT("Patch test owner exists"), Owner))
 	{
 		GEngine->DestroyWorldContext(World);
@@ -59,7 +59,7 @@ bool FComposableCameraPatchExpireAllWithoutHandleTest::RunTest(const FString& /*
 		}
 
 		TWeakObjectPtr<UComposableCameraPatchInstance> ReleasedInstance = ReleasedHandle->GetInstance();
-		TWeakObjectPtr<AComposableCameraCameraBase> ReleasedEvaluator = ReleasedInstance->Evaluator.Get();
+		TWeakPtr<FComposableCameraEvaluator> ReleasedEvaluator = ReleasedInstance->Evaluator;
 		(void)Manager->Apply(0.016f, FComposableCameraPose{});
 
 		// Only the manager and the first handle have strong owners. The second

@@ -2,18 +2,12 @@
 
 #include "Transitions/ComposableCameraCylindricalTransition.h"
 
-#include "Core/ComposableCameraPlayerCameraManager.h"
-#include "Interpolator/ComposableCameraInterpolatorBase.h"
 #include "Kismet/KismetMathLibrary.h"
-#include "Kismet/KismetSystemLibrary.h"
 #include "Math/ComposableCameraMath.h"
-#include "Utils/ComposableCameraBlueprintLibrary.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
-#include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "SceneManagement.h"   // SDPG_Foreground
 
@@ -65,12 +59,6 @@ namespace
 	}
 }
 #endif
-
-void UComposableCameraCylindricalTransition::OnBeginPlay_Implementation(float DeltaTime,
-                                                                        const FComposableCameraPose& CurrentSourcePose,
-                                                                        const FComposableCameraPose& CurrentTargetPose)
-{
-}
 
 FComposableCameraPose UComposableCameraCylindricalTransition::OnEvaluate_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose)

@@ -84,25 +84,6 @@ void AComposableCameraMeshSurfaceStorageActor::EndPlay(const EEndPlayReason::Typ
 	Super::EndPlay(EndPlayReason);
 }
 
-bool AComposableCameraMeshSurfaceStorageActor::QueryLayer(
-	const FVector& WorldPosition,
-	double MaxWorldDistance,
-	double SameSurfaceTolerance,
-	FComposableCameraMeshLayerQueryResult& OutResult) const
-{
-	FComposableCameraMeshLayerQueryResults Results;
-	if (!QueryLayers(
-		WorldPosition,
-		MaxWorldDistance,
-		SameSurfaceTolerance,
-		Results))
-	{
-		return false;
-	}
-	OutResult = Results[0];
-	return true;
-}
-
 bool AComposableCameraMeshSurfaceStorageActor::QueryLayers(
 	const FVector& WorldPosition,
 	double MaxWorldDistance,

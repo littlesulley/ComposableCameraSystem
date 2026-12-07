@@ -22,10 +22,6 @@
 		{
 			"Name": "EnhancedInput",
 			"Enabled": true
-		},
-		{
-			"Name": "ActorSequence",
-			"Enabled": true
 		}
 	],
 	"Modules": [

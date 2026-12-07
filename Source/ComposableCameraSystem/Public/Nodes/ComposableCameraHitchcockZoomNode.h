@@ -239,7 +239,6 @@ private:
 	mutable FVector DebugTargetPoint { FVector::ZeroVector };
 	mutable FVector DebugCameraPosition { FVector::ZeroVector };
 	mutable FRotator DebugCameraRotation { FRotator::ZeroRotator };
-	mutable double DebugCurrentDistance { 0.0 };
 	mutable double DebugCurrentFOV { 0.0 };
 	mutable bool bDebugDrivenThisTick { false };
 #endif

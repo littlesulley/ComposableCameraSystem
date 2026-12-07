@@ -6,10 +6,12 @@
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
+#include "Nodes/ComposableCameraMathNodes.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "UObject/UnrealType.h"
 #if WITH_EDITOR
 #include "Misc/DataValidation.h"
+#include "UObject/ObjectSaveContext.h"
 #include "DataAssets/ComposableCameraAssetValidation.h"
 #endif
 
@@ -142,6 +144,11 @@ FString UComposableCameraTypeAsset::GetExposedParameterDefaultValue(
 }
 
 FComposableCameraRuntimeDataBlock UComposableCameraTypeAsset::BuildRuntimeDataLayout() const
+{
+	return GetCompiledLayout()->BaseLayoutDataBlock;
+}
+
+FComposableCameraRuntimeDataBlock UComposableCameraTypeAsset::BuildRuntimeDataLayoutUncached() const
 {
 	FComposableCameraRuntimeDataBlock DataBlock;
 
@@ -951,131 +958,145 @@ FComposableCameraRuntimeDataBlock UComposableCameraTypeAsset::BuildRuntimeDataLa
 	// Set variable nodes don't need this treatment: they are handled via
 	// SetVariable exec chain entries that copy a source node's output pin
 	// value into the variable's slot at execution time.
-	for (const FComposableCameraVariableNodeRecord& Record : VariableNodes)
+	auto ApplyCompiledVariableRead = [&](FName ResolvedName, const FComposableCameraInternalVariable* ResolvedVar, int32 RuntimeNodeIndex, FName TargetPinName, int32 AuthorNodeIdxForLog)
 	{
-		if (Record.bIsSetter)
-		{
-			continue;
-		}
-
-		// Resolve the variable name for offset lookup AND grab the variable
-		// record itself for type validation. VariableGuid is the authoritative
-		// identity, but InternalVariableOffsets is keyed by VariableName. Walk
-		// InternalVariables + ExposedVariables to find the canonical name via
-		// GUID, falling back to Record.VariableName.
-		FName ResolvedName = Record.VariableName;
-		const FComposableCameraInternalVariable* ResolvedVar = nullptr;
-		auto FindVarByGuid = [&](const TArray<FComposableCameraInternalVariable>& Vars)
-			-> const FComposableCameraInternalVariable*
-		{
-			for (const FComposableCameraInternalVariable& V : Vars)
-			{
-				if (V.VariableGuid == Record.VariableGuid)
-				{
-					return &V;
-				}
-			}
-			return nullptr;
-		};
-		auto FindVarByName = [&](const TArray<FComposableCameraInternalVariable>& Vars)
-			-> const FComposableCameraInternalVariable*
-		{
-			for (const FComposableCameraInternalVariable& V : Vars)
-			{
-				if (V.VariableName == ResolvedName)
-				{
-					return &V;
-				}
-			}
-			return nullptr;
-		};
-		if (Record.VariableGuid.IsValid())
-		{
-			ResolvedVar = FindVarByGuid(InternalVariables);
-			if (!ResolvedVar)
-			{
-				ResolvedVar = FindVarByGuid(ExposedVariables);
-			}
-			if (ResolvedVar)
-			{
-				ResolvedName = ResolvedVar->VariableName;
-			}
-		}
-		// GUID resolution failed (legacy record / GUID lost). Fall back to
-		// name lookup so we still get the type metadata for validation.
-		if (!ResolvedVar)
-		{
-			ResolvedVar = FindVarByName(InternalVariables);
-		}
-		if (!ResolvedVar)
-		{
-			ResolvedVar = FindVarByName(ExposedVariables);
-		}
-
 		const int32* VarOffset = DataBlock.InternalVariableOffsets.Find(ResolvedName);
 		if (!VarOffset)
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("BuildRuntimeDataLayout: [%s] Get variable node for '%s'. No InternalVariableOffset found. Connections from this getter will not resolve."),
 				*GetName(), *ResolvedName.ToString());
-			continue;
+			return;
 		}
 
-		// For each consumer connection, map the consumer's input pin directly
-		// to the variable's storage slot, but only if the consumer pin's type
-		// matches the variable's type. A type mismatch (variable was retyped
-		// after the Get node was wired) would route variable bytes of one
-		// shape into a consumer slot of another shape. Same crash class as
-		// the wired-connection mismatch above.
-		for (const FComposableCameraVariablePinConnection& Conn : Record.Connections)
+		FComposableCameraPinKey TargetKey;
+		TargetKey.NodeIndex = RuntimeNodeIndex;
+		TargetKey.PinName = TargetPinName;
+
+		if (DataBlock.ExposedInputPinOffsets.Contains(TargetKey))
 		{
-			if (Conn.CameraNodeIndex == INDEX_NONE)
+			return;
+		}
+
+		const FComposableCameraNodePinDeclaration* TargetDecl =
+			FindPinDecl(RuntimeNodeIndex, TargetPinName, EComposableCameraPinDirection::Input);
+		if (!TargetDecl)
+		{
+			UE_LOG(LogComposableCameraSystem, Warning,
+				TEXT("BuildRuntimeDataLayout: [%s] Get variable '%s' wired to undeclared pin '%s' on node %d. Skipping wire."),
+				*GetName(), *ResolvedName.ToString(),
+				*TargetPinName.ToString(), AuthorNodeIdxForLog);
+			return;
+		}
+		if (ResolvedVar && !ArePinTypesCompatible(
+			ResolvedVar->VariableType, ResolvedVar->StructType, ResolvedVar->EnumType,
+			TargetDecl->PinType, TargetDecl->StructType, TargetDecl->EnumType))
+		{
+			UE_LOG(LogComposableCameraSystem, Warning,
+				TEXT("BuildRuntimeDataLayout: [%s] Get variable '%s' (VariableType=%d) shape mismatches consumer pin '%s' on node %d (PinType=%d). Skipping wire. Fix the variable type or rewire the consumer."),
+				*GetName(), *ResolvedName.ToString(), static_cast<int32>(ResolvedVar->VariableType),
+				*TargetPinName.ToString(), AuthorNodeIdxForLog, static_cast<int32>(TargetDecl->PinType));
+			return;
+		}
+
+		DataBlock.InputPinSourceOffsets.Add(TargetKey, *VarOffset);
+	};
+
+	auto FindVarByName = [&](const TArray<FComposableCameraInternalVariable>& Vars, FName Name)
+		-> const FComposableCameraInternalVariable*
+	{
+		for (const FComposableCameraInternalVariable& V : Vars)
+		{
+			if (V.VariableName == Name)
+			{
+				return &V;
+			}
+		}
+		return nullptr;
+	};
+
+#if WITH_EDITORONLY_DATA
+	if (VariableNodes.Num() > 0)
+	{
+		auto FindVarByGuid = [&](const TArray<FComposableCameraInternalVariable>& Vars, const FGuid& Guid)
+			-> const FComposableCameraInternalVariable*
+		{
+			for (const FComposableCameraInternalVariable& V : Vars)
+			{
+				if (V.VariableGuid == Guid)
+				{
+					return &V;
+				}
+			}
+			return nullptr;
+		};
+
+		for (const FComposableCameraVariableNodeRecord& Record : VariableNodes)
+		{
+			if (Record.bIsSetter)
 			{
 				continue;
 			}
 
-			const int32 RuntimeNodeIndex = Conn.bIsComputeChain
-				? (ComputeNodeIndexBase + Conn.CameraNodeIndex)
-				: Conn.CameraNodeIndex;
-
-			FComposableCameraPinKey TargetKey;
-			TargetKey.NodeIndex = RuntimeNodeIndex;
-			TargetKey.PinName = Conn.CameraPinName;
-
-			// If this consumer pin is also covered by an ExposedParameter,
-			// the exposed parameter's slot takes semantic priority. This
-			// prevents stale VariableNodes records. Left behind when the
-			// user exposes a pin (which breaks the wire but doesn't rebuild
-			// VariableNodes until the next SyncToTypeAsset). From
-			// shadowing the exposed parameter via the InputPinSourceOffsets
-			// priority-1 check in TryResolveInputPin.
-			if (DataBlock.ExposedInputPinOffsets.Contains(TargetKey))
+			FName ResolvedName = Record.VariableName;
+			const FComposableCameraInternalVariable* ResolvedVar = nullptr;
+			if (Record.VariableGuid.IsValid())
 			{
-				continue;
+				ResolvedVar = FindVarByGuid(InternalVariables, Record.VariableGuid);
+				if (!ResolvedVar)
+				{
+					ResolvedVar = FindVarByGuid(ExposedVariables, Record.VariableGuid);
+				}
+				if (ResolvedVar)
+				{
+					ResolvedName = ResolvedVar->VariableName;
+				}
+			}
+			if (!ResolvedVar)
+			{
+				ResolvedVar = FindVarByName(InternalVariables, ResolvedName);
+			}
+			if (!ResolvedVar)
+			{
+				ResolvedVar = FindVarByName(ExposedVariables, ResolvedName);
 			}
 
-			const FComposableCameraNodePinDeclaration* TargetDecl =
-				FindPinDecl(RuntimeNodeIndex, Conn.CameraPinName, EComposableCameraPinDirection::Input);
-			if (!TargetDecl)
+			if (!DataBlock.InternalVariableOffsets.Contains(ResolvedName))
 			{
 				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("BuildRuntimeDataLayout: [%s] Get variable '%s' wired to undeclared pin '%s' on node %d. Skipping wire."),
-					*GetName(), *ResolvedName.ToString(),
-					*Conn.CameraPinName.ToString(), Conn.CameraNodeIndex);
-				continue;
-			}
-			if (ResolvedVar && !ArePinTypesCompatible(
-				ResolvedVar->VariableType, ResolvedVar->StructType, ResolvedVar->EnumType,
-				TargetDecl->PinType, TargetDecl->StructType, TargetDecl->EnumType))
-			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("BuildRuntimeDataLayout: [%s] Get variable '%s' (VariableType=%d) shape mismatches consumer pin '%s' on node %d (PinType=%d). Skipping wire. Fix the variable type or rewire the consumer."),
-					*GetName(), *ResolvedName.ToString(), static_cast<int32>(ResolvedVar->VariableType),
-					*Conn.CameraPinName.ToString(), Conn.CameraNodeIndex, static_cast<int32>(TargetDecl->PinType));
+					TEXT("BuildRuntimeDataLayout: [%s] Get variable node for '%s'. No InternalVariableOffset found. Connections from this getter will not resolve."),
+					*GetName(), *ResolvedName.ToString());
 				continue;
 			}
 
-			DataBlock.InputPinSourceOffsets.Add(TargetKey, *VarOffset);
+			for (const FComposableCameraVariablePinConnection& Conn : Record.Connections)
+			{
+				if (Conn.CameraNodeIndex == INDEX_NONE)
+				{
+					continue;
+				}
+				const int32 RuntimeNodeIndex = Conn.bIsComputeChain
+					? (ComputeNodeIndexBase + Conn.CameraNodeIndex)
+					: Conn.CameraNodeIndex;
+				ApplyCompiledVariableRead(ResolvedName, ResolvedVar, RuntimeNodeIndex, Conn.CameraPinName, Conn.CameraNodeIndex);
+			}
+		}
+	}
+	else
+#endif
+	{
+		for (const FComposableCameraCompiledVariableRead& Read : CompiledVariableReads)
+		{
+			if (Read.RuntimeNodeIndex == INDEX_NONE || Read.VariableName.IsNone())
+			{
+				continue;
+			}
+			const FComposableCameraInternalVariable* ResolvedVar = FindVarByName(InternalVariables, Read.VariableName);
+			if (!ResolvedVar)
+			{
+				ResolvedVar = FindVarByName(ExposedVariables, Read.VariableName);
+			}
+			ApplyCompiledVariableRead(Read.VariableName, ResolvedVar, Read.RuntimeNodeIndex, Read.TargetPinName, Read.RuntimeNodeIndex);
 		}
 	}
 
@@ -1208,26 +1229,719 @@ FComposableCameraRuntimeDataBlock UComposableCameraTypeAsset::BuildRuntimeDataLa
 		ComputeFullExecChain, /*bIsComputeChain=*/true,
 		DataBlock.InvalidSetVariableComputeExecEntries, TEXT("compute"));
 
+	DataBlock.CompiledBindingMapCount =
+		DataBlock.InputPinSourceOffsets.Num()
+		+ DataBlock.ExposedInputPinOffsets.Num()
+		+ DataBlock.DefaultValueOffsets.Num();
+
 	return DataBlock;
 }
 
-void UComposableCameraTypeAsset::ApplyParameterBlock(
-	FComposableCameraRuntimeDataBlock& DataBlock,
-	const FComposableCameraParameterBlock& Parameters) const
+#if WITH_EDITOR
+uint64 UComposableCameraTypeAsset::ComputeAuthoringFingerprint() const
 {
-	ApplyParameterBlockInternal(DataBlock, Parameters, true);
+	uint64 Hash = static_cast<uint64>(EvaluationRevision) * 0x9E3779B97F4A7C15ULL;
+	auto Mix = [&Hash](uint64 Value)
+	{
+		Hash ^= Value + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
+	};
+	auto MixClassChain = [&Mix](const UClass* Cls)
+	{
+		for (; Cls; Cls = Cls->GetSuperClass())
+		{
+			Mix(reinterpret_cast<UPTRINT>(Cls));
+#if WITH_EDITORONLY_DATA
+			Mix(static_cast<uint64>(Cls->FieldPathSerialNumber));
+#endif
+		}
+	};
+
+	Mix(static_cast<uint64>(NodeTemplates.Num()));
+	for (const UComposableCameraCameraNodeBase* Node : NodeTemplates)
+	{
+		Mix(reinterpret_cast<UPTRINT>(Node));
+		if (!Node)
+		{
+			continue;
+		}
+		MixClassChain(Node->GetClass());
+		if (const auto* M = ExactCast<UComposableCameraScalarMathNode>(Node))
+		{
+			Mix(static_cast<uint64>(M->Operation));
+			Mix(GetTypeHash(M->A));
+			Mix(GetTypeHash(M->B));
+			Mix(GetTypeHash(M->DivideByZeroValue));
+		}
+		else if (const auto* C = ExactCast<UComposableCameraClampNode>(Node))
+		{
+			Mix(GetTypeHash(C->Value));
+			Mix(GetTypeHash(C->Minimum));
+			Mix(GetTypeHash(C->Maximum));
+		}
+		else if (const auto* R = ExactCast<UComposableCameraRemapNode>(Node))
+		{
+			Mix(GetTypeHash(R->Value));
+			Mix(GetTypeHash(R->InputMin));
+			Mix(GetTypeHash(R->InputMax));
+			Mix(GetTypeHash(R->OutputMin));
+			Mix(GetTypeHash(R->OutputMax));
+			Mix(R->bClampInput ? 1ULL : 0ULL);
+		}
+		else if (const auto* L = ExactCast<UComposableCameraLerpNode>(Node))
+		{
+			Mix(GetTypeHash(L->A));
+			Mix(GetTypeHash(L->B));
+			Mix(GetTypeHash(L->Alpha));
+			Mix(L->bClampAlpha ? 1ULL : 0ULL);
+		}
+		else if (const auto* S = ExactCast<UComposableCameraSelectNode>(Node))
+		{
+			Mix(S->bCondition ? 1ULL : 0ULL);
+			Mix(GetTypeHash(S->TrueValue));
+			Mix(GetTypeHash(S->FalseValue));
+		}
+		else if (const auto* FTD = ExactCast<UComposableCameraFloatToDoubleNode>(Node))
+		{
+			Mix(GetTypeHash(FTD->Value));
+		}
+		else if (const auto* DTF = ExactCast<UComposableCameraDoubleToFloatNode>(Node))
+		{
+			Mix(GetTypeHash(DTF->Value));
+		}
+	}
+
+	Mix(static_cast<uint64>(ComputeNodeTemplates.Num()));
+	for (const UComposableCameraComputeNodeBase* Node : ComputeNodeTemplates)
+	{
+		Mix(reinterpret_cast<UPTRINT>(Node));
+		if (Node)
+		{
+			MixClassChain(Node->GetClass());
+		}
+	}
+
+	auto MixOverrides = [&Mix](const TArray<FComposableCameraNodeTemplatePinOverrides>& AllOverrides)
+	{
+		Mix(static_cast<uint64>(AllOverrides.Num()));
+		for (const FComposableCameraNodeTemplatePinOverrides& NodeOv : AllOverrides)
+		{
+			Mix(static_cast<uint64>(NodeOv.Overrides.Num()));
+			for (const FComposableCameraPinOverride& Ov : NodeOv.Overrides)
+			{
+				Mix(GetTypeHash(Ov.PinName));
+				Mix(Ov.bHasDefaultOverride ? 1ULL : 0ULL);
+				if (Ov.bHasDefaultOverride)
+				{
+					Mix(GetTypeHash(Ov.DefaultValueOverride));
+				}
+			}
+		}
+	};
+	MixOverrides(NodePinOverrides);
+	MixOverrides(ComputeNodePinOverrides);
+
+	auto MixConns = [&Mix](const TArray<FComposableCameraPinConnection>& Conns)
+	{
+		Mix(static_cast<uint64>(Conns.Num()));
+		for (const FComposableCameraPinConnection& C : Conns)
+		{
+			Mix(static_cast<uint64>(C.SourceNodeIndex));
+			Mix(GetTypeHash(C.SourcePinName));
+			Mix(static_cast<uint64>(C.TargetNodeIndex));
+			Mix(GetTypeHash(C.TargetPinName));
+		}
+	};
+	MixConns(PinConnections);
+	MixConns(ComputePinConnections);
+
+	Mix(static_cast<uint64>(ExecutionOrder.Num()));
+	for (int32 Idx : ExecutionOrder) { Mix(static_cast<uint64>(Idx)); }
+	Mix(static_cast<uint64>(ComputeExecutionOrder.Num()));
+	for (int32 Idx : ComputeExecutionOrder) { Mix(static_cast<uint64>(Idx)); }
+
+	auto MixChain = [&Mix](const TArray<FComposableCameraExecEntry>& Chain)
+	{
+		Mix(static_cast<uint64>(Chain.Num()));
+		for (const FComposableCameraExecEntry& E : Chain)
+		{
+			Mix(static_cast<uint64>(E.EntryType));
+			Mix(static_cast<uint64>(E.CameraNodeIndex));
+			Mix(GetTypeHash(E.VariableName));
+			Mix(GetTypeHash(E.SourcePinName));
+			Mix(static_cast<uint64>(E.VariableSlotSize));
+		}
+	};
+	MixChain(FullExecChain);
+	MixChain(ComputeFullExecChain);
+
+	Mix(static_cast<uint64>(ExposedParameters.Num()));
+	for (const FComposableCameraExposedParameter& P : ExposedParameters)
+	{
+		Mix(GetTypeHash(P.ParameterName));
+		Mix(static_cast<uint64>(P.PinType));
+		Mix(reinterpret_cast<UPTRINT>(P.StructType.Get()));
+		Mix(reinterpret_cast<UPTRINT>(P.EnumType.Get()));
+		Mix(static_cast<uint64>(P.TargetNodeIndex));
+		Mix(GetTypeHash(P.TargetPinName));
+	}
+
+	auto MixVars = [&Mix](const TArray<FComposableCameraInternalVariable>& Vars)
+	{
+		Mix(static_cast<uint64>(Vars.Num()));
+		for (const FComposableCameraInternalVariable& V : Vars)
+		{
+			Mix(GetTypeHash(V.VariableName));
+			Mix(GetTypeHash(V.VariableGuid));
+			Mix(static_cast<uint64>(V.VariableType));
+			Mix(reinterpret_cast<UPTRINT>(V.StructType.Get()));
+			Mix(reinterpret_cast<UPTRINT>(V.EnumType.Get()));
+			Mix(GetTypeHash(V.InitialValueString));
+		}
+	};
+	MixVars(InternalVariables);
+	MixVars(ExposedVariables);
+
+#if WITH_EDITORONLY_DATA
+	Mix(static_cast<uint64>(VariableNodes.Num()));
+	for (const FComposableCameraVariableNodeRecord& R : VariableNodes)
+	{
+		Mix(GetTypeHash(R.VariableName));
+		Mix(GetTypeHash(R.VariableGuid));
+		Mix(R.bIsSetter ? 1ULL : 0ULL);
+		Mix(static_cast<uint64>(R.Connections.Num()));
+		for (const FComposableCameraVariablePinConnection& C : R.Connections)
+		{
+			Mix(static_cast<uint64>(C.CameraNodeIndex));
+			Mix(GetTypeHash(C.CameraPinName));
+			Mix(C.bIsComputeChain ? 1ULL : 0ULL);
+		}
+	}
+#endif
+	Mix(static_cast<uint64>(CompiledVariableReads.Num()));
+	return Hash;
+}
+#endif // WITH_EDITOR
+
+TSharedRef<const FComposableCameraCompiledLayout> UComposableCameraTypeAsset::GetCompiledLayout() const
+{
+#if WITH_EDITOR
+	const uint64 CurrentFingerprint = ComputeAuthoringFingerprint();
+	if (CachedCompiledLayout.IsValid() && CachedCompiledLayout->AuthoringFingerprint == CurrentFingerprint)
+	{
+		return CachedCompiledLayout.ToSharedRef();
+	}
+	CachedCompiledLayout = CompileRuntimeLayoutInternal();
+	CachedCompiledLayout->AuthoringFingerprint = CurrentFingerprint;
+	return CachedCompiledLayout.ToSharedRef();
+#else
+	if (!CachedCompiledLayout.IsValid())
+	{
+		CachedCompiledLayout = CompileRuntimeLayoutInternal();
+	}
+	return CachedCompiledLayout.ToSharedRef();
+#endif
+}
+
+TSharedRef<FComposableCameraCompiledLayout> UComposableCameraTypeAsset::CompileRuntimeLayoutInternal() const
+{
+	TSharedRef<FComposableCameraCompiledLayout> Layout = MakeShared<FComposableCameraCompiledLayout>();
+	Layout->BaseLayoutDataBlock = BuildRuntimeDataLayoutUncached();
+	const FComposableCameraRuntimeDataBlock& BaseBlock = Layout->BaseLayoutDataBlock;
+
+	// Pre-bake variable initial values once into SeedStorageWithVariables / SeedStructSlotsWithVariables.
+	{
+		FComposableCameraRuntimeDataBlock Seeded = BaseBlock;
+		FComposableCameraParameterBlock EmptyParams;
+		ApplyParameterBlockInternal(Seeded, EmptyParams, /*bInitializeVariables=*/true, /*bWarnOnMissingRequired=*/false);
+		Layout->SeedStorageWithVariables = MoveTemp(Seeded.Storage);
+		Layout->SeedStructSlotsWithVariables = MoveTemp(Seeded.StructSlots);
+		Layout->SeedObjectRefsWithVariables = MoveTemp(Seeded.ObjectReferenceSlots);
+	}
+
+	// Pre-compute active node masks for camera and compute chains.
+	const int32 CameraNodeCount = NodeTemplates.Num();
+	const int32 ComputeNodeCount = ComputeNodeTemplates.Num();
+	Layout->ActiveCameraNodeMask.Init(false, CameraNodeCount);
+	if (FullExecChain.Num() > 0)
+	{
+		for (const FComposableCameraExecEntry& Entry : FullExecChain)
+		{
+			if (CameraNodeCount > 0 && Entry.CameraNodeIndex >= 0 && Entry.CameraNodeIndex < CameraNodeCount)
+			{
+				Layout->ActiveCameraNodeMask[Entry.CameraNodeIndex] = true;
+				Layout->bFilterOrphanCameraNodes = true;
+			}
+		}
+	}
+	else if (ExecutionOrder.Num() > 0)
+	{
+		for (const int32 Idx : ExecutionOrder)
+		{
+			if (Idx >= 0 && Idx < CameraNodeCount)
+			{
+				Layout->ActiveCameraNodeMask[Idx] = true;
+				Layout->bFilterOrphanCameraNodes = true;
+			}
+		}
+	}
+
+	Layout->ActiveComputeNodeMask.Init(false, ComputeNodeCount);
+	if (ComputeFullExecChain.Num() > 0)
+	{
+		for (const FComposableCameraExecEntry& Entry : ComputeFullExecChain)
+		{
+			if (ComputeNodeCount > 0 && Entry.CameraNodeIndex >= 0 && Entry.CameraNodeIndex < ComputeNodeCount)
+			{
+				Layout->ActiveComputeNodeMask[Entry.CameraNodeIndex] = true;
+				Layout->bFilterOrphanComputeNodes = true;
+			}
+		}
+	}
+	else if (ComputeExecutionOrder.Num() > 0)
+	{
+		for (const int32 Idx : ComputeExecutionOrder)
+		{
+			if (Idx >= 0 && Idx < ComputeNodeCount)
+			{
+				Layout->ActiveComputeNodeMask[Idx] = true;
+				Layout->bFilterOrphanComputeNodes = true;
+			}
+		}
+	}
+
+	// Compile per-node pin copy ops and output pin slots across unified RuntimeNodeIndex space.
+	const int32 TotalRuntimeNodes = CameraNodeCount + ComputeNodeCount;
+	Layout->NodeSpans.SetNum(TotalRuntimeNodes);
+
+	for (int32 RuntimeIdx = 0; RuntimeIdx < TotalRuntimeNodes; ++RuntimeIdx)
+	{
+		const UComposableCameraCameraNodeBase* Template = (RuntimeIdx < CameraNodeCount)
+			? NodeTemplates[RuntimeIdx].Get()
+			: static_cast<const UComposableCameraCameraNodeBase*>(ComputeNodeTemplates[RuntimeIdx - CameraNodeCount].Get());
+
+		FComposableCameraCompiledNodeSpan& Span = Layout->NodeSpans[RuntimeIdx];
+		Span.PinCopyOpStart = Layout->PinCopyOps.Num();
+		Span.OutputPinStart = Layout->OutputPinSlots.Num();
+		if (!Template)
+		{
+			continue;
+		}
+
+		const auto BindingTable = Template->GetOrBuildPinBindings();
+		for (const FComposableCameraNodePinBinding& Binding : BindingTable->InputBindings)
+		{
+			if (Binding.PinType == EComposableCameraPinType::Delegate)
+			{
+				continue;
+			}
+			int32 SourceOffset = INDEX_NONE;
+			if (!BaseBlock.ResolveInputPinOffset(RuntimeIdx, Binding.PinName, SourceOffset))
+			{
+				continue;
+			}
+
+			const auto* Shape = BaseBlock.SlotShapes.Find(SourceOffset);
+			if (!Shape || Shape->PinType != Binding.PinType)
+			{
+				continue;
+			}
+			if (Binding.PinType == EComposableCameraPinType::Struct && Shape->StructType != Binding.StructType)
+			{
+				continue;
+			}
+
+			int32 ByteSize = 0;
+			if (!BaseBlock.IsStructSlotOffset(SourceOffset))
+			{
+				ByteSize = Shape->Size;
+				if (ByteSize <= 0 || SourceOffset < 0 || SourceOffset + ByteSize > BaseBlock.TotalSize)
+				{
+					continue;
+				}
+			}
+
+			uint8 EnumDestWidth = 0;
+			bool bIsNativeBool = true;
+			if (Binding.PinType == EComposableCameraPinType::Enum && Binding.BackingProperty)
+			{
+				if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Binding.BackingProperty))
+				{
+					if (const FNumericProperty* Underlying = EnumProp->GetUnderlyingProperty())
+					{
+						EnumDestWidth = static_cast<uint8>(Underlying->GetSize());
+					}
+				}
+				else if (CastField<FByteProperty>(Binding.BackingProperty))
+				{
+					EnumDestWidth = 1;
+				}
+			}
+			else if (Binding.PinType == EComposableCameraPinType::Bool)
+			{
+				const FBoolProperty* BoolProp = CastField<FBoolProperty>(Binding.BackingProperty);
+				bIsNativeBool = BoolProp && BoolProp->IsNativeBool();
+			}
+
+			FComposableCameraCompiledPinCopyOp& Op = Layout->PinCopyOps.AddDefaulted_GetRef();
+			Op.SourceDataOffset = SourceOffset;
+			Op.DestPropertyOffset = Binding.FieldOffset;
+			Op.ByteSize = ByteSize;
+			Op.PinType = Binding.PinType;
+			Op.EnumDestWidth = EnumDestWidth;
+			Op.bIsNativeBool = bIsNativeBool;
+			Op.PinName = Binding.PinName;
+			Op.BackingProperty = Binding.BackingProperty;
+		}
+		Span.PinCopyOpCount = Layout->PinCopyOps.Num() - Span.PinCopyOpStart;
+
+		TArray<FComposableCameraNodePinDeclaration> AllPins;
+		Template->GatherAllPinDeclarations(AllPins);
+		for (const FComposableCameraNodePinDeclaration& Pin : AllPins)
+		{
+			if (Pin.Direction != EComposableCameraPinDirection::Output)
+			{
+				continue;
+			}
+			const int32* OutOffset = BaseBlock.OutputPinOffsets.Find(FComposableCameraPinKey{ RuntimeIdx, Pin.PinName });
+			if (!OutOffset)
+			{
+				continue;
+			}
+			FComposableCameraCompiledOutputPinSlot& OutSlot = Layout->OutputPinSlots.AddDefaulted_GetRef();
+			OutSlot.PinName = Pin.PinName;
+			OutSlot.Offset = *OutOffset;
+			OutSlot.ByteSize = BaseBlock.IsStructSlotOffset(*OutOffset) ? 0 : GetPinTypeSize(Pin.PinType, Pin.StructType);
+			OutSlot.PinType = Pin.PinType;
+		}
+		Span.OutputPinCount = Layout->OutputPinSlots.Num() - Span.OutputPinStart;
+	}
+
+	auto ResolveFloatInput = [&](int32 RuntimeIdx, FName PinName, float DefaultConst) -> FComposableCameraCompiledFloatInput
+	{
+		FComposableCameraCompiledFloatInput In;
+		In.Constant = DefaultConst;
+		int32 Off = INDEX_NONE;
+		if (BaseBlock.ResolveInputPinOffset(RuntimeIdx, PinName, Off))
+		{
+			const auto* Shape = BaseBlock.SlotShapes.Find(Off);
+			if (Shape && Shape->PinType == EComposableCameraPinType::Float && Shape->Size == sizeof(float))
+			{
+				In.DataOffset = Off;
+			}
+		}
+		return In;
+	};
+	auto ResolveDoubleInput = [&](int32 RuntimeIdx, FName PinName, double DefaultConst) -> FComposableCameraCompiledDoubleInput
+	{
+		FComposableCameraCompiledDoubleInput In;
+		In.Constant = DefaultConst;
+		int32 Off = INDEX_NONE;
+		if (BaseBlock.ResolveInputPinOffset(RuntimeIdx, PinName, Off))
+		{
+			const auto* Shape = BaseBlock.SlotShapes.Find(Off);
+			if (Shape && Shape->PinType == EComposableCameraPinType::Double && Shape->Size == sizeof(double))
+			{
+				In.DataOffset = Off;
+			}
+		}
+		return In;
+	};
+	auto ResolveBoolInput = [&](int32 RuntimeIdx, FName PinName, bool bDefaultConst) -> FComposableCameraCompiledBoolInput
+	{
+		FComposableCameraCompiledBoolInput In;
+		In.bConstant = bDefaultConst;
+		int32 Off = INDEX_NONE;
+		if (BaseBlock.ResolveInputPinOffset(RuntimeIdx, PinName, Off))
+		{
+			const auto* Shape = BaseBlock.SlotShapes.Find(Off);
+			if (Shape && Shape->PinType == EComposableCameraPinType::Bool && Shape->Size == sizeof(bool))
+			{
+				In.DataOffset = Off;
+			}
+		}
+		return In;
+	};
+	auto ResolveEnumInput = [&](int32 RuntimeIdx, FName PinName, int64 DefaultConst) -> FComposableCameraCompiledInt64Input
+	{
+		FComposableCameraCompiledInt64Input In;
+		In.Constant = DefaultConst;
+		int32 Off = INDEX_NONE;
+		if (BaseBlock.ResolveInputPinOffset(RuntimeIdx, PinName, Off))
+		{
+			const auto* Shape = BaseBlock.SlotShapes.Find(Off);
+			if (Shape && Shape->PinType == EComposableCameraPinType::Enum && Shape->Size == sizeof(int64))
+			{
+				In.DataOffset = Off;
+			}
+		}
+		return In;
+	};
+
+	auto EmitCameraNodeStep = [&](int32 CameraNodeIdx, TArray<FComposableCameraCompiledExecStep>& OutSteps)
+	{
+		if (!NodeTemplates.IsValidIndex(CameraNodeIdx) || !NodeTemplates[CameraNodeIdx])
+		{
+			return;
+		}
+		const UComposableCameraCameraNodeBase* Node = NodeTemplates[CameraNodeIdx];
+		FComposableCameraCompiledExecStep Step;
+		Step.NodeIndex = CameraNodeIdx;
+		Step.Kind = EComposableCameraCompiledStepKind::CameraNode;
+
+		const int32* ResultOffset = BaseBlock.OutputPinOffsets.Find(FComposableCameraPinKey{ CameraNodeIdx, TEXT("Result") });
+		if (ResultOffset && *ResultOffset >= 0 && !BaseBlock.IsStructSlotOffset(*ResultOffset))
+		{
+			if (const auto* MathNode = ExactCast<UComposableCameraScalarMathNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("A"), MathNode->A);
+				Payload.Float1 = ResolveFloatInput(CameraNodeIdx, TEXT("B"), MathNode->B);
+				Payload.Float2 = ResolveFloatInput(CameraNodeIdx, TEXT("DivideByZeroValue"), MathNode->DivideByZeroValue);
+				Payload.Int0 = ResolveEnumInput(CameraNodeIdx, TEXT("Operation"), static_cast<int64>(MathNode->Operation));
+				Step.Kind = EComposableCameraCompiledStepKind::MathScalar;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* ClampNode = ExactCast<UComposableCameraClampNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("Value"), ClampNode->Value);
+				Payload.Float1 = ResolveFloatInput(CameraNodeIdx, TEXT("Minimum"), ClampNode->Minimum);
+				Payload.Float2 = ResolveFloatInput(CameraNodeIdx, TEXT("Maximum"), ClampNode->Maximum);
+				Step.Kind = EComposableCameraCompiledStepKind::MathClamp;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* RemapNode = ExactCast<UComposableCameraRemapNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("Value"), RemapNode->Value);
+				Payload.Float1 = ResolveFloatInput(CameraNodeIdx, TEXT("InputMin"), RemapNode->InputMin);
+				Payload.Float2 = ResolveFloatInput(CameraNodeIdx, TEXT("InputMax"), RemapNode->InputMax);
+				Payload.Float3 = ResolveFloatInput(CameraNodeIdx, TEXT("OutputMin"), RemapNode->OutputMin);
+				Payload.Float4 = ResolveFloatInput(CameraNodeIdx, TEXT("OutputMax"), RemapNode->OutputMax);
+				Payload.Bool0 = ResolveBoolInput(CameraNodeIdx, TEXT("bClampInput"), RemapNode->bClampInput);
+				Step.Kind = EComposableCameraCompiledStepKind::MathRemap;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* LerpNode = ExactCast<UComposableCameraLerpNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("A"), LerpNode->A);
+				Payload.Float1 = ResolveFloatInput(CameraNodeIdx, TEXT("B"), LerpNode->B);
+				Payload.Float2 = ResolveFloatInput(CameraNodeIdx, TEXT("Alpha"), LerpNode->Alpha);
+				Payload.Bool0 = ResolveBoolInput(CameraNodeIdx, TEXT("bClampAlpha"), LerpNode->bClampAlpha);
+				Step.Kind = EComposableCameraCompiledStepKind::MathLerp;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* SelectNode = ExactCast<UComposableCameraSelectNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Bool0 = ResolveBoolInput(CameraNodeIdx, TEXT("bCondition"), SelectNode->bCondition);
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("TrueValue"), SelectNode->TrueValue);
+				Payload.Float1 = ResolveFloatInput(CameraNodeIdx, TEXT("FalseValue"), SelectNode->FalseValue);
+				Step.Kind = EComposableCameraCompiledStepKind::MathSelect;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* FTDNode = ExactCast<UComposableCameraFloatToDoubleNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("Value"), FTDNode->Value);
+				Step.Kind = EComposableCameraCompiledStepKind::MathFloatToDouble;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* DTFNode = ExactCast<UComposableCameraDoubleToFloatNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Double0 = ResolveDoubleInput(CameraNodeIdx, TEXT("Value"), DTFNode->Value);
+				Step.Kind = EComposableCameraCompiledStepKind::MathDoubleToFloat;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+		}
+
+		OutSteps.Add(Step);
+	};
+
+	auto EmitSetVariableStep = [&](const FComposableCameraExecEntry& Entry, int32 RuntimeSourceIdx, TArray<FComposableCameraCompiledExecStep>& OutSteps)
+	{
+		const int32* SourceOffset = BaseBlock.OutputPinOffsets.Find(FComposableCameraPinKey{ RuntimeSourceIdx, Entry.SourcePinName });
+		const int32* VarOffset = BaseBlock.InternalVariableOffsets.Find(Entry.VariableName);
+		if (!SourceOffset || !VarOffset)
+		{
+			return;
+		}
+		const auto* SrcShape = BaseBlock.SlotShapes.Find(*SourceOffset);
+		const auto* DstShape = BaseBlock.SlotShapes.Find(*VarOffset);
+		if (!SrcShape || !DstShape)
+		{
+			return;
+		}
+
+		const bool bSrcStruct = BaseBlock.IsStructSlotOffset(*SourceOffset);
+		const bool bDstStruct = BaseBlock.IsStructSlotOffset(*VarOffset);
+		if (bSrcStruct != bDstStruct)
+		{
+			return;
+		}
+
+		FComposableCameraCompiledExecStep Step;
+		Step.SourceOffset = *SourceOffset;
+		Step.TargetOffset = *VarOffset;
+
+		if (bSrcStruct)
+		{
+			if (!SrcShape->StructType || SrcShape->StructType != DstShape->StructType)
+			{
+				return;
+			}
+			Step.Kind = EComposableCameraCompiledStepKind::CopyStructSlot;
+			OutSteps.Add(Step);
+			return;
+		}
+
+		if (SrcShape->PinType != DstShape->PinType || SrcShape->Size != DstShape->Size || SrcShape->Size <= 0)
+		{
+			return;
+		}
+		if (*SourceOffset < 0 || *SourceOffset + SrcShape->Size > BaseBlock.TotalSize
+			|| *VarOffset < 0 || *VarOffset + DstShape->Size > BaseBlock.TotalSize)
+		{
+			return;
+		}
+
+		Step.ByteSize = SrcShape->Size;
+		if (SrcShape->PinType == EComposableCameraPinType::Actor)
+		{
+			Step.Kind = EComposableCameraCompiledStepKind::CopyActorSlot;
+		}
+		else if (SrcShape->PinType == EComposableCameraPinType::Object)
+		{
+			Step.Kind = EComposableCameraCompiledStepKind::CopyObjectSlot;
+		}
+		else
+		{
+			Step.Kind = EComposableCameraCompiledStepKind::CopyPodSlot;
+		}
+		OutSteps.Add(Step);
+	};
+
+	// Compile CameraExecSteps.
+	if (FullExecChain.Num() > 0)
+	{
+		Layout->CameraExecSteps.Reserve(FullExecChain.Num());
+		for (int32 EntryIdx = 0; EntryIdx < FullExecChain.Num(); ++EntryIdx)
+		{
+			const FComposableCameraExecEntry& Entry = FullExecChain[EntryIdx];
+			if (Entry.EntryType == EComposableCameraExecEntryType::CameraNode)
+			{
+				EmitCameraNodeStep(Entry.CameraNodeIndex, Layout->CameraExecSteps);
+			}
+			else if (Entry.EntryType == EComposableCameraExecEntryType::SetVariable)
+			{
+				if (Entry.CameraNodeIndex == INDEX_NONE
+					|| Entry.VariableName.IsNone()
+					|| Entry.VariableSlotSize <= 0
+					|| BaseBlock.InvalidSetVariableExecEntries.Contains(EntryIdx))
+				{
+					continue;
+				}
+				EmitSetVariableStep(Entry, Entry.CameraNodeIndex, Layout->CameraExecSteps);
+			}
+		}
+	}
+	else
+	{
+		Layout->CameraExecSteps.Reserve(CameraNodeCount);
+		for (int32 i = 0; i < CameraNodeCount; ++i)
+		{
+			if (Layout->bFilterOrphanCameraNodes && !Layout->ActiveCameraNodeMask[i])
+			{
+				continue;
+			}
+			EmitCameraNodeStep(i, Layout->CameraExecSteps);
+		}
+	}
+
+	// Compile ComputeExecSteps when ComputeFullExecChain is authored.
+	if (ComputeFullExecChain.Num() > 0)
+	{
+		Layout->bHasCompiledComputeChain = true;
+		Layout->ComputeExecSteps.Reserve(ComputeFullExecChain.Num());
+		for (int32 EntryIdx = 0; EntryIdx < ComputeFullExecChain.Num(); ++EntryIdx)
+		{
+			const FComposableCameraExecEntry& Entry = ComputeFullExecChain[EntryIdx];
+			if (Entry.EntryType == EComposableCameraExecEntryType::CameraNode)
+			{
+				if (ComputeNodeTemplates.IsValidIndex(Entry.CameraNodeIndex) && ComputeNodeTemplates[Entry.CameraNodeIndex])
+				{
+					FComposableCameraCompiledExecStep Step;
+					Step.Kind = EComposableCameraCompiledStepKind::CameraNode;
+					Step.NodeIndex = Entry.CameraNodeIndex;
+					Layout->ComputeExecSteps.Add(Step);
+				}
+			}
+			else if (Entry.EntryType == EComposableCameraExecEntryType::SetVariable)
+			{
+				if (Entry.CameraNodeIndex == INDEX_NONE
+					|| Entry.VariableName.IsNone()
+					|| Entry.VariableSlotSize <= 0
+					|| BaseBlock.InvalidSetVariableComputeExecEntries.Contains(EntryIdx))
+				{
+					continue;
+				}
+				EmitSetVariableStep(Entry, CameraNodeCount + Entry.CameraNodeIndex, Layout->ComputeExecSteps);
+			}
+		}
+	}
+
+	return Layout;
+}
+
+void UComposableCameraTypeAsset::InstantiateCompiledDataBlock(
+	FComposableCameraRuntimeDataBlock& OutDataBlock,
+	const FComposableCameraParameterBlock& Parameters,
+	TSharedPtr<const FComposableCameraCompiledLayout>* OutLayout) const
+{
+	TSharedRef<const FComposableCameraCompiledLayout> Compiled = GetCompiledLayout();
+	if (OutLayout)
+	{
+		*OutLayout = Compiled;
+	}
+
+	OutDataBlock = Compiled->BaseLayoutDataBlock;
+	OutDataBlock.Storage = Compiled->SeedStorageWithVariables;
+	OutDataBlock.StructSlots = Compiled->SeedStructSlotsWithVariables;
+	OutDataBlock.ObjectReferenceSlots = Compiled->SeedObjectRefsWithVariables;
+	OutDataBlock.RefreshAllReferenceSlots();
+
+	ApplyParameterBlockInternal(
+		OutDataBlock,
+		Parameters,
+		/*bInitializeVariables=*/false,
+		/*bWarnOnMissingRequired=*/true);
 }
 
 void UComposableCameraTypeAsset::ApplyParameterInputs(
 	FComposableCameraRuntimeDataBlock& DataBlock,
 	const FComposableCameraParameterBlock& Parameters) const
 {
-	ApplyParameterBlockInternal(DataBlock, Parameters, false);
+	ApplyParameterBlockInternal(
+		DataBlock,
+		Parameters,
+		/*bInitializeVariables=*/false,
+		/*bWarnOnMissingRequired=*/false);
 }
 
 void UComposableCameraTypeAsset::ApplyParameterBlockInternal(
 	FComposableCameraRuntimeDataBlock& DataBlock,
-	const FComposableCameraParameterBlock& Parameters, bool bInitializeVariables) const
+	const FComposableCameraParameterBlock& Parameters,
+	bool bInitializeVariables,
+	bool bWarnOnMissingRequired) const
 {
 	using namespace ComposableCameraTypeAssetPrivate;
 
@@ -1326,7 +2040,7 @@ void UComposableCameraTypeAsset::ApplyParameterBlockInternal(
 		const bool bSupplied = CopyParamIntoSlot(
 			Param.ParameterName, *Offset, Param.PinType, Param.StructType);
 
-		if (!bSupplied && Param.bRequired && bInitializeVariables)
+		if (!bSupplied && Param.bRequired && bWarnOnMissingRequired)
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("ApplyParameterBlock: Required parameter '%s' was not provided by the caller."),
@@ -1372,10 +2086,10 @@ void UComposableCameraTypeAsset::ApplyParameterBlockInternal(
 }
 
 void UComposableCameraTypeAsset::ApplyDelegateBindings(
-	AComposableCameraCameraBase* Camera,
+	TConstArrayView<TObjectPtr<UComposableCameraCameraNodeBase>> InCameraNodes,
 	const FComposableCameraParameterBlock& Parameters) const
 {
-	if (!Camera || Parameters.DelegateValues.Num() == 0)
+	if (Parameters.DelegateValues.Num() == 0)
 	{
 		return;
 	}
@@ -1399,12 +2113,12 @@ void UComposableCameraTypeAsset::ApplyDelegateBindings(
 			continue;
 		}
 
-		if (!Camera->CameraNodes.IsValidIndex(Param.TargetNodeIndex))
+		if (!InCameraNodes.IsValidIndex(Param.TargetNodeIndex))
 		{
 			continue;
 		}
 
-		UComposableCameraCameraNodeBase* Node = Camera->CameraNodes[Param.TargetNodeIndex];
+		UComposableCameraCameraNodeBase* Node = InCameraNodes[Param.TargetNodeIndex].Get();
 		if (!Node)
 		{
 			continue;
@@ -1505,10 +2219,76 @@ void UComposableCameraTypeAsset::ApplyDelegateBindings(
 }
 
 #if WITH_EDITOR
+void UComposableCameraTypeAsset::RebuildCompiledVariableReads()
+{
+	CompiledVariableReads.Reset();
+#if WITH_EDITORONLY_DATA
+	const int32 ComputeNodeIndexBase = NodeTemplates.Num();
+	auto FindVarByGuid = [&](const TArray<FComposableCameraInternalVariable>& Vars, const FGuid& Guid)
+		-> const FComposableCameraInternalVariable*
+	{
+		for (const FComposableCameraInternalVariable& V : Vars)
+		{
+			if (V.VariableGuid == Guid)
+			{
+				return &V;
+			}
+		}
+		return nullptr;
+	};
+
+	for (const FComposableCameraVariableNodeRecord& Record : VariableNodes)
+	{
+		if (Record.bIsSetter)
+		{
+			continue;
+		}
+		FName ResolvedName = Record.VariableName;
+		if (Record.VariableGuid.IsValid())
+		{
+			if (const FComposableCameraInternalVariable* Var = FindVarByGuid(InternalVariables, Record.VariableGuid))
+			{
+				ResolvedName = Var->VariableName;
+			}
+			else if (const FComposableCameraInternalVariable* ExpVar = FindVarByGuid(ExposedVariables, Record.VariableGuid))
+			{
+				ResolvedName = ExpVar->VariableName;
+			}
+		}
+		if (ResolvedName.IsNone())
+		{
+			continue;
+		}
+		for (const FComposableCameraVariablePinConnection& Conn : Record.Connections)
+		{
+			if (Conn.CameraNodeIndex == INDEX_NONE || Conn.CameraPinName.IsNone())
+			{
+				continue;
+			}
+			FComposableCameraCompiledVariableRead& Out = CompiledVariableReads.AddDefaulted_GetRef();
+			Out.VariableName = ResolvedName;
+			Out.RuntimeNodeIndex = Conn.bIsComputeChain
+				? (ComputeNodeIndexBase + Conn.CameraNodeIndex)
+				: Conn.CameraNodeIndex;
+			Out.TargetPinName = Conn.CameraPinName;
+		}
+	}
+#endif
+}
+
+void UComposableCameraTypeAsset::PreSave(FObjectPreSaveContext SaveContext)
+{
+	RebuildCompiledVariableReads();
+	Super::PreSave(SaveContext);
+}
+
 void UComposableCameraTypeAsset::Build(bool bLogResult)
 {
 	++EvaluationRevision;
+	RebuildCompiledVariableReads();
 	BuildStatus = CollectBuildMessages(BuildMessages);
+	CachedCompiledLayout.Reset();
+	(void)GetCompiledLayout();
 	if (bLogResult)
 	{
 		UE_LOG(LogComposableCameraSystem, Log, TEXT("Build complete for '%s': %s (%d messages)."),
@@ -2437,46 +3217,10 @@ bool UComposableCameraTypeAsset::DeduplicateExposedNames()
 	return bAnyRenamed;
 }
 
-void UComposableCameraTypeAsset::PostLoad()
-{
-	Super::PostLoad();
-
-	if (CameraTag.IsValid())
-	{
-		if (CameraTags.IsEmpty())
-		{
-			CameraTags.AddTag(CameraTag);
-		}
-		CameraTag = FGameplayTag::EmptyTag;
-	}
-
-	// Migrate any legacy InternalVariable / ExposedVariable entries that
-	// pre-date the VariableGuid field. Existing editor graphs still reference
-	// variables by FName via UComposableCameraVariableGraphNode::VariableName;
-	// the editor's RebuildFromTypeAsset will copy the migrated GUIDs over to
-	// those nodes on the next rebuild pass.
-	EnsureInternalVariableGuids();
-	EnsureExposedVariableGuids();
-
-	// Migrate any legacy assets that contain duplicate names across the
-	// ExposedParameters / ExposedVariables / InternalVariables collections.
-	// The cross-set uniqueness invariant is now enforced at expose-time
-	// (UComposableCameraNodeGraphNode::ExposePinAsParameter routes through
-	// MakeUniqueExposedName) but pre-guard assets may still contain
-	// collisions, which would otherwise produce phantom duplicate pins on
-	// any K2 ActivateComposableCamera node referencing this asset.
-	// Don't dirty the package. Same rationale as the EnsureGuids passes.
-	DeduplicateExposedNames();
-}
-
 void UComposableCameraTypeAsset::PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent)
 {
 	++EvaluationRevision;
-	// Whenever the user touches InternalVariables / ExposedVariables. Add,
-	// duplicate, paste. Make sure every entry has a valid GUID. Without
-	// this, newly-added variables would share an invalid GUID and the
-	// editor's variable graph nodes would all look identical under
-	// GUID-based identity.
+	CachedCompiledLayout.Reset();
 	const FName PropertyName = PropertyChangedEvent.PropertyChain.GetActiveMemberNode()
 		? PropertyChangedEvent.PropertyChain.GetActiveMemberNode()->GetValue()->GetFName()
 		: NAME_None;
@@ -2490,6 +3234,7 @@ void UComposableCameraTypeAsset::PostEditChangeChainProperty(FPropertyChangedCha
 		EnsureExposedVariableGuids();
 	}
 
+	RebuildCompiledVariableReads();
 	Super::PostEditChangeChainProperty(PropertyChangedEvent);
 }
 
@@ -2497,8 +3242,76 @@ void UComposableCameraTypeAsset::PostEditUndo()
 {
 	Super::PostEditUndo();
 	++EvaluationRevision;
+	CachedCompiledLayout.Reset();
+	RebuildCompiledVariableReads();
 }
 #endif
+
+void UComposableCameraTypeAsset::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
+{
+	UComposableCameraTypeAsset* This = CastChecked<UComposableCameraTypeAsset>(InThis);
+	if (This->CachedCompiledLayout.IsValid())
+	{
+		This->CachedCompiledLayout->AddReferencedObjects(Collector);
+	}
+	Super::AddReferencedObjects(InThis, Collector);
+}
+
+void UComposableCameraTypeAsset::PostLoad()
+{
+	Super::PostLoad();
+
+	if (CameraTag.IsValid())
+	{
+		if (CameraTags.IsEmpty())
+		{
+			CameraTags.AddTag(CameraTag);
+		}
+		CameraTag = FGameplayTag::EmptyTag;
+	}
+
+#if WITH_EDITOR
+	EnsureInternalVariableGuids();
+	EnsureExposedVariableGuids();
+	DeduplicateExposedNames();
+	RebuildCompiledVariableReads();
+#endif
+
+	if (!HasAnyFlags(RF_ClassDefaultObject | RF_NeedLoad))
+	{
+		for (UComposableCameraCameraNodeBase* Node : NodeTemplates)
+		{
+			if (Node)
+			{
+				Node->ConditionalPostLoad();
+			}
+		}
+		for (UComposableCameraComputeNodeBase* Node : ComputeNodeTemplates)
+		{
+			if (Node)
+			{
+				Node->ConditionalPostLoad();
+			}
+		}
+		for (const FComposableCameraExposedParameter& Param : ExposedParameters)
+		{
+			if (Param.StructType) { Param.StructType->ConditionalPostLoad(); }
+			if (Param.EnumType) { Param.EnumType->ConditionalPostLoad(); }
+		}
+		for (const FComposableCameraInternalVariable& Var : InternalVariables)
+		{
+			if (Var.StructType) { Var.StructType->ConditionalPostLoad(); }
+			if (Var.EnumType) { Var.EnumType->ConditionalPostLoad(); }
+		}
+		for (const FComposableCameraInternalVariable& Var : ExposedVariables)
+		{
+			if (Var.StructType) { Var.StructType->ConditionalPostLoad(); }
+			if (Var.EnumType) { Var.EnumType->ConditionalPostLoad(); }
+		}
+		CachedCompiledLayout.Reset();
+		(void)GetCompiledLayout();
+	}
+}
 
 FPrimaryAssetId UComposableCameraTypeAsset::GetPrimaryAssetId() const
 {

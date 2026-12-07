@@ -1548,6 +1548,7 @@ bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 		const FProperty* Property = FindFProperty<FProperty>(UComposableCameraMeshLayerSelection::StaticClass(), Name);
 		TestTrue(TEXT("Shape selection state never exposes an edit-condition checkbox"), Property && Property->HasMetaData(TEXT("HideEditConditionToggle")));
 	}
+	Panel->SlatePrepass();
 	TestTrue(TEXT("Draw type selector is visible"), Panel->GetChildren()->GetChildAt(1)->GetVisibility() == EVisibility::Visible);
 	TestTrue(TEXT("Shape panel is hidden outside Select"), Panel->GetChildren()->GetChildAt(3)->GetVisibility() == EVisibility::Collapsed);
 
@@ -1561,6 +1562,7 @@ bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 	TestTrue(TEXT("Select exposes edit snapping"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("ShapeGridSize")));
 	TestFalse(TEXT("Select omits drawing projection options"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("ProjectionDistance")));
 	TestTrue(TEXT("Select shows retained Circle parameters"), ContainsProperty(Toolkit->ShapeDetailsView, TEXT("Radius")));
+	Panel->SlatePrepass();
 	TestTrue(TEXT("Draw selector hides in Select"), Panel->GetChildren()->GetChildAt(1)->GetVisibility() == EVisibility::Collapsed);
 	TestTrue(TEXT("Select shows Shape panel"), Panel->GetChildren()->GetChildAt(3)->GetVisibility() == EVisibility::Visible);
 
@@ -1568,6 +1570,7 @@ bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 	Toolkit->ToolDetailsView->ForceRefresh();
 	TestTrue(TEXT("Erase exposes its brush radius"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("BrushRadius")));
 	TestFalse(TEXT("Erase omits Shape snapping"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("ShapeGridSize")));
+	Panel->SlatePrepass();
 	TestTrue(TEXT("Erase hides Shape editing panel"), Panel->GetChildren()->GetChildAt(3)->GetVisibility() == EVisibility::Collapsed);
 	Toolkit->HandleToolModeChanged(EComposableCameraMeshToolMode::Draw);
 	TestTrue(TEXT("Returning to Draw restores Circle instead of Brush"), Mode.Settings->Tool == EComposableCameraMeshDrawTool::Circle);

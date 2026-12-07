@@ -15,10 +15,8 @@ void SShotEditorSequenceDragButton::Construct(const FArguments& Args)
 {
 	WeakSession = Args._Session; Duration = Args._Duration; OnError = Args._OnError;
 	SButton::Construct(SButton::FArguments()
-		.ToolTipText(NSLOCTEXT("ShotEditor", "DragIntoSequenceTip", "Drag this configuration into the timeline to create a new Camera Instance. Click to add at the playhead. Shift-drop also uses the playhead."))
 		.ButtonStyle(ComposableCameraSystem::ShotEditorStyle::ActionStyle())
 		.ContentPadding(FMargin(6.f)).HAlign(HAlign_Center).VAlign(VAlign_Center)
-		.IsEnabled_Lambda([this]() { const auto S = WeakSession.Pin(); return S && S->IsSequenceDraft() && S->CanEdit() && !S->IsEditing(); })
 		.OnClicked(this, &SShotEditorSequenceDragButton::AddAtPlayhead)
 		[SNew(SHorizontalBox).Visibility(EVisibility::HitTestInvisible)
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
@@ -27,6 +25,12 @@ void SShotEditorSequenceDragButton::Construct(const FArguments& Args)
 			[SNew(SBox).WidthOverride(16.f).HeightOverride(16.f)
 				[SNew(SImage).Image(FAppStyle::GetBrush("Icons.DragHandle"))
 					.ColorAndOpacity(FSlateColor::UseForeground())]]]);
+	SetToolTipText(NSLOCTEXT("ShotEditor", "DragIntoSequenceTip", "Drag this configuration into the timeline to create a new Camera Instance. Click to add at the playhead. Shift-drop also uses the playhead."));
+	SetEnabled(TAttribute<bool>::CreateLambda([Weak = WeakSession]()
+	{
+		const auto S = Weak.Pin();
+		return S && S->IsSequenceDraft() && S->CanEdit() && !S->IsEditing();
+	}));
 }
 
 TSharedPtr<FComposableCameraInstanceDragDropOp> SShotEditorSequenceDragButton::MakeOperation()

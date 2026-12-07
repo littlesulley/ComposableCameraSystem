@@ -2,7 +2,6 @@
 
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraSystemModule.h"
 #include "DataAssets/ComposableCameraTransitionDataAsset.h"
 #include "Engine/EngineTypes.h"
@@ -15,7 +14,6 @@
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -64,6 +62,10 @@ void UComposableCameraCompositionFramingNode::OnInitialize_Implementation()
 	}
 
 	LocalFrameCounter = 0;
+	bLastTickWasUnresolved = false;
+	LastUnresolvedTargetCount = INDEX_NONE;
+	bHasLastPrimaryOutputPose = false;
+	bHasLastSecondaryOutputPose = false;
 
 #if !UE_BUILD_SHIPPING
 	// Join the LS-overlay registry. Idempotent - `TSet` ignores duplicate
@@ -210,8 +212,8 @@ void UComposableCameraCompositionFramingNode::OnTickNode_Implementation(
 			|| LastUnresolvedTargetCount != Shot.Targets.Num();
 		if (bShouldEmitDetailedWarn)
 		{
-			const AActor* OwnerActor = OwningCamera ? OwningCamera->GetOwner() : nullptr;
-			const AActor* OwnerActorOuter = OwnerActor ? OwnerActor->GetOwner() : nullptr;
+			const UObject* OwnerObj = GetEvaluationContextOwner();
+			const UObject* OwnerObjOuter = OwnerObj ? OwnerObj->GetOuter() : nullptr;
 			FString TargetsDump;
 			if (Shot.Targets.Num() == 0)
 			{
@@ -261,8 +263,8 @@ void UComposableCameraCompositionFramingNode::OnTickNode_Implementation(
 				     "PlacementAnchor.Mode=%s, TargetIndex=%d, Targets.Num()=%d.%s\n"
 				     "  -> Camera will fall back to upstream pose (default identity for fresh InternalCamera, last good pose otherwise). "
 				     "If you see camera-at-origin in PIE: TargetActorOverrides binding likely failed to resolve in PIE. Verify the Possessable's level-actor exists in the PIE world, or check Sequencer binding remap timing."),
-				OwnerActor ? *OwnerActor->GetName() : TEXT("<no owner>"),
-				OwnerActorOuter ? *OwnerActorOuter->GetName() : TEXT("<none>"),
+				OwnerObj ? *OwnerObj->GetName() : TEXT("<no owner>"),
+				OwnerObjOuter ? *OwnerObjOuter->GetName() : TEXT("<none>"),
 				AnchorModeStr,
 				Shot.Placement.PlacementAnchor.TargetIndex,
 				Shot.Targets.Num(),
@@ -282,10 +284,7 @@ void UComposableCameraCompositionFramingNode::OnTickNode_Implementation(
 		// last-valid transform; the second EvaluateOnce triggered by the
 		// TrackInstance push (via SetSequencerShotOverride's first-entry
 		// re-eval) writes the correct pose before the renderer captures.
-		if (OwningCamera)
-		{
-			OwningCamera->bLastTickFramingFailed = true;
-		}
+		SetLastTickFramingFailed(true);
 
 		// Primary anchor unresolvable. Solver already logged a warning; pass
 		// the upstream pose through unchanged (camera holds its previous
@@ -308,10 +307,7 @@ void UComposableCameraCompositionFramingNode::OnTickNode_Implementation(
 	// re-arms the detailed warn (don't accumulate stale state across runs).
 	bLastTickWasUnresolved = false;
 	LastUnresolvedTargetCount = INDEX_NONE;
-	if (OwningCamera)
-	{
-		OwningCamera->bLastTickFramingFailed = false;
-	}
+	SetLastTickFramingFailed(false);
 
 	FComposableCameraPose PrimaryPose;
 	ApplySolverResultToPose(PrimaryResult, CurrentCameraPose, PrimaryPose);

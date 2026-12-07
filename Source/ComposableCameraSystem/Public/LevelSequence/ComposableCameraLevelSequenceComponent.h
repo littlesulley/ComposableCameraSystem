@@ -11,14 +11,15 @@
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "ComposableCameraLevelSequenceComponent.generated.h"
 
-class AComposableCameraCameraBase;
 class UCineCameraComponent;
+class UComposableCameraCompositionFramingNode;
 class UComposableCameraTransitionDataAsset;
 class UComposableCameraInstanceData;
 class UMovieSceneComposableCameraInstanceTrack;
 class UMovieSceneSequencePlayer;
 class UMovieSceneComposableCameraPatchSection;
 class UMovieSceneComposableCameraShotSection;
+struct FComposableCameraEvaluator;
 struct FComposableCameraPose;
 
 /**
@@ -33,11 +34,9 @@ struct FComposableCameraSequencerPatchOverlay
 {
 	GENERATED_BODY()
 
-	/** Lazy-spawned evaluator actor for this section. Created on first
-	 *  SetSequencerPatchOverlay; destroyed on RemoveSequencerPatchOverlay
-	 *  or when the owning component is unregistered. */
-	UPROPERTY()
-	TObjectPtr<AComposableCameraCameraBase> Evaluator;
+	/** Lazy-constructed non-Actor evaluator for this section (zero SpawnActor).
+	 *  GC references inside Evaluator are walked via UComposableCameraLevelSequenceComponent::AddReferencedObjects. */
+	TSharedPtr<FComposableCameraEvaluator> Evaluator;
 
 	/** Latest parameter block sampled from the section's channels at the
 	 *  current playhead frame; re-pushed every frame the section is in-range
@@ -207,7 +206,6 @@ public:
 	// UActorComponent.
 	virtual void OnRegister() override;
 	virtual void OnUnregister() override;
-	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
@@ -225,10 +223,9 @@ public:
 	 * transient internal camera, and enabling evaluates lazily on the next tick.
 	 */
 	void SetEvaluationEnabled(bool bEnabled);
-	bool IsEvaluationEnabled() const { return bEvaluationEnabled; }
 
-	/** Access the internal camera for editor-side inspection / debugging. */
-	AComposableCameraCameraBase* GetInternalCamera() const { return InternalCamera; }
+	/** Access the internal non-Actor evaluator for editor-side inspection / testing. */
+	FComposableCameraEvaluator* GetInternalEvaluator() const { return InternalEvaluator.Get(); }
 
 	/** External "TypeAsset was just swapped" entry for non-Details-panel paths
 	 *  (e.g. the Sequencer track editor's "Camera Type Asset" picker). Performs
@@ -330,11 +327,16 @@ public:
 #endif
 
 private:
-	/** Transient internal camera. Spawned lazily on first evaluation. Not
-	 *  added to any context stack or director; driven entirely by this
-	 *  component's TickComponent. */
+	/** Pure non-Actor internal evaluator constructed lazily on first evaluation (zero SpawnActor).
+	 *  Tracked via UComposableCameraLevelSequenceComponent::AddReferencedObjects. */
+	TSharedPtr<FComposableCameraEvaluator> InternalEvaluator;
+
+	/** Reused across EvaluateOnce ticks so per-frame bag sync does not allocate new TMap buckets. */
 	UPROPERTY(Transient)
-	TObjectPtr<AComposableCameraCameraBase> InternalCamera;
+	FComposableCameraParameterBlock ReusableEvaluationBlock;
+
+	/** Cached first CompositionFramingNode on InternalEvaluator->CameraNodes (invalidated with InternalEvaluator). */
+	TWeakObjectPtr<UComposableCameraCompositionFramingNode> CachedFramingNode;
 	// Stable cold-start seed, independent of the previous evaluated output transform.
 	FTransform CameraInstanceInitialTransform = FTransform::Identity;
 	bool bHasCameraInstanceInitialTransform = false;
@@ -368,8 +370,9 @@ private:
 		uint64 FrameCycle);
 #endif
 
-	/** Destroy the internal camera actor if one exists. */
+	/** Release the internal evaluator and all Sequencer patch/shot overlays. */
 	void DestroyInternalCamera();
+	void ReleaseInternalEvaluatorOnly();
 
 	/** Apply every active editor-preview patch overlay (sorted by the section's
 	 *  resolved LayerIndex) onto `InOutPose`. Called from TickComponent in

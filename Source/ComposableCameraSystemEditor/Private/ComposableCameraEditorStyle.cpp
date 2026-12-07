@@ -47,9 +47,6 @@ FComposableCameraEditorStyle::FComposableCameraEditorStyle()
 {
 	const FVector2D Icon16x16(16.0f, 16.0f);
 	const FVector2D Icon20x20(20.0f, 20.0f);
-	const FVector2D Icon24x24(24.0f, 24.0f);
-	const FVector2D Icon40x40(40.0f, 40.0f);
-	const FVector2D Icon48x48(48.0f, 48.0f);
 	const FVector2D Icon64x64(64.0f, 64.0f);
 	
 	const FString ContentDir = IPluginManager::Get().FindPlugin(TEXT("ComposableCameraSystem"))->GetBaseDir()
@@ -122,8 +119,6 @@ FComposableCameraEditorStyle::FComposableCameraEditorStyle()
 		new IMAGE_BRUSH_SVG("Icons/ComposableCamera-ShotEditor", Icon20x20));
 	Set("ComposableCamera.ShotEditor.Small",
 		new IMAGE_BRUSH_SVG("Icons/ComposableCamera-ShotEditor", Icon16x16));
-	Set("ComposableCamera.ShotEditor.Thumbnail",
-		new IMAGE_BRUSH_SVG("Icons/ComposableCamera-ShotEditor", Icon64x64));
 	Set("ClassIcon.ComposableCameraShotAsset",
 		new IMAGE_BRUSH_SVG("Icons/ComposableCamera-ShotEditor", Icon16x16));
 	Set("ClassThumbnail.ComposableCameraShotAsset",

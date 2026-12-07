@@ -2,7 +2,7 @@
 
 #include "Core/ComposableCameraEvaluationTree.h"
 #include "Core/ComposableCameraDirector.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Misc/AutomationTest.h"
 #include "Tests/ComposableCameraTestObjects.h"
 #include "Engine/Engine.h"
@@ -35,26 +35,17 @@ namespace ComposableCameraTest
 			World->DestroyWorld(false);
 		}
 
-		AComposableCameraCameraBase* SpawnCamera(
+		UComposableCameraInstance* SpawnCamera(
 			const FVector& Location = FVector::ZeroVector,
 			bool bTransient = false,
 			float LifeTime = -1.f)
 		{
-			FTransform Transform;
-			Transform.SetLocation(Location);
-
-			AComposableCameraCameraBase* Camera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-				AComposableCameraCameraBase::StaticClass(), Transform);
-
-			Camera->bIsTransient = bTransient;
-			Camera->LifeTime = LifeTime;
-			Camera->RemainingLifeTime = LifeTime;
+			UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
+			Camera->SetTransientLifetime(bTransient, LifeTime);
 
 			// Set the camera pose directly so we can verify evaluation results.
-			Camera->CameraPose.Position = Location;
-			Camera->LastFrameCameraPose.Position = Location;
-
-			Camera->FinishSpawning(Transform);
+			Camera->GetEvaluator().CameraPose.Position = Location;
+			Camera->GetEvaluator().LastFrameCameraPose.Position = Location;
 
 			return Camera;
 		}
@@ -138,14 +129,14 @@ bool FEvalTreeCameraCutTest::RunTest(const FString& Parameters)
 	UTEST_FALSE("No active camera initially", Tree->HasActiveCamera());
 
 	// Activate first camera (camera cut. No transition).
-	AComposableCameraCameraBase* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	UComposableCameraInstance* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
 	Tree->OnActivateNewCamera(CamA, nullptr);
 
 	UTEST_TRUE("Tree has active camera after activation", Tree->HasActiveCamera());
 	UTEST_EQUAL("RunningCamera is CamA", Tree->GetRunningCamera(), CamA);
 
 	// Activate second camera (camera cut. Replaces CamA).
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	Tree->OnActivateNewCamera(CamB, nullptr);
 
 	UTEST_EQUAL("RunningCamera is CamB after cut", Tree->GetRunningCamera(), CamB);
@@ -168,12 +159,12 @@ bool FEvalTreeNormalCollapseTest::RunTest(const FString& Parameters)
 	UComposableCameraEvaluationTree* Tree = TestWorld.CreateTree();
 
 	// Activate CamA.
-	AComposableCameraCameraBase* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	UComposableCameraInstance* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
 	Tree->OnActivateNewCamera(CamA, nullptr);
 
 	// Activate CamB with a transition.
 	UComposableCameraTestTransition* Transition = TestWorld.CreateTransition(false, 0.5f);
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	Tree->OnActivateNewCamera(CamB, Transition);
 
 	UTEST_EQUAL("RunningCamera is CamB", Tree->GetRunningCamera(), CamB);
@@ -212,7 +203,7 @@ bool FEvalTreeReferenceLeafTest::RunTest(const FString& Parameters)
 
 	// Target tree: CamB with a reference leaf pointing to SourceDirector.
 	UComposableCameraEvaluationTree* TargetTree = TestWorld.CreateTree();
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	UComposableCameraTestTransition* Transition = TestWorld.CreateTransition(false, 0.5f);
 
 	TargetTree->OnActivateNewCameraWithReferenceSource(CamB, Transition, SourceDirector);
@@ -251,7 +242,7 @@ bool FEvalTreeReferenceLeafCutTest::RunTest(const FString& Parameters)
 
 	UComposableCameraDirector* SourceDirector = TestWorld.CreateDirector();
 	UComposableCameraEvaluationTree* TargetTree = TestWorld.CreateTree();
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
 
 	// Camera cut with reference source. No transition, should just place the leaf directly.
 	TargetTree->OnActivateNewCameraWithReferenceSource(CamB, nullptr, SourceDirector);
@@ -278,11 +269,11 @@ bool FEvalTreeDestroyAllTest::RunTest(const FString& Parameters)
 	ComposableCameraTest::FTestWorld TestWorld;
 	UComposableCameraEvaluationTree* Tree = TestWorld.CreateTree();
 
-	AComposableCameraCameraBase* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	UComposableCameraInstance* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
 	Tree->OnActivateNewCamera(CamA, nullptr);
 
 	UComposableCameraTestTransition* Transition = TestWorld.CreateTransition(false);
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	Tree->OnActivateNewCamera(CamB, Transition);
 
 	UTEST_TRUE("Tree has cameras before destroy", Tree->HasActiveCamera());
@@ -290,7 +281,7 @@ bool FEvalTreeDestroyAllTest::RunTest(const FString& Parameters)
 	Tree->DestroyAll();
 
 	UTEST_FALSE("Tree has no cameras after destroy", Tree->HasActiveCamera());
-	UTEST_EQUAL("RunningCamera is null after destroy", Tree->GetRunningCamera(), static_cast<AComposableCameraCameraBase*>(nullptr));
+	UTEST_EQUAL("RunningCamera is null after destroy", Tree->GetRunningCamera(), static_cast<UComposableCameraInstance*>(nullptr));
 	UTEST_FALSE("CamA is destroyed", IsValid(CamA));
 	UTEST_FALSE("CamB is destroyed", IsValid(CamB));
 
@@ -314,17 +305,17 @@ bool FEvalTreeChainedCollapseTest::RunTest(const FString& Parameters)
 
 	// Build the tree: D->A, E->A, B->B, C->B
 	// Step 1: Activate CamD (leaf root).
-	AComposableCameraCameraBase* CamD = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	UComposableCameraInstance* CamD = TestWorld.SpawnCamera(FVector(100, 0, 0));
 	Tree->OnActivateNewCamera(CamD, nullptr);
 
 	// Step 2: Activate CamE with transition B (inner node B: left=D, right=E).
 	UComposableCameraTestTransition* TransB = TestWorld.CreateTransition(false, 0.5f);
-	AComposableCameraCameraBase* CamE = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamE = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	Tree->OnActivateNewCamera(CamE, TransB);
 
 	// Step 3: Activate CamC with transition A (inner node A: left=B, right=C).
 	UComposableCameraTestTransition* TransA = TestWorld.CreateTransition(false, 0.5f);
-	AComposableCameraCameraBase* CamC = TestWorld.SpawnCamera(FVector(300, 0, 0));
+	UComposableCameraInstance* CamC = TestWorld.SpawnCamera(FVector(300, 0, 0));
 	Tree->OnActivateNewCamera(CamC, TransA);
 
 	UTEST_EQUAL("RunningCamera is CamC", Tree->GetRunningCamera(), CamC);
@@ -372,15 +363,15 @@ bool FEvalTreeSourceDestroyedCollapseTest::RunTest(const FString& Parameters)
 	UComposableCameraEvaluationTree* Tree = TestWorld.CreateTree();
 
 	// Activate CamA, then CamB with transition.
-	AComposableCameraCameraBase* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	UComposableCameraInstance* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
 	Tree->OnActivateNewCamera(CamA, nullptr);
 
 	UComposableCameraTestTransition* Trans = TestWorld.CreateTransition(false, 0.5f);
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	Tree->OnActivateNewCamera(CamB, Trans);
 
-	// Externally destroy CamA (source) while transition is still active.
-	CamA->Destroy();
+	// Externally retire CamA (source) while transition is still active.
+	CamA->Retire();
 
 	// Evaluate. Should detect source destroyed and collapse to CamB.
 	(void)Tree->Evaluate(0.016f);

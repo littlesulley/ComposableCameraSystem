@@ -5,6 +5,7 @@
 #include "Engine/Engine.h"
 #include "ComposableCameraSystemModule.h"
 #include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
@@ -109,7 +110,7 @@ void UAsyncPlayCutsceneSequence::Activate()
 	FOnCameraFinishConstructed CaptureOwner;
 	CaptureOwner.BindDynamic(this, &UAsyncPlayCutsceneSequence::CaptureContextOwner);
 	bCapturingContext = true;
-	AComposableCameraCameraBase* DummyCamera = CachedPCM->ActivateNewCamera(
+	UComposableCameraInstance* DummyCamera = CachedPCM->ActivateNewCamera(
 		AComposableCameraCameraBase::StaticClass(),
 		EnterTransition.Get(),
 		FComposableCameraActivateParams(),
@@ -130,17 +131,12 @@ void UAsyncPlayCutsceneSequence::Activate()
 		return;
 	}
 
-	// Name the initial camera for debug identification.
 	{
 		const FName DesiredName(*FString::Printf(TEXT("CutsceneInitial_%s"),
 			*LevelSequence->GetName()));
 		const FName UniqueName = MakeUniqueObjectName(
 			DummyCamera->GetOuter(), DummyCamera->GetClass(), DesiredName);
-		DummyCamera->Rename(*UniqueName.ToString());
-#if WITH_EDITOR
-		DummyCamera->SetActorLabel(FString::Printf(TEXT("CutsceneInitial_%s"),
-			*LevelSequence->GetName()));
-#endif
+		DummyCamera->Rename(*UniqueName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional);
 	}
 
 	// 2. Create the LS player. Engine CameraCut calls will reach the PCM's
@@ -187,7 +183,7 @@ void UAsyncPlayCutsceneSequence::Activate()
 		*LevelSequence->GetName(), *CutsceneContextName.ToString());
 }
 
-void UAsyncPlayCutsceneSequence::CaptureContextOwner(AComposableCameraCameraBase* Camera)
+void UAsyncPlayCutsceneSequence::CaptureContextOwner(UComposableCameraInstance* Camera)
 {
 	// Capture before retirement callbacks can replace the named context. PCM may
 	// retain this delegate for reactivation; only this activation can acquire it.

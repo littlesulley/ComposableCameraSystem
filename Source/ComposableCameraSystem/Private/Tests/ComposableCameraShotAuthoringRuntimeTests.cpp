@@ -9,6 +9,7 @@
 #include "Engine/World.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshSocket.h"
+#include "ReferenceSkeleton.h"
 #include "GameFramework/Actor.h"
 #include "Math/ComposableCameraShotSolver.h"
 #include "LevelSequence/ComposableCameraLevelSequenceShotActor.h"
@@ -137,6 +138,11 @@ bool FShotPivotTransformTest::RunTest(const FString&)
 #if WITH_EDITOR
 	// A named socket exercises the same native transform query used by loaded character skeletons.
 	USkeletalMesh* Mesh = NewObject<USkeletalMesh>(Actor);
+	{
+		FReferenceSkeletonModifier RefSkelModifier(Mesh->GetRefSkeleton(), nullptr);
+		RefSkelModifier.Add(FMeshBoneInfo(TEXT("Root"), TEXT("Root"), INDEX_NONE), FTransform::Identity);
+	}
+	Mesh->CalculateInvRefMatrices();
 	USkeletalMeshSocket* Socket = NewObject<USkeletalMeshSocket>(Mesh);
 	Socket->SocketName = TEXT("GizmoSocket"); Socket->BoneName = TEXT("Root"); Mesh->AddSocket(Socket);
 	USkeletalMeshComponent* Skel = NewObject<USkeletalMeshComponent>(Actor, TEXT("Skeleton"));

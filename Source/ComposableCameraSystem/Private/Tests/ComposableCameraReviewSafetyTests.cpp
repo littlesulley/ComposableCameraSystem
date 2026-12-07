@@ -4,6 +4,7 @@
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraEvaluationTree.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
@@ -56,8 +57,8 @@ bool FComposableCameraDAGReferenceVisitsTest::RunTest(const FString& Parameters)
 {
 	using namespace ComposableCameraReviewSafetyTests;
 	FWorldScope Scope;
-	auto* Camera = Scope.World->SpawnActor<AComposableCameraCameraBase>();
-	auto* Target = Scope.World->SpawnActor<AComposableCameraCameraBase>();
+	auto* Camera = NewObject<UComposableCameraInstance>(Scope.World);
+	auto* Target = NewObject<UComposableCameraInstance>(Scope.World);
 	auto* Transition = NewObject<UComposableCameraTestTransition>();
 	auto* Tree = NewObject<UComposableCameraEvaluationTree>();
 	Tree->OnActivateNewCamera(Camera, nullptr);

@@ -5,7 +5,7 @@
 
 #include "Core/ComposableCameraEvaluationTree.h"
 #include "Core/ComposableCameraDirector.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Misc/AutomationTest.h"
 #include "Tests/ComposableCameraTestObjects.h"
 #include "Engine/Engine.h"
@@ -37,22 +37,16 @@ namespace ComposableCameraTest
 			World->DestroyWorld(false);
 		}
 
-		AComposableCameraCameraBase* SpawnCamera(
+		UComposableCameraInstance* SpawnCamera(
 			const FVector& Location = FVector::ZeroVector,
 			float FOV = 75.f)
 		{
-			FTransform Transform;
-			Transform.SetLocation(Location);
+			UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 
-			AComposableCameraCameraBase* Camera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-				AComposableCameraCameraBase::StaticClass(), Transform);
-
-			Camera->CameraPose.Position = Location;
-			Camera->CameraPose.SetFieldOfViewDegrees(FOV);
-			Camera->LastFrameCameraPose.Position = Location;
-			Camera->LastFrameCameraPose.SetFieldOfViewDegrees(FOV);
-
-			Camera->FinishSpawning(Transform);
+			Camera->GetEvaluator().CameraPose.Position = Location;
+			Camera->GetEvaluator().CameraPose.SetFieldOfViewDegrees(FOV);
+			Camera->GetEvaluator().LastFrameCameraPose.Position = Location;
+			Camera->GetEvaluator().LastFrameCameraPose.SetFieldOfViewDegrees(FOV);
 
 			return Camera;
 		}
@@ -97,7 +91,7 @@ bool FExecMockGameplayCutsceneFlowTest::RunTest(const FString& Parameters)
 	const float DT = 0.016f; // ~60fps
 
 	// Frame 0: Gameplay camera activated (camera cut).
-	AComposableCameraCameraBase* GameplayCam = TestWorld.SpawnCamera(FVector(0, 0, 100), 90.f);
+	UComposableCameraInstance* GameplayCam = TestWorld.SpawnCamera(FVector(0, 0, 100), 90.f);
 	Tree->OnActivateNewCamera(GameplayCam, nullptr);
 	UTEST_EQUAL("Running is GameplayCam", Tree->GetRunningCamera(), GameplayCam);
 
@@ -110,12 +104,13 @@ bool FExecMockGameplayCutsceneFlowTest::RunTest(const FString& Parameters)
 
 	// Frame 11: Cutscene camera activates with blend transition (blend = 0.0 ->full source).
 	UComposableCameraTestTransition* ToCutsceneTrans = TestWorld.CreateTransition(false, 0.0f);
-	AComposableCameraCameraBase* CutsceneCam = TestWorld.SpawnCamera(FVector(500, 500, 50), 60.f);
+	UComposableCameraInstance* CutsceneCam = TestWorld.SpawnCamera(FVector(500, 500, 50), 60.f);
 	Tree->OnActivateNewCamera(CutsceneCam, ToCutsceneTrans);
 	UTEST_EQUAL("Running is CutsceneCam", Tree->GetRunningCamera(), CutsceneCam);
 
 	// Frame 12: Evaluate during transition. At blend=0, output should be full source (GameplayCam).
 	{
+		++GFrameCounter;
 		FComposableCameraPose Pose = Tree->Evaluate(DT);
 		// BlendFactor 0.0 ->Lerp(source, target, 0) = source.
 		UTEST_TRUE("During transition at blend=0: position from GameplayCam",
@@ -125,6 +120,7 @@ bool FExecMockGameplayCutsceneFlowTest::RunTest(const FString& Parameters)
 	// Frame 13: Mid-transition. Change blend to 0.5.
 	ToCutsceneTrans->BlendFactor = 0.5f;
 	{
+		++GFrameCounter;
 		FComposableCameraPose Pose = Tree->Evaluate(DT);
 		// Lerp(100, 50, 0.5) = 75 for Z.
 		UTEST_TRUE("During transition at blend=0.5: Z position is 75",
@@ -135,6 +131,7 @@ bool FExecMockGameplayCutsceneFlowTest::RunTest(const FString& Parameters)
 	ToCutsceneTrans->SetFinished(true);
 	ToCutsceneTrans->BlendFactor = 1.0f;
 	{
+		++GFrameCounter;
 		FComposableCameraPose Pose = Tree->Evaluate(DT);
 		// After collapse, tree is just CutsceneCam. GameplayCam destroyed.
 		UTEST_FALSE("GameplayCam destroyed after transition", IsValid(GameplayCam));
@@ -149,7 +146,7 @@ bool FExecMockGameplayCutsceneFlowTest::RunTest(const FString& Parameters)
 
 	// Frame 21: Cutscene ends, new gameplay camera takes over with transition.
 	UComposableCameraTestTransition* BackToGameplay = TestWorld.CreateTransition(false, 0.0f);
-	AComposableCameraCameraBase* GameplayCam2 = TestWorld.SpawnCamera(FVector(0, 0, 100), 90.f);
+	UComposableCameraInstance* GameplayCam2 = TestWorld.SpawnCamera(FVector(0, 0, 100), 90.f);
 	Tree->OnActivateNewCamera(GameplayCam2, BackToGameplay);
 
 	// Frame 22: Transition immediately finishes (fast cut).
@@ -184,19 +181,19 @@ bool FExecMockRapidSwitchTest::RunTest(const FString& Parameters)
 	const float DT = 0.016f;
 
 	// Setup: 4 cameras activated in rapid succession with transitions.
-	AComposableCameraCameraBase* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	UComposableCameraInstance* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
 	Tree->OnActivateNewCamera(CamA, nullptr);
 
 	UComposableCameraTestTransition* TransAB = TestWorld.CreateTransition(false, 0.5f);
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	Tree->OnActivateNewCamera(CamB, TransAB);
 
 	UComposableCameraTestTransition* TransBC = TestWorld.CreateTransition(false, 0.5f);
-	AComposableCameraCameraBase* CamC = TestWorld.SpawnCamera(FVector(300, 0, 0));
+	UComposableCameraInstance* CamC = TestWorld.SpawnCamera(FVector(300, 0, 0));
 	Tree->OnActivateNewCamera(CamC, TransBC);
 
 	UComposableCameraTestTransition* TransCD = TestWorld.CreateTransition(false, 0.5f);
-	AComposableCameraCameraBase* CamD = TestWorld.SpawnCamera(FVector(400, 0, 0));
+	UComposableCameraInstance* CamD = TestWorld.SpawnCamera(FVector(400, 0, 0));
 	Tree->OnActivateNewCamera(CamD, TransCD);
 
 	// Tree structure: ((A -TransAB->B) -TransBC->C) -TransCD->D
@@ -256,11 +253,11 @@ bool FExecMockCutInterruptsTransitionTest::RunTest(const FString& Parameters)
 
 	const float DT = 0.016f;
 
-	AComposableCameraCameraBase* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	UComposableCameraInstance* CamA = TestWorld.SpawnCamera(FVector(100, 0, 0));
 	Tree->OnActivateNewCamera(CamA, nullptr);
 
 	UComposableCameraTestTransition* TransAB = TestWorld.CreateTransition(false, 0.5f);
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	Tree->OnActivateNewCamera(CamB, TransAB);
 
 	// Evaluate a frame. Transition active.
@@ -269,7 +266,7 @@ bool FExecMockCutInterruptsTransitionTest::RunTest(const FString& Parameters)
 	UTEST_TRUE("B valid during transition", IsValid(CamB));
 
 	// Camera CUT to C (nullptr transition). Should destroy entire old tree.
-	AComposableCameraCameraBase* CamC = TestWorld.SpawnCamera(FVector(300, 0, 0));
+	UComposableCameraInstance* CamC = TestWorld.SpawnCamera(FVector(300, 0, 0));
 	Tree->OnActivateNewCamera(CamC, nullptr);
 
 	UTEST_FALSE("CamA destroyed by camera cut", IsValid(CamA));
@@ -303,12 +300,12 @@ bool FExecMockNestedTransitionTest::RunTest(const FString& Parameters)
 	const float DT = 0.016f;
 
 	// Initial camera.
-	AComposableCameraCameraBase* CamA = TestWorld.SpawnCamera(FVector(0, 0, 0));
+	UComposableCameraInstance* CamA = TestWorld.SpawnCamera(FVector(0, 0, 0));
 	Tree->OnActivateNewCamera(CamA, nullptr);
 
 	// Start A->A transition.
 	UComposableCameraTestTransition* TransAB = TestWorld.CreateTransition(false, 0.3f);
-	AComposableCameraCameraBase* CamB = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	UComposableCameraInstance* CamB = TestWorld.SpawnCamera(FVector(100, 0, 0));
 	Tree->OnActivateNewCamera(CamB, TransAB);
 
 	// Evaluate a couple frames mid-transition.
@@ -318,7 +315,7 @@ bool FExecMockNestedTransitionTest::RunTest(const FString& Parameters)
 	// Start B transition while A->A is still running.
 	// Tree becomes: (A -TransAB->B) -TransBC->C
 	UComposableCameraTestTransition* TransBC = TestWorld.CreateTransition(false, 0.7f);
-	AComposableCameraCameraBase* CamC = TestWorld.SpawnCamera(FVector(200, 0, 0));
+	UComposableCameraInstance* CamC = TestWorld.SpawnCamera(FVector(200, 0, 0));
 	Tree->OnActivateNewCamera(CamC, TransBC);
 
 	UTEST_EQUAL("Running is CamC", Tree->GetRunningCamera(), CamC);
@@ -366,16 +363,17 @@ bool FExecMockBlendVerificationTest::RunTest(const FString& Parameters)
 	const float DT = 0.016f;
 
 	// Source at X=0, Target at X=1000.
-	AComposableCameraCameraBase* Source = TestWorld.SpawnCamera(FVector(0, 0, 0), 60.f);
+	UComposableCameraInstance* Source = TestWorld.SpawnCamera(FVector(0, 0, 0), 60.f);
 	Tree->OnActivateNewCamera(Source, nullptr);
 
 	UComposableCameraTestTransition* Trans = TestWorld.CreateTransition(false, 0.0f);
-	AComposableCameraCameraBase* Target = TestWorld.SpawnCamera(FVector(1000, 0, 0), 120.f);
+	UComposableCameraInstance* Target = TestWorld.SpawnCamera(FVector(1000, 0, 0), 120.f);
 	Tree->OnActivateNewCamera(Target, Trans);
 
 	// Simulate 10 frames where blend progresses from 0.0 to 1.0.
 	for (int i = 0; i <= 10; ++i)
 	{
+		++GFrameCounter;
 		float Alpha = static_cast<float>(i) / 10.f;
 		Trans->BlendFactor = Alpha;
 
@@ -391,6 +389,7 @@ bool FExecMockBlendVerificationTest::RunTest(const FString& Parameters)
 	}
 
 	// Mark finished and collapse.
+	++GFrameCounter;
 	Trans->SetFinished(true);
 	Trans->BlendFactor = 1.0f;
 	(void)Tree->Evaluate(DT);
@@ -399,6 +398,7 @@ bool FExecMockBlendVerificationTest::RunTest(const FString& Parameters)
 	UTEST_EQUAL("Running is Target", Tree->GetRunningCamera(), Target);
 
 	// Post-collapse, pose should be pure target.
+	++GFrameCounter;
 	FComposableCameraPose FinalPose = Tree->Evaluate(DT);
 	UTEST_TRUE("Final X is 1000", FMath::IsNearlyEqual(FinalPose.Position.X, 1000.0, 1.0));
 	UTEST_TRUE("Final FOV is 120", FMath::IsNearlyEqual(FinalPose.GetEffectiveFieldOfView(), 120.0, 1.0));
@@ -555,12 +555,12 @@ bool FExecMockInterContextTransitionTest::RunTest(const FString& Parameters)
 
 	// Source context's Director. Has its own camera.
 	UComposableCameraDirector* SourceDirector = TestWorld.CreateDirector();
-	AComposableCameraCameraBase* SourceCam = TestWorld.SpawnCamera(FVector(0, 0, 0));
-	SourceDirector->ResumeCamera(SourceCam, nullptr, FTransform::Identity);
+	UComposableCameraInstance* SourceCam = TestWorld.SpawnCamera(FVector(0, 0, 0));
+	SourceDirector->GetEvaluationTree()->OnActivateNewCamera(SourceCam, nullptr);
 
 	// Target context's tree. Activate a camera with reference source.
 	UComposableCameraEvaluationTree* TargetTree = TestWorld.CreateTree();
-	AComposableCameraCameraBase* TargetCam = TestWorld.SpawnCamera(FVector(500, 0, 0));
+	UComposableCameraInstance* TargetCam = TestWorld.SpawnCamera(FVector(500, 0, 0));
 	UComposableCameraTestTransition* Trans = TestWorld.CreateTransition(false, 0.5f);
 
 	TargetTree->OnActivateNewCameraWithReferenceSource(TargetCam, Trans, SourceDirector);
@@ -610,7 +610,7 @@ bool FExecMockEmptyTreeTest::RunTest(const FString& Parameters)
 	UComposableCameraEvaluationTree* Tree = TestWorld.CreateTree();
 
 	UTEST_FALSE("Empty tree has no active camera", Tree->HasActiveCamera());
-	UTEST_EQUAL("RunningCamera is null", Tree->GetRunningCamera(), static_cast<AComposableCameraCameraBase*>(nullptr));
+	UTEST_EQUAL("RunningCamera is null", Tree->GetRunningCamera(), static_cast<UComposableCameraInstance*>(nullptr));
 
 	// Evaluate empty tree. Should not crash.
 	FComposableCameraPose Pose = Tree->Evaluate(0.016f);

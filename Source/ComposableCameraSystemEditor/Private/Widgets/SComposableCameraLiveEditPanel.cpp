@@ -1,7 +1,7 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Widgets/SComposableCameraLiveEditPanel.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Editors/ComposableCameraNodeGraph.h"
 #include "Editors/ComposableCameraNodeGraphNode.h"
@@ -23,6 +23,7 @@
 #include "Rendering/SlateRenderer.h"
 #include "Styling/AppStyle.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectIterator.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SComboButton.h"
 #include "Widgets/Layout/SBorder.h"
@@ -173,11 +174,17 @@ TSharedRef<SWidget> SComposableCameraLiveEditPanel::BuildCameraMenu()
 			UWorld* World = Context.World();
 			if (!World || World->WorldType != EWorldType::PIE || World->bIsTearingDown) continue;
 			Menu.BeginSection(NAME_None, FText::FromString(World->GetName()));
-			for (TActorIterator<AComposableCameraCameraBase> It(World); It; ++It)
+			for (TObjectIterator<UComposableCameraInstance> It; It; ++It)
 			{
-				if (!IsValid(*It) || !It->SourceTypeAsset) continue;
-				const TWeakObjectPtr<AComposableCameraCameraBase> WeakCamera(*It);
-				Menu.AddMenuEntry(FText::FromString(It->GetActorLabel()), FText::FromString(It->SourceTypeAsset->GetPathName()), FSlateIcon(),
+				UComposableCameraInstance* Instance = *It;
+				if (!IsValid(Instance) || Instance->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject)
+					|| Instance->IsRetired() || Instance->GetWorld() != World || !Instance->GetSourceTypeAsset())
+				{
+					continue;
+				}
+				const TWeakObjectPtr<UComposableCameraInstance> WeakCamera(Instance);
+				const FString Label = FString::Printf(TEXT("%s (%s)"), *Instance->GetSourceTypeAsset()->GetName(), *Instance->GetName());
+				Menu.AddMenuEntry(FText::FromString(Label), FText::FromString(Instance->GetSourceTypeAsset()->GetPathName()), FSlateIcon(),
 					FUIAction(FExecuteAction::CreateSP(this, &SComposableCameraLiveEditPanel::SelectCamera, WeakCamera)));
 				++Count;
 			}
@@ -187,11 +194,14 @@ TSharedRef<SWidget> SComposableCameraLiveEditPanel::BuildCameraMenu()
 	return Menu.MakeWidget();
 }
 
-void SComposableCameraLiveEditPanel::SelectCamera(TWeakObjectPtr<AComposableCameraCameraBase> Camera)
+void SComposableCameraLiveEditPanel::SelectCamera(TWeakObjectPtr<UComposableCameraInstance> Camera)
 {
 	if (Camera.IsValid() && Session.GetCamera() == Camera.Get()) return;
 	if (!Session.BindCamera(Camera.Get())) { Status = LOCTEXT("CannotSwitch", "Camera unavailable, or pending defaults need Apply / Reset before switching."); return; }
-	CameraLabel = FText::FromString(Camera->GetWorld()->GetName() + TEXT(" / ") + Camera->GetActorLabel());
+	const FString InstanceLabel = Camera->GetSourceTypeAsset()
+		? FString::Printf(TEXT("%s (%s)"), *Camera->GetSourceTypeAsset()->GetName(), *Camera->GetName())
+		: Camera->GetName();
+	CameraLabel = FText::FromString(Camera->GetWorld()->GetName() + TEXT(" / ") + InstanceLabel);
 	Status = FText();
 	RebuildNodePanels();
 	RefreshDescriptions();

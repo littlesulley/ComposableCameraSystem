@@ -92,6 +92,71 @@ namespace UE::ComposableCamera::MeshEditor
 			if (Area2 < 0.0) { Algo::Reverse(Points); }
 			return true;
 		}
+
+		bool PointInOrOnTriangle2D(const FVector2D& A, const FVector2D& B, const FVector2D& C, const FVector2D& P)
+		{
+			const double AB = Cross2D(B - A, P - A);
+			const double BC = Cross2D(C - B, P - B);
+			const double CA = Cross2D(A - C, P - C);
+			return AB >= -PointTolerance * (B - A).Size()
+				&& BC >= -PointTolerance * (C - B).Size()
+				&& CA >= -PointTolerance * (A - C).Size();
+		}
+
+		void TriangulatePreparedOutline(const TArray<FVector2D>& Points, TArray<UE::Geometry::FIndex3i>& OutTriangles)
+		{
+			OutTriangles.Reset();
+			const int32 VertexCount = Points.Num();
+			if (VertexCount < 3) { return; }
+			if (VertexCount == 3)
+			{
+				OutTriangles.Add(UE::Geometry::FIndex3i(0, 1, 2));
+				return;
+			}
+			TArray<int32, TInlineAllocator<256>> Prev, Next;
+			Prev.SetNumUninitialized(VertexCount);
+			Next.SetNumUninitialized(VertexCount);
+			for (int32 Index = 0; Index < VertexCount; ++Index)
+			{
+				Prev[Index] = Index - 1;
+				Next[Index] = Index + 1;
+			}
+			Prev[0] = VertexCount - 1;
+			Next[VertexCount - 1] = 0;
+			int32 Ear = 0, EarTests = 0, Remaining = VertexCount;
+			while (Remaining >= 3)
+			{
+				if (Remaining == 3)
+				{
+					OutTriangles.Add(UE::Geometry::FIndex3i(Prev[Ear], Ear, Next[Ear]));
+					break;
+				}
+				const int32 AIndex = Prev[Ear], BIndex = Ear, CIndex = Next[Ear];
+				const FVector2D& A = Points[AIndex];
+				const FVector2D& B = Points[BIndex];
+				const FVector2D& C = Points[CIndex];
+				// Inclusive edge test prevents clipping an ear whose diagonal passes through a reflex vertex.
+				bool bIsEar = Cross2D(B - A, C - A) > PointTolerance;
+				for (int32 Test = Next[CIndex]; bIsEar && Test != AIndex; Test = Next[Test])
+				{
+					if (PointInOrOnTriangle2D(A, B, C, Points[Test])) { bIsEar = false; }
+				}
+				if (bIsEar)
+				{
+					OutTriangles.Add(UE::Geometry::FIndex3i(AIndex, BIndex, CIndex));
+					Next[AIndex] = CIndex;
+					Prev[CIndex] = AIndex;
+					--Remaining;
+					Ear = AIndex;
+					EarTests = 0;
+				}
+				else
+				{
+					Ear = CIndex;
+					if (++EarTests > Remaining) { OutTriangles.Reset(); return; }
+				}
+			}
+		}
 	}
 
 	void BuildShapeOutline(const FComposableCameraMeshAuthoredShape& Shape, TArray<FVector2D>& OutOutline)
@@ -188,7 +253,7 @@ namespace UE::ComposableCamera::MeshEditor
 		const FComposableCameraMeshEraseStamp& Stamp, bool bRememberForShapes, FMeshLayerAuthoringIndex* SourceIndex)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_EraseBegin);
-		Planes.Reset(); Candidates.Reset(); ErasedShapes.Reset(); AlreadyErasedShapes.Reset(); Stats = {};
+		Planes.Reset(); Candidates.Reset(); PendingFragments.Reset(); ErasedShapes.Reset(); AlreadyErasedShapes.Reset(); Stats = {};
 		ChangedBounds = FBox2D(ForceInit); bChanged = false; bFinished = true; WorkIndex = 0;
 		if (!Data.IsConsistent() || Stamp.Radius <= 0.0 || Stamp.Depth <= 0.0) { return false; }
 		EraseStamp = Stamp; EraseLayer = LayerId; bRemember = bRememberForShapes; bIndexed = SourceIndex != nullptr;
@@ -238,16 +303,14 @@ namespace UE::ComposableCamera::MeshEditor
 		const double InteriorMargin = FMath::Max3(1.0, Stamp.Radius, Stamp.Depth) * UE_DOUBLE_KINDA_SMALL_NUMBER;
 		const double InteriorRadiusSquared = FMath::Square(FMath::Max(0.0, Planes[2].Limit - InteriorMargin));
 		const double InteriorDepth = FMath::Max(0.0, Stamp.Depth - InteriorMargin);
-		auto Emit = [&Data, bEmitShapeIds = bHasShapeIds](TConstArrayView<FVector> Polygon, const FGuid& Layer, const FGuid& Owner)
+		auto CollectFragments = [](TConstArrayView<FVector> Polygon, TArray<FVector3f>& OutVertices)
 		{
 			for (int32 Index = 1; Index + 1 < Polygon.Num(); ++Index)
 			{
 				if (FVector::CrossProduct(Polygon[Index] - Polygon[0], Polygon[Index + 1] - Polygon[0]).SizeSquared() < 1.e-12) { continue; }
-				const int32 Base = Data.Vertices.Num();
-				Data.Vertices.Add(FVector3f(Polygon[0])); Data.Vertices.Add(FVector3f(Polygon[Index])); Data.Vertices.Add(FVector3f(Polygon[Index + 1]));
-				Data.Indices.Append({Base, Base + 1, Base + 2});
-				Data.TriangleLayerIds.Add(Layer);
-				if (bEmitShapeIds) { Data.TriangleShapeIds.Add(Owner); }
+				OutVertices.Add(FVector3f(Polygon[0]));
+				OutVertices.Add(FVector3f(Polygon[Index]));
+				OutVertices.Add(FVector3f(Polygon[Index + 1]));
 			}
 		};
 		// Descending source indices: swap-removal can move only an already processed
@@ -340,12 +403,43 @@ namespace UE::ComposableCamera::MeshEditor
 			Data.Indices.RemoveAtSwap(Offset, 3, EAllowShrinking::No);
 			Data.TriangleLayerIds.RemoveAtSwap(Triangle, 1, EAllowShrinking::No);
 			if (bHasShapeIds) { Data.TriangleShapeIds.RemoveAtSwap(Triangle, 1, EAllowShrinking::No); }
-			const int32 FirstFragment = Data.TriangleLayerIds.Num();
-			for (const FCutPolygon& Piece : OutsidePieces) { Emit(Piece, Layer, Owner); }
-			if (SourceIndex) { SourceIndex->MarkChanged(FirstFragment, Data.TriangleLayerIds.Num()); }
+			if (!OutsidePieces.IsEmpty())
+			{
+				FPendingFragmentGroup Group;
+				Group.OriginalTriangle = Triangle;
+				Group.Layer = Layer;
+				Group.Owner = Owner;
+				for (const FCutPolygon& Piece : OutsidePieces) { CollectFragments(Piece, Group.Vertices); }
+				if (!Group.Vertices.IsEmpty()) { PendingFragments.Add(MoveTemp(Group)); }
+			}
 		}
 		bFinished = true;
 		if (!bChanged) { return true; }
+		if (!PendingFragments.IsEmpty())
+		{
+			// Candidates were swap-removed in descending order; append cut fragments in
+			// ascending original triangle order so same-Layer tie precedence outside the cut is preserved.
+			PendingFragments.Sort([](const FPendingFragmentGroup& A, const FPendingFragmentGroup& B)
+			{
+				return A.OriginalTriangle < B.OriginalTriangle;
+			});
+			const int32 FirstFragment = Data.TriangleLayerIds.Num();
+			for (const FPendingFragmentGroup& Group : PendingFragments)
+			{
+				for (int32 VertexOffset = 0; VertexOffset + 2 < Group.Vertices.Num(); VertexOffset += 3)
+				{
+					const int32 Base = Data.Vertices.Num();
+					Data.Vertices.Add(Group.Vertices[VertexOffset]);
+					Data.Vertices.Add(Group.Vertices[VertexOffset + 1]);
+					Data.Vertices.Add(Group.Vertices[VertexOffset + 2]);
+					Data.Indices.Append({Base, Base + 1, Base + 2});
+					Data.TriangleLayerIds.Add(Group.Layer);
+					if (bHasShapeIds) { Data.TriangleShapeIds.Add(Group.Owner); }
+				}
+			}
+			PendingFragments.Reset();
+			if (SourceIndex) { SourceIndex->MarkChanged(FirstFragment, Data.TriangleLayerIds.Num()); }
+		}
 		// Retain untouched vertices/triangles and Shape buffers. Save's existing
 		// orphan cleanup compacts unused vertices, outside interactive brush work.
 		if (Data.Indices.IsEmpty()) { Data.Vertices.Reset(); }
@@ -703,7 +797,7 @@ namespace UE::ComposableCamera::MeshEditor
 			return EShapeBuildResult::InvalidOutline;
 		}
 		TArray<UE::Geometry::FIndex3i> Triangles;
-		PolygonTriangulation::TriangulateSimplePolygon(Points, Triangles, false);
+		TriangulatePreparedOutline(Points, Triangles);
 		if (Triangles.Num() != Points.Num() - 2) { return EShapeBuildResult::InvalidOutline; }
 		TArray<FTriangle> Pending;
 		for (const UE::Geometry::FIndex3i& Triangle : Triangles)

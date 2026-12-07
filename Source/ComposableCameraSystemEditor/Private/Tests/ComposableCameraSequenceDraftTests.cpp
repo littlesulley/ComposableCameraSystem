@@ -33,6 +33,8 @@
 #include "UObject/GarbageCollection.h"
 #include "Modules/ModuleManager.h"
 #include "Layout/ArrangedChildren.h"
+#include "Tests/ComposableCameraTestSequencerSpawnRegister.h"
+#include "Widgets/Layout/SBox.h"
 #include "Widgets/Text/STextBlock.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -71,7 +73,8 @@ bool FCameraSequenceDraftTest::RunTest(const FString&)
 	UMovieScene* Scene = Sequence->GetMovieScene();
 	Scene->SetTickResolutionDirectly(FFrameRate(24, 1)); Scene->SetDisplayRate(FFrameRate(24, 1)); Scene->SetPlaybackRange(0, 1000);
 	FSequencerInitParams Params;
-	Params.RootSequence = Sequence.Get(); Params.PlaybackContext = World;
+	Params.RootSequence = Sequence.Get(); Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(World);
+	Params.SpawnRegister = MakeComposableCameraTestSpawnRegister();
 	Params.ViewParams.UniqueName = TEXT("SequenceDraftRegression");
 	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Params);
 	const auto PreviousAuto = Sequencer->GetAutoChangeMode(); Sequencer->SetAutoChangeMode(EAutoChangeMode::None);
@@ -134,6 +137,8 @@ bool FCameraSequenceDraftTest::RunTest(const FString&)
 	TestTrue(TEXT("Preview receives current LS actor without persisting it"), Effective.Targets[0].Target.Actor.Get() == Session->ResolveTarget(0)
 		&& Session->GetShot()->Targets[0].Target.Actor.IsNull());
 	const auto Button = SNew(SShotEditorSequenceDragButton).Session(Session).Duration(3.);
+	// UE 5.6 SWidget::Prepass_Internal evaluates EnabledStateAttribute on child widgets, not on a rootless widget.
+	const auto ButtonHost = SNew(SBox)[Button];
 	auto Drag = Button->MakeOperation();
 	if (!TestTrue(TEXT("Production drag button creates payload"), Drag.IsValid())) return false;
 	TestTrue(TEXT("Native transport resolves transient snapshot"), Drag->GetAssets().Num() == 1 && Drag->GetAssets()[0].GetAsset() == Drag->GetSnapshot());
@@ -148,7 +153,8 @@ bool FCameraSequenceDraftTest::RunTest(const FString&)
 	Scene->SetReadOnly(true); TestFalse(TEXT("Read-only destination is refused"), Drag->CanDrop(*Sequencer, Error)); Scene->SetReadOnly(false);
 	{
 		TStrongObjectPtr<ULevelSequence> Other(NewObject<ULevelSequence>()); Other->Initialize();
-		FSequencerInitParams OtherParams; OtherParams.RootSequence = Other.Get(); OtherParams.PlaybackContext = World;
+		FSequencerInitParams OtherParams; OtherParams.RootSequence = Other.Get(); OtherParams.PlaybackContext = MakeComposableCameraTestPlaybackContext(World);
+		OtherParams.SpawnRegister = MakeComposableCameraTestSpawnRegister();
 		OtherParams.ViewParams.UniqueName = TEXT("DraftWrongDestination");
 		const auto OtherSequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(OtherParams);
 		TestFalse(TEXT("Foreign sequence cannot reinterpret local Subject IDs"), Drag->CanDrop(*OtherSequencer, Error));
@@ -186,7 +192,8 @@ bool FCameraSequenceDraftTest::RunTest(const FString&)
 	Session->Bind(&Track->Instance->Shot, Track->Instance);
 	TestEqual(TEXT("Reopen samples FOV"), Session->GetShot()->Lens.ManualFOV, 63.f);
 	TestTrue(TEXT("Reopen resolves Subject"), Session->ResolveTarget(0) != nullptr && Session->GetTargetBinding(0).GetGuid() == Subject);
-	Button->SlatePrepass();
+	ButtonHost->Invalidate(EInvalidateWidgetReason::Prepass);
+	ButtonHost->SlatePrepass();
 	TestFalse(TEXT("Bound instance disables the drag button"), Button->IsEnabled());
 	TestFalse(TEXT("Bound instance cannot start a drag payload"), Button->MakeOperation().IsValid());
 	if (!TestTrue(TEXT("A new draft restores insertion"), Session->StartSequenceDraft(Sequencer, Error))) return false;

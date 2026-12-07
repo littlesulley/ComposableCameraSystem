@@ -8,7 +8,7 @@
 
 class SVerticalBox;
 class UWorld;
-class AComposableCameraCameraBase;
+class UComposableCameraInstance;
 class SComposableCameraLiveEditPanel;
 
 /** Welcome/resources and opt-in live debugging; console values are never mirrored. */
@@ -18,7 +18,7 @@ public:
 	SLATE_BEGIN_ARGS(SComposableCameraSystemEditWindow) {}
 	SLATE_END_ARGS()
 	void Construct(const FArguments& InArgs);
-	void OpenLiveEditing(AComposableCameraCameraBase* Camera);
+	void OpenLiveEditing(UComposableCameraInstance* Camera);
 
 private:
 	TSharedRef<SWidget> BuildWelcomePage();

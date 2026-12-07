@@ -19,15 +19,6 @@ struct TIIRInterpolatorTraits<double>
 };
 
 template <>
-struct TIIRInterpolatorTraits<FVector2d>
-{
-	static FVector2d InterpTo(const FVector2d& CurrentValue, const FVector2d& TargetValue, float DeltaTime, double Speed)
-	{
-		return FMath::Vector2DInterpTo(CurrentValue, TargetValue, DeltaTime, Speed);
-	}
-};
-
-template <>
 struct TIIRInterpolatorTraits<FVector3d>
 {
 	static FVector3d InterpTo(const FVector3d& CurrentValue, const FVector3d& TargetValue, float DeltaTime, double Speed)
@@ -42,15 +33,6 @@ struct TIIRInterpolatorTraits<FRotator>
 	static FRotator InterpTo(const FRotator& CurrentValue, const FRotator& TargetValue, float DeltaTime, double Speed)
 	{
 		return FMath::RInterpTo(CurrentValue, TargetValue, DeltaTime, Speed);
-	}
-};
-
-template <>
-struct TIIRInterpolatorTraits<FQuat>
-{
-	static FQuat InterpTo(const FQuat& CurrentValue, const FQuat& TargetValue, float DeltaTime, double Speed)
-	{
-		return FMath::QInterpTo(CurrentValue, TargetValue, DeltaTime, Speed);
 	}
 };
 
@@ -78,14 +60,14 @@ class TIIRInterpolator : public TCameraInterpolator<TValueTypeWrapper<ValueType>
 {
 public:
 	TIIRInterpolator(const UComposableCameraIIRInterpolator* Interpolator)
-		: TCameraInterpolator<TValueTypeWrapper<ValueType>>(Interpolator)
+		: TCameraInterpolator<TValueTypeWrapper<ValueType>>()
 		, IIRInterpolator(Interpolator)
 		, Speed(Interpolator->Speed)
 		, bUseFixedStep(Interpolator->bUseFixedStep)
 	{}
 
 	TIIRInterpolator(const float InSpeed, const bool InUseFixedStep)
-		: TCameraInterpolator<TValueTypeWrapper<ValueType>>(nullptr)
+		: TCameraInterpolator<TValueTypeWrapper<ValueType>>()
 		, IIRInterpolator(nullptr)
 		, Speed(InSpeed)
 		, bUseFixedStep(InUseFixedStep)

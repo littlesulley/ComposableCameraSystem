@@ -2,7 +2,6 @@
 
 #include "Nodes/ComposableCameraPivotLookAheadNode.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Components/SceneComponent.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "Engine/Engine.h"

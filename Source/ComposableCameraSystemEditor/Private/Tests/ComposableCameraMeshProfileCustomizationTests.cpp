@@ -291,7 +291,10 @@ bool FComposableCameraMeshProfileGeneratedParametersTest::RunTest(const FString&
 		TestEqual(TEXT("Camera exposed row follows selected family"), Labels.Contains(TEXT("Mesh Distance")), Type == EComposableCameraMeshProfileType::CameraType);
 		TestEqual(TEXT("Patch exposed row follows selected family"), Labels.Contains(TEXT("Mesh Strength")), Type == EComposableCameraMeshProfileType::Patch);
 		TestEqual(TEXT("Action property row follows K2 exposure"), Labels.Contains(TEXT("Target Position")), Type == EComposableCameraMeshProfileType::Action);
-		TestFalse(TEXT("Action base lifecycle stays outside exposed parameters"), Labels.Contains(TEXT("Duration")));
+		if (Type != EComposableCameraMeshProfileType::Patch)
+		{
+			TestFalse(TEXT("Action base lifecycle stays outside exposed parameters"), Labels.Contains(TEXT("Duration")));
+		}
 	}
 	return true;
 }

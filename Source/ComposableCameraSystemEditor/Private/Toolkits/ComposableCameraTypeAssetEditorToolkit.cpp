@@ -16,9 +16,10 @@
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "ComposableCameraSystemEditorModule.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraDebugSnapshot.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
+#include "UObject/UObjectIterator.h"
 #include "Widgets/SComposableCameraRuntimeDebugPanel.h"
 #include "Widgets/SComposableCameraRuntimePreviewer.h"
 
@@ -435,7 +436,10 @@ bool FComposableCameraTypeAssetEditorToolkit::StaticCanLiveEdit(const FToolMenuC
 {
 	if (const auto* MenuContext = Context.FindContext<UComposableCameraTypeAssetEditorMenuContext>())
 	{
-		if (const auto Toolkit = MenuContext->Toolkit.Pin()) return Toolkit->bIsPIEActive && Toolkit->DebuggedCamera.IsValid();
+		if (const auto Toolkit = MenuContext->Toolkit.Pin())
+		{
+			return Toolkit->bIsPIEActive && Toolkit->DebuggedCamera.IsValid() && !Toolkit->DebuggedCamera->IsRetired();
+		}
 	}
 	return false;
 }
@@ -478,21 +482,9 @@ void FComposableCameraTypeAssetEditorToolkit::PostRegenerateMenusAndToolbars()
 
 void FComposableCameraTypeAssetEditorToolkit::SaveAsset_Execute()
 {
-	// Flush the current visual graph state into the TypeAsset's durable
-	// editor-only fields before the save writes the package. Node canvas
-	// positions live on the (Transient) EdGraph and aren't serialized
-	// directly - the snapshot in TypeAsset->NodeTemplatePositions /
-	// StartNodePosition / OutputNodePosition is the authoritative on-disk
-	// representation of layout. SGraphEditor does NOT fire NotifyGraphChanged
-	// on node drags (only on structural changes), so without this explicit
-	// sync a drag-then-save would quietly drop the new positions.
-	if (NodeGraph)
-	{
-		NodeGraph->SyncToTypeAsset();
-	}
-
-	// Auto-build after syncing so the saved asset always has up-to-date
-	// validation results. This replaces the need to manually click Build.
+	// OnBuild() syncs the current visual graph state (including dragged node
+	// positions) into the TypeAsset and runs one logged validation + layout
+	// compile pass before saving the package.
 	OnBuild();
 
 	FBaseAssetToolkit::SaveAsset_Execute();
@@ -500,13 +492,6 @@ void FComposableCameraTypeAssetEditorToolkit::SaveAsset_Execute()
 
 void FComposableCameraTypeAssetEditorToolkit::SaveAssetAs_Execute()
 {
-	// Same pre-save sync as SaveAsset_Execute, so "Save As" also captures the
-	// current layout into the duplicated asset's durable fields.
-	if (NodeGraph)
-	{
-		NodeGraph->SyncToTypeAsset();
-	}
-
 	OnBuild();
 
 	FBaseAssetToolkit::SaveAssetAs_Execute();
@@ -745,17 +730,11 @@ void FComposableCameraTypeAssetEditorToolkit::OnGraphNodeDoubleClicked(UEdGraphN
 
 void FComposableCameraTypeAssetEditorToolkit::OnGraphChanged(const FEdGraphEditAction& Action)
 {
-	if (!NodeGraph)
+	if (!NodeGraph || NodeGraph->bIsSyncingToTypeAsset || NodeGraph->bIsRebuildingFromTypeAsset)
 	{
 		return;
 	}
 
-	// If a Details-rebuild scope is active, coalesce: the outermost scope's
-	// destructor will run SyncToTypeAsset once. Without this, a single user
-	// edit on a compound pin can trigger 3-4 full 12-phase syncs per edit
-	// (one from the outer SetOnPropertyValueChanged lambda, then one per
-	// child lambda re-fired by DetailBuilder.ForceRefreshDetails). See
-	// FComposableCameraDetailsRebuildScope in ComposableCameraNodeGraph.h.
 	if (NodeGraph->DetailsRebuildScopeDepth > 0)
 	{
 		NodeGraph->bPendingSyncDuringDetailsRebuild = true;
@@ -809,8 +788,7 @@ void FComposableCameraTypeAssetEditorToolkit::OnTypeAssetPropertyChanged(const F
 		// for the variable records themselves (names/types live on
 		// InternalVariables / ExposedVariables, not on the records) but it
 		// keeps the editor in sync with any side-effects of the reconstruct.
-		NodeGraph->SyncToTypeAsset();
-		NodeGraph->NotifyGraphChanged();
+		NodeGraph->SyncAndNotifyGraphChanged();
 	}
 }
 
@@ -879,10 +857,7 @@ void FComposableCameraTypeAssetEditorToolkit::DeleteSelectedNodes()
 
 	if (bAnyDeleted)
 	{
-		// SyncToTypeAsset will run via OnGraphChanged, but we explicitly invoke
-		// it here so NodeTemplates / indices are rebuilt before any UI refresh.
-		NodeGraph->SyncToTypeAsset();
-		NodeGraph->NotifyGraphChanged();
+		NodeGraph->SyncAndNotifyGraphChanged();
 	}
 }
 
@@ -1030,8 +1005,7 @@ void FComposableCameraTypeAssetEditorToolkit::PasteNodes()
 
  // Sync the updated graph back to the type asset so the new nodes
  // get slots in NodeTemplates / PinConnections / VariableNodes.
- NodeGraph->SyncToTypeAsset();
- NodeGraph->NotifyGraphChanged();
+ NodeGraph->SyncAndNotifyGraphChanged();
 
  // Select only the pasted nodes so the user can immediately drag them.
  GraphEditorWidget->ClearSelectionSet();
@@ -1095,32 +1069,15 @@ void FComposableCameraTypeAssetEditorToolkit::OnBuild()
 #if WITH_EDITOR
 	if (TypeAsset)
 	{
-		// Sync the latest graph state before building. SyncToTypeAsset also
-		// runs a silent Build(false) at its tail to drive the inline node
-		// badges; we still re-run Build(true) here so the toolbar Build click
-		// prints the summary log the user expects to see.
 		if (NodeGraph)
 		{
-			NodeGraph->SyncToTypeAsset();
+			NodeGraph->SyncToTypeAsset(/*bLogBuildResult=*/true);
 		}
-
-		TypeAsset->Build();
-
-		// Re-push the now-definitive BuildMessages onto the graph nodes. In
-		// the common case this is idempotent (Build produced the same
-		// messages as the silent pass inside Sync), but keeping the call
-		// here insulates the badges from any future divergence between the
-		// two Build invocations.
-		if (NodeGraph)
+		else
 		{
-			NodeGraph->ApplyBuildMessagesToGraphNodes();
+			TypeAsset->Build(/*bLogResult=*/true);
 		}
 
-		// Refresh the build messages tab. Exposed parameters, internal
-		// variables, and the default transition now live in the main Details
-		// panel (surfaced when the type asset itself is the details subject),
-		// so they repaint automatically on the next property-change tick and
-		// don't need an explicit refresh pass here.
 		if (TabManager.IsValid())
 		{
 			TSharedPtr<SDockTab> BuildTab = TabManager->FindExistingLiveTab(BuildMessagesTabId);
@@ -1290,7 +1247,7 @@ void FComposableCameraTypeAssetEditorToolkit::OnPIEStarted(bool bIsSimulating)
 	DebugTickerHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FComposableCameraTypeAssetEditorToolkit::DebugTick));
 
 	// Auto-bind if exactly one matching camera instance is found.
-	TArray<TWeakObjectPtr<AComposableCameraCameraBase>> Instances = FindMatchingCameraInstances();
+	TArray<TWeakObjectPtr<UComposableCameraInstance>> Instances = FindMatchingCameraInstances();
 	if (Instances.Num() == 1 && Instances[0].IsValid())
 	{
 		BindToCamera(Instances[0].Get());
@@ -1322,8 +1279,8 @@ bool FComposableCameraTypeAssetEditorToolkit::DebugTick(float DeltaTime)
 		return false; // Unregister ticker.
 	}
 
-	// If the debugged camera was destroyed mid-PIE, clear and keep ticking.
-	if (!DebuggedCamera.IsValid())
+	// If the debugged camera was retired/destroyed mid-PIE, clear and keep ticking.
+	if (!DebuggedCamera.IsValid() || DebuggedCamera->IsRetired())
 	{
 		ClearGraphNodeDebugState();
 		ClearRuntimePreviewer(ERuntimePreviewerStatus::NoCamera);
@@ -1423,9 +1380,9 @@ bool FComposableCameraTypeAssetEditorToolkit::DebugTick(float DeltaTime)
 	return true; // Keep ticking.
 }
 
-TArray<TWeakObjectPtr<AComposableCameraCameraBase>> FComposableCameraTypeAssetEditorToolkit::FindMatchingCameraInstances() const
+TArray<TWeakObjectPtr<UComposableCameraInstance>> FComposableCameraTypeAssetEditorToolkit::FindMatchingCameraInstances() const
 {
-	TArray<TWeakObjectPtr<AComposableCameraCameraBase>> Result;
+	TArray<TWeakObjectPtr<UComposableCameraInstance>> Result;
 
 	if (!TypeAsset || !GEditor)
 	{
@@ -1462,20 +1419,25 @@ TArray<TWeakObjectPtr<AComposableCameraCameraBase>> FComposableCameraTypeAssetEd
 	for (UWorld* World: PIEWorlds)
 	{
 		int32 TotalCamerasInWorld = 0;
-		for (TActorIterator<AComposableCameraCameraBase> It(World); It; ++It)
+		for (TObjectIterator<UComposableCameraInstance> It; It; ++It)
 		{
-			AComposableCameraCameraBase* Camera = *It;
+			UComposableCameraInstance* Camera = *It;
+			if (!IsValid(Camera) || Camera->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject)
+				|| Camera->IsRetired() || Camera->GetWorld() != World)
+			{
+				continue;
+			}
 			++TotalCamerasInWorld;
 
-			UComposableCameraTypeAsset* CamSource = Camera ? Camera->SourceTypeAsset.Get() : nullptr;
+			UComposableCameraTypeAsset* CamSource = Camera->GetSourceTypeAsset();
 			UE_LOG(LogComposableCameraSystemEditor, Verbose,
 				TEXT("[DebugPicker] Camera '%s' - SourceTypeAsset='%s' (%p), match=%s"),
-				Camera ? *Camera->GetName() : TEXT("null"),
+				*Camera->GetName(),
 				CamSource ? *CamSource->GetName() : TEXT("null"),
 				CamSource,
 				(CamSource == TypeAsset) ? TEXT("YES") : TEXT("NO"));
 
-			if (Camera && CamSource == TypeAsset)
+			if (CamSource == TypeAsset)
 			{
 				Result.Add(Camera);
 			}
@@ -1489,7 +1451,7 @@ TArray<TWeakObjectPtr<AComposableCameraCameraBase>> FComposableCameraTypeAssetEd
 	return Result;
 }
 
-void FComposableCameraTypeAssetEditorToolkit::BindToCamera(AComposableCameraCameraBase* Camera)
+void FComposableCameraTypeAssetEditorToolkit::BindToCamera(UComposableCameraInstance* Camera)
 {
 	DebuggedCamera = Camera;
 	if (!Camera)
@@ -1607,8 +1569,8 @@ void FComposableCameraTypeAssetEditorToolkit::ClearRuntimePreviewer(
 
 AActor* FComposableCameraTypeAssetEditorToolkit::ResolveDebuggedControlledPawn() const
 {
-	AComposableCameraCameraBase* Camera = DebuggedCamera.Get();
-	if (!Camera)
+	UComposableCameraInstance* Camera = DebuggedCamera.Get();
+	if (!IsValid(Camera) || Camera->IsRetired())
 	{
 		return nullptr;
 	}
@@ -1698,7 +1660,7 @@ TSharedRef<SWidget> FComposableCameraTypeAssetEditorToolkit::BuildDebugInstanceP
 		return MenuBuilder.MakeWidget();
 	}
 
-	TArray<TWeakObjectPtr<AComposableCameraCameraBase>> Instances = FindMatchingCameraInstances();
+	TArray<TWeakObjectPtr<UComposableCameraInstance>> Instances = FindMatchingCameraInstances();
 
 	if (Instances.Num() == 0)
 	{
@@ -1711,15 +1673,20 @@ TSharedRef<SWidget> FComposableCameraTypeAssetEditorToolkit::BuildDebugInstanceP
 	}
 	else
 	{
+		TWeakPtr<FComposableCameraTypeAssetEditorToolkit> WeakToolkit = SharedThis(this);
+
 		// "None" entry to unbind.
 		MenuBuilder.AddMenuEntry(LOCTEXT("DebugNone", "None"),
 			LOCTEXT("DebugNoneTooltip", "Stop debugging any camera instance."),
 			FSlateIcon(),
-			FUIAction(FExecuteAction::CreateLambda([this]()
+			FUIAction(FExecuteAction::CreateLambda([WeakToolkit]()
 			{
-				DebuggedCamera.Reset();
-				ClearGraphNodeDebugState();
-				ClearRuntimePreviewer(ERuntimePreviewerStatus::NoCamera);
+				if (TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Pinned = WeakToolkit.Pin())
+				{
+					Pinned->DebuggedCamera.Reset();
+					Pinned->ClearGraphNodeDebugState();
+					Pinned->ClearRuntimePreviewer(ERuntimePreviewerStatus::NoCamera);
+				}
 			}))
 		);
 
@@ -1732,7 +1699,7 @@ TSharedRef<SWidget> FComposableCameraTypeAssetEditorToolkit::BuildDebugInstanceP
 				continue;
 			}
 
-			AComposableCameraCameraBase* Camera = Instances[i].Get();
+			UComposableCameraInstance* Camera = Instances[i].Get();
 			const FText Label = FText::FromString(Camera->GetName());
 			const bool bIsCurrent = (DebuggedCamera == Camera);
 
@@ -1741,11 +1708,14 @@ TSharedRef<SWidget> FComposableCameraTypeAssetEditorToolkit::BuildDebugInstanceP
 				bIsCurrent
 					? FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Check")
 					: FSlateIcon(),
-				FUIAction(FExecuteAction::CreateLambda([this, WeakCamera = Instances[i]]()
+				FUIAction(FExecuteAction::CreateLambda([WeakToolkit, WeakCamera = Instances[i]]()
 				{
-					if (WeakCamera.IsValid())
+					if (TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Pinned = WeakToolkit.Pin())
 					{
-						BindToCamera(WeakCamera.Get());
+						if (WeakCamera.IsValid())
+						{
+							Pinned->BindToCamera(WeakCamera.Get());
+						}
 					}
 				}))
 			);

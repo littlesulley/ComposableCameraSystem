@@ -129,8 +129,6 @@ private:
 		FName Name;
 		FText DisplayName;
 		EComposableCameraPinType PinType = EComposableCameraPinType::Float;
-		const class UScriptStruct* StructType = nullptr;
-		const class UEnum* EnumType = nullptr;
 		bool bIsVariable = false; // false = Parameters bag, true = Variables bag
 		bool bAlreadyKeyed = false; // true -> menu shows "(keyed)" / disables add
 	};

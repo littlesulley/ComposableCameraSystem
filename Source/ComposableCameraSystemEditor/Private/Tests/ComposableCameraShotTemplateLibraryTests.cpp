@@ -28,6 +28,7 @@
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "Widgets/Input/SButton.h"
+#include "Tests/ComposableCameraTestSequencerSpawnRegister.h"
 #include "Widgets/Text/STextBlock.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -112,7 +113,8 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	Owner->Instance->InitializeFromShot(Original);
 	auto* Activation = CastChecked<UMovieSceneComposableCameraInstanceSection>(Owner->CreateNewSection());
 	Activation->SetRange(TRange<FFrameNumber>(0, 100)); Owner->AddSection(*Activation);
-	FSequencerInitParams Params; Params.RootSequence = Sequence.Get(); Params.PlaybackContext = World;
+	FSequencerInitParams Params; Params.RootSequence = Sequence.Get(); Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(World);
+	Params.SpawnRegister = MakeComposableCameraTestSpawnRegister();
 	Params.ViewParams.UniqueName = TEXT("ShotTemplateLibraryRegression");
 	const auto Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Params);
 	ON_SCOPE_EXIT { Sequencer->Close(); };
@@ -148,11 +150,13 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	Panel->PopulateTemplateMenu(Choices);
 	const auto ChoiceMenu = Choices.MakeWidget();
 	TestTrue(TEXT("Dropdown lists authored names"), TemplateHasText(ChoiceMenu, TEXT("Dialogue Pair")) && TemplateHasText(ChoiceMenu, TEXT("No Subjects")));
-	const auto& ChoiceBlocks = Choices.GetMultiBox()->GetBlocks();
-	if (!TestEqual(TEXT("Dropdown contains each library entry"), ChoiceBlocks.Num(), 3)) return false;
+	TArray<TSharedRef<const FMultiBlock>> EntryBlocks;
+	for (const TSharedRef<const FMultiBlock>& Block : Choices.GetMultiBox()->GetBlocks())
+		if (Block->GetType() == EMultiBlockType::MenuEntry) EntryBlocks.Add(Block);
+	if (!TestEqual(TEXT("Dropdown contains each library entry"), EntryBlocks.Num(), 3)) return false;
 	Panel->SlatePrepass();
 	TestTrue(TEXT("Unassigned template remains visible for correction"), TemplateHasText(ChoiceMenu, TEXT("Unassigned (Missing Shot)")));
-	TestFalse(TEXT("Unassigned template is disabled"), ChoiceBlocks[2]->GetDirectActions().CanExecute());
+	TestFalse(TEXT("Unassigned template is disabled"), EntryBlocks[2]->GetDirectActions().CanExecute());
 	Panel->CreateTemplateDraft(2);
 	TestTrue(TEXT("Missing reference cannot replace current instance"), Session->GetHost() == Owner->Instance);
 	TArray<FName> ChoiceOrder;
@@ -166,7 +170,7 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	CollectChoices(Create);
 	TestTrue(TEXT("Empty draft is below the Shot dropdown"), ChoiceOrder.Num() == 2 && ChoiceOrder.Last() == FName(TEXT("ShotEditor.Create.NewDraft")));
 	TestTrue(TEXT("Empty draft uses the requested caption"), TemplateHasText(Create, TEXT("Create Empty Shot")));
-	const FUIAction Choose = ChoiceBlocks[0]->GetDirectActions();
+	const FUIAction Choose = EntryBlocks[0]->GetDirectActions();
 	TestTrue(TEXT("Selecting the native dropdown entry creates a draft"), Choose.Execute());
 	Panel->Tick(FGeometry(), 0., 0.f);
 	TestTrue(TEXT("Closed dropdown shows selected template"), TemplateHasText(Combo.ToSharedRef(), TEXT("Dialogue Pair (2 Subjects)")));
@@ -228,7 +232,11 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	const FUIAction StaleChoice = BeforeClear.GetMultiBox()->GetBlocks()[0]->GetDirectActions();
 	UObject* BeforeClearHost = Session->GetHost();
 	Panel->SetTemplateLibrary(nullptr); Panel->Tick(FGeometry(), 0., 0.f);
+	Panel->SelectCreateForTesting();
+	Panel->Invalidate(EInvalidateWidgetReason::Prepass);
 	Panel->SlatePrepass();
+	Combo->Invalidate(EInvalidateWidgetReason::Prepass);
+	Combo->SlatePrepass();
 	TestFalse(TEXT("Clearing library disables the retained dropdown"), Combo->IsEnabled());
 	TestTrue(TEXT("Clearing library resets the displayed choice"), TemplateHasText(Combo.ToSharedRef(), TEXT("Choose a template library first")));
 	TestFalse(TEXT("Stale popup cannot choose a different library slot"), StaleChoice.Execute());

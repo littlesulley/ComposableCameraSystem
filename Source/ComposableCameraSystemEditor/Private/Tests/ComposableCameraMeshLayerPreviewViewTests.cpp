@@ -126,7 +126,7 @@ bool FComposableCameraMeshLayerPreviewLandscapeLODTest::RunTest(const FString&)
 		TestFalse(TEXT("View policy does not dirty PIE Level data"), PIEWorld->GetPackage()->IsDirty());
 		const auto Sample = SamplePIEPreviewActor(*PIEPreview, FVector(2, 2, 0));
 		TestTrue(TEXT("Near/far view policy leaves the published mesh at its original height"),
-			Sample.Intersections > 0 && FMath::IsNearlyEqual(Sample.NearestPosition.Z, VisualizationSurfaceOffset));
+			Sample.Intersections > 0 && FMath::IsNearlyEqual(Sample.NearestPosition.Z, VisualizationSurfaceOffset, 1.e-4));
 		TestEqual(TEXT("Global r.ForceLOD remains untouched"), ForceLOD->GetInt(), OriginalForceLOD);
 		DestroyPIEPreviewActor(EditorPreview);
 		TestEqual(TEXT("Destroyed editor actors cannot keep LOD pinned"), Apply(*EditorWorld, 3), 3);

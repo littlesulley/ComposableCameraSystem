@@ -14,6 +14,7 @@
 #include "LevelSequence.h"
 #include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/PackageName.h"
 #include "Misc/PackagePath.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -31,6 +32,7 @@
 #include "Sequencer/ComposableCameraInstanceTrackEditor.h"
 #include "Sequencer/ComposableCameraInstanceOutput.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
+#include "Tests/ComposableCameraTestSequencerSpawnRegister.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/LinkerInstancingContext.h"
 #include "UObject/Package.h"
@@ -61,7 +63,8 @@ struct FInstanceCutFixture
 		Type->NodePinOverrides.AddDefaulted(); Type->ExecutionOrder.Add(0);
 		auto& Entry = Type->FullExecChain.AddDefaulted_GetRef();
 		Entry.EntryType = EComposableCameraExecEntryType::CameraNode; Entry.CameraNodeIndex = 0;
-		FSequencerInitParams Params; Params.RootSequence = Sequence.Get(); Params.PlaybackContext = World.Get();
+		FSequencerInitParams Params; Params.RootSequence = Sequence.Get(); Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(World.Get());
+		Params.SpawnRegister = MakeComposableCameraTestSpawnRegister();
 		Params.ViewParams.UniqueName = TEXT("InstanceCutOverwriteRegression");
 		Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Params);
 		PreviousAuto = Sequencer->GetAutoChangeMode(); Sequencer->SetAutoChangeMode(EAutoChangeMode::None);
@@ -500,11 +503,11 @@ bool FInstanceOutputPersistenceTest::RunTest(const FString&)
 {
 	using namespace ComposableCameraSystem::CameraInstanceAuthoring;
 	if (!GEditor || !GEngine || GEditor->IsTransactionActive() || !FSlateApplication::IsInitialized()) return false;
-	const FString PackageName = TEXT("/Temp/CCSCameraOutput_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	const FString PackageName = TEXT("/Game/__CCSTempCameraOutput_") + FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	TStrongObjectPtr<UPackage> SourcePackage(CreatePackage(*PackageName));
 	TStrongObjectPtr<UPackage> LoadedPackage(CreatePackage(*(PackageName + TEXT("_Reload"))));
-	const FString Filename = FPaths::CreateTempFilename(FPlatformProcess::UserTempDir(), TEXT("CCSCameraOutput"), TEXT(".uasset"));
-	ON_SCOPE_EXIT { ResetLoaders(LoadedPackage.Get()); IFileManager::Get().Delete(*Filename, false, true); };
+	const FString Filename = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
+	ON_SCOPE_EXIT { ResetLoaders(SourcePackage.Get()); ResetLoaders(LoadedPackage.Get()); IFileManager::Get().Delete(*Filename, false, true); };
 	FInstanceCutFixture F(SourcePackage.Get());
 	if (!F.Sequencer) return false;
 	F.Sequence->SetFlags(RF_Public); F.Type->SetFlags(RF_Public);
@@ -536,7 +539,7 @@ bool FInstanceOutputPersistenceTest::RunTest(const FString&)
 	// catch templates omitted from exports, or accidentally reuse the source objects.
 	FLinkerInstancingContext Context;
 	Context.AddPackageMapping(SourcePackage->GetFName(), LoadedPackage->GetFName());
-	if (!TestNotNull(TEXT("Reload real package"), LoadPackage(LoadedPackage.Get(), FPackagePath::FromLocalPath(Filename), LOAD_None, nullptr, &Context))) return false;
+	if (!TestNotNull(TEXT("Reload real package"), LoadPackage(LoadedPackage.Get(), FPackagePath::FromPackageNameChecked(*PackageName), LOAD_None, nullptr, &Context))) return false;
 	auto* Reloaded = FindObject<ULevelSequence>(LoadedPackage.Get(), *SequenceName.ToString());
 	if (!TestNotNull(TEXT("Reloaded Sequence"), Reloaded)) return false;
 	TestTrue(TEXT("Reload uses distinct objects"), Reloaded != F.Sequence.Get());
@@ -551,7 +554,8 @@ bool FInstanceOutputPersistenceTest::RunTest(const FString&)
 	auto* ReloadedSection = CastChecked<UMovieSceneComposableCameraInstanceSection>(ReloadedParameter->GetAllSections()[0]);
 	if (!TestEqual(TEXT("Parameter channel survives save/load"), ReloadedSection->Channels.Num(), 1)) return false;
 	TestEqual(TEXT("Parameter key survives save/load"), ReloadedSection->Channels[0].Number.GetData().GetTimes().Num(), 1);
-	FSequencerInitParams Params; Params.RootSequence = Reloaded; Params.PlaybackContext = F.World.Get();
+	FSequencerInitParams Params; Params.RootSequence = Reloaded; Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(F.World.Get());
+	Params.SpawnRegister = MakeComposableCameraTestSpawnRegister();
 	Params.ViewParams.UniqueName = TEXT("InstanceOutputPersistenceReload");
 	const auto Seq = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Params);
 	ON_SCOPE_EXIT { Seq->Close(); };

@@ -3,7 +3,6 @@
 #include "Nodes/ComposableCameraOcclusionFadeNode.h"
 
 #include "CollisionQueryParams.h"
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraSystemModule.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -128,7 +127,8 @@ namespace
 
 			const bool bWasInstalledOwner = OwnerIndex == Slot.Owners.Num() - 1;
 			Slot.Owners.RemoveAt(OwnerIndex, EAllowShrinking::No);
-			if (bWasInstalledOwner && Slot.bOwnsInstalledMaterial)
+			if (bWasInstalledOwner && Slot.bOwnsInstalledMaterial && !IsGarbageCollecting()
+				&& IsValid(Primitive) && !Primitive->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed))
 			{
 				UMaterialInterface* Replacement = Slot.Owners.IsEmpty()
 					? Slot.OriginalMaterial.Get() : Slot.Owners.Last().Material.Get();
@@ -176,10 +176,8 @@ namespace
 }
 
 #if !UE_BUILD_SHIPPING
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -239,10 +237,10 @@ void UComposableCameraOcclusionFadeNode::OnEvaluationStopped()
 void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 	float /*DeltaTime*/, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	// World resolves through the owning camera (an AActor), which works both
-	// with and without a PCM. Important for the Level Sequence authoring
-	// path where PCM is null.
-	UWorld* World = GetOwningCamera() ? GetOwningCamera()->GetWorld() : nullptr;
+	// World resolves through UComposableCameraCameraNodeBase::GetWorld(), which
+	// checks OwningEvaluator, OwningCamera, and OwningPlayerCameraManager (working
+	// both with and without an Actor wrapper or PCM).
+	UWorld* World = GetWorld();
 	if (!World || !IsValid(OcclusionMaterial))
 	{
 		OnEvaluationStopped();

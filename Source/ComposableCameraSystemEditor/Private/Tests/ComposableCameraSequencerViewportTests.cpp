@@ -21,6 +21,7 @@
 #include "SequencerSettings.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
 #include "Tracks/MovieSceneSubTrack.h"
+#include "Tests/ComposableCameraTestSequencerSpawnRegister.h"
 #include "UObject/StrongObjectPtr.h"
 
 namespace
@@ -79,7 +80,7 @@ struct FSequencerViewportFixture
 	void Open(bool bRestore = true)
 	{
 		FSequencerInitParams Params;
-		Params.RootSequence = Sequence.Get(); Params.PlaybackContext = World.Get();
+		Params.RootSequence = Sequence.Get(); Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(World.Get());
 		Params.bEditWithinLevelEditor = true;
 		Params.ViewParams.UniqueName = TEXT("CCSViewportLifecycleRegression");
 		Sequencer = FModuleManager::LoadModuleChecked<ISequencerModule>("Sequencer").CreateSequencer(Params);
@@ -181,7 +182,7 @@ bool FSequencerViewportScopeTest::RunTest(const FString&)
 	auto* SubTrack = Parent->GetMovieScene()->AddTrack<UMovieSceneSubTrack>();
 	auto* SubSection = CastChecked<UMovieSceneSubSection>(SubTrack->CreateNewSection());
 	SubSection->SetSequence(F.Sequence.Get()); SubTrack->AddSection(*SubSection);
-	FSequencerInitParams Params; Params.PlaybackContext = F.World.Get();
+	FSequencerInitParams Params; Params.PlaybackContext = MakeComposableCameraTestPlaybackContext(F.World.Get());
 	const auto Prepare = [&](ULevelSequence* Sequence)
 	{
 		F.View->SetViewRotation(FRotator(10, 20, 30)); Params.RootSequence = Sequence;

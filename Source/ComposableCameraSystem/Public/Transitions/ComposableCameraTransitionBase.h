@@ -49,6 +49,8 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraTransitionBase
 	GENERATED_BODY()
 
 public:
+	virtual void PostInitProperties() override;
+
 	/** Evaluate the transition for this frame, blending between source and target poses. */
 	FComposableCameraPose Evaluate(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose);
 
@@ -156,6 +158,10 @@ protected:
 	void OnFinished();
 
 public:
+	/** Deterministic teardown hook invoked when the evaluation tree releases the last
+	 *  inner-node reference to this transition outside garbage collection. */
+	virtual void OnTransitionRetired() {}
+
 	FOnTransitionFinishes OnTransitionFinishesDelegate;
 
 #if !UE_BUILD_SHIPPING
@@ -292,6 +298,11 @@ protected:
 	FString TransitionClassTraceName;
 
 private:
+	bool bHasBlueprintBeginPlayOverride = false;
+	bool bHasBlueprintEvaluateOverride = false;
+	bool bHasBlueprintFinishedOverride = false;
+	void CacheBlueprintDispatchFlags();
+
 	void InitializeLockedRotationPathState(
 		const FComposableCameraPose& CurrentSourcePose,
 		const FComposableCameraPose& CurrentTargetPose);

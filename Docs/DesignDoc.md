@@ -1,6 +1,6 @@
 # ComposableCameraSystem Design
 
-Updated: 2026-12-06
+Updated: 2026-12-07
 
 This document describes the current runtime architecture of the UE 5.6
 ComposableCameraSystem plugin. It is intentionally compact. Implementation
@@ -135,7 +135,7 @@ initialization delegate or apply proxy setup to the callback's replacement camer
 
 Tree node variants:
 
-- Leaf: wraps one `AComposableCameraCameraBase`.
+- Leaf: wraps one `UComposableCameraInstance` (lightweight `UObject` handle owning a `TSharedRef<FComposableCameraEvaluator>`).
 - Reference leaf: wraps a captured `TSharedPtr` snapshot of another tree root.
 - Inner transition: owns a transition plus left source and right target child.
 
@@ -175,13 +175,31 @@ GC collection visits each native DAG node once per tree collector invocation.
 Its visited set is local to collection, independent of evaluation/prune serials;
 shared paths retain every distinct UObject slot without exponential traversal.
 
-Each camera has one shared evaluation lifetime token. Every leaf, including a
-new leaf for Resume of the same instance, acquires that token before the old
-path is released. The final leaf owner destroys the actor. The actor holds only
-a weak token; tree ARO walks retain the actual UObject references. Canceled or
-overlapping blends therefore need no name-based or single-transition cleanup
-callbacks. Non-tree cameras (Mixing children, Sequencer and Patch evaluators)
-retain their existing explicit owners and teardown paths.
+Each camera instance (`UComposableCameraInstance`) has one shared evaluation lifetime token
+(`FComposableCameraEvaluationCameraLifetime`). Every leaf, including a new leaf for Resume of
+the same instance, acquires that token before the old path is released. The final leaf owner
+synchronously retires the camera instance (`UComposableCameraInstance::Retire()` ->
+`StopEvaluation` -> `TeardownNodes` -> `ClearActionBindings` -> `OnCameraRetired` ->
+`MarkAsGarbage()`). The instance holds only a weak token; tree ARO walks retain the actual
+`UObject` references. Canceled or overlapping blends therefore need no name-based or
+single-transition cleanup callbacks.
+
+All camera evaluation across the entire plugin — Tier 1/2 Gameplay main cameras
+(`UComposableCameraInstance`), `UComposableCameraPatchManager`,
+`UComposableCameraLevelSequenceComponent` main instance + Sequencer patch overlays,
+`UComposableCameraMixingCameraNode` child cameras, and
+`UComposableCameraPathGuidedTransition` spline evaluation — converges on a single non-Actor
+kernel: `FComposableCameraEvaluator` (`Public/Core/ComposableCameraEvaluator.h`). Runtime never
+calls `World->SpawnActor<AComposableCameraCameraBase>`; `AComposableCameraCameraBase` survives
+solely as a non-spawned legacy CDO schema lowered via `BuildFromCameraClass`.
+`FComposableCameraEvaluator` owns the compiled `RuntimeDataBlock`, node instances,
+`FComposableCameraLensViewConfig`, `ModifierRuntimeState`, Action hooks, pose history, and fast
+in-place `ResetState()` (reseeding `SeedStorage` via `Memcpy` and restoring node template
+properties without `SpawnActor` or `DuplicateObject`). Every `UObject` owner of
+`FComposableCameraEvaluator` walks `Evaluator->AddReferencedObjects(Collector)` in its
+`UObject::AddReferencedObjects` override, and gameplay owners register weak evaluator handles
+with `PCM::RegisterEvaluatorForEvaluation` so suspended contexts deterministically release
+reversible world side effects (`StopEvaluation`).
 
 ## 7. Camera Type Assets
 
@@ -199,19 +217,26 @@ Main persisted data:
 - exposed parameters.
 - internal variables.
 - exposed variables.
-- variable nodes.
+- cooked `CompiledVariableReads` (lowered from editor-only `VariableNodes` at Build/Save time).
 - camera gameplay-tag container.
 - optional enter / exit transitions.
 - default preserve-pose flag.
-- editor node positions.
+- editor-only `VariableNodes` and node positions (`WITH_EDITORONLY_DATA`).
 
-Build converts the asset graph into:
+Build / PostLoad compiles the asset into an immutable `FComposableCameraCompiledLayout`
+(`Public/Core/ComposableCameraCompiledLayout.h`):
 
-- runtime node instances.
-- runtime data-block layout.
-- pin offset maps.
-- input-source maps.
-- execution chains.
+- `SeedStorageWithVariables` & `SeedStructSlotsWithVariables`: pre-parsed default
+  overrides and variable initial values so camera activation is a single `Memcpy`
+  plus caller-supplied parameter writes (zero activation-time string parsing).
+- `PinCopyOps` & `OutputPinSlots`: pre-folded priority-resolved (`Wired/GetVar >
+  Exposed > DefaultOverride`) byte-offset copy instructions per node, eliminating
+  per-frame `GPinBindingCacheCS` locks and `TMap` lookups in `ResolveAllInputPins`
+  and `SetOutputPinValue` (unwired/unexposed pins emit zero ops).
+- `CameraExecSteps` & `ComputeExecSteps`: pre-resolved `SetVariable` slot-copy
+  offsets and inline register-level `MathPayloads` for stateless Math nodes
+  (falling back to UObject `TickNode` only when Modifiers, Node Actions, or PIE
+  LiveEdit overrides touch that node).
 
 Editor graph data is transient. Durable state lives on the asset.
 
@@ -260,7 +285,7 @@ Mixing nodes own reusable pose/rotation buffers sized when child cameras are
 built. Nested evaluation cannot reuse those buffers concurrently. The legacy
 weight delegate returns an array by value and can still allocate in user code.
 
-`AComposableCameraCameraBase` is the runtime evaluator.
+`FComposableCameraEvaluator` (wrapped by `UComposableCameraInstance` for Tier 1/2 Gameplay cameras, or held directly by Patch / Sequencer / Mixing / PathGuided owners) is the unified runtime evaluator.
 
 It owns:
 
@@ -276,15 +301,36 @@ It owns:
 Runtime node execution:
 
 ```text
-input pose
-  -> pre-node actions
+input pose (136-byte FComposableCameraPose + optional pooled COW PostProcessPayload)
+  -> pre-node actions (skipped when PreNodeTickActions is empty)
   -> optional cached Modifier property operation
-  -> node tick
-  -> post-node actions
+  -> node tick (direct C++ vtable call to OnTickNode_Implementation; ProcessEvent only for Blueprint subclasses)
+  -> post-node actions (skipped when PostNodeTickActions is empty)
   -> optional set-variable entries
   -> next node
   -> output pose
 ```
+
+`FComposableCameraPose` carries transform, dual-mode FOV, physical lens/exposure
+parameters, projection flags, and an optional pooled Copy-on-Write
+`TSharedPtr<FPostProcessSettings>` (`PostProcessPayload`). Cameras without
+`PostProcessNode` or `ViewTargetProxyNode` keep `PostProcessPayload == nullptr`,
+shrinking `sizeof(FComposableCameraPose)` to ~136 bytes and making pose copies,
+`BlendBy` post-process blending, and `PCM::PopulateCameraViewFromCameraPose`
+post-process layering zero-cost. `TStructOpsTypeTraits<FComposableCameraPose>`
+enables `WithAddStructReferencedObjects` so `UObject` references inside live
+post-process payloads remain GC-visible; idle pool slots are scrubbed before GC.
+Regular `TickCamera` clears stale pose post-process overrides at frame start,
+whereas `TickWithInputPose` preserves upstream `PostProcessPayload` for Patch
+evaluators via Copy-on-Write.
+
+Per-evaluator `PreTickNodes` / `PostTickNodes` lists collect only nodes whose
+`WantsPreTick()` / `WantsPostTick()` capability flags return true (currently
+`CollisionPushNode` for `WantsPreTick`) and dispatch them directly via vtable.
+Native C++ nodes and transitions cache
+their class flags in `PostInitProperties` and invoke `*_Implementation` directly
+through the C++ vtable, reserving `ProcessEvent` exclusively for Blueprint
+overrides.
 
 Compute nodes run in the camera BeginPlay path. They seed data before normal
 per-frame camera nodes run.
@@ -336,8 +382,10 @@ Camera lifetime and contribution are separate. PCM registers cameras weakly at
 initialization and, after the complete tree plus Patch pass, calls StopEvaluation
 on cameras that no longer tick. Nodes release reversible world effects through
 OnEvaluationStopped without losing their normal runtime state. EndPlay and
-Destroyed also release effects; the latter covers editor-world Sequencer actors
-that never began play. Frozen sources release effects when no live path ticks them.
+Destroyed also release effects and invoke `OnTeardown()` (outside garbage collection)
+to destroy permanent node-owned helper actors; transitions likewise release helper
+actors deterministically via `FComposableCameraEvaluationTransitionLifetime` ->
+`OnTransitionRetired()`, never inside `UObject::BeginDestroy()`. Frozen sources release effects when no live path ticks them.
 Runtime Patch evaluators explicitly join their owning PCM's weak evaluation
 registry after construction, while retaining Initialize(nullptr) and remaining
 outside PCM Action binding. Their world effects therefore stop when the Context
@@ -490,11 +538,17 @@ property with no current winner keeps any exit already in progress, so an
 unrelated property election cannot restart its clock.
 
 Continuous built-in value types interpolate per node immediately before that
-node resolves pins and ticks. Discrete values switch once at the transition's
-configured weight. Non-pin properties are rejected unless the node explicitly
-opts them into runtime mutation; this prevents changing initialization-only
-configuration without rebuilding its cache. Nodes that opt in a cached
-property can rebuild derived state through `OnModifierPropertyChanged`.
+node resolves pins and ticks, using compact per-property inline snapshots
+(`FComposableCameraModifierPropertyValue` with 96-byte inline POD storage and
+direct `FieldOffset` writes — never whole-node `DuplicateObject` clones). Once a
+continuous or discrete binding settles into steady-state `Active` (`Weight == 1.0`),
+`bTargetApplied` skips redundant per-tick writes and `OnModifierPropertyChanged`
+notifications until a new Enter/Replace/Exit transition starts. Discrete values
+switch once at the transition's configured weight. Non-pin properties are
+rejected unless the node explicitly opts them into runtime mutation; this
+prevents changing initialization-only configuration without rebuilding its
+cache. Nodes that opt in a cached property can rebuild derived state through
+`OnModifierPropertyChanged`.
 
 Camera construction still applies effective values before node initialization.
 The in-place transition exists only for changes to an already-running camera.
@@ -582,8 +636,9 @@ envelopes. They still tick patch evaluators and blend in layer order.
 
 ## 12. Level Sequence Path
 
-Camera construction uses `ApplyParameterBlock` to initialize defaults and
-internal state. Repeated Sequencer and active-Patch updates use
+Camera construction uses `InstantiateCompiledDataBlock` (`SeedStorageWithVariables`
+memcpy + supplied caller overrides) to initialize defaults and internal state.
+Repeated Sequencer and active-Patch updates use
 `ApplyParameterInputs`: only supplied exposed inputs change; missing exposed
 variables and internal variables retain accumulated state. Rebuilding a camera
 still initializes a new state lifetime.
@@ -601,8 +656,8 @@ Sequencer evaluation does not require a PCM.
 `UComposableCameraLevelSequenceComponent` lives on the Level Sequence camera
 actor path. It:
 
-- owns an internal transient `AComposableCameraCameraBase`.
-- builds it from a type asset reference.
+- owns an internal non-Actor `FComposableCameraEvaluator` (`InternalEvaluator`, zero `SpawnActor`).
+- builds it from a type asset reference (and resets in place via `ResetState` on scrub seeks).
 - rebuilds parameter / variable bags from the type asset.
 - reapplies bags to the runtime data block each tick.
 - applies active shot overrides before camera tick.
@@ -744,9 +799,9 @@ Track/Section + controls, native value/key/curve editing, sampled Shot Editor,
 Auto Key, binding-aware preview and Sequence draft dragging. Cross-sequence picker UX
 and Camera Cuts/MRQ first-frame ordering validation remain separate integration work.
 
-### Ordinary CameraType drafts and evaluation continuity (2026-11-17; IDE verification pending)
+### Ordinary CameraType drafts and evaluation continuity
 
-Ordinary types now use the same Create/Edit/Sequence shell and inline InstanceData.
+Ordinary types use the same Create/Edit/Sequence shell and inline InstanceData.
 Create requires an editable focused Level Sequence. A transient draft copies real
 exposed defaults; Actor fields store only Subjects binding IDs. A session-owned,
 transient generic LSActor previews the type before any camera binding, Track or Cut
@@ -757,9 +812,12 @@ One instance still owns one native top-level output binding and sibling paramete
 
 Sequence time drives ordinary draft and bound evaluation. Repeated unchanged samples do not
 advance state; forward playback retains node instances. Backward time, explicit jump/
-scrub/step, reactivation, source revision or Actor identity changes cold-start ordinary
-nodes by reconstructing the internal evaluator. Reconstruction keeps component Patch
-registrations and the output actor's initial seed transform. A paused status alone is
+scrub/step, or fixed-time Subject component changes cold-start ordinary nodes in place via
+`FComposableCameraEvaluator::ResetState` (restoring node template properties, rebuilding
+interpolators, reseeding `SeedStorage`, and advancing `ResetGeneration` with zero `SpawnActor`
+and zero `DuplicateObject`). Source TypeAsset swap or `EvaluationRevision` change rebuilds
+the `FComposableCameraEvaluator` while preserving component Patch registrations and the output
+actor's initial seed transform. A paused status alone is
 not a runtime discontinuity (MRQ may use non-playing subframe samples). Editor draft
 seeks while paused cold-start. No history replay is performed, so a seek is deterministic
 from current inputs but need not match the result of continuous damping playback.
@@ -1353,6 +1411,11 @@ the index. Constrained simplification remains a replaceable bake optimization.
 - Every Mesh Camera Layer owns a separate temporary Context. A Layer exit
   pops only that Context; lower Mesh and external gameplay Contexts remain
   intact.
+- Every `UObject` owner of `FComposableCameraEvaluator` (`UComposableCameraInstance`,
+  `PatchInstance`, `LevelSequenceComponent`, `MixingCameraNode`, `PathGuidedTransition`)
+  must forward `Evaluator->AddReferencedObjects(Collector)` in its `AddReferencedObjects`
+  hook; runtime camera, patch, Sequencer, mixing, and spline evaluation must never call
+  `World->SpawnActor<AComposableCameraCameraBase>`.
 - Command-line UBT / editor / automation test runs are not part of Codex
   verification for this project. Compile and automation run inside Rider or
   Visual Studio.

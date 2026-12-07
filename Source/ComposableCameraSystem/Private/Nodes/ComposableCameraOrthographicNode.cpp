@@ -5,15 +5,11 @@
 void UComposableCameraOrthographicNode::OnTickNode_Implementation(float DeltaTime,
                                                                   const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
+	// OrthographicWidth, OrthoNearClipPlane, and OrthoFarClipPlane match top-level
+	// UPROPERTY FNames and are auto-resolved by ResolveAllInputPins().
+	// ProjectionMode is declared as an Int32 pin (backing UPROPERTY is TEnumAsByte).
 	const int32 PinProjectionMode = GetInputPinValue<int32>("ProjectionMode");
-	const float PinOrthoWidth     = GetInputPinValue<float>("OrthographicWidth");
-	const float PinNearClip       = GetInputPinValue<float>("OrthoNearClipPlane");
-	const float PinFarClip        = GetInputPinValue<float>("OrthoFarClipPlane");
 
-	// ProjectionMode: Perspective = 0, Orthographic = 1, so a wired pin of 0
-	// is indistinguishable from "unresolved". Fall back to UPROPERTY when the
-	// pin reads 0. Authors who want to drive back to Perspective via wire
-	// should set the UPROPERTY to Perspective and leave the pin unwired.
 	if (PinProjectionMode > 0 && PinProjectionMode <= static_cast<int32>(ECameraProjectionMode::Orthographic))
 	{
 		OutCameraPose.ProjectionMode = static_cast<ECameraProjectionMode::Type>(PinProjectionMode);
@@ -23,15 +19,9 @@ void UComposableCameraOrthographicNode::OnTickNode_Implementation(float DeltaTim
 		OutCameraPose.ProjectionMode = ProjectionMode;
 	}
 
-	// Positive-sentinel fallback: view width and far clip must be > 0.
-	OutCameraPose.OrthographicWidth = (PinOrthoWidth > 0.f) ? PinOrthoWidth : OrthographicWidth;
-	OutCameraPose.OrthoFarClipPlane = (PinFarClip    > 0.f) ? PinFarClip    : OrthoFarClipPlane;
-
-	// Near clip: 0 is a valid default value, so we cannot use the positive-sentinel
-	// trick. Use pin value if strictly positive; otherwise fall back to UPROPERTY
-	// (which itself may legitimately be 0). A wired-but-zero pin collapses to
-	// the UPROPERTY. This is an accepted ambiguity for "0 is meaningful" fields.
-	OutCameraPose.OrthoNearClipPlane = (PinNearClip > 0.f) ? PinNearClip : OrthoNearClipPlane;
+	OutCameraPose.OrthographicWidth  = OrthographicWidth;
+	OutCameraPose.OrthoNearClipPlane = OrthoNearClipPlane;
+	OutCameraPose.OrthoFarClipPlane  = OrthoFarClipPlane;
 }
 
 void UComposableCameraOrthographicNode::GetPinDeclarations_Implementation(

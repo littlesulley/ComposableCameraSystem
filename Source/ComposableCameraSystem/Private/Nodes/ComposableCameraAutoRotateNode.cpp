@@ -12,6 +12,9 @@ void UComposableCameraAutoRotateNode::OnInitialize_Implementation()
 	Super::OnInitialize_Implementation();
 
 	Interpolator_T = IsValid(RotateInterpolator) ? RotateInterpolator->BuildRotatorInterpolator() : nullptr;
+	bInAutoRotate = false;
+	BeyondValidRangeCooldownRemaining = 0.f;
+	InputInterruptCooldownRemaining = 0.f;
 }
 
 std::pair<bool, bool> UComposableCameraAutoRotateNode::CheckIfInValidRange(const FVector2D& ValidRangeYaw, const FVector2D& ValidRangePitch, const FRotator& Rotation)

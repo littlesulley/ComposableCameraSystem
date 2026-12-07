@@ -121,28 +121,6 @@ public:
 		const UE::MovieScene::FEntityImportParams& ImportParams,
 		UE::MovieScene::FImportedEntity* OutImportedEntity) override;
 
-	/**
-	 * Resolves the active Shot for this section.
-	 *
-	 *   Inline          -> returns &InlineShot.
-	 *   AssetReference  -> returns &ShotOverrides, the section-local snapshot
-	 *                     seeded from ShotAssetRef. Returns null if no
-	 *                     ShotAssetRef is assigned.
-	 *
-	 * Caller must NOT cache the returned pointer beyond the section lifetime.
-	 *
-	 * Const overload returns a const pointer for read-only callers. The
-	 * non-const overload is legacy-compatible; AssetReference authoring should
-	 * use ResolveShotEditorShot so edits land on Section ShotOverrides rather
-	 * than the shared ShotAsset.
-	 *
-	 * COMPOSABLECAMERASYSTEM_API: needed because UCLASS(MinimalAPI) only
-	 * exports the class type info, not member functions, and the editor
-	 * module's Shot Editor + track editor link against these.
-	 */
-	COMPOSABLECAMERASYSTEM_API const FComposableCameraShot* ResolveActiveShot() const;
-	COMPOSABLECAMERASYSTEM_API FComposableCameraShot* ResolveActiveShot();
-
 	/** Shot data the Shot Editor should edit for this section. Inline writes
 	 *  InlineShot; AssetReference writes the section-local ShotOverrides
 	 *  copy seeded from the referenced ShotAsset. */
@@ -208,7 +186,7 @@ public:
 	FComposableCameraShot InlineShot;
 
 	/** Used iff `Source == AssetReference`. Soft-ref so the section doesn't
-	 *  force-load the asset at section construction time / level streaming - resolution happens lazily inside `ResolveActiveShot`. */
+	 *  force-load the asset at section construction time / level streaming - resolution happens via `RefreshCachedAssets` / `ResolveCachedShotAsset`. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Shot",
 		meta = (EditCondition = "Source == EComposableCameraShotSource::AssetReference",
 		        EditConditionHides))

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Core/ComposableCameraInstance.h"
 #include "GameFramework/PlayerController.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "ComposableCameraReviewLifecycleTestObjects.generated.h"
@@ -12,11 +13,11 @@ class AComposableCameraReviewLifecycleController : public APlayerController
 {
 	GENERATED_BODY()
 public:
-	TFunction<void(AActor*)> DestroyedCallback;
+	TFunction<void(UComposableCameraInstance*)> RetiredCallback;
 	UFUNCTION()
-	void ObserveDestroyed(AActor* Actor)
+	void ObserveCameraRetired(UComposableCameraInstance* CameraInstance)
 	{
-		if (DestroyedCallback) DestroyedCallback(Actor);
+		if (RetiredCallback) RetiredCallback(CameraInstance);
 	}
 	UFUNCTION()
 	TArray<float> ProvideWeights() { return {1.f, 1.f}; }

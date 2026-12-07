@@ -4,10 +4,10 @@
 
 #include "Actions/ComposableCameraActionBase.h"
 #include "AsyncActions/AsyncPlayCutsceneSequence.h"
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraParameterTableRow.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
@@ -19,7 +19,7 @@
 #include "Patches/ComposableCameraPatchInstance.h"
 #include "Patches/ComposableCameraPatchManager.h"
 
-AComposableCameraCameraBase* UComposableCameraBlueprintLibrary::ActivateComposableCameraFromTypeAsset(
+UComposableCameraInstance* UComposableCameraBlueprintLibrary::ActivateComposableCameraFromTypeAsset(
 	const UObject* WorldContextObject,
 	int32 PlayerIndex,
 	UComposableCameraTypeAsset* CameraTypeAsset,
@@ -49,7 +49,7 @@ UAsyncPlayCutsceneSequence* UComposableCameraBlueprintLibrary::PlayCutsceneSeque
 		WorldContextObject, InLevelSequence, ContextName, EnterTransition, PlaybackSettings);
 }
 
-AComposableCameraCameraBase* UComposableCameraBlueprintLibrary::ActivateComposableCameraFromDataTable(
+UComposableCameraInstance* UComposableCameraBlueprintLibrary::ActivateComposableCameraFromDataTable(
 	const UObject* WorldContextObject,
 	int32 PlayerIndex,
 	UDataTable* DataTable,

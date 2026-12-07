@@ -678,19 +678,6 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny()
 	}
 }
 
-void UComposableCameraVariableGraphNode::RenameWithUniqueSuffix()
-{
-	const UComposableCameraTypeAsset* TypeAsset = GetOwningTypeAsset();
-	if (!TypeAsset || VariableName.IsNone())
-	{
-		return;
-	}
-
-	Modify();
-	VariableName = GenerateUniqueVariableName(VariableName, TypeAsset);
-	CreateVariableFromCachedInfo();
-}
-
 // Context Menu 
 
 void UComposableCameraVariableGraphNode::GetNodeContextMenuActions(UToolMenu* Menu, UGraphNodeContextMenuContext* Context) const

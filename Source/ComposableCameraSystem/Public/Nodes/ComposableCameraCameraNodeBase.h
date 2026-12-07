@@ -3,7 +3,8 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraCompiledLayout.h"
+#include "Core/ComposableCameraEvaluator.h"
 #include "UObject/Object.h"
 #include "UObject/UnrealType.h"
 #include "Templates/Function.h"
@@ -11,7 +12,6 @@
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "ComposableCameraCameraNodeBase.generated.h"
 
-class AComposableCameraCameraBase;
 class AComposableCameraPlayerCameraManager;
 class FComposableCameraDebugDrawSink;
 struct FComposableCameraPose;
@@ -39,13 +39,6 @@ struct FComposableCameraNodePinBinding
 
 	/** For PinType == Struct: the specific USTRUCT type. Ignored otherwise. */
 	UScriptStruct* StructType = nullptr;
-
-	/** For PinType == Enum: the specific UEnum the pin represents. Ignored otherwise.
-	 *  The data block stores the value as a normalized int64; we use the backing
-	 *  FProperty (by offset) to narrow-cast into the actual storage width
-	 *  (uint8 / int32 / int64) at write time. Held as a weak ref so we don't
-	 *  keep the enum alive via a non-UPROPERTY cache. */
-	TWeakObjectPtr<UEnum> EnumType;
 
 	/** Backing FProperty captured when the binding table is built. Enum dispatch
 	 *  uses it to narrow-cast canonical int64 values; object and struct dispatch
@@ -160,12 +153,29 @@ public:
 	UPROPERTY(EditDefaultsOnly, Category = "Node Metadata", meta = (NoPinExposure))
 	FName PaletteCategory = TEXT("Misc");
 
-	void Initialize(AComposableCameraCameraBase* InOwningCamera, AComposableCameraPlayerCameraManager* InPlayerCameraManager);
-	void TickNode(float DeltaTime, const FComposableCameraPose CurrentCameraPose, FComposableCameraPose& OutCameraPose);
+	virtual void PostInitProperties() override;
+	virtual UWorld* GetWorld() const override;
+
+	void Initialize(UComposableCameraInstance* InOwningCamera, AComposableCameraPlayerCameraManager* InPlayerCameraManager);
+	void InitializeForEvaluator(
+		FComposableCameraEvaluator* InOwningEvaluator,
+		UComposableCameraInstance* InOwningCamera,
+		AComposableCameraPlayerCameraManager* InPlayerCameraManager);
+	void TickNode(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose);
+
+	/** Capability flags gating per-camera OnPreTick / OnPostTick multicast binding.
+	 *  Override to return true on C++ nodes that implement OnPreTick / OnPostTick. */
+	virtual bool WantsPreTick() const { return false; }
+	virtual bool WantsPostTick() const { return false; }
 
 	/** Release reversible world effects when this camera stops evaluating or
 	 *  ends play. Must be idempotent; resuming evaluation reuses node state. */
 	virtual void OnEvaluationStopped() {}
+
+	/** Permanent teardown hook invoked when the owning camera actor ends play or
+	 *  is destroyed outside garbage collection. Destroy node-owned helper actors here,
+	 *  NEVER inside UObject::BeginDestroy(). */
+	virtual void OnTeardown() {}
 	
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Node",
 		meta = (DeprecatedFunction, DeprecationMessage = "Use GetOwningCameraTags instead."))
@@ -175,10 +185,19 @@ public:
 	FGameplayTagContainer GetOwningCameraTags() const;
 
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Node")
-	AComposableCameraCameraBase* GetOwningCamera() const { return OwningCamera; }
+	UComposableCameraInstance* GetOwningCamera() const { return OwningCamera.Get(); }
+
+	/** Unified pose, framing, owner, and lens-config accessors backed by FComposableCameraEvaluator. */
+	FComposableCameraPose GetEvaluatedCameraPose() const;
+	void SetEvaluatedCameraPosePosition(const FVector& NewPosition);
+	bool SetEvaluatedInitialRotation(const FRotator& TargetRotation);
+	void SetLastTickFramingFailed(bool bFailed);
+	const UObject* GetEvaluationContextOwner() const;
+	FComposableCameraLensViewConfig GetLensViewConfig() const;
+	void SetLensViewConfig(const FComposableCameraLensViewConfig& InConfig);
 
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Node")
-	AComposableCameraPlayerCameraManager* GetOwningPlayerCameraManager() const { return OwningPlayerCameraManager; }
+	AComposableCameraPlayerCameraManager* GetOwningPlayerCameraManager() const { return OwningPlayerCameraManager.Get(); }
 
 	/**
 	 * Declare how this node behaves when evaluated without a PCM (Level Sequence path).
@@ -237,10 +256,10 @@ public:
 	{
 		RuntimeDataBlock = InDataBlock;
 		RuntimeNodeIndex = InNodeIndex;
+		CompiledPinCopyOps = {};
+		CompiledOutputPins = {};
+		bHasCompiledPinSlices = false;
 	}
-
-	/** Check if this node has a RuntimeDataBlock attached. */
-	bool HasRuntimeDataBlock() const { return RuntimeDataBlock != nullptr; }
 
 	// --- Pin Gathering (preferred entry point) --------------------------
 
@@ -253,47 +272,6 @@ public:
 	 * pins are included without per-node boilerplate.
 	 */
 	void GatherAllPinDeclarations(TArray<FComposableCameraNodePinDeclaration>& OutPins) const;
-
-	// --- Subobject Pin Helpers -------------------------------------------
-
-	/**
-	 * Generate pin declarations for an Instanced subobject's EditAnywhere properties.
-	 *
-	 * Iterates the subobject's UClass properties, maps each to an
-	 * EComposableCameraPinType via TryMapPropertyToPinType, and emits one input
-	 * pin declaration per mappable property with the compound name
-	 * "SubobjectPropertyName.FieldName".
-	 *
-	 * Properties tagged meta=(NoPinExposure) are skipped. Null subobjects are
-	 * handled gracefully (no pins emitted).
-	 *
-	 * Prefer GatherAllPinDeclarations() which calls this automatically for every
-	 * Instanced property. Direct calls are only needed for unusual subobject
-	 * relationships that reflection cannot discover (e.g. subobjects stored in
-	 * containers).
-	 */
-	void DeclareSubobjectPins(
-		FName SubobjectPropertyName,
-		const UObject* Subobject,
-		TArray<FComposableCameraNodePinDeclaration>& OutPins) const;
-
-	/**
-	 * Apply resolved pin values to an Instanced subobject's properties.
-	 *
-	 * For each mappable EditAnywhere property on the subobject, checks if the
-	 * compound pin name has a resolved value in the RuntimeDataBlock (via
-	 * TryResolveInputPin). If so, writes the value into the subobject's UPROPERTY.
-	 * If not resolved, the subobject retains its authored (Instanced editor) value.
-	 *
-	 * Safe to call when RuntimeDataBlock is null (no-op).
-	 *
-	 * Prefer letting Initialize() handle this automatically (it calls
-	 * AutoApplySubobjectPinValues before OnInitialize). Direct calls are only
-	 * needed for unusual subobject relationships.
-	 */
-	void ApplySubobjectPinValues(
-		FName SubobjectPropertyName,
-		UObject* Subobject);
 
 	// --- Top-level Pin Auto-Resolution -----------------------------------
 
@@ -405,13 +383,19 @@ protected:
 
 #if WITH_EDITOR
 	/** Default refresh rebuilds cached configuration. Resource-owning nodes can specialize cleanup. */
-	virtual void OnLiveEditRefresh(FName PropertyName) { OnInitialize(); }
+	virtual void OnLiveEditRefresh(FName PropertyName) { CacheBlueprintDispatchFlags(); OnInitialize(); }
 #endif
 
 private:
 	/** Set to true after the first TickNode call. Cleared by Initialize() so
 	 *  re-activation re-triggers OnFirstTickNode on the new first frame. */
 	bool bHasHadFirstTick = false;
+
+	/** Cached once at construction/init so native C++ nodes call _Implementation
+	 *  directly via vtable instead of UHT's per-frame FindFunctionChecked + ProcessEvent. */
+	bool bHasBlueprintFirstTickOverride = false;
+	bool bHasBlueprintTickOverride = false;
+	void CacheBlueprintDispatchFlags();
 
 	/**
 	 * Field offsets protected from per-frame pin auto-resolution by the active
@@ -447,10 +431,18 @@ private:
 
 	/** Auto-iterate all Instanced UPROPERTY fields and declare their child pins. */
 	void AutoDeclareSubobjectPins(TArray<FComposableCameraNodePinDeclaration>& OutPins) const;
+	void DeclareSubobjectPins(
+		FName SubobjectPropertyName,
+		const UObject* Subobject,
+		TArray<FComposableCameraNodePinDeclaration>& OutPins) const;
 
 	/** Auto-iterate all Instanced UPROPERTY fields and apply resolved pin values. */
 	void AutoApplySubobjectPinValues();
+	void ApplySubobjectPinValues(
+		FName SubobjectPropertyName,
+		UObject* Subobject);
 
+public:
 	/**
 	 * Get or lazily build the pin binding table for this node's concrete UClass.
 	 * Editor lookups validate every class's field-layout serial in the inheritance
@@ -459,6 +451,25 @@ private:
 	 * must finish before recompiling. UObject evaluation/compilation remains game-thread-only.
 	 */
 	TSharedRef<const FComposableCameraNodePinBindingTable> GetOrBuildPinBindings() const;
+
+	void SetCompiledPinSlices(
+		TConstArrayView<struct FComposableCameraCompiledPinCopyOp> InPinCopyOps,
+		TConstArrayView<struct FComposableCameraCompiledOutputPinSlot> InOutputPins);
+
+#if WITH_EDITOR
+	bool HasAnyLiveEditOverrides() const { return !LiveEditProperties.IsEmpty() || !LiveEditPinProperties.IsEmpty(); }
+#endif
+
+private:
+	TConstArrayView<struct FComposableCameraCompiledPinCopyOp> CompiledPinCopyOps;
+	TConstArrayView<struct FComposableCameraCompiledOutputPinSlot> CompiledOutputPins;
+	bool bHasCompiledPinSlices = false;
+#if WITH_EDITORONLY_DATA
+	uint64 CompiledClassChainLayoutHash = 0;
+	bool MatchesCompiledClassLayout() const;
+#endif
+	mutable TSharedPtr<const FComposableCameraNodePinBindingTable> CachedNativePinBindings;
+
 #if WITH_DEV_AUTOMATION_TESTS
 	friend class FCCSReviewPinRecompileTest;
 #endif
@@ -729,10 +740,7 @@ private:
 	void WriteEnumInt64ToBPProperty(const FProperty* OutValueProperty, void* OutValuePtr, int64 Value) const;
 
 public:
-	UFUNCTION()
 	virtual void OnPreTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose);
-
-	UFUNCTION()
 	virtual void OnPostTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose);
 	
 protected:
@@ -792,13 +800,14 @@ protected:
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) {}
 
 protected:
-
-protected:
 	UPROPERTY(BlueprintReadOnly, Transient, Category = "ComposableCameraSystem|Node")
-	AComposableCameraCameraBase* OwningCamera;
+	TObjectPtr<UComposableCameraInstance> OwningCamera { nullptr };
+
+	/** Non-Actor evaluator owning this node when running outside AComposableCameraCameraBase. */
+	FComposableCameraEvaluator* OwningEvaluator = nullptr;
 
 	UPROPERTY(BlueprintReadOnly, Transient, Category = "ComposableCameraSystem|Node")
-	AComposableCameraPlayerCameraManager* OwningPlayerCameraManager;
+	TObjectPtr<AComposableCameraPlayerCameraManager> OwningPlayerCameraManager { nullptr };
 
 	/** Runtime data block for the pin system. Set when running from a camera type asset. */
 	FComposableCameraRuntimeDataBlock* RuntimeDataBlock = nullptr;
@@ -1009,10 +1018,34 @@ T UComposableCameraCameraNodeBase::GetInputPinValue(FName PinName) const
 template<typename T>
 void UComposableCameraCameraNodeBase::SetOutputPinValue(FName PinName, const T& Value)
 {
-	if (RuntimeDataBlock)
+	if (!RuntimeDataBlock)
 	{
-		RuntimeDataBlock->WriteOutputPin<T>(RuntimeNodeIndex, PinName, Value);
+		return;
 	}
+	if (bHasCompiledPinSlices && !CompiledOutputPins.IsEmpty())
+	{
+		constexpr EComposableCameraPinType ExpectedType = UE::ComposableCameras::Private::ExpectedPinTypeFor<T>();
+		if constexpr (ExpectedType != EComposableCameraPinType::Actor
+			&& ExpectedType != EComposableCameraPinType::Object
+			&& ExpectedType != EComposableCameraPinType::Struct)
+		{
+			for (const FComposableCameraCompiledOutputPinSlot& Slot : CompiledOutputPins)
+			{
+				if (Slot.PinName == PinName)
+				{
+					if (Slot.PinType == ExpectedType
+						&& Slot.ByteSize == static_cast<int32>(sizeof(T))
+						&& Slot.Offset >= 0
+						&& RuntimeDataBlock->Storage.Num() - Slot.Offset >= static_cast<int32>(sizeof(T)))
+					{
+						FMemory::Memcpy(RuntimeDataBlock->Storage.GetData() + Slot.Offset, &Value, sizeof(T));
+					}
+					return;
+				}
+			}
+		}
+	}
+	RuntimeDataBlock->WriteOutputPin<T>(RuntimeNodeIndex, PinName, Value);
 }
 
 template<typename T>

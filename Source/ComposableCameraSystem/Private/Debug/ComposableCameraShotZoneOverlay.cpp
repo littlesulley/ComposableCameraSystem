@@ -34,8 +34,6 @@ namespace
 		ECVF_Default);
 
 	// --- Visual constants. Kept consistent with the Shot Editor overlay --
-	constexpr float kEdgeHighlightThickness = 2.5f;
-
 	const FLinearColor kAnchorColorPlacement(1.f, 0.85f, 0.2f, 1.f);
 	const FLinearColor kAnchorColorAim      (0.4f, 0.8f, 1.f, 1.f);
 

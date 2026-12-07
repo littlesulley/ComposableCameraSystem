@@ -15,7 +15,6 @@
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -74,6 +73,8 @@ void UComposableCameraCollisionPushNode::OnInitialize_Implementation()
 	SkeletalMeshComponentForPivotActor.Reset();
 	LastResolvedPivotActor.Reset();
 	bHasOriginalCameraPosition = false;
+	ElapsedExemptionTime = 0.;
+	CurrentDistanceFromCamera = 0.;
 
 	// Snapshot the ignore-list once at activation. Earlier behavior was a
 	// per-Tick `GetAllActorsOfClass` walk that scaled with the entire
@@ -161,11 +162,7 @@ void UComposableCameraCollisionPushNode::OnPreTick(float DeltaTime, const FCompo
 	}
 
 	OutCameraPose.Position = OriginalCameraPosition;
-
-	if (OwningCamera)
-	{
-		OwningCamera->CameraPose.Position = OriginalCameraPosition;
-	}
+	SetEvaluatedCameraPosePosition(OriginalCameraPosition);
 }
 
 void UComposableCameraCollisionPushNode::GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const
@@ -364,24 +361,9 @@ FComposableCameraHitResult UComposableCameraCollisionPushNode::FindCollisionPoin
 		SelfCollisionStart = PivotPosition;
 		TArray<FHitResult> SelfHitResults;
 
-		FCollisionQueryParams QueryParams =  FCollisionQueryParams::DefaultQueryParam;
+		FCollisionQueryParams QueryParams = FCollisionQueryParams::DefaultQueryParam;
 		QueryParams.AddIgnoredActors(ResolvedActorsToIgnore);
 		QueryParams.bTraceComplex = true;
-
-		AActor* IgnoredSelf = nullptr;
-		{
-			UObject* CurrentObject = this;
-			while (CurrentObject)
-			{
-				CurrentObject = CurrentObject->GetOuter();
-				IgnoredSelf = Cast<AActor>(CurrentObject);
-				if (IgnoredSelf)
-				{
-					QueryParams.AddIgnoredActor(IgnoredSelf);
-					break;
-				}
-			}
-		}
 
 		FCollisionResponseParams ResponseParams { ECR_Overlap };
 		

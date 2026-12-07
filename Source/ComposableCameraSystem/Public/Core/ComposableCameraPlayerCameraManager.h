@@ -23,9 +23,8 @@ class UComposableCameraModifierManager;
 class UComposableCameraDirector;
 class UComposableCameraContextStack;
 class UComposableCameraActionTypeAsset;
-class UComposableCameraTransitionBase;
-struct FComposableCameraParameterBlock;
-struct FComposableCameraRuntimeDataBlock;
+class UComposableCameraInstance;
+struct FComposableCameraEvaluator;
 struct FDisplayDebugManager;
 	
 UCLASS(ClassGroup = ComposableCameraSystem, NotPlaceable)
@@ -36,74 +35,38 @@ class COMPOSABLECAMERASYSTEM_API AComposableCameraPlayerCameraManager
 
 public:
 	AComposableCameraPlayerCameraManager(const FObjectInitializer& ObjectInitializer);
-	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
 
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void InitializeFor(APlayerController* PlayerController) override;
 
-	/** Called once during camera initialization, outside steady-state evaluation. */
-	void RegisterCameraForEvaluation(AComposableCameraCameraBase* Camera);
+	void RegisterEvaluatorForEvaluation(const TWeakPtr<FComposableCameraEvaluator>& Evaluator);
 	virtual void SetViewTarget(AActor* NewViewTarget, FViewTargetTransitionParams TransitionParams = FViewTargetTransitionParams()) override;
 	virtual void ProcessViewRotation(float DeltaTime, FRotator& OutViewRotation, FRotator& OutDeltaRot) override;
 	virtual void DisplayDebug(class UCanvas* Canvas, const class FDebugDisplayInfo& DebugDisplay, float& YL, float& YPos) override;
-	
-	AComposableCameraCameraBase* CreateNewCamera(
-		TSubclassOf<AComposableCameraCameraBase> CameraClass,
-		const FComposableCameraActivateParams& ActivationParams);
 
-	/**
-	 * Activate a new camera, optionally specifying which context it belongs to.
-	 * If ContextName is valid and that context isn't on the stack yet, it is auto-pushed.
-	 * If ContextName is NAME_None, the camera activates on the current active context.
-	 * When switching to a different context, the new context's evaluation tree gets a
-	 * reference leaf pointing to the previous context's Director for inter-context blending.
-	 */
-	AComposableCameraCameraBase* ActivateNewCamera(
+	UComposableCameraInstance* ActivateNewCamera(
 		TSubclassOf<AComposableCameraCameraBase> CameraClass,
 		UComposableCameraTransitionDataAsset* Transition,
 		const FComposableCameraActivateParams& ActivationParams,
 		FOnCameraFinishConstructed OnPreBeginplayEvent,
 		FName ContextName = NAME_None);
 
-	/**
-	 * Activate a new camera using a raw transition instance (not wrapped in a DataAsset).
-	 * Used internally by ActivateNewCameraFromTypeAsset when the type asset provides its
-	 * own DefaultTransition as an instanced UComposableCameraTransitionBase*.
-	 */
-	AComposableCameraCameraBase* ActivateNewCamera(
+	UComposableCameraInstance* ActivateNewCamera(
 		TSubclassOf<AComposableCameraCameraBase> CameraClass,
 		UComposableCameraTransitionBase* TransitionInstance,
 		const FComposableCameraActivateParams& ActivationParams,
 		FOnCameraFinishConstructed OnPreBeginplayEvent,
 		FName ContextName = NAME_None);
 
-	/**
-	 * Activate a new camera from a Camera Type Asset (data-driven workflow).
-	 * Creates a default AComposableCameraCameraBase, duplicates node templates from the type asset,
-	 * wires the RuntimeDataBlock, and applies caller-provided parameter values.
-	 *
-	 * @param CameraTypeAsset The type asset defining the camera's node composition and parameters.
-	 * @param TransitionOverride Optional transition override. If nullptr, uses the type asset's DefaultTransition.
-	 * @param ActivationParams Standard activation parameters (transient, lifetime, pose preservation).
-	 * @param Parameters The caller-provided parameter block with exposed parameter values.
-	 * @param ContextName Context to activate in (NAME_None = current active context).
-	 * @return The activated camera instance, or nullptr on failure.
-	 */
-	AComposableCameraCameraBase* ActivateNewCameraFromTypeAsset(
+	UComposableCameraInstance* ActivateNewCameraFromTypeAsset(
 		UComposableCameraTypeAsset* CameraTypeAsset,
 		UComposableCameraTransitionDataAsset* TransitionOverride,
 		const FComposableCameraActivateParams& ActivationParams,
 		const FComposableCameraParameterBlock& Parameters,
 		FName ContextName = NAME_None);
 
-	/**
-	 * Transactionally activate a Type Asset inside a new temporary Context.
-	 * Captures the current Director before the push so entry transitions retain
-	 * the correct reference source. Failure pops the empty Context and returns
-	 * the previously running camera with OutTemporaryContextName = NAME_None.
-	 */
-	AComposableCameraCameraBase* ActivateNewCameraFromTypeAssetInTemporaryContext(
+	UComposableCameraInstance* ActivateNewCameraFromTypeAssetInTemporaryContext(
 		UComposableCameraTypeAsset* CameraTypeAsset,
 		UComposableCameraTransitionDataAsset* TransitionOverride,
 		const FComposableCameraActivateParams& ActivationParams,
@@ -111,10 +74,7 @@ public:
 		FName DebugNameHint,
 		FName& OutTemporaryContextName);
 
-	AComposableCameraCameraBase* ReactivateCurrentCamera(UComposableCameraTransitionBase* Transition);
-
-	// Resume a given camera with a given transition.
-	void ResumeCamera(AComposableCameraCameraBase* ResumeCamera, UComposableCameraTransitionBase* Transition, EComposableCameraResumeCameraTransformSchema TransformSchema, FTransform SpecifiedTransform, bool bUseSpecifiedRotation);
+	UComposableCameraInstance* ReactivateCurrentCamera(UComposableCameraTransitionBase* Transition);
 
 	// ~~~~ Modifiers.
 	const TSet<UComposableCameraActionBase*>& GetCameraActions();
@@ -133,7 +93,11 @@ public:
 		bool bReactivateCurrentCamera = true);
 	/** Recompute ModifierManager selection without rebuilding or mutating the running camera. */
 	void RefreshEffectiveModifierSelection();
-	void ApplyModifiers(AComposableCameraCameraBase* Camera, bool bRefreshModifierData = false);
+	void ApplyModifiers(
+		UComposableCameraInstance* Camera,
+		bool bRefreshModifierData = false,
+		bool bApplyNodeTemplateModifiers = true,
+		bool bApplyLegacyBlueprintModifiers = true);
 	/** Last modifier-selection decision for this exact running camera; debug only. */
 	FString GetRunningCameraModifierDecision() const;
 
@@ -157,7 +121,7 @@ public:
 	 *  subsequent camera switch. */
 	void RemoveCameraAction(UComposableCameraActionBase* Action);
 	void ExpireCameraAction(TSubclassOf<UComposableCameraActionBase> ActionClass);
-	void BindCameraActionsForNewCamera(AComposableCameraCameraBase* Camera);
+	void BindCameraActionsForNewCamera(UComposableCameraInstance* Camera);
 	// ~~~~
 
 	// ~~~~ Context Stack.
@@ -199,7 +163,7 @@ public:
 	// ~~~~
 	
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Camera")
-	AComposableCameraCameraBase* GetRunningCamera() const
+	UComposableCameraInstance* GetRunningCamera() const
 	{
 		return RunningCamera;
 	}
@@ -245,7 +209,7 @@ public:
 	static constexpr int32 PoseHistoryCapacity = 120;
 
 protected:
-	FMinimalViewInfo GetCameraViewFromCameraPose(const FComposableCameraPose& OutPose) const;
+	void PopulateCameraViewFromCameraPose(const FComposableCameraPose& OutPose, FMinimalViewInfo& OutDesiredView) const;
 	virtual void DoUpdateCamera(float DeltaTime) override;
 
 private:
@@ -302,14 +266,6 @@ private:
 		uint64 FrameCycle);
 #endif
 
-	// --- Type Asset Activation Helper -------------------------------------
-	// FOnCameraFinishConstructed is a dynamic delegate that doesn't support BindLambda.
-	// These transient members + UFUNCTION serve as the callback for ActivateNewCameraFromTypeAsset.
-
-	/** Called by the dynamic delegate during type-asset-based camera activation. */
-	UFUNCTION()
-	void OnTypeAssetCameraConstructed(AComposableCameraCameraBase* Camera);
-
 public:
 	/**
 	 * Resolve which transition to use when switching from one type-asset camera
@@ -336,32 +292,13 @@ public:
 		const UComposableCameraTypeAsset* TargetTypeAsset,
 		UComposableCameraTransitionDataAsset* CallerOverride) const;
 
-	/**
-	 * Prepare the pending type-asset state for a camera that is being resumed
-	 * (e.g. after a context pop). If the camera was originally built from a type
-	 * asset, this restores PendingTypeAsset / PendingParameterBlock and returns
-	 * a callback bound to OnTypeAssetCameraConstructed. If not a type-asset
-	 * camera, returns an empty (unbound) delegate.
-	 *
-	 * Called by ContextStack::PopActiveContextInternal so the resumed camera
-	 * is fully reconstructed from its original type asset instead of producing
-	 * an empty shell.
-	 */
-	FOnCameraFinishConstructed PrepareResumeCallback(AComposableCameraCameraBase* Camera);
-
 private:
-	UPROPERTY(Transient)
-	TObjectPtr<UComposableCameraTypeAsset> PendingTypeAsset;
-
 	/** Preloaded before PCM initialization callbacks; strong for this PCM's lifetime. */
 	UPROPERTY(Transient)
 	TObjectPtr<UComposableCameraTransitionTableDataAsset> LoadedTransitionTable;
 
-	TArray<TWeakObjectPtr<AComposableCameraCameraBase>> RegisteredEvaluationCameras;
+	TArray<TWeakPtr<FComposableCameraEvaluator>> RegisteredEvaluators;
 	void ReconcileCameraEvaluation();
-
-	/** Pending parameter block for the type-asset activation callback. Not a UPROPERTY. Plain struct. */
-	FComposableCameraParameterBlock PendingParameterBlock;
 
 public:
 	// ~~~~ Implicit Camera Activation (SetViewTarget bridge).
@@ -382,9 +319,9 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category = "Camera Manager")
 	FName CurrentContext;
 
-	// Current running camera.
+	// Current running camera instance.
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category = "Camera Manager")
-	TObjectPtr<AComposableCameraCameraBase> RunningCamera;
+	TObjectPtr<UComposableCameraInstance> RunningCamera;
 
 	// Current camera pose. 
 	UPROPERTY(Transient, VisibleAnywhere, BlueprintReadOnly, Category = "Camera Manager")
@@ -452,7 +389,7 @@ private:
 	TObjectPtr<UComposableCameraModifierManager> ModifierManager;
 
 	FString LastModifierDecision;
-	TWeakObjectPtr<AComposableCameraCameraBase> LastModifierDecisionCamera;
+	TWeakObjectPtr<UComposableCameraInstance> LastModifierDecisionCamera;
 
 	UPROPERTY(Transient)
 	FMinimalViewInfo LastDesiredView;

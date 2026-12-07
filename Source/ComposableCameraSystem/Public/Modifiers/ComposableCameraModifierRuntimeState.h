@@ -5,10 +5,11 @@
 #include "CoreMinimal.h"
 #include "ComposableCameraNamespaces.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
+#include "StructUtils/InstancedStruct.h"
 #include "UObject/Object.h"
 #include "ComposableCameraModifierRuntimeState.generated.h"
 
-class AComposableCameraCameraBase;
+struct FComposableCameraEvaluator;
 class FProperty;
 class UComposableCameraCameraNodeBase;
 class UComposableCameraModifierBase;
@@ -21,6 +22,61 @@ enum class EComposableCameraModifierPropertyPhase : uint8
 	Replacing,
 	Active,
 	Exiting
+};
+
+/** Pre-classified property storage & blend category cached once when a binding is created. */
+UENUM()
+enum class EComposableCameraModifierValueKind : uint8
+{
+	Float,
+	Double,
+	Vector2D,
+	Vector3D,
+	Vector4,
+	Rotator,
+	Transform,
+	LinearColor,
+	Bool,
+	Object,
+	InstancedObject,
+	PodBytes,
+	NonPodStruct,
+	GenericProperty
+};
+
+/**
+ * Compact per-property snapshot replacing whole-node DuplicateObject clones.
+ *
+ * Continuous and POD values (up to FTransform 96B) live inline in PodBytes with
+ * zero heap and zero UObject allocations; UObject and non-POD USTRUCT values use
+ * reflected ObjectValue / StructValue fields so GC tracks them automatically.
+ */
+USTRUCT()
+struct FComposableCameraModifierPropertyValue
+{
+	GENERATED_BODY()
+
+	TArray<uint8, TInlineAllocator<96>> PodBytes;
+
+	UPROPERTY(Transient)
+	FInstancedStruct StructValue;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UObject> ObjectValue;
+
+	/** Fallback for rare non-POD non-struct properties (e.g. FString / FText / TSoftObjectPtr). */
+	TSharedPtr<void> DynamicPropertyStorage;
+
+	bool bValid = false;
+
+	void Reset()
+	{
+		PodBytes.Reset();
+		StructValue.Reset();
+		ObjectValue = nullptr;
+		DynamicPropertyStorage.Reset();
+		bValid = false;
+	}
 };
 
 /** Owned, display-ready values. Built only when the runtime debug panel is visible. */
@@ -46,21 +102,27 @@ struct FComposableCameraModifierPropertyState
 	FName PropertyName;
 	FProperty* Property = nullptr;
 	int32 FieldOffset = INDEX_NONE;
+	EComposableCameraModifierValueKind ValueKind = EComposableCameraModifierValueKind::PodBytes;
 
 	bool bHasInputPin = false;
 	UPROPERTY(Transient)
 	FComposableCameraNodePinDeclaration InputPin;
 	bool bContinuous = false;
 	bool bSourceUsesLiveLower = false;
-	bool bDiscreteTargetApplied = false;
+	bool bTargetApplied = false;
 	bool bPendingRemoval = false;
 
 	EComposableCameraModifierPropertyPhase Phase =
 		EComposableCameraModifierPropertyPhase::Entering;
 	float ElapsedTime = 0.f;
 
+	/** Original un-modified value captured when this property binding was first created. */
 	UPROPERTY(Transient)
-	TObjectPtr<UComposableCameraCameraNodeBase> SourceSnapshot;
+	FComposableCameraModifierPropertyValue BaselineValue;
+
+	/** Live value captured on Replace / Exit transition start (invalid when bSourceUsesLiveLower). */
+	UPROPERTY(Transient)
+	FComposableCameraModifierPropertyValue SourceValue;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UComposableCameraCameraNodeBase> TargetTemplate;
@@ -85,9 +147,6 @@ struct FComposableCameraModifierNodeState
 	TObjectPtr<UComposableCameraCameraNodeBase> Node;
 
 	UPROPERTY(Transient)
-	TObjectPtr<UComposableCameraCameraNodeBase> BaselineSnapshot;
-
-	UPROPERTY(Transient)
 	TArray<FComposableCameraModifierPropertyState> Properties;
 };
 
@@ -104,25 +163,20 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraModifierRuntimeState : public 
 
 public:
 	void ApplyInitialEffectiveModifiers(
-		AComposableCameraCameraBase* Camera,
+		FComposableCameraEvaluator& Evaluator,
 		const ComposableCameraModifier::T_EffectiveModifier& EffectiveModifiers);
 
-	/** Legacy one-entry-per-node compatibility overload. */
-	void ApplyInitialModifiers(
-		AComposableCameraCameraBase* Camera,
-		const ComposableCameraModifier::T_NodeModifier& EffectiveModifiers);
-
 	void ReconcileEffectiveModifiersFromAssets(
-		AComposableCameraCameraBase* Camera,
+		FComposableCameraEvaluator& Evaluator,
 		const ComposableCameraModifier::T_EffectiveModifier& EffectiveModifiers);
 
 	/** Legacy one-entry-per-node compatibility overload. */
 	void ReconcileModifiersFromAssets(
-		AComposableCameraCameraBase* Camera,
+		FComposableCameraEvaluator& Evaluator,
 		const ComposableCameraModifier::T_NodeModifier& EffectiveModifiers);
 
 	void ReconcileModifiers(
-		AComposableCameraCameraBase* Camera,
+		FComposableCameraEvaluator& Evaluator,
 		const ComposableCameraModifier::T_NodeModifier& EffectiveModifiers,
 		UComposableCameraModifierTransitionBase* TransitionOverride);
 
@@ -143,7 +197,7 @@ private:
 	bool bSuppressNotifications = false;
 
 	void ReconcileModifiersInternal(
-		AComposableCameraCameraBase* Camera,
+		FComposableCameraEvaluator& Evaluator,
 		const ComposableCameraModifier::T_EffectiveModifier& EffectiveModifiers,
 		UComposableCameraModifierTransitionBase* TransitionOverride,
 		bool bResolveTransitionsFromAssets,
@@ -168,7 +222,7 @@ private:
 
 	void StartTransitionToModifier(
 		FComposableCameraModifierPropertyState& PropertyState,
-		UComposableCameraCameraNodeBase* SourceSnapshot,
+		bool bHasCapturedSource,
 		UComposableCameraCameraNodeBase* TargetTemplate,
 		UComposableCameraModifierTransitionBase* Transition,
 		bool bUseLiveLowerSource,
@@ -176,7 +230,6 @@ private:
 
 	void StartExitTransition(
 		FComposableCameraModifierPropertyState& PropertyState,
-		UComposableCameraCameraNodeBase* SourceSnapshot,
 		UComposableCameraModifierTransitionBase* Transition,
 		bool bImmediate);
 

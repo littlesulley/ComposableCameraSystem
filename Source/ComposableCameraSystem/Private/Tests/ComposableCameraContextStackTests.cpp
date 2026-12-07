@@ -3,7 +3,6 @@
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Misc/AutomationTest.h"
 #include "Tests/ComposableCameraTestObjects.h"
 #include "Utils/ComposableCameraProjectSettings.h"

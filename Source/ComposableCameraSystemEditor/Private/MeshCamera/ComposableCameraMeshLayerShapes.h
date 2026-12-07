@@ -45,8 +45,16 @@ namespace UE::ComposableCamera::MeshEditor
 		const FEraseGeometryStats& GetStats() const { return Stats; }
 	private:
 		struct FCutPlane { FVector Normal; double Limit; };
+		struct FPendingFragmentGroup
+		{
+			int32 OriginalTriangle = 0;
+			FGuid Layer;
+			FGuid Owner;
+			TArray<FVector3f> Vertices;
+		};
 		TArray<FCutPlane, TInlineAllocator<34>> Planes;
 		TArray<int32> Candidates;
+		TArray<FPendingFragmentGroup> PendingFragments;
 		TSet<FGuid> ErasedShapes, AlreadyErasedShapes;
 		FComposableCameraMeshEraseStamp EraseStamp;
 		FGuid EraseLayer;

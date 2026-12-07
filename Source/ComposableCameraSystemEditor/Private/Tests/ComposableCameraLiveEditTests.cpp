@@ -1,9 +1,10 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Editors/ComposableCameraLiveEditSession.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraTypeAssetInstantiator.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
+#include "GameFramework/WorldSettings.h"
 #include "Editors/ComposableCameraNodeGraph.h"
 #include "Editors/ComposableCameraNodeGraphNode.h"
 #include "Editors/ComposableCameraNodeGraphSchema.h"
@@ -65,11 +66,11 @@ namespace
 				Asset->ExposedParameters.Add(Parameter);
 				Parameters.Values.FindOrAdd(TEXT("FOV")).Set(EComposableCameraPinType::Float, 120.f);
 			}
-			Camera = World->SpawnActor<AComposableCameraCameraBase>();
+			Camera = NewObject<UComposableCameraInstance>(World);
 			UE::ComposableCameras::ConstructCameraFromTypeAsset(Camera, Asset, Parameters);
-			Node = CastChecked<UComposableCameraFieldOfViewNode>(Camera->CameraNodes[0]);
+			Node = CastChecked<UComposableCameraFieldOfViewNode>(Camera->GetCameraNodes()[0]);
 		}
-		~FLiveEditFixture() { World->DestroyWorld(false); }
+		~FLiveEditFixture() { if (Camera) Camera->Retire(); World->DestroyWorld(false); }
 		virtual void AddReferencedObjects(FReferenceCollector& Collector) override
 		{
 			Collector.AddReferencedObject(World);
@@ -82,7 +83,7 @@ namespace
 		TObjectPtr<UWorld> World;
 		TObjectPtr<UComposableCameraTypeAsset> Asset;
 		TObjectPtr<UComposableCameraFieldOfViewNode> Template;
-		TObjectPtr<AComposableCameraCameraBase> Camera;
+		TObjectPtr<UComposableCameraInstance> Camera;
 		TObjectPtr<UComposableCameraFieldOfViewNode> Node;
 	};
 
@@ -161,7 +162,7 @@ bool FComposableCameraLiveEditDefaultsTest::RunTest(const FString& /*Parameters*
 		TestEqual(TEXT("Reset restores original effective value"), EvaluateFov(Fixture.Node), bHasSlot ? 90.f : 79.f);
 		if (bHasSlot)
 		{
-			auto& Block = *Fixture.Camera->OwnedRuntimeDataBlock;
+			auto& Block = *Fixture.Camera->GetEvaluator().OwnedRuntimeDataBlock;
 			const int32 Offset = Block.DefaultValueOffsets[FComposableCameraPinKey{0, TEXT("FieldOfView")}];
 			Block.SlotShapes[Offset].PinType = EComposableCameraPinType::Int32;
 			TestTrue(TEXT("Independent trial accepts value without writing wrong-shaped slot"), SetFov(Session, 115.f, Reason));
@@ -193,7 +194,7 @@ bool FComposableCameraLiveEditOwnershipTest::RunTest(const FString& /*Parameters
 	TestTrue(TEXT("Exposed parameter can be trialled"), SetFov(Session, 140.f, Reason));
 	TestEqual(TEXT("Exposed slot survives tick"), EvaluateFov(Fixture.Node), 140.f);
 	float OriginalCallerValue = 0;
-	TestTrue(TEXT("Caller snapshot readable"), Fixture.Camera->SourceParameterBlock.Values[TEXT("FOV")].Get(OriginalCallerValue));
+	TestTrue(TEXT("Caller snapshot readable"), Fixture.Camera->GetEvaluator().SourceParameterBlock.Values[TEXT("FOV")].Get(OriginalCallerValue));
 	TestEqual(TEXT("Trial preserves original caller parameters"), OriginalCallerValue, 120.f);
 	FProperty* Property = FindFProperty<FProperty>(Fixture.Node->GetClass(), TEXT("FieldOfView"));
 	Fixture.Node->RegisterModifierOverrideFieldOffset(Property->GetOffset_ForInternal());
@@ -230,14 +231,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraLiveEditPersistenceTest,
 bool FComposableCameraLiveEditPersistenceTest::RunTest(const FString& /*Parameters*/)
 {
 	FLiveEditFixture Fixture;
-	AComposableCameraCameraBase* OtherCamera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+	UComposableCameraInstance* OtherCamera = NewObject<UComposableCameraInstance>(Fixture.World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(OtherCamera, Fixture.Asset, FComposableCameraParameterBlock());
 	FComposableCameraLiveEditSession Session;
 	Session.BindCamera(Fixture.Camera);
 	Session.SelectNode(0);
 	FString Reason;
 	SetFov(Session, 111.f, Reason);
-	TestEqual(TEXT("Other instance remains untouched"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(OtherCamera->CameraNodes[0])), 79.f);
+	TestEqual(TEXT("Other instance remains untouched"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(OtherCamera->GetCameraNodes()[0])), 79.f);
 	TestFalse(TEXT("Camera switch cannot discard unsaved changes"), Session.BindCamera(OtherCamera));
 	TestNull(TEXT("Proxy never copies PIE owning camera"), Session.GetEditingNode()->GetOwningCamera());
 	const TWeakObjectPtr<UComposableCameraCameraNodeBase> WeakProxy(Session.GetEditingNode());
@@ -274,7 +275,7 @@ bool FComposableCameraLiveEditIdentityTest::RunTest(const FString& /*Parameters*
 	Fixture.Asset->NodeTemplates.Add(Second);
 	Fixture.Asset->ExecutionOrder = { 0, 1 };
 	Fixture.Asset->NodePinOverrides.SetNum(2);
-	Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+	Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 	FComposableCameraLiveEditSession Session;
 	Session.BindCamera(Fixture.Camera);
@@ -397,7 +398,7 @@ bool FComposableCameraLiveEditValueTypesTest::RunTest(const FString& /*Parameter
 	AddDefault(0, TEXT("CameraOffset"), TEXT("(X=-300.0,Y=0.0,Z=80.0)"));
 	AddDefault(1, TEXT("PivotOffsetType"), TEXT("WorldSpace"));
 	AddDefault(2, TEXT("RotationOffset"), TEXT("(Pitch=0.0,Yaw=0.0,Roll=0.0)"));
-	AComposableCameraCameraBase* Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Camera, Asset, FComposableCameraParameterBlock());
 	FComposableCameraLiveEditSession Session;
 	Session.BindCamera(Camera);
@@ -460,7 +461,7 @@ bool FComposableCameraLiveEditStartOrderTest::RunTest(const FString& /*Parameter
 	Set.CameraNodeIndex = 1; // A data dependency is not an executed Start-chain node.
 	Last.CameraNodeIndex = 0;
 	Fixture.Asset->FullExecChain = { First, Set, Last };
-	Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+	Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 	FComposableCameraLiveEditSession Session;
 	TestTrue(TEXT("Bind execution-chain camera"), Session.BindCamera(Fixture.Camera));
@@ -484,7 +485,7 @@ bool FComposableCameraLiveEditChainPanelTest::RunTest(const FString& /*Parameter
 	Fixture.Asset->NodeTemplates.Add(NewObject<UComposableCameraCameraOffsetNode>(Fixture.Asset));
 	Fixture.Asset->NodePinOverrides.SetNum(3);
 	Fixture.Asset->ExecutionOrder = { 2, 0 }; // Node 1 is an off-chain dependency.
-	Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+	Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 	const auto SourceTemplates = Fixture.Asset->NodeTemplates;
 	const FString SourceState = UneditedAssetState(Fixture.Asset);
@@ -523,7 +524,7 @@ bool FComposableCameraLiveEditChainPanelTest::RunTest(const FString& /*Parameter
 	Panel->OnNodeSelectionChanged(Selection);
 	TestTrue(TEXT("Switching nodes retains pending trial"), Panel->Session.HasChanges() && Panel->Session.HasOverrides());
 	TestTrue(TEXT("Lower section switches to the other node"), &Panel->ParameterHost->GetChildren()->GetChildAt(0).Get() == Panel->NodePanels[0]->Details.Get());
-	TestEqual(TEXT("Trial remains in runtime after selection change"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(Fixture.Camera->CameraNodes[0])), 113.f);
+	TestEqual(TEXT("Trial remains in runtime after selection change"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(Fixture.Camera->GetCameraNodes()[0])), 113.f);
 	TestNull(TEXT("Selection never creates an authoring graph"), Fixture.Asset->EditorGraph.Get());
 	TestTrue(TEXT("Source templates remain unchanged"), Fixture.Asset->NodeTemplates == SourceTemplates && Fixture.Template->FieldOfView == 79.f);
 	TestEqual(TEXT("Source layout and connections remain unchanged"), UneditedAssetState(Fixture.Asset), SourceState);
@@ -594,17 +595,17 @@ bool FComposableCameraLiveEditResourceTest::RunTest(const FString& /*Parameters*
 	FLiveEditFixture Fixture;
 	auto* Impulse = NewObject<UComposableCameraImpulseResolutionNode>(Fixture.Asset);
 	Fixture.Asset->NodeTemplates = { Impulse };
-	Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+	Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 	TArray<USphereComponent*> Before, After;
-	Fixture.Camera->GetComponents(Before);
+	Fixture.World->GetWorldSettings()->GetComponents(Before);
 	FComposableCameraLiveEditSession Session;
 	Session.BindCamera(Fixture.Camera);
 	FString Reason;
 	CastChecked<UComposableCameraImpulseResolutionNode>(Session.GetEditingNode())->VelocityDamping = 3.f;
 	TestTrue(TEXT("Trial refresh accepted"), Session.ApplyProperty(TEXT("VelocityDamping"), Reason));
 	Session.Reset();
-	Fixture.Camera->GetComponents(After);
+	Fixture.World->GetWorldSettings()->GetComponents(After);
 	TestEqual(TEXT("Refresh does not duplicate the collision component"), After.Num(), Before.Num());
 	TestTrue(TEXT("Initial component actually existed"), Before.Num() > 0);
 	return true;
@@ -639,7 +640,7 @@ bool FComposableCameraLiveEditComplexValuesTest::RunTest(const FString& /*Parame
 		Interpolator->Speed = 2.f;
 		Template->UpwardInterpolator = Interpolator;
 		Fixture.Asset->NodeTemplates = { Template };
-		Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+		Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 		UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 		FComposableCameraLiveEditSession Session;
 		Session.BindCamera(Fixture.Camera);
@@ -651,7 +652,7 @@ bool FComposableCameraLiveEditComplexValuesTest::RunTest(const FString& /*Parame
 		TestEqual(TEXT("Nested property event routes to owning node"), Session.FindEditingNode(Child, Root), 0);
 		TestEqual(TEXT("Nested event identifies root parameter"), Root, FName(TEXT("UpwardInterpolator")));
 		TestTrue(TEXT("Nested trial accepted"), Session.ApplyProperty(Root, Reason));
-		auto* Runtime = CastChecked<UComposableCameraPivotDampingNode>(Fixture.Camera->CameraNodes[0]);
+		auto* Runtime = CastChecked<UComposableCameraPivotDampingNode>(Fixture.Camera->GetCameraNodes()[0]);
 		TestEqual(TEXT("Explicit compound pin reader sees trial"), Runtime->GetInputPinValue<float>(TEXT("UpwardInterpolator.Speed")), 7.f);
 		FComposableCameraPose Pose;
 		Runtime->TickNode(1.f / 60.f, Pose, Pose);
@@ -679,7 +680,7 @@ bool FComposableCameraLiveEditComplexValuesTest::RunTest(const FString& /*Parame
 		auto* Template = NewObject<UComposableCameraCameraOffsetNode>(Fixture.Asset, NAME_None, RF_Transactional);
 		auto* Curve = NewObject<UCurveFloat>(Fixture.Asset, NAME_None, RF_Transactional);
 		Fixture.Asset->NodeTemplates = { Template };
-		Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+		Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 		UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 		FComposableCameraLiveEditSession Session;
 		Session.BindCamera(Fixture.Camera);
@@ -701,15 +702,17 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraLiveEditWorldReferenceTest,
 bool FComposableCameraLiveEditWorldReferenceTest::RunTest(const FString& /*Parameters*/)
 {
 	FLiveEditFixture Selected, Other;
+	AActor* SelectedActor = Selected.World->SpawnActor<AActor>();
+	AActor* OtherActor = Other.World->SpawnActor<AActor>();
 	FComposableCameraLiveEditSession Session;
 	if (!TestTrue(TEXT("Bind selected PIE world"), Session.BindCamera(Selected.Camera))) return false;
 	auto* Proxy = CastChecked<UComposableCameraFieldOfViewNode>(Session.GetEditingNode());
 	FString Reason;
-	Proxy->ActorsForDynamicFoV = { Other.Camera.Get() };
+	Proxy->ActorsForDynamicFoV = { OtherActor };
 	TestFalse(TEXT("Unmapped actor from another PIE world rejected"), Session.ApplyProperty(TEXT("ActorsForDynamicFoV"), Reason));
 	TestEqual(TEXT("Rejected edit restores accepted authoring value"), Proxy->ActorsForDynamicFoV.Num(), 0);
 	TestFalse(TEXT("Rejected reference never creates runtime override"), Session.HasOverrides());
-	Proxy->ActorsForDynamicFoV = { Selected.Camera.Get() };
+	Proxy->ActorsForDynamicFoV = { SelectedActor };
 	TestTrue(TEXT("Spawned actor in selected PIE world can be trialled"), Session.ApplyProperty(TEXT("ActorsForDynamicFoV"), Reason));
 	TestFalse(TEXT("PIE-only actor cannot become asset default"), Session.ApplyToAsset(Reason));
 	TestTrue(TEXT("Failed save retains trial for correction"), Session.HasChanges());
@@ -725,8 +728,10 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraLiveEditReferenceScopeTest,
 bool FComposableCameraLiveEditReferenceScopeTest::RunTest(const FString& /*Parameters*/)
 {
 	FLiveEditFixture Selected, Other;
+	AActor* SelectedActor = Selected.World->SpawnActor<AActor>();
+	AActor* OtherActor = Other.World->SpawnActor<AActor>();
 	// Simulate a caller-populated runtime field unrelated to the edited scalar.
-	Selected.Node->ActorsForDynamicFoV = { Selected.Camera.Get(), Other.Camera.Get() };
+	Selected.Node->ActorsForDynamicFoV = { SelectedActor, OtherActor };
 	FComposableCameraLiveEditSession Session;
 	if (!TestTrue(TEXT("Bind caller references"), Session.BindCamera(Selected.Camera))) return false;
 	auto* Proxy = CastChecked<UComposableCameraFieldOfViewNode>(Session.GetEditingNode());
@@ -735,15 +740,15 @@ bool FComposableCameraLiveEditReferenceScopeTest::RunTest(const FString& /*Param
 	TestTrue(TEXT("Unchanged PIE-only reference does not block scalar save"), Session.ApplyToAsset(Reason));
 	TestEqual(TEXT("Only edited scalar saved"), Selected.Template->FieldOfView, 107.f);
 	TestEqual(TEXT("Unedited actor array remains authored empty"), Selected.Template->ActorsForDynamicFoV.Num(), 0);
-	TestTrue(TEXT("Caller references untouched"), Selected.Node->ActorsForDynamicFoV.Num() == 2 && Selected.Node->ActorsForDynamicFoV[1] == Other.Camera);
-	Proxy->ActorsForDynamicFoV = { Selected.Camera.Get() };
+	TestTrue(TEXT("Caller references untouched"), Selected.Node->ActorsForDynamicFoV.Num() == 2 && Selected.Node->ActorsForDynamicFoV[1] == OtherActor);
+	Proxy->ActorsForDynamicFoV = { SelectedActor };
 	TestTrue(TEXT("Selected PIE-only actor can be trialled"), Session.ApplyProperty(TEXT("ActorsForDynamicFoV"), Reason));
 	TestTrue(TEXT("Second scalar trial accepted"), SetFov(Session, 118.f, Reason));
 	const FString Before = UneditedAssetState(Selected.Asset);
 	TestFalse(TEXT("Unsavable edited reference rejects entire Apply"), Session.ApplyToAsset(Reason));
 	TestEqual(TEXT("Rejected Apply leaves source scalar unchanged"), Selected.Template->FieldOfView, 107.f);
 	TestEqual(TEXT("Rejected Apply leaves all other serialized data unchanged"), UneditedAssetState(Selected.Asset), Before);
-	TestTrue(TEXT("Rejected Apply retains editing reference"), Proxy->ActorsForDynamicFoV.Num() == 1 && Proxy->ActorsForDynamicFoV[0] == Selected.Camera);
+	TestTrue(TEXT("Rejected Apply retains editing reference"), Proxy->ActorsForDynamicFoV.Num() == 1 && Proxy->ActorsForDynamicFoV[0] == SelectedActor);
 	TestEqual(TEXT("Rejected Apply retains runtime scalar trial"), EvaluateFov(Selected.Node), 118.f);
 	TestTrue(TEXT("Rejected Apply retains pending changes"), Session.HasChanges());
 	return true;
@@ -791,7 +796,7 @@ bool FComposableCameraLiveEditDrivenSchemaTest::RunTest(const FString& /*Paramet
 				Fixture.Asset->VariableNodes.Add(Record);
 			}
 			auto* Graph = bGraphOpen ? CreateAuthoringGraph(Fixture.Asset) : nullptr;
-			Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+			Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 			UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 			FComposableCameraLiveEditSession Session;
 			if (!TestTrue(TEXT("Bind driven interpolator"), Session.BindCamera(Fixture.Camera))) return false;
@@ -821,7 +826,7 @@ bool FComposableCameraLiveEditDrivenSchemaTest::RunTest(const FString& /*Paramet
 		Default.DefaultValueOverride = TEXT("4");
 		Fixture.Asset->NodePinOverrides[0].Overrides.Add(Default);
 		auto* Graph = CreateAuthoringGraph(Fixture.Asset);
-		Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+		Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 		UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 		FComposableCameraLiveEditSession Session;
 		Session.BindCamera(Fixture.Camera);
@@ -861,7 +866,7 @@ bool FComposableCameraLiveEditObjectDefaultsTest::RunTest(const FString& /*Param
 	auto* GraphNode = FindAuthoringNode(Graph, Template);
 	if (!TestNotNull(TEXT("Object pin source graph node"), GraphNode)) return false;
 	TestTrue(TEXT("Loaded object default populates native picker"), GraphNode->FindPin(TEXT("FOVDeltaCurve"), EGPD_Input)->DefaultObject == BeforeCurve);
-	Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+	Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, FComposableCameraParameterBlock());
 	FComposableCameraLiveEditSession Session;
 	Session.BindCamera(Fixture.Camera);
@@ -931,9 +936,9 @@ bool FComposableCameraLiveEditGraphStabilityTest::RunTest(const FString& /*Param
 	for (const UEdGraphNode* Node : Graph->Nodes) NodePositions.Add(Node->NodeGuid, FVector2D(Node->NodePosX, Node->NodePosY));
 	FComposableCameraParameterBlock Parameters;
 	Parameters.Values.FindOrAdd(TEXT("FOV")).Set(EComposableCameraPinType::Float, 120.f);
-	Fixture.Camera = Fixture.World->SpawnActor<AComposableCameraCameraBase>();
+	Fixture.Camera = NewObject<UComposableCameraInstance>(Fixture.World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Fixture.Camera, Fixture.Asset, Parameters);
-	const auto InputOffsetsBefore = Fixture.Camera->OwnedRuntimeDataBlock->InputPinSourceOffsets;
+	const auto InputOffsetsBefore = Fixture.Camera->GetEvaluator().OwnedRuntimeDataBlock->InputPinSourceOffsets;
 	FComposableCameraLiveEditSession Session;
 	if (!TestTrue(TEXT("Bind authored graph"), Session.BindCamera(Fixture.Camera))) return false;
 	const int32 DampingIndex = Fixture.Asset->NodeTemplates.IndexOfByKey(Damping);
@@ -952,11 +957,11 @@ bool FComposableCameraLiveEditGraphStabilityTest::RunTest(const FString& /*Param
 	auto* Output = FindAuthoringNode(Graph, Damping)->FindPin(TEXT("PivotPosition"), EGPD_Output);
 	auto* Input = FindAuthoringNode(Graph, Offset)->FindPin(TEXT("PivotPosition"), EGPD_Input);
 	TestTrue(TEXT("Existing camera wire survives reconstruction in both directions"), Output->LinkedTo.Contains(Input) && Input->LinkedTo.Contains(Output));
-	TestEqual(TEXT("Runtime driver binding count preserved"), Fixture.Camera->OwnedRuntimeDataBlock->InputPinSourceOffsets.Num(), InputOffsetsBefore.Num());
+	TestEqual(TEXT("Runtime driver binding count preserved"), Fixture.Camera->GetEvaluator().OwnedRuntimeDataBlock->InputPinSourceOffsets.Num(), InputOffsetsBefore.Num());
 	for (const auto& Pair : InputOffsetsBefore)
-		TestTrue(TEXT("Runtime source offset preserved"), Fixture.Camera->OwnedRuntimeDataBlock->InputPinSourceOffsets.FindRef(Pair.Key) == Pair.Value);
+		TestTrue(TEXT("Runtime source offset preserved"), Fixture.Camera->GetEvaluator().OwnedRuntimeDataBlock->InputPinSourceOffsets.FindRef(Pair.Key) == Pair.Value);
 	float CallerFov = 0.f;
-	TestTrue(TEXT("Original caller parameter readable"), Fixture.Camera->SourceParameterBlock.Values[TEXT("FOV")].Get(CallerFov));
+	TestTrue(TEXT("Original caller parameter readable"), Fixture.Camera->GetEvaluator().SourceParameterBlock.Values[TEXT("FOV")].Get(CallerFov));
 	TestEqual(TEXT("Apply does not overwrite caller parameter"), CallerFov, 120.f);
 	TestTrue(TEXT("Undo edited defaults"), GEditor->UndoTransaction());
 	TestEqual(TEXT("Undo preserves unedited graph state"), UneditedAssetState(Fixture.Asset), Before);
@@ -965,8 +970,8 @@ bool FComposableCameraLiveEditGraphStabilityTest::RunTest(const FString& /*Param
 	TestEqual(TEXT("Redo restores owned child contents"), CastChecked<UComposableCameraIIRInterpolator>(Damping->UpwardInterpolator)->Speed, 8.f);
 	TestEqual(TEXT("Redo preserves unedited graph state"), UneditedAssetState(Fixture.Asset), Before);
 	TestTrue(TEXT("Reset removes all trial bindings"), Session.Reset());
-	TestEqual(TEXT("Reset exposes original caller parameter"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(Fixture.Camera->CameraNodes[FovIndex])), 120.f);
-	TestEqual(TEXT("Reset exposes current variable driver"), CastChecked<UComposableCameraPivotDampingNode>(Fixture.Camera->CameraNodes[DampingIndex])->GetInputPinValue<float>(TEXT("UpwardInterpolator.Speed")), 3.f);
+	TestEqual(TEXT("Reset exposes original caller parameter"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(Fixture.Camera->GetCameraNodes()[FovIndex])), 120.f);
+	TestEqual(TEXT("Reset exposes current variable driver"), CastChecked<UComposableCameraPivotDampingNode>(Fixture.Camera->GetCameraNodes()[DampingIndex])->GetInputPinValue<float>(TEXT("UpwardInterpolator.Speed")), 3.f);
 	Graph->RebuildFromTypeAsset();
 	Graph->SyncToTypeAsset();
 	TestEqual(TEXT("Graph rebuild/sync preserves durable data outside edited defaults"), UneditedAssetState(Fixture.Asset), Before);

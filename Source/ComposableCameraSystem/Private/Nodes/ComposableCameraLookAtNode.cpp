@@ -2,14 +2,12 @@
 
 #include "Nodes/ComposableCameraLookAtNode.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Kismet/KismetMathLibrary.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -182,9 +180,9 @@ void UComposableCameraLookAtNode::DrawNodeDebug(FComposableCameraDebugDrawSink& 
 		/*Alpha=*/110, KForeground, /*bSolid=*/true,
 		/*Segments=*/12, /*Thickness=*/0.0f, TEXT("LookAt Target"));
 
-	if (bViewerIsOutsideCamera && OwningCamera)
+	if (bViewerIsOutsideCamera && OwningEvaluator)
 	{
-		Draw.DrawLine(OwningCamera->GetCameraPose().Position, TargetPosition, TargetColor, /*Thickness=*/0.f, KForeground);
+		Draw.DrawLine(GetEvaluatedCameraPose().Position, TargetPosition, TargetColor, /*Thickness=*/0.f, KForeground);
 	}
 }
 #endif

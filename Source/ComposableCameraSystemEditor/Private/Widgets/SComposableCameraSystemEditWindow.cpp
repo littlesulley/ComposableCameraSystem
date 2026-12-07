@@ -2,7 +2,7 @@
 
 #include "Widgets/SComposableCameraSystemEditWindow.h"
 #include "Widgets/SComposableCameraLiveEditPanel.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 
 #include "Editors/ComposableCameraShotEditor.h"
 #include "Utilities/ComposableCameraMeshLayerTool.h"
@@ -100,7 +100,7 @@ void SComposableCameraSystemEditWindow::SwitchPage(int32 PageIndex)
 	ActivePageIndex = PageIndex;
 }
 
-void SComposableCameraSystemEditWindow::OpenLiveEditing(AComposableCameraCameraBase* Camera)
+void SComposableCameraSystemEditWindow::OpenLiveEditing(UComposableCameraInstance* Camera)
 {
 	SwitchPage(2);
 	LiveEditingPanel->SelectCamera(Camera);

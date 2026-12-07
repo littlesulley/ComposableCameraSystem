@@ -3,6 +3,7 @@
 #include "DataAssets/ComposableCameraMeshProfile.h"
 
 #include "Actions/ComposableCameraActionBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"

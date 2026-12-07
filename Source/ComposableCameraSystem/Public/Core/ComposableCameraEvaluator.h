@@ -1,0 +1,233 @@
+// Copyright 2026 Sulley. All Rights Reserved.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Cameras/ComposableCameraCameraBase.h"
+#include "ComposableCameraNamespaces.h"
+#include "Core/ComposableCameraCompiledLayout.h"
+#include "Core/ComposableCameraParameterBlock.h"
+#include "Core/ComposableCameraRuntimeDataBlock.h"
+#include "GameplayTagContainer.h"
+#include "Templates/Function.h"
+#include "Templates/SharedPointer.h"
+#include "Templates/UniquePtr.h"
+
+class AComposableCameraPlayerCameraManager;
+class FComposableCameraDebugDrawSink;
+class FReferenceCollector;
+class UCanvas;
+class UComposableCameraActionBase;
+class UComposableCameraCameraNodeBase;
+class UComposableCameraComputeNodeBase;
+class UComposableCameraInstance;
+class UComposableCameraModifierRuntimeState;
+class UComposableCameraModifierTransitionBase;
+class UComposableCameraTransitionBase;
+class UComposableCameraTypeAsset;
+struct FComposableCameraDebugSnapshot;
+struct FComposableCameraModifierPropertyDebugSnapshot;
+
+/**
+ * Lightweight lens / aspect-ratio configuration previously stored only on UCameraComponent.
+ * Allows pure Actor-less FComposableCameraEvaluator instances to run FOV, ScreenSpacePivot,
+ * ScreenSpaceConstraints, and ViewTargetProxy nodes identically to ACameraActor-backed cameras.
+ */
+struct COMPOSABLECAMERASYSTEM_API FComposableCameraLensViewConfig
+{
+	float AspectRatio = 1.777778f;
+	float PostProcessBlendWeight = 1.0f;
+	bool bConstrainAspectRatio = false;
+	bool bOverrideAspectRatioAxisConstraint = false;
+	TEnumAsByte<EAspectRatioAxisConstraint> AspectRatioAxisConstraint = AspectRatio_MaintainYFOV;
+};
+
+/**
+ * Unified non-Actor camera evaluation kernel for the entire ComposableCameraSystem plugin.
+ *
+ * Powers Gameplay cameras (via UComposableCameraInstance), Camera Patches, Level Sequence camera
+ * instances & patch overlays, MixingCameraNode children, and PathGuidedTransition spline evaluation
+ * with zero World->SpawnActor overhead and a single canonical implementation of node ticking,
+ * compiled RuntimeDataBlock execution, Modifiers, Actions, and Editor debug snapshots.
+ *
+ * Owners holding a FComposableCameraEvaluator outside UPROPERTY reflection MUST invoke
+ * AddReferencedObjects(Collector) from their UObject::AddReferencedObjects / FGCObject hook.
+ */
+struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluator
+{
+public:
+	FComposableCameraEvaluator() = default;
+	~FComposableCameraEvaluator();
+
+	FComposableCameraEvaluator(const FComposableCameraEvaluator&) = delete;
+	FComposableCameraEvaluator& operator=(const FComposableCameraEvaluator&) = delete;
+
+	/** Bind manager and outer UObject without triggering an immediate InitializeNodes pass. */
+	void BindContext(
+		AComposableCameraPlayerCameraManager* InManager,
+		UObject* InContextOwner)
+	{
+		CameraManager = InManager;
+		ContextOwner = InContextOwner;
+	}
+
+	/** Bind manager and outer UObject for node/world/owner resolution and initialize nodes. */
+	void Initialize(
+		AComposableCameraPlayerCameraManager* InManager,
+		UObject* InContextOwner);
+
+	/** Populate nodes and compiled RuntimeDataBlock from a UComposableCameraTypeAsset (zero SpawnActor). */
+	void BuildFromTypeAsset(
+		UComposableCameraTypeAsset* TypeAsset,
+		const FComposableCameraParameterBlock& ParameterBlock);
+
+	void BuildFromTypeAsset(
+		UComposableCameraTypeAsset* TypeAsset,
+		const FComposableCameraParameterBlock& ParameterBlock,
+		TFunctionRef<void(FComposableCameraEvaluator&)> PreInitializeNodeCallback);
+
+	/** Populate nodes by cloning templates from a legacy AComposableCameraCameraBase class CDO (zero SpawnActor). */
+	void BuildFromCameraClass(TSubclassOf<AComposableCameraCameraBase> CameraClass);
+
+	/** Initialize all CameraNodes and ComputeNodes and collect PreTick/PostTick opt-in lists. */
+	void InitializeNodes();
+
+	/** Execute one-shot BeginPlay compute chain. */
+	void BeginPlayEvaluator();
+
+	/** Evaluate one frame (idempotent within the same GFrameCounter unless InvalidateTickCache() is called). */
+	[[nodiscard]] FComposableCameraPose TickEvaluator(float DeltaTime);
+
+	/** Seed CameraPose with InputPose (preserving COW post-process payload) and evaluate one frame. */
+	[[nodiscard]] FComposableCameraPose TickWithInputPose(float DeltaTime, const FComposableCameraPose& InputPose);
+
+	/**
+	 * Fast in-place cold-start reset for Sequencer seeks and discontinuous jumps.
+	 * Restores node template properties, reseeds RuntimeDataBlock from pre-baked SeedStorage
+	 * via Memcpy, resets pose history to InitialTransform, and re-runs InitializeNodes() with
+	 * ZERO World->SpawnActor and ZERO DuplicateObject allocations.
+	 */
+	void ResetState(
+		const FTransform& InitialTransform,
+		const FComposableCameraParameterBlock* OptionalParameters = nullptr);
+
+	/** Overwrite current and previous pose Position + Rotation from Transform. */
+	void ForcePoses(const FTransform& Transform);
+
+	/** Allow a manual evaluator outside the EvaluationTree DAG to re-evaluate within the same GFrameCounter. */
+	void InvalidateTickCache() { LastTickedFrameCounter = 0; }
+
+	/** Release reversible world side-effects on nodes (e.g. OcclusionFade material swaps). */
+	void StopEvaluation();
+
+	/** Permanently tear down node-owned helper objects/components outside GC. */
+	void TeardownNodes();
+
+	/** Refresh pre-allocated Insights trace scope name from CameraTags. */
+	void RefreshCameraTags();
+
+	// --- Modifiers -------------------------------------------------------
+
+	void ApplyEffectiveModifiers(
+		const ComposableCameraModifier::T_EffectiveModifier& Modifiers,
+		bool bApplyNodeTemplateModifiers = true,
+		bool bApplyLegacyBlueprintModifiers = true);
+
+	void ReconcileInPlaceEffectiveModifiersFromAssets(
+		const ComposableCameraModifier::T_EffectiveModifier& Modifiers);
+
+	void ReconcileInPlaceModifiersFromAssets(
+		const ComposableCameraModifier::T_NodeModifier& Modifiers);
+
+	void ReconcileInPlaceModifiers(
+		const ComposableCameraModifier::T_NodeModifier& Modifiers,
+		UComposableCameraModifierTransitionBase* TransitionOverride);
+
+	void BuildModifierDebugSnapshot(
+		TArray<FComposableCameraModifierPropertyDebugSnapshot>& Out) const;
+
+	// --- Actions ---------------------------------------------------------
+
+	void RegisterCameraAction(UComposableCameraActionBase* Action);
+	void UnregisterCameraAction(UComposableCameraActionBase* Action);
+	void RegisterNodeAction(UComposableCameraActionBase* Action);
+	void UnregisterNodeAction(UComposableCameraActionBase* Action);
+	void ClearActionBindings();
+
+	// --- Queries ---------------------------------------------------------
+
+	bool IsEvaluationActive() const { return bEvaluationActive; }
+	bool IsTransient() const { return bIsTransient; }
+	bool IsFinished() const { return bIsTransient && RemainingLifeTime <= 0.f; }
+	float GetLifeTime() const { return bIsTransient ? LifeTime : -1.f; }
+	float GetRemainingLifeTime() const { return bIsTransient ? RemainingLifeTime : -1.f; }
+	uint64 GetResetGeneration() const { return ResetGeneration; }
+
+	UObject* GetContextOwner() const { return ContextOwner.Get(); }
+	UComposableCameraInstance* GetOwningCameraInstance() const;
+	AComposableCameraPlayerCameraManager* GetOwningPlayerCameraManager() const { return CameraManager.Get(); }
+	UWorld* GetWorld() const;
+
+	UComposableCameraCameraNodeBase* GetNodeByClass(TSubclassOf<UComposableCameraCameraNodeBase> NodeClass) const;
+
+	void AddReferencedObjects(FReferenceCollector& Collector);
+
+#if !UE_BUILD_SHIPPING
+	void DrawDebug(UWorld* World, bool bDrawFrustum) const;
+	void DrawDebug(FComposableCameraDebugDrawSink& Draw, bool bDrawFrustum) const;
+	void DrawDebug2D(UCanvas* Canvas, APlayerController* PC) const;
+#endif
+
+#if WITH_EDITOR
+	FComposableCameraDebugSnapshot SnapshotDebugState() const;
+#endif
+
+public:
+	FGameplayTagContainer CameraTags;
+	FString CameraTagsTraceName{ TEXT("(none)") };
+
+	FComposableCameraLensViewConfig LensViewConfig;
+
+	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> CameraNodes;
+	TArray<TObjectPtr<UComposableCameraComputeNodeBase>> ComputeNodes;
+
+	/** Direct opt-in node arrays replacing per-camera multicast bindings for node PreTick/PostTick. */
+	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> PreTickNodes;
+	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> PostTickNodes;
+
+	TArray<TWeakObjectPtr<UComposableCameraActionBase>> PreCameraTickActions;
+	TArray<TWeakObjectPtr<UComposableCameraActionBase>> PostCameraTickActions;
+	TArray<TWeakObjectPtr<UComposableCameraActionBase>> PreNodeTickActions;
+	TArray<TWeakObjectPtr<UComposableCameraActionBase>> PostNodeTickActions;
+
+	TUniquePtr<FComposableCameraRuntimeDataBlock> OwnedRuntimeDataBlock;
+	TSharedPtr<const FComposableCameraCompiledLayout> CompiledLayout;
+
+	TObjectPtr<UComposableCameraTypeAsset> SourceTypeAsset = nullptr;
+	TObjectPtr<UClass> SourceCameraClass = nullptr;
+	FComposableCameraParameterBlock SourceParameterBlock;
+	TObjectPtr<UComposableCameraModifierRuntimeState> ModifierRuntimeState = nullptr;
+	TObjectPtr<UComposableCameraTransitionBase> EnterTransition = nullptr;
+
+	FComposableCameraPose CameraPose;
+	FComposableCameraPose LastFrameCameraPose;
+
+	bool bIsTransient = false;
+	float LifeTime = -1.f;
+	float RemainingLifeTime = -1.f;
+
+	uint64 LastTickedFrameCounter = 0;
+	uint64 ResetGeneration = 1;
+	bool bLastTickFramingFailed = false;
+	bool bEvaluationActive = false;
+
+private:
+#if WITH_EDITOR
+	void ClearNodeDebugFlags();
+#endif
+	FComposableCameraPose TickEvaluatorInternal(float DeltaTime, bool bPreserveInputPostProcess);
+	UObject* ResolveSubobjectOuter() const;
+
+	TWeakObjectPtr<UObject> ContextOwner;
+	TObjectPtr<AComposableCameraPlayerCameraManager> CameraManager = nullptr;
+};

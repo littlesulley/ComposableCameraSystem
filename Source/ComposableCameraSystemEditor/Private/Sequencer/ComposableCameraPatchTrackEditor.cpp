@@ -663,8 +663,7 @@ void FComposableCameraPatchSectionInterface::GatherParameterEntries(bool bIsVari
 
 	const UComposableCameraPatchTypeAsset* Asset = PatchSection->PatchAsset;
 
-	auto EmitFromExposedSurface = [&](FName Name, FText DisplayName, EComposableCameraPinType PinType,
-	 const UScriptStruct* StructType, const UEnum* EnumType)
+	auto EmitFromExposedSurface = [&](FName Name, FText DisplayName, EComposableCameraPinType PinType)
 	{
 		// Filter: only show params whose pin type maps to a
 		// UMovieSceneParameterSection channel kind. Int32 / Enum / Object /
@@ -677,8 +676,6 @@ void FComposableCameraPatchSectionInterface::GatherParameterEntries(bool bIsVari
 		Entry.Name = Name;
 		Entry.DisplayName = DisplayName;
 		Entry.PinType = PinType;
-		Entry.StructType = StructType;
-		Entry.EnumType = EnumType;
 		Entry.bIsVariable = bIsVariables;
 		Entry.bAlreadyKeyed = IsAlreadyKeyed(*PatchSection, Name);
 		OutEntries.Add(Entry);
@@ -691,7 +688,7 @@ void FComposableCameraPatchSectionInterface::GatherParameterEntries(bool bIsVari
 			if (!Var.VariableName.IsNone())
 			{
 				EmitFromExposedSurface(Var.VariableName, FText::FromName(Var.VariableName),
-					Var.VariableType, Var.StructType, Var.EnumType);
+					Var.VariableType);
 			}
 		}
 	}
@@ -702,7 +699,7 @@ void FComposableCameraPatchSectionInterface::GatherParameterEntries(bool bIsVari
 			if (!Param.ParameterName.IsNone())
 			{
 				EmitFromExposedSurface(Param.ParameterName, FText::FromName(Param.ParameterName),
-					Param.PinType, Param.StructType, Param.EnumType);
+					Param.PinType);
 			}
 		}
 	}

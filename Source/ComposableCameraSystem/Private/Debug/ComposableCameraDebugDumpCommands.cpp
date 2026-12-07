@@ -16,11 +16,11 @@
 
 #if !UE_BUILD_SHIPPING
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraEvaluationTree.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
@@ -248,10 +248,11 @@ namespace
 		AppendPatchesDump(B, Ctx.Patches, /*IndentSpaces=*/0);
 	}
 
-	static void AppendCameraDump(FStringBuilderBase& B, AComposableCameraCameraBase* Camera)
+	static void AppendCameraDump(FStringBuilderBase& B, UComposableCameraInstance* CameraInstance)
 	{
-		B.Appendf(TEXT("Camera: %s\n"), *Camera->GetName());
-		B.Appendf(TEXT("  Class: %s\n"), *Camera->GetClass()->GetName());
+		const FComposableCameraEvaluator* Camera = &CameraInstance->GetEvaluator();
+		B.Appendf(TEXT("Camera: %s\n"), *CameraInstance->GetName());
+		B.Appendf(TEXT("  Class: %s\n"), *CameraInstance->GetClass()->GetName());
 		B.Appendf(TEXT("  Tags:  %s\n"), Camera->CameraTags.IsEmpty()
 			? TEXT("(none)")
 			: *Camera->CameraTags.ToStringSimple());
@@ -289,11 +290,12 @@ namespace
 			}
 		};
 
-		if (Camera->FullExecChain.Num() > 0)
+		const UComposableCameraTypeAsset* TypeAsset = Camera->SourceTypeAsset.Get();
+		if (TypeAsset && TypeAsset->FullExecChain.Num() > 0)
 		{
-			B.Appendf(TEXT("  Nodes (%d, exec order):\n"), Camera->FullExecChain.Num());
+			B.Appendf(TEXT("  Nodes (%d, exec order):\n"), TypeAsset->FullExecChain.Num());
 			int32 Step = 0;
-			for (const FComposableCameraExecEntry& Entry : Camera->FullExecChain)
+			for (const FComposableCameraExecEntry& Entry : TypeAsset->FullExecChain)
 			{
 				switch (Entry.EntryType)
 				{
@@ -325,7 +327,6 @@ namespace
 		}
 
 		// Parameters + variables (from the runtime data block).
-		const UComposableCameraTypeAsset* TypeAsset = Camera->SourceTypeAsset.Get();
 		if (TypeAsset && bHasDB)
 		{
 			const TArray<FComposableCameraExposedParameter>& Params = TypeAsset->GetExposedParameters();
@@ -488,7 +489,7 @@ namespace
 		if (!Stack) { UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("CCS.Dump.Camera: no context stack.")); return; }
 
-		AComposableCameraCameraBase* Camera = nullptr;
+		UComposableCameraInstance* Camera = nullptr;
 		if (Args.Num() == 0)
 		{
 			Camera = Stack->GetRunningCamera();
@@ -503,10 +504,10 @@ namespace
 				if (Ctx.bIsPendingDestroy) { continue; }
 				UComposableCameraDirector* Director = Stack->GetDirectorForContext(Ctx.ContextName);
 				if (!Director) { continue; }
-				AComposableCameraCameraBase* Candidate = Director->GetRunningCamera();
+				UComposableCameraInstance* Candidate = Director->GetRunningCamera();
 				if (!IsValid(Candidate)) { continue; }
 				bool bTagMatches = false;
-				for (const FGameplayTag CameraTag : Candidate->CameraTags)
+				for (const FGameplayTag CameraTag : Candidate->GetCameraTags())
 				{
 					if (CameraTag.ToString().Equals(TargetTag, ESearchCase::IgnoreCase))
 					{

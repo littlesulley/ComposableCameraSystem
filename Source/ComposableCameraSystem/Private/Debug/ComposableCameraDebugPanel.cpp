@@ -2,6 +2,8 @@
 
 #include "Debug/ComposableCameraDebugPanel.h"
 
+#if !UE_BUILD_SHIPPING
+
 #include "Actions/ComposableCameraActionBase.h"
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "CanvasItem.h"
@@ -9,6 +11,7 @@
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraModifierManager.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
@@ -40,6 +43,8 @@
 #include "Slate/SceneViewport.h"
 #include "Utils/ComposableCameraDebugFormatUtils.h"
 #include "Widgets/SViewport.h"
+
+using namespace ComposableCameraModifier;
 
 // ---------------------------------------------------------------------
 // Debug panel. Private implementation.
@@ -415,15 +420,6 @@ namespace
 	// line from the curve area. Keeps the curve visually "below" the text
 	// rather than hugging its descenders.
 	static constexpr float KTreeCurveTopPad        = 2.f;
-	// Maximum horizontal width of the curve area, regardless of how much
-	// space the row has. Without this cap the curve gets stretched across
-	// the full row width on wide panels, blowing the aspect ratio into a
-	// ~1:20+ flat landscape where no shape reads distinctly. Cap at 220
-	// so the curve stays in a ~1:10 aspect. Narrow-ish, but legible.
-	// The whitespace to the right of the curve is intentional; users
-	// already read "how far along" from the inline percentage text and
-	// from the amber-vs-grey boundary in the columns themselves.
-	static constexpr float KTreeCurveMaxWidth      = 220.f;
 	// Number of curve-sample segments stored in the snapshot. The snapshot
 	// stores NumSamples + 1 values; this is the segment count used by the
 	// renderer's loops.
@@ -1121,18 +1117,19 @@ namespace
 	// ---- Region: Running Camera ---------------------------------------
 	static void BuildRunningCameraLines(const FPanelCtx& Ctx, FRegionLines& Out)
 	{
-		const AComposableCameraCameraBase* Camera = Ctx.PCM->GetRunningCamera();
+		const UComposableCameraInstance* CameraInstance = Ctx.PCM->GetRunningCamera();
 		Out.Title = TEXT("Running Camera");
-		if (!Camera)
+		if (!CameraInstance)
 		{
 			Out.Lines.Add({ TEXT("(none)"), CDestroyed });
 			return;
 		}
+		const FComposableCameraEvaluator* Camera = &CameraInstance->GetEvaluator();
 
 		const UComposableCameraTypeAsset* TypeAsset = Camera->SourceTypeAsset.Get();
 		const FString DisplayName = TypeAsset
 			? TypeAsset->GetName()
-			: (!Camera->CameraTags.IsEmpty() ? Camera->CameraTags.ToStringSimple() : Camera->GetName());
+			: (!Camera->CameraTags.IsEmpty() ? Camera->CameraTags.ToStringSimple() : CameraInstance->GetName());
 		Out.Lines.Add({ TEXT("Class"), DisplayName, CValue });
 		Out.Lines.Add({ TEXT("Tags"),
 			Camera->CameraTags.IsEmpty() ? FString(TEXT("(none)")) : Camera->CameraTags.ToStringSimple(),
@@ -1205,13 +1202,13 @@ namespace
 			}
 		};
 
-		if (Camera->FullExecChain.Num() > 0)
+		if (TypeAsset && TypeAsset->FullExecChain.Num() > 0)
 		{
 			// Exec-chain path. The canonical order the camera actually ticks in.
 			// Count nodes + count SetVariable entries separately for the header.
 			int32 NodeStepsInChain = 0;
 			int32 SetVarStepsInChain = 0;
-			for (const FComposableCameraExecEntry& Entry : Camera->FullExecChain)
+			for (const FComposableCameraExecEntry& Entry : TypeAsset->FullExecChain)
 			{
 				if (Entry.EntryType == EComposableCameraExecEntryType::CameraNode)    { ++NodeStepsInChain; }
 				else if (Entry.EntryType == EComposableCameraExecEntryType::SetVariable) { ++SetVarStepsInChain; }
@@ -1228,7 +1225,7 @@ namespace
 			}
 
 			int32 StepNum = 0;
-			for (const FComposableCameraExecEntry& Entry : Camera->FullExecChain)
+			for (const FComposableCameraExecEntry& Entry : TypeAsset->FullExecChain)
 			{
 				switch (Entry.EntryType)
 				{
@@ -1912,7 +1909,7 @@ namespace
 	}
 
 	static bool ModifierTargetExistsOnCamera(
-		const AComposableCameraCameraBase* Camera,
+		const UComposableCameraInstance* Camera,
 		const UClass* TargetClass)
 	{
 		if (!Camera || !TargetClass)
@@ -1920,7 +1917,7 @@ namespace
 			return false;
 		}
 
-		for (const UComposableCameraCameraNodeBase* Node : Camera->CameraNodes)
+		for (const UComposableCameraCameraNodeBase* Node : Camera->GetCameraNodes())
 		{
 			if (Node && Node->GetClass() == TargetClass)
 			{
@@ -1983,12 +1980,12 @@ namespace
 		Snapshot.LastDecision =
 			Ctx.PCM->GetRunningCameraModifierDecision();
 
-		const AComposableCameraCameraBase* Camera = Ctx.PCM->GetRunningCamera();
+		const UComposableCameraInstance* Camera = Ctx.PCM->GetRunningCamera();
 		Snapshot.CameraTags = !Camera
 			? FString(TEXT("(No Running Camera)"))
-			: Camera->CameraTags.IsEmpty()
+			: Camera->GetCameraTags().IsEmpty()
 				? FString(TEXT("(None)"))
-				: Camera->CameraTags.ToStringSimple();
+				: Camera->GetCameraTags().ToStringSimple();
 
 		const auto& Data = ModMgr->GetModifierData();
 		const auto& AllMods = Data.ModifierData;
@@ -2042,7 +2039,7 @@ namespace
 				EntrySnapshot.ScopeSummary = MoveTemp(QueryDescription);
 
 				const bool bMatchesQuery =
-					Camera && Entry.Asset->MatchesCameraTags(Camera->CameraTags);
+					Camera && Entry.Asset->MatchesCameraTags(Camera->GetCameraTags());
 				const bool bUnsupportedInPlaceCustom =
 					Entry.Asset->ApplyMode
 						== EComposableCameraModifierApplyMode::ModifyExistingInstance
@@ -2456,42 +2453,6 @@ namespace
 			case EComposableCameraPatchPhase::Expired:  return TEXT("EXPIRED");
 		}
 		return TEXT("?");
-	}
-
-	// Emit "X.YY / Z.ZZ s   <action> (NN%)" for the timing line. Action label is
-	// chosen by phase: Entering -> "enter", Exiting -> "exit",
-	// Active+Duration -> "active", Active+no-Duration -> just elapsed.
-	// Returns empty if there's no
-	// meaningful timing (no duration on Active without channel).
-	static FString FormatPatchTimingLine(const FComposableCameraPatchSnapshot& P)
-	{
-		const EComposableCameraPatchPhase Phase = static_cast<EComposableCameraPatchPhase>(P.Phase);
-		auto FormatTiming = [](float Elapsed, float Total, const TCHAR* Label) -> FString
-		{
-			const float Pct = Total > 0.f ? FMath::Clamp(Elapsed / Total, 0.f, 1.f) * 100.f : 0.f;
-			return FString::Printf(TEXT("%.2f / %.2f s   %s (%.0f%%)"),
-				Elapsed, Total, Label, Pct);
-		};
-
-		if (Phase == EComposableCameraPatchPhase::Entering && P.EnterDuration > 0.f)
-		{
-			return FormatTiming(P.ElapsedInPhase, P.EnterDuration, TEXT("enter"));
-		}
-		if (Phase == EComposableCameraPatchPhase::Exiting && P.ExitDuration > 0.f)
-		{
-			return FormatTiming(P.ElapsedInPhase, P.ExitDuration, TEXT("exit "));
-		}
-		if (Phase == EComposableCameraPatchPhase::Active
-			&& (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Duration))
-			&& P.Duration > 0.f)
-		{
-			return FormatTiming(P.ElapsedTimeActive, P.Duration, TEXT("active"));
-		}
-		if (Phase == EComposableCameraPatchPhase::Active)
-		{
-			return FString::Printf(TEXT("%.2f s   active"), P.ElapsedTimeActive);
-		}
-		return FString();
 	}
 
 	// Spelled-out channel names joined by " | ". Returns empty when no
@@ -2923,14 +2884,14 @@ namespace
 
 	static bool IsLegendEntryRelevantToRunningCamera(
 		const FComposableCameraViewportDebugLegendEntry& E,
-		const AComposableCameraCameraBase* RunningCamera)
+		const UComposableCameraInstance* RunningCamera)
 	{
 		if (!RunningCamera)
 		{
 			return false;
 		}
 
-		for (const UComposableCameraCameraNodeBase* Node : RunningCamera->CameraNodes)
+		for (const UComposableCameraCameraNodeBase* Node : RunningCamera->GetCameraNodes())
 		{
 			if (Node && ComposableCameraViewportDebugLegend::EntryMatchesClass(E, Node->GetClass()))
 			{
@@ -2990,7 +2951,7 @@ namespace
 
 		const bool bShowAllTransitions = IsCVarEnabled(TEXT("CCS.Debug.Viewport.Transitions.All"));
 		const bool bShowAllNodes       = IsCVarEnabled(TEXT("CCS.Debug.Viewport.Nodes.All"));
-		const AComposableCameraCameraBase* RunningCamera = Ctx.PCM ? Ctx.PCM->GetRunningCamera() : nullptr;
+		const UComposableCameraInstance* RunningCamera = Ctx.PCM ? Ctx.PCM->GetRunningCamera() : nullptr;
 		TArray<TPair<FString, FLinearColor>> TransitionRows;
 
 		for (const FComposableCameraViewportDebugLegendEntry& E : FComposableCameraViewportDebug::GetLegendEntries())
@@ -4202,3 +4163,10 @@ void FComposableCameraDebugPanel::Shutdown()
 		GPoseHistoryEditorHandle.Reset();
 	}
 }
+
+#else // UE_BUILD_SHIPPING
+
+void FComposableCameraDebugPanel::Initialize() {}
+void FComposableCameraDebugPanel::Shutdown() {}
+
+#endif // !UE_BUILD_SHIPPING

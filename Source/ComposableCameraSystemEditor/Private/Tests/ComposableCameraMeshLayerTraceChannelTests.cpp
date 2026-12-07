@@ -8,6 +8,7 @@
 #include "MeshCamera/ComposableCameraMeshWorldSubsystem.h"
 #include "Actions/ComposableCameraActionBase.h"
 #include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
@@ -22,6 +23,7 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/PlayerController.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
@@ -65,8 +67,12 @@ namespace
 			auto* Mesh = NewObject<UStaticMeshComponent>(Actor);
 			Actor->AddInstanceComponent(Mesh); Actor->SetRootComponent(Mesh);
 			Mesh->SetMobility(EComponentMobility::Movable); Mesh->SetStaticMesh(&Cube);
-			Mesh->SetRelativeScale3D(FVector((Boundaries[Step + 1] - Boundaries[Step]) / 100.0, 3.0, 0.1));
-			Actor->SetActorLocation(FVector((Boundaries[Step + 1] + Boundaries[Step]) * 0.5, 0, Step * 20.0 - 5.0));
+			// Extend lower treads slightly beneath upper risers so float32 Cube scale truncation
+			// (-85 + 50 * float(1.3) vs 0 - 50 * float(0.4)) cannot open a 2e-6 cm void crack at X = +/-20.
+			const double Start = Boundaries[Step];
+			const double End = Boundaries[Step + 1] + (Step < 2 ? 1.0 : 0.0);
+			Mesh->SetRelativeScale3D(FVector((End - Start) / 100.0, 3.0, 0.1));
+			Actor->SetActorLocation(FVector((End + Start) * 0.5, 0, Step * 20.0 - 5.0));
 			Mesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly); Mesh->SetCollisionResponseToAllChannels(ECR_Ignore);
 			Mesh->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
 			Mesh->SetCollisionResponseToChannel(ECC_Pawn, ECR_Block); Mesh->RegisterComponent();
@@ -367,6 +373,8 @@ bool FComposableCameraMeshUnevenBrushTest::RunTest(const FString&)
 		if (!PC->HasActorBegunPlay()) { PC->DispatchBeginPlay(); }
 		if (!PCM->HasActorBegunPlay()) { PCM->DispatchBeginPlay(); }
 		PC->PlayerCameraManager = PCM;
+		PCM->InitializeFor(PC);
+		ON_SCOPE_EXIT { if (IsValid(PC)) { PC->PlayerCameraManager = nullptr; } };
 		if (!TestNotNull(TEXT("Stair Profile has a live camera owner"), PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
 			static_cast<UComposableCameraTransitionDataAsset*>(nullptr), FComposableCameraActivateParams{},
 			FOnCameraFinishConstructed{}, TEXT("MeshStairTest")))) { return false; }

@@ -7,24 +7,6 @@
 class AActor;
 struct FComposableCameraShot;
 
-DECLARE_DELEGATE_RetVal(bool, FGetIsSimulatingInEditor);
-struct COMPOSABLECAMERASYSTEM_API FIsSimulatingInEditor
-{
-public:
-	static inline FGetIsSimulatingInEditor GetIsSimulatingInEditorDelegate;
-
-	static bool GetIsSimulatingInEditor()
-	{
-#if WITH_EDITOR
-		if (GetIsSimulatingInEditorDelegate.IsBound())
-		{
-			return GetIsSimulatingInEditorDelegate.Execute();
-		}
-#endif
-		return false;
-	}
-};
-
 /**
  * Bridge for "open the Shot Editor for this Shot" calls coming from runtime
  * UFUNCTION(CallInEditor) buttons and Sequencer / asset-editor entry points

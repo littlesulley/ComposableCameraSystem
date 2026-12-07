@@ -2,7 +2,7 @@
 
 #include "Editors/ComposableCameraShotEditorHistory.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraShotAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "EdGraph/EdGraph.h"
@@ -109,8 +109,11 @@ bool FShotEditorHistory::IsHostAvailable(UObject* Host)
 			}
 			return Type->NodeTemplates.Contains(Node);
 		}
-		const auto* Camera = Node->GetTypedOuter<AComposableCameraCameraBase>();
-		return IsValid(Camera) && Camera->CameraNodes.Contains(Node);
+		if (const auto* CameraInstance = Node->GetTypedOuter<UComposableCameraInstance>())
+		{
+			return IsValid(CameraInstance) && !CameraInstance->IsRetired() && CameraInstance->GetCameraNodes().Contains(Node);
+		}
+		return false;
 	}
 	// Scratch drafts have no durable identity and cannot be reopened independently.
 	return Host->IsA<UComposableCameraShotAsset>() && Host->IsAsset();

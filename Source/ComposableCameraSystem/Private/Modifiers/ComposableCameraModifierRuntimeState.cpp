@@ -2,61 +2,298 @@
 
 #include "Modifiers/ComposableCameraModifierRuntimeState.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraSystemModule.h"
+#include "Core/ComposableCameraEvaluator.h"
 #include "DataAssets/ComposableCameraModifierDataAsset.h"
 #include "Modifiers/ComposableCameraModifierBase.h"
 #include "Modifiers/ComposableCameraModifierTransition.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
+#include "UObject/FieldPath.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectGlobals.h"
 
 namespace
 {
-	template<typename T>
-	T ReadStructValue(const FProperty* Property, const UObject* Container)
+	EComposableCameraModifierValueKind ClassifyModifierProperty(const FProperty* Property)
 	{
-		T Result {};
-		const FStructProperty* StructProperty = CastField<FStructProperty>(Property);
-		if (StructProperty
-			&& StructProperty->Struct == TBaseStructure<T>::Get()
-			&& Container)
+		if (!Property)
 		{
-			StructProperty->Struct->CopyScriptStruct(
-				&Result,
-				StructProperty->ContainerPtrToValuePtr<void>(Container));
+			return EComposableCameraModifierValueKind::PodBytes;
+		}
+		if (Property->IsA<FFloatProperty>())
+		{
+			return EComposableCameraModifierValueKind::Float;
+		}
+		if (Property->IsA<FDoubleProperty>())
+		{
+			return EComposableCameraModifierValueKind::Double;
+		}
+		if (Property->IsA<FBoolProperty>())
+		{
+			return EComposableCameraModifierValueKind::Bool;
+		}
+		if (Property->IsA<FObjectProperty>() || Property->IsA<FClassProperty>())
+		{
+			return Property->HasAnyPropertyFlags(CPF_InstancedReference)
+				? EComposableCameraModifierValueKind::InstancedObject
+				: EComposableCameraModifierValueKind::Object;
+		}
+		if (const FStructProperty* StructProperty = CastField<FStructProperty>(Property))
+		{
+			const UScriptStruct* Struct = StructProperty->Struct;
+			if (Struct == TBaseStructure<FVector2D>::Get())    return EComposableCameraModifierValueKind::Vector2D;
+			if (Struct == TBaseStructure<FVector>::Get())      return EComposableCameraModifierValueKind::Vector3D;
+			if (Struct == TBaseStructure<FVector4>::Get())     return EComposableCameraModifierValueKind::Vector4;
+			if (Struct == TBaseStructure<FRotator>::Get())     return EComposableCameraModifierValueKind::Rotator;
+			if (Struct == TBaseStructure<FTransform>::Get())   return EComposableCameraModifierValueKind::Transform;
+			if (Struct == TBaseStructure<FLinearColor>::Get()) return EComposableCameraModifierValueKind::LinearColor;
+			return IsBytewiseSafeStruct(Struct)
+				? EComposableCameraModifierValueKind::PodBytes
+				: EComposableCameraModifierValueKind::NonPodStruct;
+		}
+		if (Property->HasAnyPropertyFlags(CPF_IsPlainOldData))
+		{
+			return EComposableCameraModifierValueKind::PodBytes;
+		}
+		return EComposableCameraModifierValueKind::GenericProperty;
+	}
+
+	template<typename T>
+	FORCEINLINE const T& ReadPodAtOffset(const UObject* Container, int32 FieldOffset)
+	{
+		return *reinterpret_cast<const T*>(reinterpret_cast<const uint8*>(Container) + FieldOffset);
+	}
+
+	template<typename T>
+	FORCEINLINE void WritePodAtOffset(UObject* Container, int32 FieldOffset, const T& Value)
+	{
+		*reinterpret_cast<T*>(reinterpret_cast<uint8*>(Container) + FieldOffset) = Value;
+	}
+
+	template<typename T>
+	FORCEINLINE T ReadSnapshotPod(const FComposableCameraModifierPropertyValue& Snapshot)
+	{
+		T Result{};
+		if (Snapshot.bValid && Snapshot.PodBytes.Num() == sizeof(T))
+		{
+			FMemory::Memcpy(&Result, Snapshot.PodBytes.GetData(), sizeof(T));
 		}
 		return Result;
 	}
 
-	template<typename T>
-	void WriteStructValue(const FProperty* Property, UObject* Container, const T& Value)
-	{
-		const FStructProperty* StructProperty = CastField<FStructProperty>(Property);
-		if (StructProperty
-			&& StructProperty->Struct == TBaseStructure<T>::Get()
-			&& Container)
-		{
-			StructProperty->Struct->CopyScriptStruct(
-				StructProperty->ContainerPtrToValuePtr<void>(Container),
-				&Value);
-		}
-	}
-
-	void CopyPropertyValue(
+	void CapturePropertySnapshot(
 		const FProperty* Property,
-		UObject* Destination,
-		const UObject* Source)
+		int32 FieldOffset,
+		EComposableCameraModifierValueKind Kind,
+		const UObject* SourceContainer,
+		UObject* InstancedOuter,
+		FComposableCameraModifierPropertyValue& OutValue)
 	{
-		if (!Property || !Destination || !Source)
+		OutValue.Reset();
+		if (!Property || !SourceContainer || FieldOffset < 0)
 		{
 			return;
 		}
 
-		if (const FObjectPropertyBase* ObjectProperty = CastField<FObjectPropertyBase>(Property);
-			ObjectProperty && Property->HasAnyPropertyFlags(CPF_InstancedReference))
+		switch (Kind)
 		{
-			UObject* SourceObject = ObjectProperty->GetObjectPropertyValue_InContainer(Source);
+		case EComposableCameraModifierValueKind::Float:
+		case EComposableCameraModifierValueKind::Double:
+		case EComposableCameraModifierValueKind::Vector2D:
+		case EComposableCameraModifierValueKind::Vector3D:
+		case EComposableCameraModifierValueKind::Vector4:
+		case EComposableCameraModifierValueKind::Rotator:
+		case EComposableCameraModifierValueKind::Transform:
+		case EComposableCameraModifierValueKind::LinearColor:
+		case EComposableCameraModifierValueKind::PodBytes:
+		{
+			const int32 ByteSize = Property->GetSize();
+			OutValue.PodBytes.SetNumUninitialized(ByteSize);
+			FMemory::Memcpy(
+				OutValue.PodBytes.GetData(),
+				reinterpret_cast<const uint8*>(SourceContainer) + FieldOffset,
+				ByteSize);
+			OutValue.bValid = true;
+			return;
+		}
+		case EComposableCameraModifierValueKind::Bool:
+		{
+			const FBoolProperty* BoolProperty = CastFieldChecked<FBoolProperty>(Property);
+			const uint8 Value = BoolProperty->GetPropertyValue_InContainer(SourceContainer) ? 1u : 0u;
+			OutValue.PodBytes.SetNumUninitialized(1);
+			OutValue.PodBytes[0] = Value;
+			OutValue.bValid = true;
+			return;
+		}
+		case EComposableCameraModifierValueKind::Object:
+		{
+			const FObjectPropertyBase* ObjectProperty = CastFieldChecked<FObjectPropertyBase>(Property);
+			OutValue.ObjectValue = ObjectProperty->GetObjectPropertyValue_InContainer(SourceContainer);
+			OutValue.bValid = true;
+			return;
+		}
+		case EComposableCameraModifierValueKind::InstancedObject:
+		{
+			const FObjectPropertyBase* ObjectProperty = CastFieldChecked<FObjectPropertyBase>(Property);
+			UObject* SourceObject = ObjectProperty->GetObjectPropertyValue_InContainer(SourceContainer);
+			OutValue.ObjectValue = (SourceObject && InstancedOuter)
+				? StaticDuplicateObject(SourceObject, InstancedOuter)
+				: SourceObject;
+			OutValue.bValid = true;
+			return;
+		}
+		case EComposableCameraModifierValueKind::NonPodStruct:
+		{
+			const FStructProperty* StructProperty = CastFieldChecked<FStructProperty>(Property);
+			if (StructProperty->Struct)
+			{
+				OutValue.StructValue.InitializeAs(
+					StructProperty->Struct,
+					reinterpret_cast<const uint8*>(SourceContainer) + FieldOffset);
+				OutValue.bValid = true;
+			}
+			return;
+		}
+		case EComposableCameraModifierValueKind::GenericProperty:
+		{
+			TArray<const FStructProperty*> EncounteredStructProps;
+			if (Property->ContainsObjectReference(EncounteredStructProps) && InstancedOuter)
+			{
+				// Rare container/interface property holding UObject references (e.g. TArray<TObjectPtr<...>>):
+				// allocate a blank transient shell (NOT DuplicateObject, so sibling instanced subobjects are never cloned)
+				// and copy only this single property so standard UObject GC tracks all nested references.
+				UObject* Shell = NewObject<UObject>(InstancedOuter, SourceContainer->GetClass(), NAME_None, RF_Transient);
+				Property->CopyCompleteValue_InContainer(Shell, SourceContainer);
+				OutValue.ObjectValue = Shell;
+				OutValue.bValid = true;
+				return;
+			}
+
+			void* RawMem = FMemory::Malloc(Property->GetSize(), Property->GetMinAlignment());
+			Property->InitializeValue(RawMem);
+			Property->CopyCompleteValue(RawMem, Property->ContainerPtrToValuePtr<void>(SourceContainer));
+			TFieldPath<const FProperty> SafeProperty(Property);
+			OutValue.DynamicPropertyStorage = TSharedPtr<void>(
+				RawMem,
+				[SafeProperty](void* Ptr)
+				{
+					if (Ptr)
+					{
+						if (const FProperty* Resolved = SafeProperty.Get())
+						{
+							Resolved->DestroyValue(Ptr);
+						}
+						FMemory::Free(Ptr);
+					}
+				});
+			OutValue.bValid = true;
+			return;
+		}
+		}
+	}
+
+	void ApplySnapshotToContainer(
+		const FProperty* Property,
+		int32 FieldOffset,
+		EComposableCameraModifierValueKind Kind,
+		UObject* Destination,
+		const FComposableCameraModifierPropertyValue& Snapshot)
+	{
+		if (!Property || !Destination || !Snapshot.bValid || FieldOffset < 0)
+		{
+			return;
+		}
+
+		switch (Kind)
+		{
+		case EComposableCameraModifierValueKind::Float:
+		case EComposableCameraModifierValueKind::Double:
+		case EComposableCameraModifierValueKind::Vector2D:
+		case EComposableCameraModifierValueKind::Vector3D:
+		case EComposableCameraModifierValueKind::Vector4:
+		case EComposableCameraModifierValueKind::Rotator:
+		case EComposableCameraModifierValueKind::Transform:
+		case EComposableCameraModifierValueKind::LinearColor:
+		case EComposableCameraModifierValueKind::PodBytes:
+		{
+			const int32 ByteSize = Property->GetSize();
+			if (Snapshot.PodBytes.Num() == ByteSize)
+			{
+				FMemory::Memcpy(
+					reinterpret_cast<uint8*>(Destination) + FieldOffset,
+					Snapshot.PodBytes.GetData(),
+					ByteSize);
+			}
+			return;
+		}
+		case EComposableCameraModifierValueKind::Bool:
+		{
+			if (Snapshot.PodBytes.Num() == 1)
+			{
+				const FBoolProperty* BoolProperty = CastFieldChecked<FBoolProperty>(Property);
+				BoolProperty->SetPropertyValue_InContainer(Destination, Snapshot.PodBytes[0] != 0);
+			}
+			return;
+		}
+		case EComposableCameraModifierValueKind::Object:
+		{
+			const FObjectPropertyBase* ObjectProperty = CastFieldChecked<FObjectPropertyBase>(Property);
+			ObjectProperty->SetObjectPropertyValue_InContainer(Destination, Snapshot.ObjectValue.Get());
+			return;
+		}
+		case EComposableCameraModifierValueKind::InstancedObject:
+		{
+			const FObjectPropertyBase* ObjectProperty = CastFieldChecked<FObjectPropertyBase>(Property);
+			UObject* Duplicate = Snapshot.ObjectValue
+				? StaticDuplicateObject(Snapshot.ObjectValue.Get(), Destination)
+				: nullptr;
+			ObjectProperty->SetObjectPropertyValue_InContainer(Destination, Duplicate);
+			return;
+		}
+		case EComposableCameraModifierValueKind::NonPodStruct:
+		{
+			const FStructProperty* StructProperty = CastFieldChecked<FStructProperty>(Property);
+			if (StructProperty->Struct && Snapshot.StructValue.IsValid())
+			{
+				StructProperty->Struct->CopyScriptStruct(
+					reinterpret_cast<uint8*>(Destination) + FieldOffset,
+					Snapshot.StructValue.GetMemory());
+			}
+			return;
+		}
+		case EComposableCameraModifierValueKind::GenericProperty:
+		{
+			if (Snapshot.ObjectValue && Snapshot.ObjectValue->GetClass() == Destination->GetClass())
+			{
+				Property->CopyCompleteValue_InContainer(Destination, Snapshot.ObjectValue.Get());
+			}
+			else if (Snapshot.DynamicPropertyStorage.IsValid())
+			{
+				Property->CopyCompleteValue(
+					Property->ContainerPtrToValuePtr<void>(Destination),
+					Snapshot.DynamicPropertyStorage.Get());
+			}
+			return;
+		}
+		}
+	}
+
+	void CopyPropertyFromTemplate(
+		const FProperty* Property,
+		int32 FieldOffset,
+		EComposableCameraModifierValueKind Kind,
+		UObject* Destination,
+		const UObject* SourceTemplate)
+	{
+		if (!Property || !Destination || !SourceTemplate || FieldOffset < 0)
+		{
+			return;
+		}
+
+		if (Kind == EComposableCameraModifierValueKind::InstancedObject)
+		{
+			const FObjectPropertyBase* ObjectProperty = CastFieldChecked<FObjectPropertyBase>(Property);
+			UObject* SourceObject = ObjectProperty->GetObjectPropertyValue_InContainer(SourceTemplate);
 			UObject* Duplicate = SourceObject
 				? StaticDuplicateObject(SourceObject, Destination)
 				: nullptr;
@@ -64,7 +301,19 @@ namespace
 			return;
 		}
 
-		Property->CopyCompleteValue_InContainer(Destination, Source);
+		if (Kind != EComposableCameraModifierValueKind::Bool
+			&& Kind != EComposableCameraModifierValueKind::Object
+			&& Kind != EComposableCameraModifierValueKind::NonPodStruct
+			&& Kind != EComposableCameraModifierValueKind::GenericProperty)
+		{
+			FMemory::Memcpy(
+				reinterpret_cast<uint8*>(Destination) + FieldOffset,
+				reinterpret_cast<const uint8*>(SourceTemplate) + FieldOffset,
+				Property->GetSize());
+			return;
+		}
+
+		Property->CopyCompleteValue_InContainer(Destination, SourceTemplate);
 	}
 
 	template<typename T>
@@ -72,22 +321,17 @@ namespace
 		const FComposableCameraModifierNodeState& NodeState,
 		const FComposableCameraModifierPropertyState& PropertyState)
 	{
-		T Value {};
+		T Value{};
 		if (PropertyState.bHasInputPin && NodeState.Node)
 		{
 			if constexpr (std::is_same_v<T, FLinearColor>)
 			{
-				// FLinearColor is a generic Struct pin in UE5.6, not a
-				// CStaticStructProvider. Reuse the non-templated struct-slot
-				// copy path, then read the temporary lower value before the
-				// final blended result overwrites the runtime node.
 				if (NodeState.Node->TryCopyUnderlyingInputPinToProperty(
 					PropertyState.InputPin,
 					PropertyState.Property,
 					NodeState.Node.Get()))
 				{
-					return ReadStructValue<T>(
-						PropertyState.Property, NodeState.Node.Get());
+					return ReadPodAtOffset<FLinearColor>(NodeState.Node.Get(), PropertyState.FieldOffset);
 				}
 			}
 			else if (NodeState.Node->TryResolveUnderlyingInputPin<T>(
@@ -96,70 +340,36 @@ namespace
 				return Value;
 			}
 		}
-		return ReadStructValue<T>(
-			PropertyState.Property, NodeState.BaselineSnapshot.Get());
-	}
-
-	float ReadFloat(const FProperty* Property, const UObject* Container)
-	{
-		if (const FFloatProperty* FloatProperty = CastField<FFloatProperty>(Property);
-			FloatProperty && Container)
-		{
-			return FloatProperty->GetPropertyValue_InContainer(Container);
-		}
-		return 0.f;
-	}
-
-	double ReadDouble(const FProperty* Property, const UObject* Container)
-	{
-		if (const FDoubleProperty* DoubleProperty = CastField<FDoubleProperty>(Property);
-			DoubleProperty && Container)
-		{
-			return DoubleProperty->GetPropertyValue_InContainer(Container);
-		}
-		return 0.0;
-	}
-
-	float ReadLowerFloat(
-		const FComposableCameraModifierNodeState& NodeState,
-		const FComposableCameraModifierPropertyState& PropertyState)
-	{
-		float Value = 0.f;
-		if (PropertyState.bHasInputPin
-			&& NodeState.Node
-			&& NodeState.Node->TryResolveUnderlyingInputPin<float>(
-				PropertyState.InputPin.PinName, Value))
-		{
-			return Value;
-		}
-		return ReadFloat(PropertyState.Property, NodeState.BaselineSnapshot.Get());
-	}
-
-	double ReadLowerDouble(
-		const FComposableCameraModifierNodeState& NodeState,
-		const FComposableCameraModifierPropertyState& PropertyState)
-	{
-		double Value = 0.0;
-		if (PropertyState.bHasInputPin
-			&& NodeState.Node
-			&& NodeState.Node->TryResolveUnderlyingInputPin<double>(
-				PropertyState.InputPin.PinName, Value))
-		{
-			return Value;
-		}
-		return ReadDouble(PropertyState.Property, NodeState.BaselineSnapshot.Get());
+		return ReadSnapshotPod<T>(PropertyState.BaselineValue);
 	}
 
 	template<typename T>
-	T ResolveStructEndpoint(
+	T ResolveSourceEndpoint(
+		const FComposableCameraModifierNodeState& NodeState,
+		const FComposableCameraModifierPropertyState& PropertyState)
+	{
+		if (PropertyState.bSourceUsesLiveLower)
+		{
+			return ReadLowerOrBaseline<T>(NodeState, PropertyState);
+		}
+		return PropertyState.SourceValue.bValid
+			? ReadSnapshotPod<T>(PropertyState.SourceValue)
+			: ReadSnapshotPod<T>(PropertyState.BaselineValue);
+	}
+
+	template<typename T>
+	T ResolveTargetEndpoint(
 		const FComposableCameraModifierNodeState& NodeState,
 		const FComposableCameraModifierPropertyState& PropertyState,
-		bool bUseLower,
-		const UObject* SnapshotOrTemplate)
+		bool bTargetUsesLower)
 	{
-		return bUseLower
-			? ReadLowerOrBaseline<T>(NodeState, PropertyState)
-			: ReadStructValue<T>(PropertyState.Property, SnapshotOrTemplate);
+		if (bTargetUsesLower)
+		{
+			return ReadLowerOrBaseline<T>(NodeState, PropertyState);
+		}
+		return PropertyState.TargetTemplate
+			? ReadPodAtOffset<T>(PropertyState.TargetTemplate.Get(), PropertyState.FieldOffset)
+			: T{};
 	}
 
 	bool ApplyContinuousValue(
@@ -168,110 +378,79 @@ namespace
 		float Weight)
 	{
 		UComposableCameraCameraNodeBase* Node = NodeState.Node.Get();
-		if (!Node || !PropertyState.Property)
+		if (!Node || !PropertyState.Property || PropertyState.FieldOffset < 0)
 		{
 			return false;
 		}
 
 		const bool bTargetUsesLower =
 			PropertyState.Phase == EComposableCameraModifierPropertyPhase::Exiting;
-		const UObject* SourceObject = PropertyState.SourceSnapshot
-			? static_cast<const UObject*>(PropertyState.SourceSnapshot.Get())
-			: static_cast<const UObject*>(NodeState.BaselineSnapshot.Get());
-		const UObject* TargetObject = PropertyState.TargetTemplate.Get();
+		const int32 Offset = PropertyState.FieldOffset;
 
-		if (const FFloatProperty* FloatProperty =
-			CastField<FFloatProperty>(PropertyState.Property))
+		switch (PropertyState.ValueKind)
 		{
-			const float Source = PropertyState.bSourceUsesLiveLower
-				? ReadLowerFloat(NodeState, PropertyState)
-				: ReadFloat(PropertyState.Property, SourceObject);
-			const float Target = bTargetUsesLower
-				? ReadLowerFloat(NodeState, PropertyState)
-				: ReadFloat(PropertyState.Property, TargetObject);
-			FloatProperty->SetPropertyValue_InContainer(Node, FMath::Lerp(Source, Target, Weight));
+		case EComposableCameraModifierValueKind::Float:
+		{
+			const float Source = ResolveSourceEndpoint<float>(NodeState, PropertyState);
+			const float Target = ResolveTargetEndpoint<float>(NodeState, PropertyState, bTargetUsesLower);
+			WritePodAtOffset<float>(Node, Offset, FMath::Lerp(Source, Target, Weight));
 			return true;
 		}
-
-		if (const FDoubleProperty* DoubleProperty =
-			CastField<FDoubleProperty>(PropertyState.Property))
+		case EComposableCameraModifierValueKind::Double:
 		{
-			const double Source = PropertyState.bSourceUsesLiveLower
-				? ReadLowerDouble(NodeState, PropertyState)
-				: ReadDouble(PropertyState.Property, SourceObject);
-			const double Target = bTargetUsesLower
-				? ReadLowerDouble(NodeState, PropertyState)
-				: ReadDouble(PropertyState.Property, TargetObject);
-			DoubleProperty->SetPropertyValue_InContainer(Node, FMath::Lerp(Source, Target, Weight));
+			const double Source = ResolveSourceEndpoint<double>(NodeState, PropertyState);
+			const double Target = ResolveTargetEndpoint<double>(NodeState, PropertyState, bTargetUsesLower);
+			WritePodAtOffset<double>(Node, Offset, FMath::Lerp(Source, Target, Weight));
 			return true;
 		}
-
-		const FStructProperty* StructProperty =
-			CastField<FStructProperty>(PropertyState.Property);
-		if (!StructProperty)
+		case EComposableCameraModifierValueKind::Vector2D:
 		{
-			return false;
-		}
-
-		if (StructProperty->Struct == TBaseStructure<FVector2D>::Get())
-		{
-			const FVector2D Source = ResolveStructEndpoint<FVector2D>(
-				NodeState, PropertyState, PropertyState.bSourceUsesLiveLower, SourceObject);
-			const FVector2D Target = ResolveStructEndpoint<FVector2D>(
-				NodeState, PropertyState, bTargetUsesLower, TargetObject);
-			WriteStructValue(PropertyState.Property, Node, FMath::Lerp(Source, Target, Weight));
+			const FVector2D Source = ResolveSourceEndpoint<FVector2D>(NodeState, PropertyState);
+			const FVector2D Target = ResolveTargetEndpoint<FVector2D>(NodeState, PropertyState, bTargetUsesLower);
+			WritePodAtOffset<FVector2D>(Node, Offset, FMath::Lerp(Source, Target, Weight));
 			return true;
 		}
-		if (StructProperty->Struct == TBaseStructure<FVector>::Get())
+		case EComposableCameraModifierValueKind::Vector3D:
 		{
-			const FVector Source = ResolveStructEndpoint<FVector>(
-				NodeState, PropertyState, PropertyState.bSourceUsesLiveLower, SourceObject);
-			const FVector Target = ResolveStructEndpoint<FVector>(
-				NodeState, PropertyState, bTargetUsesLower, TargetObject);
-			WriteStructValue(PropertyState.Property, Node, FMath::Lerp(Source, Target, Weight));
+			const FVector Source = ResolveSourceEndpoint<FVector>(NodeState, PropertyState);
+			const FVector Target = ResolveTargetEndpoint<FVector>(NodeState, PropertyState, bTargetUsesLower);
+			WritePodAtOffset<FVector>(Node, Offset, FMath::Lerp(Source, Target, Weight));
 			return true;
 		}
-		if (StructProperty->Struct == TBaseStructure<FVector4>::Get())
+		case EComposableCameraModifierValueKind::Vector4:
 		{
-			const FVector4 Source = ResolveStructEndpoint<FVector4>(
-				NodeState, PropertyState, PropertyState.bSourceUsesLiveLower, SourceObject);
-			const FVector4 Target = ResolveStructEndpoint<FVector4>(
-				NodeState, PropertyState, bTargetUsesLower, TargetObject);
-			WriteStructValue(PropertyState.Property, Node, FMath::Lerp(Source, Target, Weight));
+			const FVector4 Source = ResolveSourceEndpoint<FVector4>(NodeState, PropertyState);
+			const FVector4 Target = ResolveTargetEndpoint<FVector4>(NodeState, PropertyState, bTargetUsesLower);
+			WritePodAtOffset<FVector4>(Node, Offset, FMath::Lerp(Source, Target, Weight));
 			return true;
 		}
-		if (StructProperty->Struct == TBaseStructure<FRotator>::Get())
+		case EComposableCameraModifierValueKind::Rotator:
 		{
-			const FRotator Source = ResolveStructEndpoint<FRotator>(
-				NodeState, PropertyState, PropertyState.bSourceUsesLiveLower, SourceObject);
-			const FRotator Target = ResolveStructEndpoint<FRotator>(
-				NodeState, PropertyState, bTargetUsesLower, TargetObject);
-			const FRotator Result =
-				FQuat::Slerp(Source.Quaternion(), Target.Quaternion(), Weight).Rotator();
-			WriteStructValue(PropertyState.Property, Node, Result);
+			const FRotator Source = ResolveSourceEndpoint<FRotator>(NodeState, PropertyState);
+			const FRotator Target = ResolveTargetEndpoint<FRotator>(NodeState, PropertyState, bTargetUsesLower);
+			const FRotator Result = FQuat::Slerp(Source.Quaternion(), Target.Quaternion(), Weight).Rotator();
+			WritePodAtOffset<FRotator>(Node, Offset, Result);
 			return true;
 		}
-		if (StructProperty->Struct == TBaseStructure<FTransform>::Get())
+		case EComposableCameraModifierValueKind::Transform:
 		{
-			const FTransform Source = ResolveStructEndpoint<FTransform>(
-				NodeState, PropertyState, PropertyState.bSourceUsesLiveLower, SourceObject);
-			const FTransform Target = ResolveStructEndpoint<FTransform>(
-				NodeState, PropertyState, bTargetUsesLower, TargetObject);
+			const FTransform Source = ResolveSourceEndpoint<FTransform>(NodeState, PropertyState);
+			const FTransform Target = ResolveTargetEndpoint<FTransform>(NodeState, PropertyState, bTargetUsesLower);
 			FTransform Result;
 			Result.Blend(Source, Target, Weight);
-			WriteStructValue(PropertyState.Property, Node, Result);
+			WritePodAtOffset<FTransform>(Node, Offset, Result);
 			return true;
 		}
-		if (StructProperty->Struct == TBaseStructure<FLinearColor>::Get())
+		case EComposableCameraModifierValueKind::LinearColor:
 		{
-			const FLinearColor Source = ResolveStructEndpoint<FLinearColor>(
-				NodeState, PropertyState, PropertyState.bSourceUsesLiveLower, SourceObject);
-			const FLinearColor Target = ResolveStructEndpoint<FLinearColor>(
-				NodeState, PropertyState, bTargetUsesLower, TargetObject);
-			WriteStructValue(PropertyState.Property, Node, FMath::Lerp(Source, Target, Weight));
+			const FLinearColor Source = ResolveSourceEndpoint<FLinearColor>(NodeState, PropertyState);
+			const FLinearColor Target = ResolveTargetEndpoint<FLinearColor>(NodeState, PropertyState, bTargetUsesLower);
+			WritePodAtOffset<FLinearColor>(Node, Offset, FMath::Lerp(Source, Target, Weight));
 			return true;
 		}
-		return false;
+		default:
+			return false;
+		}
 	}
 
 	void ApplyLowerOrBaseline(
@@ -287,10 +466,12 @@ namespace
 		{
 			return;
 		}
-		CopyPropertyValue(
+		ApplySnapshotToContainer(
 			PropertyState.Property,
+			PropertyState.FieldOffset,
+			PropertyState.ValueKind,
 			NodeState.Node.Get(),
-			NodeState.BaselineSnapshot.Get());
+			PropertyState.BaselineValue);
 	}
 
 	enum class EModifierPropertyTransitionKind : uint8
@@ -347,8 +528,7 @@ namespace
 		ComposableCameraModifier::T_EffectiveModifier Result;
 		for (const auto& NodePair : EffectiveModifiers)
 		{
-			const ComposableCameraModifier::FModifierEntry& Entry =
-				NodePair.Value;
+			const ComposableCameraModifier::FModifierEntry& Entry = NodePair.Value;
 			if (!Entry.Modifier)
 			{
 				continue;
@@ -362,8 +542,7 @@ namespace
 				continue;
 			}
 
-			for (const FName PropertyName
-				: Entry.Modifier->OverrideProperties)
+			for (const FName PropertyName : Entry.Modifier->OverrideProperties)
 			{
 				if (!PropertyName.IsNone())
 				{
@@ -406,8 +585,7 @@ namespace
 		for (const auto& PropertyPair : *DesiredModifiers)
 		{
 			if (!PropertyPair.Key.IsNone()
-				&& FindInPlacePropertyEntry(
-					DesiredModifiers, PropertyPair.Key))
+				&& FindInPlacePropertyEntry(DesiredModifiers, PropertyPair.Key))
 			{
 				return true;
 			}
@@ -417,46 +595,36 @@ namespace
 }
 
 void UComposableCameraModifierRuntimeState::ApplyInitialEffectiveModifiers(
-	AComposableCameraCameraBase* Camera,
+	FComposableCameraEvaluator& Evaluator,
 	const ComposableCameraModifier::T_EffectiveModifier& EffectiveModifiers)
 {
 	bSuppressNotifications = true;
-	ReconcileModifiersInternal(
-		Camera, EffectiveModifiers, nullptr, true, true);
+	ReconcileModifiersInternal(Evaluator, EffectiveModifiers, nullptr, true, true);
 	bSuppressNotifications = false;
 }
 
-void UComposableCameraModifierRuntimeState::ApplyInitialModifiers(
-	AComposableCameraCameraBase* Camera,
-	const ComposableCameraModifier::T_NodeModifier& EffectiveModifiers)
-{
-	ApplyInitialEffectiveModifiers(
-		Camera, ExpandLegacyEffectiveModifiers(EffectiveModifiers));
-}
-
 void UComposableCameraModifierRuntimeState::ReconcileEffectiveModifiersFromAssets(
-	AComposableCameraCameraBase* Camera,
+	FComposableCameraEvaluator& Evaluator,
 	const ComposableCameraModifier::T_EffectiveModifier& EffectiveModifiers)
 {
-	ReconcileModifiersInternal(
-		Camera, EffectiveModifiers, nullptr, true, false);
+	ReconcileModifiersInternal(Evaluator, EffectiveModifiers, nullptr, true, false);
 }
 
 void UComposableCameraModifierRuntimeState::ReconcileModifiersFromAssets(
-	AComposableCameraCameraBase* Camera,
+	FComposableCameraEvaluator& Evaluator,
 	const ComposableCameraModifier::T_NodeModifier& EffectiveModifiers)
 {
 	ReconcileEffectiveModifiersFromAssets(
-		Camera, ExpandLegacyEffectiveModifiers(EffectiveModifiers));
+		Evaluator, ExpandLegacyEffectiveModifiers(EffectiveModifiers));
 }
 
 void UComposableCameraModifierRuntimeState::ReconcileModifiers(
-	AComposableCameraCameraBase* Camera,
+	FComposableCameraEvaluator& Evaluator,
 	const ComposableCameraModifier::T_NodeModifier& EffectiveModifiers,
 	UComposableCameraModifierTransitionBase* TransitionOverride)
 {
 	ReconcileModifiersInternal(
-		Camera,
+		Evaluator,
 		ExpandLegacyEffectiveModifiers(EffectiveModifiers),
 		TransitionOverride,
 		false,
@@ -464,18 +632,13 @@ void UComposableCameraModifierRuntimeState::ReconcileModifiers(
 }
 
 void UComposableCameraModifierRuntimeState::ReconcileModifiersInternal(
-	AComposableCameraCameraBase* Camera,
+	FComposableCameraEvaluator& Evaluator,
 	const ComposableCameraModifier::T_EffectiveModifier& EffectiveModifiers,
 	UComposableCameraModifierTransitionBase* TransitionOverride,
 	bool bResolveTransitionsFromAssets,
 	bool bImmediate)
 {
-	if (!Camera)
-	{
-		return;
-	}
-
-	for (UComposableCameraCameraNodeBase* Node : Camera->CameraNodes)
+	for (UComposableCameraCameraNodeBase* Node : Evaluator.CameraNodes)
 	{
 		if (!Node)
 		{
@@ -509,8 +672,6 @@ void UComposableCameraModifierRuntimeState::ReconcileModifiersInternal(
 		{
 			FComposableCameraModifierNodeState& NewState = NodeStates.AddDefaulted_GetRef();
 			NewState.Node = Node;
-			NewState.BaselineSnapshot =
-				DuplicateObject<UComposableCameraCameraNodeBase>(Node, this);
 			NodeState = &NewState;
 		}
 
@@ -546,18 +707,6 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 	bool bResolveTransitionsFromAssets,
 	bool bImmediate)
 {
-	UComposableCameraCameraNodeBase* SourceSnapshot = nullptr;
-	const auto GetSourceSnapshot = [&]() -> UComposableCameraCameraNodeBase*
-	{
-		if (!SourceSnapshot && !bImmediate && NodeState.Node)
-		{
-			SourceSnapshot =
-				DuplicateObject<UComposableCameraCameraNodeBase>(
-					NodeState.Node.Get(), this);
-		}
-		return SourceSnapshot;
-	};
-
 	for (FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
 	{
 		UComposableCameraModifierBase* PreviousModifier =
@@ -565,8 +714,7 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 		UComposableCameraNodeModifierDataAsset* PreviousAsset =
 			PropertyState.DesiredAsset.Get();
 		const ComposableCameraModifier::FModifierEntry* DesiredEntry =
-			FindInPlacePropertyEntry(
-				DesiredModifiers, PropertyState.PropertyName);
+			FindInPlacePropertyEntry(DesiredModifiers, PropertyState.PropertyName);
 		UComposableCameraModifierBase* DesiredModifier =
 			DesiredEntry ? DesiredEntry->Modifier.Get() : nullptr;
 		UComposableCameraNodeModifierDataAsset* DesiredAsset =
@@ -577,15 +725,33 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 			continue;
 		}
 
+		auto CaptureLiveSourceIfNeeded = [&]() -> bool
+		{
+			if (bImmediate || !NodeState.Node || !PropertyState.Property)
+			{
+				PropertyState.SourceValue.Reset();
+				return false;
+			}
+			CapturePropertySnapshot(
+				PropertyState.Property,
+				PropertyState.FieldOffset,
+				PropertyState.ValueKind,
+				NodeState.Node.Get(),
+				this,
+				PropertyState.SourceValue);
+			return PropertyState.SourceValue.bValid;
+		};
+
 		if (DesiredModifier)
 		{
 			const EModifierPropertyTransitionKind TransitionKind =
 				PreviousModifier
 					? EModifierPropertyTransitionKind::Replace
 					: EModifierPropertyTransitionKind::Enter;
+			const bool bCapturedSource = CaptureLiveSourceIfNeeded();
 			StartTransitionToModifier(
 				PropertyState,
-				GetSourceSnapshot(),
+				bCapturedSource,
 				DesiredModifier->NodeTemplate.Get(),
 				ResolvePropertyTransition(
 					TransitionKind,
@@ -598,9 +764,9 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 		}
 		else if (PreviousModifier)
 		{
+			CaptureLiveSourceIfNeeded();
 			StartExitTransition(
 				PropertyState,
-				GetSourceSnapshot(),
 				ResolvePropertyTransition(
 					EModifierPropertyTransitionKind::Exit,
 					PreviousAsset,
@@ -611,6 +777,7 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 		}
 		// Neither previous nor desired owns this property: preserve an
 		// already-running exit instead of restarting its clock.
+
 		PropertyState.DesiredModifier = DesiredModifier;
 		PropertyState.DesiredAsset = DesiredAsset;
 	}
@@ -623,8 +790,7 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 			const ComposableCameraModifier::FModifierEntry* DesiredEntry =
 				PropertyName.IsNone()
 					? nullptr
-					: FindInPlacePropertyEntry(
-						DesiredModifiers, PropertyName);
+					: FindInPlacePropertyEntry(DesiredModifiers, PropertyName);
 			if (!DesiredEntry)
 			{
 				continue;
@@ -639,22 +805,20 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 			{
 				FComposableCameraModifierPropertyState* NewProperty =
 					AddPropertyBinding(
-					NodeState,
-					PropertyName,
-					DesiredEntry->Modifier->NodeTemplate.Get(),
-					ResolvePropertyTransition(
-						EModifierPropertyTransitionKind::Enter,
-						nullptr,
-						DesiredEntry->Asset.Get(),
-						TransitionOverride,
-						bResolveTransitionsFromAssets),
-					bImmediate);
+						NodeState,
+						PropertyName,
+						DesiredEntry->Modifier->NodeTemplate.Get(),
+						ResolvePropertyTransition(
+							EModifierPropertyTransitionKind::Enter,
+							nullptr,
+							DesiredEntry->Asset.Get(),
+							TransitionOverride,
+							bResolveTransitionsFromAssets),
+						bImmediate);
 				if (NewProperty)
 				{
-					NewProperty->DesiredModifier =
-						DesiredEntry->Modifier.Get();
-					NewProperty->DesiredAsset =
-						DesiredEntry->Asset.Get();
+					NewProperty->DesiredModifier = DesiredEntry->Modifier.Get();
+					NewProperty->DesiredAsset = DesiredEntry->Asset.Get();
 				}
 			}
 		}
@@ -667,14 +831,11 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 			ApplyProperty(NodeState, PropertyState);
 		}
 
-		// Normal runtime exits must survive until ApplyForNode releases their
-		// lower layer and unregisters node ownership.
 		for (int32 Index = NodeState.Properties.Num() - 1; Index >= 0; --Index)
 		{
 			if (NodeState.Properties[Index].bPendingRemoval)
 			{
-				NodeState.Properties.RemoveAtSwap(
-					Index, 1, EAllowShrinking::No);
+				NodeState.Properties.RemoveAtSwap(Index, 1, EAllowShrinking::No);
 			}
 		}
 	}
@@ -717,17 +878,26 @@ UComposableCameraModifierRuntimeState::AddPropertyBinding(
 	PropertyState.PropertyName = PropertyName;
 	PropertyState.Property = Property;
 	PropertyState.FieldOffset = Property->GetOffset_ForInternal();
+	PropertyState.ValueKind = ClassifyModifierProperty(Property);
 	PropertyState.bHasInputPin = bHasInputPin;
 	PropertyState.InputPin = InputPin;
 	PropertyState.bContinuous =
 		UComposableCameraModifierBase::IsNodePropertyContinuouslyBlendable(Property);
+
+	CapturePropertySnapshot(
+		Property,
+		PropertyState.FieldOffset,
+		PropertyState.ValueKind,
+		Node,
+		this,
+		PropertyState.BaselineValue);
 
 	Node->RegisterInPlaceModifierOverride(
 		Property,
 		bHasInputPin ? InputPin.PinName : NAME_None);
 	StartTransitionToModifier(
 		PropertyState,
-		nullptr,
+		false,
 		TargetTemplate,
 		Transition,
 		true,
@@ -737,20 +907,23 @@ UComposableCameraModifierRuntimeState::AddPropertyBinding(
 
 void UComposableCameraModifierRuntimeState::StartTransitionToModifier(
 	FComposableCameraModifierPropertyState& PropertyState,
-	UComposableCameraCameraNodeBase* SourceSnapshot,
+	bool bHasCapturedSource,
 	UComposableCameraCameraNodeBase* TargetTemplate,
 	UComposableCameraModifierTransitionBase* Transition,
 	bool bUseLiveLowerSource,
 	bool bImmediate)
 {
-	PropertyState.SourceSnapshot = SourceSnapshot;
+	if (!bHasCapturedSource)
+	{
+		PropertyState.SourceValue.Reset();
+	}
 	PropertyState.TargetTemplate = TargetTemplate;
 	PropertyState.Transition = bImmediate ? nullptr : Transition;
 	PropertyState.ElapsedTime = 0.f;
 	PropertyState.bSourceUsesLiveLower = bUseLiveLowerSource;
-	PropertyState.bDiscreteTargetApplied = false;
+	PropertyState.bTargetApplied = false;
 	PropertyState.bPendingRemoval = false;
-	PropertyState.Phase = SourceSnapshot
+	PropertyState.Phase = bHasCapturedSource
 		? EComposableCameraModifierPropertyPhase::Replacing
 		: EComposableCameraModifierPropertyPhase::Entering;
 
@@ -763,16 +936,14 @@ void UComposableCameraModifierRuntimeState::StartTransitionToModifier(
 
 void UComposableCameraModifierRuntimeState::StartExitTransition(
 	FComposableCameraModifierPropertyState& PropertyState,
-	UComposableCameraCameraNodeBase* SourceSnapshot,
 	UComposableCameraModifierTransitionBase* Transition,
 	bool bImmediate)
 {
-	PropertyState.SourceSnapshot = SourceSnapshot;
 	PropertyState.TargetTemplate = nullptr;
 	PropertyState.Transition = bImmediate ? nullptr : Transition;
 	PropertyState.ElapsedTime = 0.f;
 	PropertyState.bSourceUsesLiveLower = false;
-	PropertyState.bDiscreteTargetApplied = false;
+	PropertyState.bTargetApplied = false;
 	PropertyState.bPendingRemoval = false;
 	PropertyState.Phase = EComposableCameraModifierPropertyPhase::Exiting;
 
@@ -839,9 +1010,7 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 
 	const bool bActive =
 		PropertyState.Phase == EComposableCameraModifierPropertyPhase::Active;
-	if (bActive
-		&& !PropertyState.bContinuous
-		&& PropertyState.bDiscreteTargetApplied)
+	if (bActive && PropertyState.bTargetApplied)
 	{
 		return;
 	}
@@ -856,7 +1025,8 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 
 	if (PropertyState.bContinuous)
 	{
-		ApplyContinuousValue(NodeState, PropertyState, Weight);
+		const float EffectiveWeight = bTimeFinished ? 1.f : Weight;
+		ApplyContinuousValue(NodeState, PropertyState, EffectiveWeight);
 		if (!bSuppressNotifications)
 		{
 			NodeState.Node->NotifyModifierPropertyChanged(PropertyState.PropertyName);
@@ -871,7 +1041,8 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 			else
 			{
 				PropertyState.Phase = EComposableCameraModifierPropertyPhase::Active;
-				PropertyState.SourceSnapshot = nullptr;
+				PropertyState.bTargetApplied = true;
+				PropertyState.SourceValue.Reset();
 				PropertyState.Transition = nullptr;
 			}
 		}
@@ -888,20 +1059,24 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 		{
 			ReleaseProperty(NodeState, PropertyState);
 		}
-		else
+		else if (PropertyState.SourceValue.bValid)
 		{
-			CopyPropertyValue(
+			ApplySnapshotToContainer(
 				PropertyState.Property,
+				PropertyState.FieldOffset,
+				PropertyState.ValueKind,
 				NodeState.Node.Get(),
-				PropertyState.SourceSnapshot.Get());
+				PropertyState.SourceValue);
 		}
 		return;
 	}
 
 	if (bUseTarget)
 	{
-		CopyPropertyValue(
+		CopyPropertyFromTemplate(
 			PropertyState.Property,
+			PropertyState.FieldOffset,
+			PropertyState.ValueKind,
 			NodeState.Node.Get(),
 			PropertyState.TargetTemplate.Get());
 		if (!bSuppressNotifications)
@@ -909,8 +1084,8 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 			NodeState.Node->NotifyModifierPropertyChanged(PropertyState.PropertyName);
 		}
 		PropertyState.Phase = EComposableCameraModifierPropertyPhase::Active;
-		PropertyState.bDiscreteTargetApplied = true;
-		PropertyState.SourceSnapshot = nullptr;
+		PropertyState.bTargetApplied = true;
+		PropertyState.SourceValue.Reset();
 		PropertyState.Transition = nullptr;
 	}
 	else if (PropertyState.bSourceUsesLiveLower)
@@ -921,12 +1096,14 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 			NodeState.Node->NotifyModifierPropertyChanged(PropertyState.PropertyName);
 		}
 	}
-	else
+	else if (PropertyState.SourceValue.bValid)
 	{
-		CopyPropertyValue(
+		ApplySnapshotToContainer(
 			PropertyState.Property,
+			PropertyState.FieldOffset,
+			PropertyState.ValueKind,
 			NodeState.Node.Get(),
-			PropertyState.SourceSnapshot.Get());
+			PropertyState.SourceValue);
 	}
 }
 
@@ -986,42 +1163,33 @@ void UComposableCameraModifierRuntimeState::BuildDebugSnapshot(
 			continue;
 		}
 
-		for (const FComposableCameraModifierPropertyState& PropertyState
-			: NodeState.Properties)
+		for (const FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
 		{
 			if (!PropertyState.Property || PropertyState.bPendingRemoval)
 			{
 				continue;
 			}
 
-			FComposableCameraModifierPropertyDebugSnapshot& Item =
-				Out.AddDefaulted_GetRef();
+			FComposableCameraModifierPropertyDebugSnapshot& Item = Out.AddDefaulted_GetRef();
 			Item.NodeClassPath = Node->GetClass()->GetPathName();
-			Item.NodeClassName = FName::NameToDisplayString(
-				Node->GetClass()->GetName(), false);
+			Item.NodeClassName = FName::NameToDisplayString(Node->GetClass()->GetName(), false);
 			Item.PropertyName = PropertyState.PropertyName.ToString();
 			Item.OwnerName = PropertyState.DesiredAsset
 				? PropertyState.DesiredAsset->GetName()
 				: FString();
 			Item.Phase = PropertyState.Phase;
-			Item.Progress = PropertyState.Phase
-				== EComposableCameraModifierPropertyPhase::Active
+			Item.Progress = PropertyState.Phase == EComposableCameraModifierPropertyPhase::Active
 				? 1.f
-				: PropertyState.Transition
-					&& PropertyState.Transition->Duration > 0.f
-						? FMath::Clamp(
-							PropertyState.ElapsedTime
-								/ PropertyState.Transition->Duration,
-							0.f, 1.f)
-						: 1.f;
+				: PropertyState.Transition && PropertyState.Transition->Duration > 0.f
+					? FMath::Clamp(PropertyState.ElapsedTime / PropertyState.Transition->Duration, 0.f, 1.f)
+					: 1.f;
 
 			const FProperty* Property = PropertyState.Property;
 			Property->ExportTextItem_Direct(
 				Item.CurrentValue,
 				Property->ContainerPtrToValuePtr<void>(Node),
 				nullptr, nullptr, PPF_None);
-			if (PropertyState.Phase
-				== EComposableCameraModifierPropertyPhase::Exiting)
+			if (PropertyState.Phase == EComposableCameraModifierPropertyPhase::Exiting)
 			{
 				Item.TargetValue = PropertyState.bHasInputPin
 					? TEXT("Live Lower") : TEXT("Baseline");
@@ -1030,8 +1198,7 @@ void UComposableCameraModifierRuntimeState::BuildDebugSnapshot(
 			{
 				Property->ExportTextItem_Direct(
 					Item.TargetValue,
-					Property->ContainerPtrToValuePtr<void>(
-						PropertyState.TargetTemplate.Get()),
+					Property->ContainerPtrToValuePtr<void>(PropertyState.TargetTemplate.Get()),
 					nullptr, nullptr, PPF_None);
 			}
 			else

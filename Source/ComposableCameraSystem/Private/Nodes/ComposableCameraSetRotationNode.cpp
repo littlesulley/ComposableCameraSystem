@@ -2,7 +2,6 @@
 
 #include "Nodes/ComposableCameraSetRotationNode.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraSystemModule.h"
 #include "GameFramework/Actor.h"
 #include "Kismet/KismetMathLibrary.h"
@@ -306,21 +305,18 @@ void UComposableCameraBeginPlaySetRotationNode::ExecuteBeginPlay()
 		return;
 	}
 
-	AComposableCameraCameraBase* Camera = GetOwningCamera();
-	if (!IsValid(Camera))
+	if (!SetEvaluatedInitialRotation(TargetRotation))
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
-			TEXT("SetRotation: BeginPlay node has no owning camera; cannot set initial rotation."));
+			TEXT("SetRotation: BeginPlay node has no owning camera or evaluator; cannot set initial rotation."));
 		return;
 	}
 
-	Camera->CameraPose.Rotation = TargetRotation;
-	Camera->LastFrameCameraPose.Rotation = TargetRotation;
-
+	const UObject* OwnerContext = GetEvaluationContextOwner();
 	UE_LOG(LogComposableCameraSystem, Verbose,
-		TEXT("SetRotation: BeginPlay wrote initial rotation %s on camera %s."),
+		TEXT("SetRotation: BeginPlay wrote initial rotation %s on %s."),
 		*TargetRotation.ToCompactString(),
-		*Camera->GetName());
+		OwnerContext ? *OwnerContext->GetName() : TEXT("(evaluator)"));
 }
 
 void UComposableCameraBeginPlaySetRotationNode::GetPinDeclarations_Implementation(

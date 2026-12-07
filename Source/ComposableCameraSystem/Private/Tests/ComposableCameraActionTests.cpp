@@ -2,7 +2,7 @@
 
 #include "Actions/ComposableCameraActionBase.h"
 #include "Actions/ComposableCameraMoveToAction.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
@@ -63,7 +63,7 @@ bool FComposableCameraActionNonPositiveDurationTest::RunTest(const FString& Para
 	RuntimeAction->ExpirationType = static_cast<uint8>(EComposableCameraActionExpirationType::Duration);
 	RuntimeAction->Duration = 0.f;
 	TestFalse(TEXT("Invalid runtime duration cannot execute"),
-		RuntimeAction->OnCanExecute(0.016f, FComposableCameraPose{}));
+		RuntimeAction->OnCanExecute(0.016f));
 
 	GEngine->DestroyWorldContext(World);
 	World->DestroyWorld(false);
@@ -86,9 +86,7 @@ bool FComposableCameraActionLocalPoseConditionTest::RunTest(const FString& Param
 	AComposableCameraPlayerCameraManager* PCM =
 		World->SpawnActor<AComposableCameraPlayerCameraManager>(
 			AComposableCameraPlayerCameraManager::StaticClass(), FTransform::Identity);
-	AComposableCameraCameraBase* Camera =
-		World->SpawnActor<AComposableCameraCameraBase>(
-			AComposableCameraCameraBase::StaticClass(), FTransform::Identity);
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 	if (!PCM || !Camera)
 	{
 		AddError(TEXT("Action local-pose test setup failed."));
@@ -99,7 +97,7 @@ bool FComposableCameraActionLocalPoseConditionTest::RunTest(const FString& Param
 
 	PCM->RunningCamera = Camera;
 	PCM->CurrentCameraPose.Position = FVector::ZeroVector;
-	Camera->CameraPose.Position = FVector(50.f, 0.f, 0.f);
+	Camera->GetEvaluator().CameraPose.Position = FVector(50.f, 0.f, 0.f);
 	UComposableCameraMoveToAction* Action = Cast<UComposableCameraMoveToAction>(
 		PCM->AddCameraAction(UComposableCameraMoveToAction::StaticClass(), false));
 	if (!Action)
@@ -111,22 +109,20 @@ bool FComposableCameraActionLocalPoseConditionTest::RunTest(const FString& Param
 	}
 	Action->TargetPosition = FVector::ZeroVector;
 	Action->MoveSpeed = 30.f;
-	AComposableCameraCameraBase* SourceCamera =
-		World->SpawnActor<AComposableCameraCameraBase>(
-			AComposableCameraCameraBase::StaticClass(), FTransform::Identity);
+	UComposableCameraInstance* SourceCamera = NewObject<UComposableCameraInstance>(World);
 	if (!SourceCamera)
 	{
-		AddError(TEXT("Source camera was not spawned."));
+		AddError(TEXT("Source camera was not created."));
 		GEngine->DestroyWorldContext(World);
 		World->DestroyWorld(false);
 		return false;
 	}
 	SourceCamera->Initialize(PCM); // Persistent Action binds to both cameras.
-	SourceCamera->CameraPose.Position = FVector::ZeroVector;
+	SourceCamera->GetEvaluator().CameraPose.Position = FVector::ZeroVector;
 
 	const float DeltaTime = 1.f / 60.f;
 	TestTrue(TEXT("Blended PCM pose at target does not expire action"),
-		Action->OnCanExecute(DeltaTime, PCM->CurrentCameraPose));
+		Action->OnCanExecute(DeltaTime));
 	(void)SourceCamera->TickCamera(DeltaTime);
 	TestTrue(TEXT("Source camera at target cannot expire running camera action"),
 		PCM->GetCameraActions().Contains(Action));
@@ -137,13 +133,13 @@ bool FComposableCameraActionLocalPoseConditionTest::RunTest(const FString& Param
 		PCM->GetCameraActions().Contains(Action));
 
 	TestTrue(TEXT("Action advances into next PCM update"),
-		Action->OnCanExecute(DeltaTime, PCM->CurrentCameraPose));
-	Camera->CameraPose.Position = FVector::ZeroVector;
+		Action->OnCanExecute(DeltaTime));
+	Camera->GetEvaluator().CameraPose.Position = FVector::ZeroVector;
 	Camera->InvalidateTickCache();
 	(void)Camera->TickCamera(DeltaTime);
 	TestFalse(TEXT("Action expires when local camera pose reaches target"),
 		PCM->GetCameraActions().Contains(Action));
-	SourceCamera->CameraPose.Position = FVector(100.f, 0.f, 0.f);
+	SourceCamera->GetEvaluator().CameraPose.Position = FVector(100.f, 0.f, 0.f);
 	SourceCamera->InvalidateTickCache();
 	const FComposableCameraPose SourceAfterRemoval = SourceCamera->TickCamera(DeltaTime);
 	TestTrue(TEXT("Removed action does not execute on transition source"),
@@ -161,10 +157,10 @@ bool FComposableCameraActionLocalPoseConditionTest::RunTest(const FString& Param
 		return false;
 	}
 	CurrentCameraOnlyAction->TargetPosition = FVector::ZeroVector;
-	SourceCamera->CameraPose.Position = FVector::ZeroVector;
+	SourceCamera->GetEvaluator().CameraPose.Position = FVector::ZeroVector;
 	PCM->RunningCamera = Camera; // Former running camera remains a blend source.
 	TestTrue(TEXT("Current-camera-only action advances into PCM update"),
-		CurrentCameraOnlyAction->OnCanExecute(DeltaTime, PCM->CurrentCameraPose));
+		CurrentCameraOnlyAction->OnCanExecute(DeltaTime));
 	SourceCamera->InvalidateTickCache();
 	(void)SourceCamera->TickCamera(DeltaTime);
 	TestFalse(TEXT("Current-camera-only action expires on its bound source camera"),

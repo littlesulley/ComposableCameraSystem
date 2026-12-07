@@ -5,7 +5,7 @@
 #include "CoreMinimal.h"
 #include "UObject/GCObject.h"
 
-class AComposableCameraCameraBase;
+class UComposableCameraInstance;
 class UComposableCameraCameraNodeBase;
 class UComposableCameraTypeAsset;
 class FProperty;
@@ -14,15 +14,14 @@ class FProperty;
 class FComposableCameraLiveEditSession : public FGCObject
 {
 public:
-	bool BindCamera(AComposableCameraCameraBase* InCamera);
+	bool BindCamera(UComposableCameraInstance* InCamera);
 	bool SelectNode(int32 NodeIndex);
 	UComposableCameraCameraNodeBase* GetEditingNode() const;
 	UComposableCameraCameraNodeBase* GetEditingNode(int32 NodeIndex) const;
 	int32 FindEditingNode(UObject* Object, FName& PropertyName) const;
-	AComposableCameraCameraBase* GetCamera() const { return Camera.Get(); }
+	UComposableCameraInstance* GetCamera() const { return Camera.Get(); }
 	int32 GetSelectedNodeIndex() const { return SelectedNodeIndex; }
 	TArray<int32> GetNodeIndices() const;
-	FText GetNodeLabel(int32 NodeIndex) const;
 	bool HasChanges() const;
 	bool HasOverrides() const;
 	bool IsLive() const;
@@ -57,7 +56,7 @@ private:
 	bool WriteRuntimeProperty(FNodeState& State, FName Name, UObject* Values, bool bRestoring);
 	void CaptureSourceValues(FNodeState& State);
 
-	TWeakObjectPtr<AComposableCameraCameraBase> Camera;
+	TWeakObjectPtr<UComposableCameraInstance> Camera;
 	TWeakObjectPtr<UComposableCameraTypeAsset> SourceAsset;
 	TArray<TWeakObjectPtr<UComposableCameraCameraNodeBase>> SourceTemplates;
 	TArray<TWeakObjectPtr<UComposableCameraCameraNodeBase>> RuntimeNodes;

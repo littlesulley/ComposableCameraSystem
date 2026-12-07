@@ -74,7 +74,6 @@ private:
 		FName Name;
 		FText DisplayName;
 		FPropertyPath PropertyPath;
-		bool bIsFloat = false;
 	};
 
 	/** Walk the Parameters or Variables bag and collect one entry per keyable

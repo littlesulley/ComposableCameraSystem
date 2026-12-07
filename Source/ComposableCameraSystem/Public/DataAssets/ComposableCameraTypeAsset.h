@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
 #include "GameplayTagContainer.h"
+#include "Core/ComposableCameraCompiledLayout.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
@@ -13,8 +14,6 @@
 class UComposableCameraCameraNodeBase;
 class UComposableCameraComputeNodeBase;
 class UComposableCameraTransitionBase;
-class AComposableCameraCameraBase;
-class AComposableCameraPlayerCameraManager;
 
 /**
  * Build status for camera type asset validation.
@@ -189,6 +188,25 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraInternalVariable
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Variable")
 	FText Tooltip;
+};
+
+/**
+ * Cooked compact record for a Variable Get -> Node Input Pin connection so
+ * editor-heavy VariableNodes (positions, GUIDs, setter UI state) stays editor-only.
+ */
+USTRUCT()
+struct FComposableCameraCompiledVariableRead
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FName VariableName;
+
+	UPROPERTY()
+	int32 RuntimeNodeIndex = INDEX_NONE;
+
+	UPROPERTY()
+	FName TargetPinName;
 };
 
 /**
@@ -466,18 +484,18 @@ public:
 	UPROPERTY()
 	TArray<FComposableCameraExecEntry> FullExecChain;
 
-	// --- Variable Graph Nodes (serialized by the editor) -------------------
-
-	/** Editor-only records describing each Get/Set variable graph node in the
-	 *  visual editor, along with the camera-node pins each one is wired to.
-	 *  The runtime doesn't consume these directly; they exist so the editor can
-	 *  round-trip the variable-node layout and wires. */
+	/** Cooked runtime projection of Get-variable wires lowered from VariableNodes at Build/Save time. */
 	UPROPERTY()
-	TArray<FComposableCameraVariableNodeRecord> VariableNodes;
+	TArray<FComposableCameraCompiledVariableRead> CompiledVariableReads;
 
 	// --- Editor-Only Data --------------------------------------------------
 
 #if WITH_EDITORONLY_DATA
+	/** Editor-only records describing each Get/Set variable graph node in the
+	 *  visual editor, along with the camera-node pins each one is wired to.
+	 *  Lowered into CompiledVariableReads for cooked runtime builds. */
+	UPROPERTY()
+	TArray<FComposableCameraVariableNodeRecord> VariableNodes;
 	/** Canvas positions of each camera graph node, parallel to NodeTemplates.
 	 *  NodeTemplatePositions[i] is the (X, Y) position of the graph node backed
 	 *  by NodeTemplates[i]. Written by SyncToTypeAsset and read by
@@ -574,9 +592,21 @@ public:
 #endif
 
 public:
+	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
+	virtual void PostLoad() override;
+
 	// --- Runtime API -------------------------------------------------------
 	/** Process-local invalidation for isolated Sequencer evaluators. Never an asset identity. */
 	uint32 GetEvaluationRevision() const { return EvaluationRevision; }
+
+	/** Return the up-to-date immutable compiled layout for fast activation and zero-lookup tick. */
+	TSharedRef<const FComposableCameraCompiledLayout> GetCompiledLayout() const;
+
+	/** Fast activation path: initializes OutDataBlock from pre-baked SeedStorage + applies caller overrides. */
+	void InstantiateCompiledDataBlock(
+		FComposableCameraRuntimeDataBlock& OutDataBlock,
+		const FComposableCameraParameterBlock& Parameters,
+		TSharedPtr<const FComposableCameraCompiledLayout>* OutLayout = nullptr) const;
 
 	/** Get the list of exposed parameters for K2Node / DataTable introspection. */
 	const TArray<FComposableCameraExposedParameter>& GetExposedParameters() const { return ExposedParameters; }
@@ -602,34 +632,23 @@ public:
 	 */
 	FComposableCameraRuntimeDataBlock BuildRuntimeDataLayout() const;
 
-	/**
-	 * Initialize a RuntimeDataBlock's exposed parameters and variable defaults.
-	 * Called after BuildRuntimeDataLayout() and before the camera starts ticking.
-	 */
-	void ApplyParameterBlock(FComposableCameraRuntimeDataBlock& DataBlock,
-							 const FComposableCameraParameterBlock& Parameters) const;
-
 	/** Refresh supplied exposed inputs on an existing evaluator. Internal variables
 	 *  and omitted exposed variables retain their runtime state. */
 	void ApplyParameterInputs(FComposableCameraRuntimeDataBlock& DataBlock,
 		const FComposableCameraParameterBlock& Parameters) const;
 
 private:
-	void ApplyParameterBlockInternal(FComposableCameraRuntimeDataBlock& DataBlock,
-		const FComposableCameraParameterBlock& Parameters, bool bInitializeVariables) const;
+	void ApplyParameterBlockInternal(
+		FComposableCameraRuntimeDataBlock& DataBlock,
+		const FComposableCameraParameterBlock& Parameters,
+		bool bInitializeVariables,
+		bool bWarnOnMissingRequired) const;
 public:
 
-	/** Apply delegate bindings from the parameter block to the camera's node UPROPERTYs.
-	 *
-	 *  Called after ApplyParameterBlock. Iterates exposed parameters that are
-	 *  Delegate-typed and, for each one that has an entry in
-	 *  Parameters.DelegateValues, writes the FScriptDelegate into the target
-	 *  node's FDelegateProperty via reflection.
-	 *
-	 *  Delegates cannot go through the data block (they're not POD) so this is
-	 *  a separate pass that operates directly on node instances. */
-	void ApplyDelegateBindings(class AComposableCameraCameraBase* Camera,
-							   const FComposableCameraParameterBlock& Parameters) const;
+	/** Apply delegate bindings from the parameter block to the camera's node UPROPERTYs. */
+	void ApplyDelegateBindings(
+		TConstArrayView<TObjectPtr<UComposableCameraCameraNodeBase>> InCameraNodes,
+		const FComposableCameraParameterBlock& Parameters) const;
 
 #if WITH_EDITOR
 	/**
@@ -710,7 +729,8 @@ public:
 	bool DeduplicateExposedNames();
 
 	// --- UObject Editor Interface ------------------------------------------
-	virtual void PostLoad() override;
+	void RebuildCompiledVariableReads();
+	virtual void PreSave(FObjectPreSaveContext SaveContext) override;
 	virtual void PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent) override;
 	virtual void PostEditUndo() override;
 #endif
@@ -719,5 +739,12 @@ public:
 
 	virtual FPrimaryAssetId GetPrimaryAssetId() const override;
 private:
+	FComposableCameraRuntimeDataBlock BuildRuntimeDataLayoutUncached() const;
+	TSharedRef<FComposableCameraCompiledLayout> CompileRuntimeLayoutInternal() const;
+#if WITH_EDITOR
+	uint64 ComputeAuthoringFingerprint() const;
+#endif
+
 	uint32 EvaluationRevision = 1;
+	mutable TSharedPtr<FComposableCameraCompiledLayout> CachedCompiledLayout;
 };

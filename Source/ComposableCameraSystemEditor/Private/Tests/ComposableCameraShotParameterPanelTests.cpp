@@ -73,7 +73,14 @@ bool FShotEditorCameraModesTest::RunTest(const FString&)
 	if (!TestEqual(TEXT("Camera mode control has only two labels"), Labels.Num(), 2)) return false;
 	TestTrue(TEXT("Compose remains first mode"), Labels[0].EqualTo(NSLOCTEXT("SShotEditorRoot", "ModeDrag", "Compose")));
 	TestTrue(TEXT("Inspect remains second mode"), Labels[1].EqualTo(NSLOCTEXT("SShotEditorRoot", "ModeFree", "Inspect")));
-	const auto Press = [&](FKey Key) { return Root->OnKeyDown(FGeometry(), FKeyEvent(Key, FModifierKeysState(), 0, false, 0, 0)).IsEventHandled(); };
+	const auto Press = [&](FKey Key)
+	{
+		const bool bHandled = Root->OnKeyDown(FGeometry(), FKeyEvent(Key, FModifierKeysState(), 0, false, 0, 0)).IsEventHandled();
+		Root->Invalidate(EInvalidateWidgetReason::Prepass);
+		Root->SlatePrepass();
+		return bHandled;
+	};
+	Root->SlatePrepass();
 	TestTrue(TEXT("Default mode remains Compose"), Modes->GetValue() == EShotEditorMode::Drag);
 	TestFalse(TEXT("Removed Preview shortcut is unhandled in Compose"), Press(EKeys::Three));
 	TestTrue(TEXT("Removed shortcut keeps Compose"), Modes->GetValue() == EShotEditorMode::Drag);
@@ -448,8 +455,15 @@ bool FShotEditorRetainedBooleanEnumRowsTest::RunTest(const FString&)
 			// Exercise the real generator's deferred editor tick; a panel-only tick misses native tree refreshes.
 			FTickableEditorObject::TickObjects(0.f);
 			Authoring->Tick(FGeometry(), 0., 0.f);
-			for (const auto& Panel : Panels) Panel->Tick(FGeometry(), 0., 0.f);
+			for (const auto& Panel : Panels)
+			{
+				Panel->Tick(FGeometry(), 0., 0.f);
+				Panel->Invalidate(EInvalidateWidgetReason::Prepass);
+				Panel->SlatePrepass();
+			}
 		}
+		Authoring->Invalidate(EInvalidateWidgetReason::Prepass);
+		Authoring->SlatePrepass();
 	};
 	const auto CheckRetained = [&]()
 	{
@@ -991,6 +1005,7 @@ bool FShotEditorSubjectCollectionTest::RunTest(const FString&)
 	if (!GEditor || GEditor->IsTransactionActive() || !FSlateApplication::IsInitialized()) return false;
 	TStrongObjectPtr<UComposableCameraShotAsset> Asset(NewObject<UComposableCameraShotAsset>(GetTransientPackage(), NAME_None, RF_Transactional));
 	Asset->Shot.Targets.SetNum(2); Asset->Shot.Targets.Shrink();
+	Asset->Shot.Targets[1].BoundsShape = EShotTargetBoundsShape::ManualExtent;
 	Asset->Shot.Targets[1].BoundsContributionWeight = .5f;
 	auto Session = MakeShared<FComposableCameraShotAuthoringSession>(); Session->Bind(&Asset->Shot, Asset.Get());
 	const auto Authoring = SNew(SShotEditorAuthoringPanel).Session(Session);
@@ -1011,6 +1026,7 @@ bool FShotEditorSubjectCollectionTest::RunTest(const FString&)
 	};
 	const auto Click = [&](const TSharedRef<SWidget>& Page, const TCHAR* Tag)
 	{
+		Authoring->SlatePrepass();
 		const auto Widget = FindTagged(Page, FName(Tag));
 		if (!TestTrue(TEXT("Production action button exists"), Widget.IsValid())) return false;
 		const auto Button = StaticCastSharedPtr<SButton>(Widget);
@@ -1401,13 +1417,16 @@ bool FShotEditorParameterPageContentsTest::RunTest(const FString&)
 			}
 		}
 	}
-	Authoring->SelectSubjectsForTesting();
+	Authoring->SelectCreateForTesting();
+	Authoring->Invalidate(EInvalidateWidgetReason::Prepass);
 	Authoring->SlatePrepass(1.f);
-	TestEqual(TEXT("Create page contains template configuration"), CountTags(Authoring).FindRef(FName(TEXT("ShotEditor.Template"))), 1);
+	TestEqual(TEXT("Create page contains template configuration"), CountTags(Authoring).FindRef(FName(TEXT("ShotEditor.TemplateChoice"))), 1);
 	Authoring->SelectSequenceForTesting();
+	Authoring->Invalidate(EInvalidateWidgetReason::Prepass);
 	Authoring->SlatePrepass(1.f);
 	TestEqual(TEXT("Sequence page contains its destination summary"), CountTags(Authoring).FindRef(FName(TEXT("ShotEditor.Destination"))), 1);
 	Authoring->SelectPresetsForTesting();
+	Authoring->Invalidate(EInvalidateWidgetReason::Prepass);
 	Authoring->SlatePrepass(1.f);
 	TestEqual(TEXT("Presets page contains apply/restore configuration"), CountTags(Authoring).FindRef(FName(TEXT("ShotEditor.Preset"))), 1);
 	TestEqual(TEXT("Navigation and mode changes retain authoring pages"), Authoring->GetPageBuildCountForTesting(), 1u);

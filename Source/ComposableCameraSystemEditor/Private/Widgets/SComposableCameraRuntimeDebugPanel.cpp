@@ -2,7 +2,6 @@
 
 #include "Widgets/SComposableCameraRuntimeDebugPanel.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraEditorStyle.h"
 #include "Editors/ComposableCameraNodeGraph.h"
 #include "Editors/ComposableCameraNodeGraphNode.h"

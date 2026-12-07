@@ -1134,7 +1134,7 @@ TSharedRef<SWidget> SShotEditorRoot::BuildTopBar()
 			.AutoWidth()
 			.VAlign(VAlign_Center)
 			.Padding(0.f, 0.f, 8.f, 0.f)
-			[SAssignNew(HistoryCombo, SComboButton)
+			[SNew(SComboButton)
 				.ToolTipText(LOCTEXT("HistoryTooltip",
 					"Reopen a recently edited Shot or camera instance. The last 20 sources are saved "
 					"for this project across editor restarts, newest first."))

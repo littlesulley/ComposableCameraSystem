@@ -1,10 +1,15 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Actions/ComposableCameraActionBase.h"
-#include "Cameras/ComposableCameraCameraBase.h"
-#include "Core/ComposableCameraPlayerCameraManager.h"
 
-bool UComposableCameraActionBase::OnCanExecute(float DeltaTime, const FComposableCameraPose& /*CurrentCameraPose*/)
+#include "Core/ComposableCameraInstance.h"
+#include "Core/ComposableCameraPlayerCameraManager.h"
+#include "Engine/LocalPlayer.h"
+#include "EnhancedInputSubsystems.h"
+#include "EnhancedPlayerInput.h"
+#include "GameFramework/PlayerController.h"
+
+bool UComposableCameraActionBase::OnCanExecute(float DeltaTime)
 {
 	bConditionCheckedThisUpdate = false;
 	bCanExecuteCondition = true;
@@ -39,11 +44,11 @@ bool UComposableCameraActionBase::OnCanExecute(float DeltaTime, const FComposabl
 	return bCanExecuteInstantThisTick && bCanExecuteDurationThisTick && bCanExecuteManulThisTick;
 }
 
-void UComposableCameraActionBase::ExecuteForCamera(AComposableCameraCameraBase* Camera,
+void UComposableCameraActionBase::ExecuteForCamera(UComposableCameraInstance* Camera,
 	float DeltaTime, const FComposableCameraPose& CurrentCameraPose,
 	FComposableCameraPose& OutCameraPose)
 {
-	if (!IsValid(Camera) || !IsValid(PlayerCameraManager)
+	if (!IsValid(Camera) || Camera->IsRetired() || !IsValid(PlayerCameraManager)
 		|| !PlayerCameraManager->GetCameraActions().Contains(this))
 	{
 		return;
@@ -75,4 +80,61 @@ void UComposableCameraActionBase::ExecuteForCamera(AComposableCameraCameraBase* 
 	{
 		OnExecute(DeltaTime, CurrentCameraPose, OutCameraPose);
 	}
+}
+
+UEnhancedInputLocalPlayerSubsystem* UComposableCameraActionBase::ResolveInputSubsystem()
+{
+	if (!IsValid(PlayerCameraManager))
+	{
+		CachedSubsystem.Reset();
+		CachedLocalPlayer.Reset();
+		return nullptr;
+	}
+	APlayerController* PC = PlayerCameraManager->GetOwningPlayerController();
+	if (!IsValid(PC))
+	{
+		CachedSubsystem.Reset();
+		CachedLocalPlayer.Reset();
+		return nullptr;
+	}
+	ULocalPlayer* LP = PC->GetLocalPlayer();
+	if (!IsValid(LP))
+	{
+		CachedSubsystem.Reset();
+		CachedLocalPlayer.Reset();
+		return nullptr;
+	}
+
+	if (CachedLocalPlayer.Get() != LP)
+	{
+		CachedSubsystem.Reset();
+		CachedLocalPlayer = LP;
+	}
+
+	if (UEnhancedInputLocalPlayerSubsystem* Cached = CachedSubsystem.Get())
+	{
+		return Cached;
+	}
+
+	UEnhancedInputLocalPlayerSubsystem* Subsystem =
+		ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(LP);
+	CachedSubsystem = Subsystem;
+	return Subsystem;
+}
+
+bool UComposableCameraActionBase::HasNonZero2DActionInput(const UInputAction* InputAction)
+{
+	if (!InputAction)
+	{
+		return false;
+	}
+	if (UEnhancedInputLocalPlayerSubsystem* Subsystem = ResolveInputSubsystem())
+	{
+		if (UEnhancedPlayerInput* PlayerInput = Subsystem->GetPlayerInput())
+		{
+			const FInputActionValue Value = PlayerInput->GetActionValue(InputAction);
+			return Value.Get<FVector2D>() != FVector2D::ZeroVector;
+		}
+	}
+	return false;
 }

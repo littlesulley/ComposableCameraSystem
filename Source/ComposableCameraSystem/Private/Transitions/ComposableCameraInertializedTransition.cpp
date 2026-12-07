@@ -7,8 +7,6 @@
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
-#include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "SceneManagement.h"   // SDPG_Foreground
 
@@ -29,7 +27,6 @@ namespace
 }
 #endif
 
-template struct ComposableCameraInitializer<FVector, ComposableCameraPositionalInertializer>;
 template struct ComposableCameraInitializer<FVector, ComposableCameraIndependentPositionalInertializer>;
 template struct ComposableCameraInitializer<FRotator, ComposableCameraRotationalInertializer>;
 
@@ -79,7 +76,7 @@ FComposableCameraPose UComposableCameraInertializedTransition::OnEvaluate_Implem
                                                                                          const FComposableCameraPose& CurrentTargetPose)
 {
 	const float BlendDuration = TransitionTime - RemainingTime;
-	const float BlendPct = BlendDuration / TransitionTime;
+	const float BlendPct = (TransitionTime > UE_KINDA_SMALL_NUMBER) ? (BlendDuration / TransitionTime) : 1.f;
 	Percentage = BlendPct;
 
 	// Blend ALL pose fields (FOV, physical camera, projection, etc.) using the shared rule.
@@ -121,29 +118,37 @@ float UComposableCameraInertializedTransition::GetActualBlendTime(float InDeltaT
 {
 	if (bAutoTransitionTime)
 	{
+		if (MaxAcceleration <= UE_KINDA_SMALL_NUMBER)
+		{
+			return FMath::Max(TransitionTime, UE_KINDA_SMALL_NUMBER);
+		}
+
 		auto [Velocity, Length] = [&]() -> auto
 		{
-			FVector LastCameraLocation = LastSourceCameraPose.Position;
-			FVector ThisCameraLocation = ThisSourceCameraPose.Position;
+			const FVector LastCameraLocation = LastSourceCameraPose.Position;
+			const FVector ThisCameraLocation = ThisSourceCameraPose.Position;
 			FVector InitialDirection = ThisCameraLocation - CurrentTargetPose.Position;
-			FVector PreviousDirection = LastCameraLocation - CurrentTargetPose.Position;
-			float InitialMagnitude = InitialDirection.Length();
+			const FVector PreviousDirection = LastCameraLocation - CurrentTargetPose.Position;
+			const float InitialMagnitude = InitialDirection.Length();
 			InitialDirection.Normalize();
-			float PreviousMagnitude = PreviousDirection.Dot(InitialDirection);
-			float InitialVelocity = (InitialMagnitude - PreviousMagnitude) / InDeltaTime;
+			const float PreviousMagnitude = PreviousDirection.Dot(InitialDirection);
+			const float InitialVelocity = (InDeltaTime > UE_KINDA_SMALL_NUMBER)
+				? ((InitialMagnitude - PreviousMagnitude) / InDeltaTime)
+				: 0.f;
 			return std::pair{ InitialVelocity, InitialMagnitude };
 		}();
 
 		float AutoBlendTime = 1.f;
-		float Sqrt = 64 * Velocity + 80 * MaxAcceleration * Length;
-		if (Sqrt >= 0)
+		const float VelocitySqTerm = 64.f * Velocity * Velocity;
+		float Discriminant = VelocitySqTerm + 80.f * MaxAcceleration * Length;
+		if (Discriminant >= 0.f)
 		{
-			AutoBlendTime = FMath::Max(AutoBlendTime, (8 * Velocity + FMath::Sqrt(Sqrt)) / (2 * MaxAcceleration));
+			AutoBlendTime = FMath::Max(AutoBlendTime, (8.f * Velocity + FMath::Sqrt(Discriminant)) / (2.f * MaxAcceleration));
 		}
-		Sqrt = 64 * Velocity - 80 * MaxAcceleration * Length;
-		if (Sqrt >= 0)
+		Discriminant = VelocitySqTerm - 80.f * MaxAcceleration * Length;
+		if (Discriminant >= 0.f)
 		{
-			AutoBlendTime = FMath::Max(AutoBlendTime, (-8 * Velocity + FMath::Sqrt(Sqrt)) / (2 * MaxAcceleration));
+			AutoBlendTime = FMath::Max(AutoBlendTime, (-8.f * Velocity + FMath::Sqrt(Discriminant)) / (2.f * MaxAcceleration));
 		}
 
 		return AutoBlendTime;

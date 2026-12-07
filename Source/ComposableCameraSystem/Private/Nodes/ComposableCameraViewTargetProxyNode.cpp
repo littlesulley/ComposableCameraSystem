@@ -6,7 +6,6 @@
 
 void UComposableCameraViewTargetProxyNode::SetViewTargetActor(AActor* InActor)
 {
-	ViewTargetActor = InActor;
 	CachedCameraComponent = InActor ? InActor->FindComponentByClass<UCameraComponent>() : nullptr;
 }
 
@@ -41,22 +40,28 @@ void UComposableCameraViewTargetProxyNode::OnTickNode_Implementation(float Delta
 	OutCameraPose.OrthoNearClipPlane = ViewInfo.OrthoNearClipPlane;
 	OutCameraPose.OrthoFarClipPlane = ViewInfo.OrthoFarClipPlane;
 
-	// These view properties are component-owned in CCS. Keep the proxy's
-	// component current, including zero PP weight and a removed axis override.
-	if (OwningCamera)
+	// These view properties live on LensViewConfig (mirrored onto the proxy's
+	// UCameraComponent when backed by an actor), including zero PP weight and a removed axis override.
+	FComposableCameraLensViewConfig LensConfig = GetLensViewConfig();
+	LensConfig.AspectRatio = ViewInfo.AspectRatio;
+	LensConfig.PostProcessBlendWeight = ViewInfo.PostProcessBlendWeight;
+	LensConfig.bConstrainAspectRatio = ViewInfo.bConstrainAspectRatio;
+	LensConfig.bOverrideAspectRatioAxisConstraint = ViewInfo.AspectRatioAxisConstraint.IsSet();
+	if (ViewInfo.AspectRatioAxisConstraint.IsSet())
 	{
-		UCameraComponent* ProxyComponent = OwningCamera->GetCameraComponent();
-		ProxyComponent->AspectRatio = ViewInfo.AspectRatio;
-		ProxyComponent->PostProcessBlendWeight = ViewInfo.PostProcessBlendWeight;
-		ProxyComponent->bOverrideAspectRatioAxisConstraint = ViewInfo.AspectRatioAxisConstraint.IsSet();
-		if (ViewInfo.AspectRatioAxisConstraint.IsSet())
-		{
-			ProxyComponent->AspectRatioAxisConstraint = ViewInfo.AspectRatioAxisConstraint.GetValue();
-		}
+		LensConfig.AspectRatioAxisConstraint = ViewInfo.AspectRatioAxisConstraint.GetValue();
 	}
+	SetLensViewConfig(LensConfig);
 
 	// This proxy replaces the source view each frame. Assignment also removes
 	// override flags that the source disabled since the previous frame.
 	// CineCameraComponent's GetCameraView already bakes DoF/exposure into PP.
-	OutCameraPose.PostProcessSettings = ViewInfo.PostProcessSettings;
+	if (ViewInfo.PostProcessBlendWeight > 0.f)
+	{
+		OutCameraPose.SetPostProcessSettings(ViewInfo.PostProcessSettings);
+	}
+	else
+	{
+		OutCameraPose.ClearPostProcessSettings();
+	}
 }

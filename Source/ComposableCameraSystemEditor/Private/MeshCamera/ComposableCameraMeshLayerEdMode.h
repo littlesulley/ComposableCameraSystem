@@ -131,7 +131,8 @@ private:
 	void RefreshPendingSaveState();
 	AComposableCameraMeshSurfaceStorageActor* FindStorageActor() const;
 	AComposableCameraMeshSurfaceStorageActor* FindOrCreateStorageActor();
-	bool UpdateHoverHit(FEditorViewportClient* ViewportClient);
+	bool UpdateHoverHit(FEditorViewportClient* ViewportClient, bool bForceTrace = false);
+	void InvalidateHoverRayCache() { bHoverRayCacheValid = false; }
 	/** Resolve by owning Layer GUID, never by whichever row happens to be selected. */
 	bool TraceLayerSurface(const UWorld& World, const FGuid& LayerId, const FVector& Start, const FVector& End,
 		const FCollisionQueryParams& QueryParams, FHitResult& OutHit) const;
@@ -217,6 +218,13 @@ private:
 	FGuid PreviewRevision;
 	bool bHistoricalPreview = false;
 	FHitResult HoverHit;
+	TWeakObjectPtr<const UWorld> LastHoverWorld;
+	FVector LastHoverRayOrigin = FVector::ZeroVector;
+	FVector LastHoverRayDirection = FVector::ZeroVector;
+	FGuid LastHoverLayerId;
+	ECollisionChannel LastHoverTraceChannel = ECC_MAX;
+	double LastHoverMinNormalZ = -2.0;
+	bool bHoverRayCacheValid = false;
 	FHitResult ShapeStartHit;
 	FGuid ShapeLayerId;
 	TArray<FVector2D> ShapePoints;

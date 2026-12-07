@@ -213,8 +213,7 @@ bool UComposableCameraNodeGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGr
 	// though the underlying node state is already clean.
 	if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(OutputPin->GetOwningNode()->GetGraph()))
 	{
-		NodeGraph->SyncToTypeAsset();
-		NodeGraph->NotifyGraphChanged();
+		NodeGraph->SyncAndNotifyGraphChanged();
 	}
 
 	return true;
@@ -235,8 +234,7 @@ void UComposableCameraNodeGraphSchema::BreakSinglePinLink(UEdGraphPin* SourcePin
 	{
 		if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(AnyPin->GetOwningNode()->GetGraph()))
 		{
-			NodeGraph->SyncToTypeAsset();
-			NodeGraph->NotifyGraphChanged();
+			NodeGraph->SyncAndNotifyGraphChanged();
 		}
 	}
 }
@@ -249,8 +247,7 @@ void UComposableCameraNodeGraphSchema::BreakPinLinks(UEdGraphPin& TargetPin, boo
 	{
 		if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(TargetPin.GetOwningNode()->GetGraph()))
 		{
-			NodeGraph->SyncToTypeAsset();
-			NodeGraph->NotifyGraphChanged();
+			NodeGraph->SyncAndNotifyGraphChanged();
 		}
 	}
 }
@@ -261,8 +258,7 @@ void UComposableCameraNodeGraphSchema::BreakNodeLinks(UEdGraphNode& TargetNode) 
 
 	if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(TargetNode.GetGraph()))
 	{
-		NodeGraph->SyncToTypeAsset();
-		NodeGraph->NotifyGraphChanged();
+		NodeGraph->SyncAndNotifyGraphChanged();
 	}
 }
 
@@ -369,16 +365,20 @@ struct FComposableCameraNodeGraphSchemaAction_NewVariableNode: public FEdGraphSc
 				PreferredTarget = NewVarNode->FindPin(UComposableCameraVariableGraphNode::PN_Value);
 			}
 
+			bool bAutoConnected = false;
 			if (PreferredTarget)
 			{
-				ParentGraph->GetSchema()->TryCreateConnection(FromPin, PreferredTarget);
+				bAutoConnected = ParentGraph->GetSchema()->TryCreateConnection(FromPin, PreferredTarget);
+			}
+			if (bAutoConnected)
+			{
+				return NewVarNode;
 			}
 		}
 
 		if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(ParentGraph))
 		{
-			NodeGraph->SyncToTypeAsset();
-			NodeGraph->NotifyGraphChanged();
+			NodeGraph->SyncAndNotifyGraphChanged();
 		}
 
 		return NewVarNode;
@@ -804,14 +804,18 @@ void UComposableCameraNodeGraphSchema::BuildNodeContextMenuActions(UToolMenu* Me
 			{
 				if (ClickedNode && ClickedNode->CanUserDeleteNode())
 				{
+					const FScopedTransaction Transaction(LOCTEXT("DeleteNodeTransaction", "Delete Node"));
 					UEdGraph* Graph = ClickedNode->GetGraph();
+					if (Graph)
+					{
+						Graph->Modify();
+					}
 					UEdGraphNode* MutableNode = const_cast<UEdGraphNode*>(ClickedNode);
 					MutableNode->Modify();
 					MutableNode->DestroyNode();
 					if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(Graph))
 					{
-						NodeGraph->SyncToTypeAsset();
-						NodeGraph->NotifyGraphChanged();
+						NodeGraph->SyncAndNotifyGraphChanged();
 					}
 				}
 			}),

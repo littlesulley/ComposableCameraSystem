@@ -581,6 +581,19 @@ void FComposableCameraShotAuthoringSession::Tick()
 	}
 }
 
+namespace
+{
+	FName FindSubjectActorInputName(const FGuid& SubjectId)
+	{
+		if (!SubjectId.IsValid())
+		{
+			return NAME_None;
+		}
+		const FString PathStr = FString::Printf(TEXT("Shot.Targets.%s.Target.Actor"), *SubjectId.ToString(EGuidFormats::Digits));
+		return FName(*PathStr, FNAME_Find);
+	}
+}
+
 void FComposableCameraShotAuthoringSession::EnsureScratch()
 {
 	if (GetShot()) return;
@@ -686,8 +699,11 @@ bool FComposableCameraShotAuthoringSession::AppendTargets(TConstArrayView<AActor
 		Values->EnsureSubjectIdentities(); Values->RefreshSubjectSlots();
 		for (int32 Offset = 0; Offset < InstanceBindings.Num(); ++Offset)
 		{
-			const FName Path(*(TEXT("Shot.Targets.") + Values->Shot.Targets[FirstIndex + Offset].SubjectId.ToString(EGuidFormats::Digits) + TEXT(".Target.Actor")));
-			for (auto& Slot : Values->Subjects) if (Slot.Input == Path) Slot.Binding = InstanceBindings[Offset];
+			const FName Path = FindSubjectActorInputName(Values->Shot.Targets[FirstIndex + Offset].SubjectId);
+			if (!Path.IsNone())
+			{
+				for (auto& Slot : Values->Subjects) if (Slot.Input == Path) Slot.Binding = InstanceBindings[Offset];
+			}
 		}
 	}
 	Changed(true);
@@ -728,8 +744,11 @@ FMovieSceneObjectBindingID FComposableCameraShotAuthoringSession::GetTargetBindi
 {
 	if (const auto* Values = GetInstanceValues(); Values && Values->Shot.Targets.IsValidIndex(Index))
 	{
-		const FName Path(*FString::Printf(TEXT("Shot.Targets.%s.Target.Actor"), *Values->Shot.Targets[Index].SubjectId.ToString(EGuidFormats::Digits)));
-		for (const auto& Subject : Values->Subjects) if (Subject.Input == Path) return Subject.Binding;
+		const FName Path = FindSubjectActorInputName(Values->Shot.Targets[Index].SubjectId);
+		if (!Path.IsNone())
+		{
+			for (const auto& Subject : Values->Subjects) if (Subject.Input == Path) return Subject.Binding;
+		}
 	}
 	if (const auto* Section = GetSection())
 		for (const auto& Override : Section->TargetActorOverrides)
@@ -761,8 +780,11 @@ bool FComposableCameraShotAuthoringSession::SetTargetBinding(int32 Index, const 
 	if (auto* Values = GetInstanceValues())
 	{
 		Values->EnsureSubjectIdentities(); Values->RefreshSubjectSlots();
-		const FName Path(*FString::Printf(TEXT("Shot.Targets.%s.Target.Actor"), *Shot->Targets[Index].SubjectId.ToString(EGuidFormats::Digits)));
-		for (auto& Subject : Values->Subjects) if (Subject.Input == Path) Subject.Binding = Binding;
+		const FName Path = FindSubjectActorInputName(Shot->Targets[Index].SubjectId);
+		if (!Path.IsNone())
+		{
+			for (auto& Subject : Values->Subjects) if (Subject.Input == Path) Subject.Binding = Binding;
+		}
 		Shot->Targets[Index].Target.Actor.Reset();
 		Shot->Targets[Index].CachedBoundsMeshComponent.Reset();
 		Shot->Targets[Index].CachedBoundsSourceComponentName = NAME_None;
@@ -805,8 +827,11 @@ bool FComposableCameraShotAuthoringSession::SetTargetActor(int32 Index, AActor* 
 		if (Actor && !ResolveSubjectBinding(*Seq, Actor, true, Binding, Reason)) { EndEdit(); return false; }
 		auto* Values = GetInstanceValues();
 		Values->EnsureSubjectIdentities(); Values->RefreshSubjectSlots();
-		const FName Path(*(TEXT("Shot.Targets.") + Shot->Targets[Index].SubjectId.ToString(EGuidFormats::Digits) + TEXT(".Target.Actor")));
-		for (auto& Slot : Values->Subjects) if (Slot.Input == Path) Slot.Binding = Binding;
+		const FName Path = FindSubjectActorInputName(Shot->Targets[Index].SubjectId);
+		if (!Path.IsNone())
+		{
+			for (auto& Slot : Values->Subjects) if (Slot.Input == Path) Slot.Binding = Binding;
+		}
 		Shot->Targets[Index].Target.Actor.Reset();
 		Shot->Targets[Index].CachedBoundsMeshComponent.Reset();
 		Shot->Targets[Index].CachedBoundsSourceComponentName = NAME_None;
@@ -861,41 +886,6 @@ bool FComposableCameraShotAuthoringSession::MoveTarget(int32 From, int32 To)
 	Changed(true);
 	EndEdit();
 	return true;
-}
-
-bool FComposableCameraShotAuthoringSession::SwapSubjects()
-{
-	FComposableCameraShot* Shot = GetShot();
-	if (!CanEdit() || !Shot || Shot->Targets.Num() != 2) return false;
-	BeginEdit(LOCTEXT("Swap", "Swap Shot Subjects A and B"));
-	Shot->Targets.Swap(0, 1); // Roles stay fixed; actors take the opposite role.
-	if (UMovieSceneComposableCameraShotSection* Section = GetSection())
-	{
-		for (FComposableCameraShotTargetActorOverride& Override : Section->TargetActorOverrides)
-			if (Override.TargetIndex == 0 || Override.TargetIndex == 1) Override.TargetIndex = 1 - Override.TargetIndex;
-	}
-	Changed(true);
-	EndEdit();
-	return true;
-}
-
-void FComposableCameraShotAuthoringSession::Mirror()
-{
-	if (!CanEdit()) return;
-	if (FComposableCameraShot* Shot = GetShot())
-	{
-		BeginEdit(LOCTEXT("Mirror", "Mirror Shot Composition"));
-		Shot->Placement.LocalCameraDirection.X = FMath::UnwindDegrees(-Shot->Placement.LocalCameraDirection.X);
-		Shot->Placement.ScreenPosition.X *= -1.f;
-		Shot->Aim.ScreenPosition.X *= -1.f;
-		Shot->Roll *= -1.f;
-		Swap(Shot->Aim.AimZones.DeadZone.Left, Shot->Aim.AimZones.DeadZone.Right);
-		Swap(Shot->Aim.AimZones.SoftZone.Left, Shot->Aim.AimZones.SoftZone.Right);
-		Swap(Shot->Placement.PlacementZones.DeadZone.Left, Shot->Placement.PlacementZones.DeadZone.Right);
-		Swap(Shot->Placement.PlacementZones.SoftZone.Left, Shot->Placement.PlacementZones.SoftZone.Right);
-		Changed();
-		EndEdit();
-	}
 }
 
 bool FComposableCameraShotAuthoringSession::ApplyPreset(UComposableCameraShotAsset* Preset, FString& Reason)

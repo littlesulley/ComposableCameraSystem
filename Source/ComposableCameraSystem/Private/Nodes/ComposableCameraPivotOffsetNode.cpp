@@ -9,7 +9,6 @@
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -36,9 +35,8 @@ void UComposableCameraPivotOffsetNode::OnInitialize_Implementation()
 	const FComposableCameraPose CurrentCameraPose = OwningPlayerCameraManager
 		? OwningPlayerCameraManager->GetCurrentCameraPose()
 		: FComposableCameraPose{};
-	// Auto-resolve has not yet written into the pin-matched UPROPERTYs at Initialize
-	// time, so read the pin explicitly via the fallback-aware GetInputPinValue path.
-	UpdatePivotOffset(GetInputPinValue<FVector>("PivotPosition"), CurrentCameraPose);
+	// InitializeForEvaluator already ran ResolveAllInputPins() before OnInitialize.
+	UpdatePivotOffset(PivotPosition, CurrentCameraPose);
 }
 
 void UComposableCameraPivotOffsetNode::OnTickNode_Implementation(float DeltaTime,
@@ -118,6 +116,56 @@ void UComposableCameraPivotOffsetNode::GetPinDeclarations_Implementation(
 		Pin.DefaultValueString = PivotPosition.ToString();
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "PivotPosInTooltip",
 			"The pivot position to apply offset to.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: space in which PivotOffset is applied.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = "PivotOffsetType";
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "PivotOffsetType_In", "Pivot Offset Type");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Enum;
+		Pin.EnumType = StaticEnum<ECameraPivotOffset>();
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = Pin.EnumType
+			? Pin.EnumType->GetNameStringByValue(static_cast<int64>(PivotOffsetType))
+			: FString();
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "PivotOffsetType_InTooltip",
+			"In which space to apply the pivot offset: world, actor-local, or camera space.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: actor source for ActorLocalSpace.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = "ActorForLocalSpaceSource";
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "ActorForLocalSpaceSource_In", "Actor For Local Space Source");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Enum;
+		Pin.EnumType = StaticEnum<EComposableCameraActorInputSource>();
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = Pin.EnumType
+			? Pin.EnumType->GetNameStringByValue(static_cast<int64>(ActorForLocalSpaceSource))
+			: FString();
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "ActorForLocalSpaceSource_InTooltip",
+			"Selects whether the local-space actor comes from the controller's controlled pawn or an explicit actor.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: explicit actor for ActorLocalSpace.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = "ActorForLocalSpace";
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "ActorForLocalSpace_In", "Actor For Local Space");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Actor;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "ActorForLocalSpace_InTooltip",
+			"Explicit actor determining local space when PivotOffsetType is ActorLocalSpace.");
 		OutPins.Add(Pin);
 	}
 

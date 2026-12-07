@@ -33,10 +33,22 @@ class UComposableCameraTestTransition : public UComposableCameraTransitionBase
 	GENERATED_BODY()
 
 public:
+	UComposableCameraTestTransition()
+	{
+		// Controllable test transition: stays active until SetFinished(true) is called.
+		TransitionTime = 1000.f;
+		RemainingTime = 1000.f;
+	}
+
 	/** Manually mark the transition as finished. */
 	void SetFinished(bool bInFinished)
 	{
 		bFinished = bInFinished;
+		if (!bInFinished && RemainingTime <= 0.f)
+		{
+			TransitionTime = 1000.f;
+			RemainingTime = 1000.f;
+		}
 	}
 
 	AComposableCameraPlayerCameraManager* GetCachedPlayerCameraManagerForTest() const

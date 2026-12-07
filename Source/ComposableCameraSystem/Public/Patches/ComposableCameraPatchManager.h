@@ -4,7 +4,6 @@
 
 #include "CoreMinimal.h"
 #include "UObject/Object.h"
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Patches/ComposableCameraPatchTypes.h"
 #include "ComposableCameraPatchManager.generated.h"
@@ -12,6 +11,7 @@
 class UComposableCameraPatchTypeAsset;
 class UComposableCameraPatchHandle;
 class UComposableCameraPatchInstance;
+struct FComposableCameraPose;
 
 /**
  * Director-scoped owner of active Camera Patches.
@@ -122,11 +122,6 @@ public:
 		const FComposableCameraParameterBlock& Parameters);
 
 	int32 GetActivePatchCount() const { return ActivePatches.Num(); }
-
-	const TArray<TObjectPtr<UComposableCameraPatchInstance>>& GetActivePatches() const
-	{
-		return ActivePatches;
-	}
 
 	/** Capture the current ActivePatches array as a value-type snapshot consumed by
 	 *  the debug HUD / dump commands. Walks ActivePatches in iteration order

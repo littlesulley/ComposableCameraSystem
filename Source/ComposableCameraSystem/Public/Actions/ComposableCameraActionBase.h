@@ -8,7 +8,10 @@
 #include "ComposableCameraActionBase.generated.h"
 
 class AComposableCameraPlayerCameraManager;
-class AComposableCameraCameraBase;
+class UEnhancedInputLocalPlayerSubsystem;
+class UInputAction;
+class ULocalPlayer;
+class UComposableCameraInstance;
 class UComposableCameraCameraNodeBase;
 struct FComposableCameraPose;
 
@@ -80,10 +83,9 @@ public:
 
 public:
 	// Advance frame-based expiration. Pose-dependent Condition is checked at the
-	// camera execution hook, where the local pose is available. The pose
-	// parameter remains for existing C++ callers; it is not read here.
-	bool OnCanExecute(float DeltaTime, const FComposableCameraPose& CurrentCameraPose);
-	void ExecuteForCamera(AComposableCameraCameraBase* Camera, float DeltaTime,
+	// camera execution hook, where the local pose is available.
+	bool OnCanExecute(float DeltaTime);
+	void ExecuteForCamera(UComposableCameraInstance* Camera, float DeltaTime,
 		const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose);
 	
 	// Predicate checked once per PCM update at this action's hook. Persistent
@@ -111,7 +113,7 @@ public:
 	bool bOnlyForCurrentCamera { true };
 
 	UPROPERTY(BlueprintReadOnly, Category = "Action")
-	AComposableCameraPlayerCameraManager* PlayerCameraManager{};
+	TObjectPtr<AComposableCameraPlayerCameraManager> PlayerCameraManager { nullptr };
 
 	/** Time since this action began ticking, in seconds. Only meaningful when
 	 *  ExpirationType has the Duration bit set (Duration expiration fires
@@ -121,7 +123,17 @@ public:
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Action")
 	float GetElapsedTime() const { return ElapsedTime; }
 
+protected:
+	/** Walk PCM -> OwningPC -> LocalPlayer with per-link IsValid and controller-swap cache invalidation. */
+	UEnhancedInputLocalPlayerSubsystem* ResolveInputSubsystem();
+
+	/** True when InputAction resolves to a non-zero 2D look axis vector on the owning local player. */
+	bool HasNonZero2DActionInput(const UInputAction* InputAction);
+
 private:
+	TWeakObjectPtr<UEnhancedInputLocalPlayerSubsystem> CachedSubsystem;
+	TWeakObjectPtr<ULocalPlayer> CachedLocalPlayer;
+
 	bool bCanExecuteInstant { true };
 	bool bCanExecuteDuration { true };
 	bool bCanExecuteManual { true };

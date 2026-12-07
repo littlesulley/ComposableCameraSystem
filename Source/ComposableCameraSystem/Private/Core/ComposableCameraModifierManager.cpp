@@ -3,9 +3,13 @@
 #include "Core/ComposableCameraModifierManager.h"
 
 #include "ComposableCameraSystemModule.h"   // STATGROUP_CCS
+#include "Core/ComposableCameraEvaluator.h"
+#include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraModifierDataAsset.h"
 #include "Modifiers/ComposableCameraModifierBase.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
+
+using namespace ComposableCameraModifier;
 
 namespace
 {
@@ -199,26 +203,32 @@ void UComposableCameraModifierManager::RemoveModifier(UComposableCameraNodeModif
 DECLARE_CYCLE_STAT(TEXT("ModifierManager UpdateEffective"), STAT_CCS_ModifierManager_UpdateEffectiveModifiers, STATGROUP_CCS);
 
 FComposableCameraModifierUpdateResult
-UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffectiveModifiers(AComposableCameraCameraBase* Camera)
+UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffectiveModifiers(UComposableCameraInstance* Camera)
+{
+	if (!Camera)
+	{
+		return FComposableCameraModifierUpdateResult{};
+	}
+	return UpdateEffectiveModifiers(Camera->GetEvaluator());
+}
+
+FComposableCameraModifierUpdateResult
+UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffectiveModifiers(FComposableCameraEvaluator& Evaluator)
 {
 	SCOPE_CYCLE_COUNTER(STAT_CCS_ModifierManager_UpdateEffectiveModifiers);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_ModifierManager_UpdateEffectiveModifiers);
 
 	FComposableCameraModifierUpdateResult Result;
-	if (!Camera)
-	{
-		return Result;
-	}
 
 	// Build new effective camera modifiers.
 	T_EffectiveModifier NewEffectiveModifiers {};
-	SelectBestModifiers(ModifierData, Camera->CameraTags, NewEffectiveModifiers);
+	SelectBestModifiers(ModifierData, Evaluator.CameraTags, NewEffectiveModifiers);
 
 	// Filter invalid for camera node ownership
 	TArray<T_NodeClass> RemovalKeys;
 	for (const auto& NodeModifier : NewEffectiveModifiers)
 	{
-		if (!Camera->GetNodeByClass(NodeModifier.Key))
+		if (!Evaluator.GetNodeByClass(NodeModifier.Key))
 		{
 			RemovalKeys.Add(NodeModifier.Key);
 		}
@@ -229,16 +239,11 @@ UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffective
 	}
 	
 	int32 BestCameraTransitionPriority = TNumericLimits<int32>::Lowest();
-	int32 BestModifierTransitionPriority = TNumericLimits<int32>::Lowest();
 	uint64 BestCameraTransitionOrder = 0;
-	uint64 BestModifierTransitionOrder = 0;
 	bool bBestCameraTransitionEntering = false;
-	bool bBestModifierTransitionEntering = false;
 
-	auto ConsiderChange = [&Result, Camera, &BestCameraTransitionPriority,
-		&BestModifierTransitionPriority, &BestCameraTransitionOrder,
-		&BestModifierTransitionOrder, &bBestCameraTransitionEntering,
-		&bBestModifierTransitionEntering](
+	auto ConsiderChange = [&Result, &Evaluator, &BestCameraTransitionPriority,
+		&BestCameraTransitionOrder, &bBestCameraTransitionEntering](
 			const FModifierEntry& Entry,
 			bool bEntering,
 			FName PropertyName)
@@ -275,30 +280,12 @@ UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffective
 					: Entry.Asset->OverrideExitTransition.Get();
 				if (!Result.CameraTransition)
 				{
-					Result.CameraTransition = Camera->EnterTransition;
+					Result.CameraTransition = Evaluator.EnterTransition;
 				}
 				BestCameraTransitionPriority = Entry.Asset->Priority;
 				BestCameraTransitionOrder = Entry.RegistrationOrder;
 				bBestCameraTransitionEntering = bEntering;
 			}
-			return;
-		}
-
-		const bool bHigherRank =
-			Entry.Asset->Priority > BestModifierTransitionPriority
-				|| (Entry.Asset->Priority == BestModifierTransitionPriority
-					&& ((bEntering && !bBestModifierTransitionEntering)
-						|| (bEntering == bBestModifierTransitionEntering
-							&& Entry.RegistrationOrder
-								> BestModifierTransitionOrder)));
-		if (bHigherRank)
-		{
-			Result.ModifierTransition = bEntering
-				? Entry.Asset->OverrideEnterValueTransition.Get()
-				: Entry.Asset->OverrideExitValueTransition.Get();
-			BestModifierTransitionPriority = Entry.Asset->Priority;
-			BestModifierTransitionOrder = Entry.RegistrationOrder;
-			bBestModifierTransitionEntering = bEntering;
 		}
 	};
 

@@ -12,7 +12,6 @@
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -40,6 +39,8 @@ void UComposableCameraVolumeConstraintNode::OnInitialize_Implementation()
 	ClampInterpolatorZ_T = IsValid(ClampInterpolator) ? ClampInterpolator->BuildDoubleInterpolator() : nullptr;
 
 	bHasSeededSmoothing = false;
+	bSmoothingActive = false;
+	bLoggedInvalidVolume = false;
 	LastSmoothedPosition = FVector::ZeroVector;
 }
 
@@ -73,15 +74,16 @@ void UComposableCameraVolumeConstraintNode::OnTickNode_Implementation(
 	bool bAlreadyInside = false;
 	const FVector Target = NearestPointInVolume(Volume, UpstreamPos, bAlreadyInside);
 
-	// Apply per-axis smoothing when an interpolator is configured. Each
-	// axis uses its own filter instance. Reset(current, target) updates
-	// the filter's goal, Run(DT) advances one step. Without an interpolator
-	// the output is the hard clamp (or pass-through when already inside).
-	FVector Output;
+	FVector Output = Target;
 	const bool bHasInterpolators =
 		ClampInterpolatorX_T && ClampInterpolatorY_T && ClampInterpolatorZ_T;
 
-	if (bHasInterpolators)
+	if (!bAlreadyInside)
+	{
+		bSmoothingActive = bHasInterpolators;
+	}
+
+	if (bHasInterpolators && bSmoothingActive)
 	{
 		ClampInterpolatorX_T->Reset(LastSmoothedPosition.X, Target.X);
 		ClampInterpolatorY_T->Reset(LastSmoothedPosition.Y, Target.Y);
@@ -90,10 +92,12 @@ void UComposableCameraVolumeConstraintNode::OnTickNode_Implementation(
 		Output.X = ClampInterpolatorX_T->Run(DeltaTime);
 		Output.Y = ClampInterpolatorY_T->Run(DeltaTime);
 		Output.Z = ClampInterpolatorZ_T->Run(DeltaTime);
-	}
-	else
-	{
-		Output = Target;
+
+		if (bAlreadyInside && Output.Equals(Target, 0.1))
+		{
+			Output = Target;
+			bSmoothingActive = false;
+		}
 	}
 
 	OutCameraPose.Position = Output;
@@ -104,7 +108,6 @@ void UComposableCameraVolumeConstraintNode::OnTickNode_Implementation(
 	DebugHasResolvedVolume = true;
 	DebugIsClamping = !bAlreadyInside;
 	DebugClampedPosition = Target;
-	DebugUpstreamPosition = UpstreamPos;
 #endif
 }
 
@@ -116,8 +119,12 @@ bool UComposableCameraVolumeConstraintNode::ResolveVolume(FResolvedVolume& OutVo
 		{
 			if (!VolumeActor)
 			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("VolumeConstraintNode: VolumeSource=FromActor but VolumeActor is null; pass-through this tick."));
+				if (!bLoggedInvalidVolume)
+				{
+					bLoggedInvalidVolume = true;
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("VolumeConstraintNode: VolumeSource=FromActor but VolumeActor is null; pass-through."));
+				}
 				return false;
 			}
 
@@ -127,9 +134,13 @@ bool UComposableCameraVolumeConstraintNode::ResolveVolume(FResolvedVolume& OutVo
 			VolumeActor->GetComponents(Shapes);
 			if (Shapes.Num() == 0)
 			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("VolumeConstraintNode: VolumeActor '%s' has no UShapeComponent; pass-through this tick."),
-					*VolumeActor->GetName());
+				if (!bLoggedInvalidVolume)
+				{
+					bLoggedInvalidVolume = true;
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("VolumeConstraintNode: VolumeActor '%s' has no UShapeComponent; pass-through."),
+						*VolumeActor->GetName());
+				}
 				return false;
 			}
 
@@ -151,9 +162,13 @@ bool UComposableCameraVolumeConstraintNode::ResolveVolume(FResolvedVolume& OutVo
 				return true;
 			}
 
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("VolumeConstraintNode: VolumeActor '%s' first UShapeComponent '%s' is an unsupported subclass (only Box / Sphere are supported)."),
-				*VolumeActor->GetName(), *First->GetName());
+			if (!bLoggedInvalidVolume)
+			{
+				bLoggedInvalidVolume = true;
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("VolumeConstraintNode: VolumeActor '%s' first UShapeComponent '%s' is an unsupported subclass (only Box / Sphere are supported)."),
+					*VolumeActor->GetName(), *First->GetName());
+			}
 			return false;
 		}
 

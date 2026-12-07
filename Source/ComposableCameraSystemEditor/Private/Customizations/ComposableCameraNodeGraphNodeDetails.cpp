@@ -117,10 +117,13 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 
 	const TArray<UObject*> ExternalObjects{ GraphNode->NodeTemplate.Get() };
 
+	const TWeakPtr<FComposableCameraNodeGraphNodeDetails> WeakSelf =
+		StaticCastSharedRef<FComposableCameraNodeGraphNodeDetails>(AsShared());
+
 	// Helper: build the "As Pin" + "[Exposed]" widget strip 
 	//
 	// Reused by both the inline (CustomWidget) path and the sub-row fallback.
-	auto BuildPinControlStrip = [this](FName PinName) -> TSharedRef<SWidget>
+	auto BuildPinControlStrip = [WeakSelf](FName PinName) -> TSharedRef<SWidget>
 	{
 		return SNew(SHorizontalBox)
 
@@ -128,13 +131,20 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 			.AutoWidth()
 			.VAlign(VAlign_Center)
 			[SNew(SCheckBox)
-				.IsChecked_Lambda([this, PinName]()
+				.IsChecked_Lambda([WeakSelf, PinName]()
 				{
-					return GetAsPinCheckState(PinName);
+					if (const TSharedPtr<FComposableCameraNodeGraphNodeDetails> Pinned = WeakSelf.Pin())
+					{
+						return Pinned->GetAsPinCheckState(PinName);
+					}
+					return ECheckBoxState::Unchecked;
 				})
-				.OnCheckStateChanged_Lambda([this, PinName](ECheckBoxState NewState)
+				.OnCheckStateChanged_Lambda([WeakSelf, PinName](ECheckBoxState NewState)
 				{
-					OnAsPinCheckChanged(NewState, PinName);
+					if (const TSharedPtr<FComposableCameraNodeGraphNodeDetails> Pinned = WeakSelf.Pin())
+					{
+						Pinned->OnAsPinCheckChanged(NewState, PinName);
+					}
 				})
 				.ToolTipText(LOCTEXT("AsPinCheckboxTooltip",
 					"When checked, this input appears as a wireable / exposable pin on "
@@ -153,9 +163,13 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 				.Text(LOCTEXT("ExposedChip", "[Exposed]"))
 				.Font(IDetailLayoutBuilder::GetDetailFontItalic())
 				.ColorAndOpacity(FSlateColor::UseSubduedForeground())
-				.Visibility_Lambda([this, PinName]()
+				.Visibility_Lambda([WeakSelf, PinName]()
 				{
-					return GetExposedChipVisibility(PinName);
+					if (const TSharedPtr<FComposableCameraNodeGraphNodeDetails> Pinned = WeakSelf.Pin())
+					{
+						return Pinned->GetExposedChipVisibility(PinName);
+					}
+					return EVisibility::Collapsed;
 				})
 				.ToolTipText(LOCTEXT("ExposedChipTooltip",
 					"This pin is exposed as a camera parameter. The value shown is the "
@@ -623,14 +637,21 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 						"Actor/Object pins cannot have a default value. "
 						"Wire this pin or expose it as a camera parameter.")))
 			: StaticCastSharedRef<SWidget>(SNew(SEditableTextBox)
-				.Text_Lambda([this, PinName, ClassDefault]()
+				.Text_Lambda([WeakSelf, PinName, ClassDefault]()
 				{
-					return GetPinDefaultValueText(PinName, ClassDefault);
+					if (const TSharedPtr<FComposableCameraNodeGraphNodeDetails> Pinned = WeakSelf.Pin())
+					{
+						return Pinned->GetPinDefaultValueText(PinName, ClassDefault);
+					}
+					return FText::GetEmpty();
 				})
-				.OnTextCommitted_Lambda([this, PinName]
+				.OnTextCommitted_Lambda([WeakSelf, PinName]
 					(const FText& NewText, ETextCommit::Type CommitType)
 				{
-					OnPinDefaultValueCommitted(NewText, CommitType, PinName);
+					if (const TSharedPtr<FComposableCameraNodeGraphNodeDetails> Pinned = WeakSelf.Pin())
+					{
+						Pinned->OnPinDefaultValueCommitted(NewText, CommitType, PinName);
+					}
 				})
 				.SelectAllTextWhenFocused(true)
 				.ToolTipText(LOCTEXT("StringFallbackTooltip",
@@ -653,42 +674,12 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 			.VAlign(VAlign_Center)
 			[ValueWidget]
 
-			// "As Pin" checkbox.
+			// Reuse shared "As Pin" + "[Exposed]" strip.
 			+ SHorizontalBox::Slot()
 			.AutoWidth()
 			.VAlign(VAlign_Center)
 			.Padding(8.f, 0.f, 0.f, 0.f)
-			[SNew(SCheckBox)
-				.IsChecked_Lambda([this, PinName]()
-				{
-					return GetAsPinCheckState(PinName);
-				})
-				.OnCheckStateChanged_Lambda([this, PinName](ECheckBoxState NewState)
-				{
-					OnAsPinCheckChanged(NewState, PinName);
-				})
-				.ToolTipText(LOCTEXT("AsPinCheckboxTooltip",
-					"When checked, this input appears as a wireable / exposable pin on "
-					"the graph node. When unchecked, the pin is hidden from the graph and "
-					"the property value above becomes the constant - turning this off on "
-					"a wired or exposed pin auto-breaks the wire and auto-unexposes."))
-				[SNew(STextBlock)
-					.Text(LOCTEXT("AsPinLabel", "As Pin"))
-					.Font(IDetailLayoutBuilder::GetDetailFont())]]
-
-			// "[Exposed]" chip.
-			+ SHorizontalBox::Slot()
-			.AutoWidth()
-			.VAlign(VAlign_Center)
-			.Padding(6.f, 0.f, 0.f, 0.f)
-			[SNew(STextBlock)
-				.Text(LOCTEXT("ExposedChip", "[Exposed]"))
-				.Font(IDetailLayoutBuilder::GetDetailFontItalic())
-				.ColorAndOpacity(FSlateColor::UseSubduedForeground())
-				.Visibility_Lambda([this, PinName]()
-				{
-					return GetExposedChipVisibility(PinName);
-				})]];
+			[BuildPinControlStrip(PinName)]];
 	}
 
 	// CallInEditor UFUNCTION buttons 

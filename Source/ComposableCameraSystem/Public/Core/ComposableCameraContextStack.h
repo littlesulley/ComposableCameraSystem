@@ -9,7 +9,7 @@
 #include "ComposableCameraContextStack.generated.h"
 
 class UComposableCameraDirector;
-class UComposableCameraTransitionBase;
+class UComposableCameraInstance;
 class UComposableCameraTransitionDataAsset;
 class AComposableCameraPlayerCameraManager;
 struct FComposableCameraEvaluationTreeNode;
@@ -30,9 +30,6 @@ struct FComposableCameraContextEntry
 
 	/** Configured context name, or a collision-free internal temporary name. */
 	FName ContextName;
-
-	/** Last evaluated pose from this context. Used for inter-context blending on pop. */
-	FComposableCameraPose LastPose;
 
 	/** Non-owning retirement observation; active snapshots own the actual tree. */
 	TWeakPtr<FComposableCameraEvaluationTreeNode> RetiredRoot;
@@ -136,7 +133,7 @@ public:
 	UComposableCameraDirector* GetDirectorForContext(FName ContextName) const;
 
 	/** Get the active context's running camera. Returns nullptr if the stack is empty. */
-	AComposableCameraCameraBase* GetRunningCamera() const;
+	UComposableCameraInstance* GetRunningCamera() const;
 
 	/** Get the active context's name. Returns NAME_None if the stack is empty. */
 	FName GetActiveContextName() const;
@@ -155,9 +152,8 @@ public:
 	 * Remove non-top transient contexts after inter-context activation.
 	 * Their directors release owned trees immediately; any captured subtree
 	 * keeps its cameras alive until the final reference path is released.
-	 * ActivatingTransition is retained for source compatibility.
 	 */
-	void DemoteNonTopTransientContextsToPending(UComposableCameraTransitionBase* ActivatingTransition);
+	void DemoteNonTopTransientContextsToPending();
 
 	/** Build a structured snapshot of the stack + each director's tree. The
 	 *  snapshot is the single source of truth for every debug consumer: the
@@ -201,6 +197,5 @@ private:
 	 */
 	void PopActiveContextInternal(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
-		UComposableCameraTransitionDataAsset* TransitionOverride,
-		const FComposableCameraActivateParams& ActivationParams);
+		UComposableCameraTransitionDataAsset* TransitionOverride);
 };

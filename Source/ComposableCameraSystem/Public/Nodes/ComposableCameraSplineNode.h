@@ -5,11 +5,9 @@
 #include "CoreMinimal.h"
 #include "ComposableCameraCameraNodeBase.h"
 #include "Interpolator/ComposableCameraInterpolatorBase.h"
-#include "Math/ComposableCameraSplineInterface.h"
 #include "Utils/ComposableCameraActorInputSource.h"
 #include "ComposableCameraSplineNode.generated.h"
 
-class IComposableCameraSplineInterface;
 class UComposableCameraInterpolatorBase;
 class ACameraRig_Rail;
 
@@ -112,16 +110,13 @@ public:
 
 private:
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<double>>> MoveInterpolator_T;
-	IComposableCameraSplineInterface* SplineInterface;
 
+	float CurrentNormalizedPosition { 0.0f };
 	float ElapsedTimeForAutomaticMethod { 0.0f };
+	bool bHasInitializedPosition { false };
 	bool bFirstLapIfLoop { true };
+	bool bLoggedMissingError { false };
 
 private:
-	void UpdateCameraPoseByBuiltInSpline(FVector& OutPosition, FRotator& OutRotation, const FComposableCameraPose& CurrentCameraPose, float DeltaTime);
-	void UpdateCameraPoseByBezierSpline(FVector& OutPosition, FRotator& OutRotation, const FComposableCameraPose& CurrentCameraPose, float DeltaTime);
-	void UpdateCameraPoseByHermiteSpline(FVector& OutPosition, FRotator& OutRotation, const FComposableCameraPose& CurrentCameraPose, float DeltaTime);
-	void UpdateCameraPoseByBasicSpline(FVector& OutPosition, FRotator& OutRotation, const FComposableCameraPose& CurrentCameraPose, float DeltaTime);
-	void UpdateCameraPoseByNURBSpline(FVector& OutPosition, FRotator& OutRotation, const FComposableCameraPose& CurrentCameraPose, float DeltaTime);
-
+	bool UpdateCameraPoseByBuiltInSpline(FVector& OutPosition, FRotator& OutRotation, const FComposableCameraPose& CurrentCameraPose, float DeltaTime);
 };

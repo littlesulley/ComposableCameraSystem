@@ -11,26 +11,67 @@
 #include "SceneManagement.h"   // SDPG_Foreground
 #endif
 
+namespace
+{
+	bool HasBlueprintTransitionFunction(const UClass* TransitionClass, FName FunctionName)
+	{
+		if (!TransitionClass || TransitionClass->HasAnyClassFlags(CLASS_Native))
+		{
+			return false;
+		}
+		const UFunction* Func = TransitionClass->FindFunctionByName(FunctionName);
+		return Func && Func->GetOwnerClass() && !Func->GetOwnerClass()->HasAnyClassFlags(CLASS_Native);
+	}
+}
+
 DECLARE_CYCLE_STAT(TEXT("Transition Evaluate"), STAT_CCS_Transition_Evaluate, STATGROUP_CCS);
+
+void UComposableCameraTransitionBase::PostInitProperties()
+{
+	Super::PostInitProperties();
+	CacheBlueprintDispatchFlags();
+	if (!HasAnyFlags(RF_ClassDefaultObject))
+	{
+		TransitionClassTraceName = GetClass()->GetName();
+	}
+}
+
+void UComposableCameraTransitionBase::CacheBlueprintDispatchFlags()
+{
+	const UClass* TransitionClass = GetClass();
+	if (!TransitionClass || TransitionClass->HasAnyClassFlags(CLASS_Native))
+	{
+		bHasBlueprintBeginPlayOverride = false;
+		bHasBlueprintEvaluateOverride = false;
+		bHasBlueprintFinishedOverride = false;
+		return;
+	}
+	static const FName NAME_OnBeginPlay(TEXT("OnBeginPlay"));
+	static const FName NAME_OnEvaluate(TEXT("OnEvaluate"));
+	static const FName NAME_OnFinished(TEXT("OnFinished"));
+	bHasBlueprintBeginPlayOverride = HasBlueprintTransitionFunction(TransitionClass, NAME_OnBeginPlay);
+	bHasBlueprintEvaluateOverride = HasBlueprintTransitionFunction(TransitionClass, NAME_OnEvaluate);
+	bHasBlueprintFinishedOverride = HasBlueprintTransitionFunction(TransitionClass, NAME_OnFinished);
+}
 
 FComposableCameraPose UComposableCameraTransitionBase::Evaluate(float DeltaTime,
 	const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose)
 {
 	SCOPE_CYCLE_COUNTER(STAT_CCS_Transition_Evaluate);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_Transition_Evaluate);
-	// Lazy-cache the class name once per transition instance so the dynamic
-	// Insights label stops allocating an FString per evaluate. Class is
-	// immutable after construction; one cheap IsEmpty check per call.
-	if (TransitionClassTraceName.IsEmpty())
-	{
-		TransitionClassTraceName = GetClass()->GetName();
-	}
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(*TransitionClassTraceName);
 
 	if (bFirstFrame)
 	{
 		InitializeLockedRotationPathState(CurrentSourcePose, CurrentTargetPose);
-		OnBeginPlay(DeltaTime, CurrentSourcePose, CurrentTargetPose);
+		if (bHasBlueprintBeginPlayOverride)
+		{
+			OnBeginPlay(DeltaTime, CurrentSourcePose, CurrentTargetPose);
+		}
+		else
+		{
+			OnBeginPlay_Implementation(DeltaTime, CurrentSourcePose, CurrentTargetPose);
+		}
 	}
 	else
 	{
@@ -46,7 +87,9 @@ FComposableCameraPose UComposableCameraTransitionBase::Evaluate(float DeltaTime,
 	}
 
 	// Else, do evaluation.
-	FComposableCameraPose OutResult = OnEvaluate(DeltaTime, CurrentSourcePose, CurrentTargetPose);
+	FComposableCameraPose OutResult = bHasBlueprintEvaluateOverride
+		? OnEvaluate(DeltaTime, CurrentSourcePose, CurrentTargetPose)
+		: OnEvaluate_Implementation(DeltaTime, CurrentSourcePose, CurrentTargetPose);
 	bFirstFrame = false;
 
 	return OutResult;
@@ -56,6 +99,7 @@ void UComposableCameraTransitionBase::TransitionEnabled(const FComposableCameraT
 {
 	InitParams = InInitParams;
 	bFinished = false;
+	CacheBlueprintDispatchFlags();
 	CachedPlayerCameraManager = GetTypedOuter<AComposableCameraPlayerCameraManager>();
 }
 
@@ -69,7 +113,10 @@ void UComposableCameraTransitionBase::TransitionFinished()
 		OnTransitionFinishesDelegate.Clear();
 	}
 
-	OnFinished();
+	if (bHasBlueprintFinishedOverride)
+	{
+		OnFinished();
+	}
 }
 
 void UComposableCameraTransitionBase::SetTransitionTime(float NewTransitionTime)

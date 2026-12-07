@@ -6,46 +6,78 @@
 
 #include "Algo/MaxElement.h"
 #include "ComposableCameraSystemModule.h"
+#include "Core/ComposableCameraEvaluator.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
+#include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Math/ComposableCameraMath.h"
 
+void UComposableCameraMixingCameraNode::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
+{
+	UComposableCameraMixingCameraNode* This = CastChecked<UComposableCameraMixingCameraNode>(InThis);
+	for (TSharedPtr<FComposableCameraEvaluator>& Child : This->ChildEvaluators)
+	{
+		if (Child.IsValid())
+		{
+			Child->AddReferencedObjects(Collector);
+		}
+	}
+	Super::AddReferencedObjects(InThis, Collector);
+}
 
 void UComposableCameraMixingCameraNode::OnInitialize_Implementation()
 {
 	Super::OnInitialize_Implementation();
 
-	// Mixing cameras depend on the PCM to spawn and manage their child camera
-	// instances. There is no PCM-less equivalent for CreateNewCamera. The
-	// Level Sequence path uses GetLevelSequenceCompatibility() == RequiresPCM
-	// and will warn in the Details panel before activation; this guard is the
-	// safety net in case a TypeAsset with a MixingCamera node is still evaluated
-	// via the LS component path.
+	OnTeardown();
+
 	if (!OwningPlayerCameraManager)
 	{
 		return;
 	}
 
+	ChildEvaluators.Reserve(Cameras.Num());
 	for (const FComposableCameraMixingCameraNodeCameraDefinition& Definition : Cameras)
 	{
-		FComposableCameraActivateParams ActivationParams (
-			Definition.ActivationParams.bPreserveCameraPose,
-			Definition.ActivationParams.InitialTransform,
-			Definition.ActivationParams.bUseInitialTransformRotation,
-			false,
-			0.f
-		);
-		AComposableCameraCameraBase* CameraInstance = OwningPlayerCameraManager->CreateNewCamera(
-			Definition.CameraClass, ActivationParams);
+		if (!Definition.CameraTypeAsset && !*Definition.CameraClass)
+		{
+			ChildEvaluators.Add(nullptr);
+			continue;
+		}
 
-		CameraInstances.Add(CameraInstance);
+		FTransform InitialTransform = Definition.ActivationParams.InitialTransform;
+		if (Definition.ActivationParams.bPreserveCameraPose)
+		{
+			InitialTransform.SetLocation(OwningPlayerCameraManager->GetCameraLocation());
+			InitialTransform.SetRotation(OwningPlayerCameraManager->GetCameraRotation().Quaternion());
+		}
+
+		TSharedRef<FComposableCameraEvaluator> Child = MakeShared<FComposableCameraEvaluator>();
+		Child->bIsTransient = false;
+		Child->LifeTime = -1.f;
+		Child->RemainingLifeTime = -1.f;
+		Child->ForcePoses(InitialTransform);
+		Child->BindContext(OwningPlayerCameraManager.Get(), /*InContextOwner=*/this);
+
+		if (Definition.CameraTypeAsset)
+		{
+			Child->BuildFromTypeAsset(Definition.CameraTypeAsset.Get(), FComposableCameraParameterBlock{});
+		}
+		else
+		{
+			Child->BuildFromCameraClass(Definition.CameraClass);
+		}
+
+		Child->BeginPlayEvaluator();
+		OwningPlayerCameraManager->RegisterEvaluatorForEvaluation(Child);
+		ChildEvaluators.Add(Child);
 	}
 	PrepareEvaluationBuffers();
 }
 
 void UComposableCameraMixingCameraNode::PrepareEvaluationBuffers()
 {
-	PosesScratch.SetNum(CameraInstances.Num());
-	RotationsScratch.SetNum(CameraInstances.Num());
+	PosesScratch.SetNum(ChildEvaluators.Num());
+	RotationsScratch.SetNum(ChildEvaluators.Num());
 }
 
 void UComposableCameraMixingCameraNode::OnTickNode_Implementation(float DeltaTime,
@@ -58,12 +90,12 @@ void UComposableCameraMixingCameraNode::OnTickNode_Implementation(float DeltaTim
 	// the node-owned pose and rotation arrays are prepared at initialization only.
 	TArray<float> Weights = OnReceiveMixingCameraWeights.IsBound() ? OnReceiveMixingCameraWeights.Execute() : TArray<float>();
 
-	if (Weights.Num() != CameraInstances.Num())
+	if (Weights.Num() != ChildEvaluators.Num())
 	{
-		UE_LOG(LogComposableCameraSystem, Error, TEXT("The number of weights (%d) is not equal to the number of cameras (%d), will not proceed."), Weights.Num(), CameraInstances.Num())
+		UE_LOG(LogComposableCameraSystem, Error, TEXT("The number of weights (%d) is not equal to the number of cameras (%d), will not proceed."), Weights.Num(), ChildEvaluators.Num())
 		return;
 	}
-	if (PosesScratch.Num() != CameraInstances.Num() || RotationsScratch.Num() != CameraInstances.Num()) return;
+	if (PosesScratch.Num() != ChildEvaluators.Num() || RotationsScratch.Num() != ChildEvaluators.Num()) return;
 
 	TArray<FComposableCameraPose>& Poses = PosesScratch;
 	TickCameras(Poses, DeltaTime);
@@ -185,26 +217,32 @@ void UComposableCameraMixingCameraNode::GetPinDeclarations_Implementation(TArray
 void UComposableCameraMixingCameraNode::OnLiveEditRefresh(FName PropertyName)
 {
 	if (PropertyName != GET_MEMBER_NAME_CHECKED(UComposableCameraMixingCameraNode, Cameras)) return;
-	for (AComposableCameraCameraBase* Child : CameraInstances)
-	{
-		if (IsValid(Child)) Child->Destroy();
-	}
-	CameraInstances.Reset();
+	OnTeardown();
 	OnInitialize();
 }
 #endif
 
-void UComposableCameraMixingCameraNode::BeginDestroy()
+void UComposableCameraMixingCameraNode::OnTeardown()
 {
-	Super::BeginDestroy();
-
-	for (AComposableCameraCameraBase* CameraInstance : CameraInstances)
+	if (!IsGarbageCollecting())
 	{
-		if (IsValid(CameraInstance))
+		for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
 		{
-			CameraInstance->Destroy();
+			if (Child.IsValid())
+			{
+				Child->StopEvaluation();
+				Child->TeardownNodes();
+			}
 		}
 	}
+	ChildEvaluators.Reset();
+	Super::OnTeardown();
+}
+
+void UComposableCameraMixingCameraNode::BeginDestroy()
+{
+	ChildEvaluators.Reset();
+	Super::BeginDestroy();
 }
 
 void UComposableCameraMixingCameraNode::SetUpdateWeights(FOnReceiveMixingCameraWeights OnUpdateMixingCameraWeights)
@@ -222,7 +260,7 @@ void UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 	float Accumulation = 0.f;
 	const float MaxWeight = *Algo::MaxElement(Weights);
 	
-	for (uint32 Index = 0; AComposableCameraCameraBase* Camera : CameraInstances)
+	for (uint32 Index = 0; const TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
 	{
 		float CurrentWeight = 0.f;
 
@@ -239,7 +277,7 @@ void UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 			break;
 		}
 		
-		if (!Camera)
+		if (!Child.IsValid())
 		{
 			CurrentWeight = 0.f;
 		}
@@ -257,11 +295,11 @@ void UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 
 void UComposableCameraMixingCameraNode::TickCameras(TArray<FComposableCameraPose>& Poses, float DeltaTime)
 {
-	for (int32 Index = 0; Index < CameraInstances.Num(); Index++)
+	for (int32 Index = 0; Index < ChildEvaluators.Num(); Index++)
 	{
-		if (CameraInstances[Index])
+		if (ChildEvaluators[Index].IsValid())
 		{
-			Poses[Index] = CameraInstances[Index]->TickCamera(DeltaTime);
+			Poses[Index] = ChildEvaluators[Index]->TickEvaluator(DeltaTime);
 		}
 		else
 		{

@@ -2,12 +2,11 @@
 
 #include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "CineCameraComponent.h"
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "ComposableCameraSystemModule.h"
+#include "Core/ComposableCameraEvaluator.h"
 #include "Core/ComposableCameraParameterBlock.h"
-#include "Core/ComposableCameraTypeAssetInstantiator.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Debug/ComposableCameraDebugPanelData.h"
@@ -109,12 +108,6 @@ void UComposableCameraLevelSequenceComponent::OnRegister()
 
 	// Spawn Tracks own actor lifetime; while the component exists, it evaluates.
 	SetEvaluationEnabled(true);
-}
-
-void UComposableCameraLevelSequenceComponent::BeginPlay()
-{
-	Super::BeginPlay();
-	// InternalCamera is created lazily on the first tick that actually needs it.
 }
 
 void UComposableCameraLevelSequenceComponent::OnUnregister()
@@ -261,35 +254,51 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 		CameraInstanceInitialTransform = GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity;
 		bHasCameraInstanceInitialTransform = true;
 	}
-	if (!IsValid(InternalCamera) || TypeAssetReference.TypeAsset != Values.Camera.TypeAsset
-		|| CameraInstanceTypeRevision != Values.Camera.TypeAsset->GetEvaluationRevision() || (bReset && !Values.bComposition))
+	if (!InternalEvaluator.IsValid() || TypeAssetReference.TypeAsset != Values.Camera.TypeAsset
+		|| CameraInstanceTypeRevision != Values.Camera.TypeAsset->GetEvaluationRevision())
 	{
-		// Generic state belongs to the duplicated nodes, including custom BP nodes. Cold
-		// starts rebuild those nodes on discontinuities, never during continuous playback.
-		// Keep Patch registrations: DestroyInternalCamera also releases overlays and is
-		// reserved for ownership/lifetime teardown, not a seek of this same instance.
-		if (IsValid(InternalCamera)) InternalCamera->Destroy();
-		InternalCamera = nullptr;
+		// TypeAsset swap or graph EvaluationRevision bump: rebuild node instances cleanly
+		// while preserving active Sequencer Patch overlays.
+		ReleaseInternalEvaluatorOnly();
 		TypeAssetReference = Values.Camera;
 		CameraInstanceTypeRevision = Values.Camera.TypeAsset->GetEvaluationRevision();
 		EnsureInternalCamera();
 		bReset = true;
 	}
-	if (!InternalCamera) return;
-	if (InternalCamera->OwnedRuntimeDataBlock) Values.ApplyInputs(*InternalCamera->OwnedRuntimeDataBlock);
+	else if (bReset && !Values.bComposition)
+	{
+		// Discontinuous seek / bound-component edit on the same compiled TypeAsset:
+		// cold-reset node properties, interpolators, and SeedStorage in-place with
+		// ZERO World->SpawnActor and ZERO DuplicateObject allocations.
+		TypeAssetReference = Values.Camera;
+		InternalEvaluator->ResetState(CameraInstanceInitialTransform);
+	}
+	if (!InternalEvaluator.IsValid()) return;
+	if (InternalEvaluator->OwnedRuntimeDataBlock) Values.ApplyInputs(*InternalEvaluator->OwnedRuntimeDataBlock);
 	if (Values.bComposition)
 	{
-		for (UComposableCameraCameraNodeBase* Node : InternalCamera->CameraNodes)
-			if (auto* Framing = Cast<UComposableCameraCompositionFramingNode>(Node))
+		UComposableCameraCompositionFramingNode* Framing = CachedFramingNode.Get();
+		if (!Framing)
+		{
+			for (UComposableCameraCameraNodeBase* Node : InternalEvaluator->CameraNodes)
 			{
-				Framing->SetExternalAspectRatioOverride(UE::ComposableCameras::GetEffectiveAspectRatioForCineCamera(OutputCineCameraComponent));
-				Framing->SetActiveShotsFromSequencer(Values.Shot, nullptr, nullptr, 0.f, bReset);
-				break;
+				if (auto* Found = Cast<UComposableCameraCompositionFramingNode>(Node))
+				{
+					Framing = Found;
+					CachedFramingNode = Found;
+					break;
+				}
 			}
+		}
+		if (Framing)
+		{
+			Framing->SetExternalAspectRatioOverride(UE::ComposableCameras::GetEffectiveAspectRatioForCineCamera(OutputCineCameraComponent));
+			Framing->SetActiveShotsFromSequencer(Values.Shot, nullptr, nullptr, 0.f, bReset);
+		}
 	}
 	// A render frame can contain several MovieScene subframe samples.
-	InternalCamera->InvalidateTickCache();
-	FComposableCameraPose Pose = InternalCamera->TickCamera(DeltaTime);
+	InternalEvaluator->InvalidateTickCache();
+	FComposableCameraPose Pose = InternalEvaluator->TickEvaluator(DeltaTime);
 	if (!SequencerPatchOverlays.IsEmpty()) ApplySequencerPatchOverlays(Pose, DeltaTime);
 	bHasCameraInstanceResult = ProjectPoseToCineCamera(Pose) == EComposableCameraTraceProjectionStatus::ProjectedToCineCamera;
 }
@@ -309,7 +318,7 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 
 	EnsureInternalCamera();
 
-	if (!InternalCamera)
+	if (!InternalEvaluator.IsValid())
 	{
 		return;
 	}
@@ -318,43 +327,24 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 	const uint64 RewindTraceFrameCycle = FPlatformTime::Cycles64();
 #endif
 
-	// Re-sync the bag's current values into the runtime data block before
-	// ticking. Sequencer's stock FPropertyTrack evaluation writes
-	// directly into the bag's backing FProperty each frame; our job is to
-	// propagate those writes into the camera's data block so node tick
-	// reads see the animated value. ApplyParameterInputs handles enum
-	// narrow-cast / struct copy / every pin type correctly. Same path
-	// used at activation, without replaying internal-variable defaults.
-	//
-	// Cost is O(number of exposed parameters) per frame, bounded by the
-	// TypeAsset's surface (typically <20). No allocations on the hot path
-	// beyond the parameter block scratch struct itself.
-	if (InternalCamera->OwnedRuntimeDataBlock)
+	if (InternalEvaluator->OwnedRuntimeDataBlock)
 	{
-		FComposableCameraParameterBlock Block;
+		ReusableEvaluationBlock.Reset();
 		if (TypeAssetReference.TypeAsset)
 		{
-			Block.Reserve(TypeAssetReference.TypeAsset->ExposedParameters.Num()
+			ReusableEvaluationBlock.Reserve(TypeAssetReference.TypeAsset->ExposedParameters.Num()
 				+ TypeAssetReference.TypeAsset->ExposedVariables.Num());
 		}
-		TypeAssetReference.BuildParameterBlock(Block);
-		TypeAssetReference.TypeAsset->ApplyParameterInputs(*InternalCamera->OwnedRuntimeDataBlock, Block);
+		TypeAssetReference.BuildParameterBlock(ReusableEvaluationBlock);
+		TypeAssetReference.TypeAsset->ApplyParameterInputs(*InternalEvaluator->OwnedRuntimeDataBlock, ReusableEvaluationBlock);
 	}
 
-	// Apply Sequencer Shot override BEFORE TickCamera so the
-	// CompositionFramingNode's solver sees the new Shot data on the same
-	// frame. No-op when the override map is empty; CompositionFramingNode
-	// keeps its last-written Shot.
 	if (SequencerShotOverrides.Num() > 0)
 	{
 		ApplyActiveSequencerShotOverride();
 	}
 
-	// Note: DeltaTime in editor-world scrubbing is synthetic (Sequencer drives
-	// it). History-dependent nodes may look off during scrub; see TechDoc
-	// gotchas for history-dependent nodes. PIE DeltaTime is
-	// real frame-to-frame time and nodes behave normally.
-	FComposableCameraPose Pose = InternalCamera->TickCamera(DeltaTime);
+	FComposableCameraPose Pose = InternalEvaluator->TickEvaluator(DeltaTime);
 
 	// Sequencer patch overlay pass. Runs in all worlds (Editor preview AND
 	// PIE / Game / Standalone). Patches added through the BP library
@@ -455,7 +445,7 @@ void UComposableCameraLevelSequenceComponent::SetEvaluationEnabled(bool bEnabled
 
 void UComposableCameraLevelSequenceComponent::EnsureInternalCamera()
 {
-	if (InternalCamera)
+	if (InternalEvaluator.IsValid())
 	{
 		return;
 	}
@@ -467,64 +457,18 @@ void UComposableCameraLevelSequenceComponent::EnsureInternalCamera()
 		return;
 	}
 
-	FActorSpawnParameters SpawnParams;
-	SpawnParams.Owner = GetOwner();
-	SpawnParams.ObjectFlags |= RF_Transient;
-	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	// No replication / input. This actor is a pure local evaluator.
-	SpawnParams.bNoFail = true;
-#if WITH_EDITOR
-	SpawnParams.bHideFromSceneOutliner = bCameraInstanceDriven;
-#endif
-
-	// Spawn at the owning Actor's transform. We're a UActorComponent (no
-	// transform of our own); use the Actor as the anchor. The exact spawn
-	// transform doesn't matter much. Nodes typically overwrite the pose
-	// every tick via TickCamera. But starting near the Actor avoids the
-	// camera being briefly visible at the world origin on the first frame.
 	const FTransform SpawnTransform = bCameraInstanceDriven && bHasCameraInstanceInitialTransform
-		? CameraInstanceInitialTransform : GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity;
-	InternalCamera = World->SpawnActor<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(),
-		SpawnTransform,
-		SpawnParams);
-
-	if (!InternalCamera)
-	{
-		UE_LOG(LogComposableCameraSystem, Warning,
-			TEXT("UComposableCameraLevelSequenceComponent::EnsureInternalCamera: "
-			     "Failed to spawn internal camera for TypeAsset '%s'."),
-			*TypeAsset->GetName());
-		return;
-	}
-
-	// Note: SpawnActor above has already run AActor::BeginPlay->BeginPlayCamera
-	// with empty CameraNodes / ComputeNodes, so the compute-chain walk was a
-	// harmless no-op. That is intentional: we skip the compute chain entirely
-	// in the LS path (compute nodes return GetLevelSequenceCompatibility() ==
-	// ComputeOnly). Any subsequent TickCamera walks
-	// CameraNodes only, which is exactly what we want.
-
-	// The internal camera is driven by our TickComponent via explicit TickCamera
-	// calls; its own actor tick has no work and would just cost a scheduler
-	// visit per frame. Suppress it.
-	InternalCamera->SetActorTickEnabled(false);
-#if WITH_EDITOR
-	if (bCameraInstanceDriven) InternalCamera->SetIsTemporarilyHiddenInEditor(true);
-#endif
-
-	// Initialize with PCM = nullptr. The camera base null-guards its
-	// BindCameraActionsForNewCamera call, and nodes that
-	// unconditionally require a PCM either (a) early-return in OnInitialize
-	// and OnTickNode or (b) are categorically ComputeOnly (skipped). See
-	// GetLevelSequenceCompatibility overrides on ScreenSpace*, MixingCamera,
-	// and the compute-node base.
-	InternalCamera->Initialize(/*Manager=*/nullptr);
+		? CameraInstanceInitialTransform
+		: (GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity);
 
 	FComposableCameraParameterBlock Block;
 	TypeAssetReference.BuildParameterBlock(Block);
 
-	UE::ComposableCameras::ConstructCameraFromTypeAsset(InternalCamera, TypeAsset, Block);
+	TSharedRef<FComposableCameraEvaluator> NewEvaluator = MakeShared<FComposableCameraEvaluator>();
+	NewEvaluator->ForcePoses(SpawnTransform);
+	NewEvaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/this);
+	NewEvaluator->BuildFromTypeAsset(TypeAsset, Block);
+	InternalEvaluator = NewEvaluator;
 }
 
 void UComposableCameraLevelSequenceComponent::RebuildInternalCamera()
@@ -539,35 +483,37 @@ void UComposableCameraLevelSequenceComponent::NotifyTypeAssetExternallyChanged()
 	RebuildInternalCamera();
 }
 
+void UComposableCameraLevelSequenceComponent::ReleaseInternalEvaluatorOnly()
+{
+	CachedFramingNode.Reset();
+	if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(InternalEvaluator))
+	{
+		if (!IsGarbageCollecting())
+		{
+			Released->StopEvaluation();
+			Released->TeardownNodes();
+		}
+	}
+}
+
 void UComposableCameraLevelSequenceComponent::DestroyInternalCamera()
 {
 	bHasCameraInstanceResult = false;
-	if (InternalCamera && IsValid(InternalCamera))
-	{
-		InternalCamera->Destroy();
-	}
-	InternalCamera = nullptr;
+	ReleaseInternalEvaluatorOnly();
 
-	// Mirror evaluator cleanup for editor-preview patch overlays. The LS
-	// Component spawned these as transient actors, so when the component
-	// itself is being torn down (typical caller paths: OnUnregister /
-	// EndPlay->DestroyInternalCamera) those evaluators must go too. Without
-	// this, Sequencer Save / spawnable re-spawn / hot-reload would leak one
-	// evaluator per registered patch section per teardown cycle.
 	for (TPair<TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>, FComposableCameraSequencerPatchOverlay>& Pair : SequencerPatchOverlays)
 	{
-		if (Pair.Value.Evaluator && IsValid(Pair.Value.Evaluator))
+		if (TSharedPtr<FComposableCameraEvaluator> ReleasedOverlay = MoveTemp(Pair.Value.Evaluator))
 		{
-			Pair.Value.Evaluator->Destroy();
+			if (!IsGarbageCollecting())
+			{
+				ReleasedOverlay->StopEvaluation();
+				ReleasedOverlay->TeardownNodes();
+			}
 		}
 	}
 	SequencerPatchOverlays.Reset();
 
-	// Shot overrides hold no spawned actors. They're pure data. So a plain
-	// Reset is sufficient. The CompositionFramingNode that consumed the
-	// last-written Shot lives on the InternalCamera that we just destroyed
-	// above; on the next EnsureInternalCamera the framing node is fresh
-	// (default-constructed Shot) until a new override fires.
 	SequencerShotOverrides.Reset();
 	LastActivePrimarySection = nullptr;
 	LastActiveSecondarySection = nullptr;
@@ -577,22 +523,17 @@ void UComposableCameraLevelSequenceComponent::AddReferencedObjects(UObject* InTh
 {
 	UComposableCameraLevelSequenceComponent* This = CastChecked<UComposableCameraLevelSequenceComponent>(InThis);
 
-	// `SequencerPatchOverlays` is intentionally NOT UPROPERTY-tagged (its
-	// keys are TWeakObjectPtr. See header). Without this manual walk, the
-	// inner `Evaluator` actor and the UObject contents of `LatestParameters`
-	// would be GC-blind, even though they have UPROPERTY tags inside the
-	// FComposableCameraSequencerPatchOverlay struct: reflection cannot reach
-	// the struct fields when the containing TMap itself is invisible to
-	// reflection.
+	if (This->InternalEvaluator.IsValid())
+	{
+		This->InternalEvaluator->AddReferencedObjects(Collector);
+	}
+
 	for (TPair<TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>, FComposableCameraSequencerPatchOverlay>& Pair : This->SequencerPatchOverlays)
 	{
-		Collector.AddReferencedObject(Pair.Value.Evaluator);
-		// LatestParameters is a USTRUCT (FComposableCameraParameterBlock); walk
-		// its reflected property graph so the embedded TObjectPtr maps
-		// (ActorValues / ObjectValues / StructValues) and the FInstancedStruct
-		// slots inside StructValues are kept alive. Same pattern the runtime
-		// data block uses (see ComposableCameraRuntimeDataBlock.cpp's
-		// AddReferencedObjects).
+		if (Pair.Value.Evaluator.IsValid())
+		{
+			Pair.Value.Evaluator->AddReferencedObjects(Collector);
+		}
 		Collector.AddPropertyReferencesWithStructARO(
 			FComposableCameraParameterBlock::StaticStruct(),
 			&Pair.Value.LatestParameters);
@@ -637,7 +578,7 @@ EComposableCameraTraceProjectionStatus UComposableCameraLevelSequenceComponent::
 	// Cameras without a `CompositionFramingNode` never set this flag
 	// (default `false`), so the projection runs unconditionally for them
 	//. Preserves the original behavior for non-Shot-driven LS Actors.
-	if (InternalCamera && InternalCamera->bLastTickFramingFailed)
+	if (InternalEvaluator.IsValid() && InternalEvaluator->bLastTickFramingFailed)
 	{
 		return EComposableCameraTraceProjectionStatus::SkippedFramingFailed;
 	}
@@ -734,11 +675,11 @@ void UComposableCameraLevelSequenceComponent::TraceLevelSequenceEvaluationFrame(
 		: NAME_None;
 	Frame.CCSPose = MakeTracePoseFromCCSPose(Pose);
 
-	if (InternalCamera)
+	if (InternalEvaluator.IsValid())
 	{
 		Frame.Primitives.Reserve(128);
 		FComposableCameraPrimitiveCaptureSink Capture(Frame.Primitives);
-		InternalCamera->DrawCameraDebug(Capture, /*bDrawFrustum=*/true);
+		InternalEvaluator->DrawDebug(Capture, /*bDrawFrustum=*/true);
 	}
 
 	FComposableCameraTrace::TraceEvaluation(GetWorld(), Frame);
@@ -761,7 +702,7 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 	// (Initialize(nullptr)). Same path PatchManager uses for runtime patch
 	// evaluators, same path the LS Component uses for its own InternalCamera.
 	// Reuse across frames; destroyed on RemoveSequencerPatchOverlay.
-	if (!Overlay.Evaluator || !IsValid(Overlay.Evaluator))
+	if (!Overlay.Evaluator.IsValid())
 	{
 		UWorld* World = GetWorld();
 		if (!World)
@@ -770,30 +711,10 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 			return;
 		}
 
-		FActorSpawnParameters SpawnParams;
-		SpawnParams.Owner = GetOwner();
-		SpawnParams.ObjectFlags |= RF_Transient;
-		SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-		SpawnParams.bNoFail = true;
-
-		AComposableCameraCameraBase* NewEvaluator = World->SpawnActor<AComposableCameraCameraBase>(
-			AComposableCameraCameraBase::StaticClass(),
-			GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity,
-			SpawnParams);
-
-		if (!NewEvaluator)
-		{
-			SequencerPatchOverlays.Remove(Section);
-			return;
-		}
-
-		// Suppress actor tick. TickComponent drives ticks via TickWithInputPose.
-		NewEvaluator->SetActorTickEnabled(false);
-		// PCM-independent init (skips BindCameraActionsForNewCamera).
-		NewEvaluator->Initialize(/*Manager=*/nullptr);
-
-		// Build evaluator from PatchAsset with the initial parameters.
-		UE::ComposableCameras::ConstructCameraFromTypeAsset(NewEvaluator, Section->PatchAsset, Parameters);
+		TSharedRef<FComposableCameraEvaluator> NewEvaluator = MakeShared<FComposableCameraEvaluator>();
+		NewEvaluator->ForcePoses(GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity);
+		NewEvaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/this);
+		NewEvaluator->BuildFromTypeAsset(Section->PatchAsset, Parameters);
 		Overlay.Evaluator = NewEvaluator;
 	}
 
@@ -815,9 +736,13 @@ void UComposableCameraLevelSequenceComponent::RemoveSequencerPatchOverlay(
 		return;
 	}
 
-	if (Found->Evaluator && IsValid(Found->Evaluator))
+	if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(Found->Evaluator))
 	{
-		Found->Evaluator->Destroy();
+		if (!IsGarbageCollecting())
+		{
+			Released->StopEvaluation();
+			Released->TeardownNodes();
+		}
 	}
 	SequencerPatchOverlays.Remove(Section);
 }
@@ -876,7 +801,7 @@ void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 		FComposableCameraSequencerPatchOverlay* Overlay = SequencerPatchOverlays.Find(WeakKey);
 		if (!Overlay) { continue; }
 		UMovieSceneComposableCameraPatchSection* Key = WeakKey.Get();
-		if (!Key || !IsValid(Key) || !Overlay->Evaluator || !IsValid(Overlay->Evaluator))
+		if (!Key || !IsValid(Key) || !Overlay->Evaluator.IsValid())
 		{
 			ToPrune.Add(WeakKey);
 			continue;
@@ -919,10 +844,16 @@ void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 
 	for (const FOverlayKey& WeakKey : ToPrune)
 	{
-		FComposableCameraSequencerPatchOverlay* Found = SequencerPatchOverlays.Find(WeakKey);
-		if (Found && Found->Evaluator && IsValid(Found->Evaluator))
+		if (FComposableCameraSequencerPatchOverlay* Found = SequencerPatchOverlays.Find(WeakKey))
 		{
-			Found->Evaluator->Destroy();
+			if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(Found->Evaluator))
+			{
+				if (!IsGarbageCollecting())
+				{
+					Released->StopEvaluation();
+					Released->TeardownNodes();
+				}
+			}
 		}
 		SequencerPatchOverlays.Remove(WeakKey);
 	}
@@ -983,9 +914,9 @@ void UComposableCameraLevelSequenceComponent::SetSequencerShotOverride(
 		// replace). LSComp's InternalCamera lives outside the snapshot
 		// DAG, so bypassing the cache here is safe. See
 		// `AComposableCameraCameraBase::InvalidateTickCache` doc.
-		if (InternalCamera)
+		if (InternalEvaluator.IsValid())
 		{
-			InternalCamera->InvalidateTickCache();
+			InternalEvaluator->InvalidateTickCache();
 		}
 		bEvaluateNextTickWithZeroDelta = false;
 		EvaluateOnce(0.f);
@@ -1025,12 +956,12 @@ bool UComposableCameraLevelSequenceComponent::RefreshShotEditorPreview(
 	UMovieSceneComposableCameraShotSection* Section, const FComposableCameraShot& EffectiveShot)
 {
 	FComposableCameraSequencerShotEntry* Entry = SequencerShotOverrides.Find(Section);
-	if (!Entry || !bEvaluationEnabled || !InternalCamera)
+	if (!Entry || !bEvaluationEnabled || !InternalEvaluator.IsValid())
 	{
 		return false;
 	}
 	Entry->Shot = EffectiveShot;
-	InternalCamera->InvalidateTickCache();
+	InternalEvaluator->InvalidateTickCache();
 	EvaluateOnce(0.f);
 	return true;
 }
@@ -1038,7 +969,7 @@ bool UComposableCameraLevelSequenceComponent::RefreshShotEditorPreview(
 
 void UComposableCameraLevelSequenceComponent::ApplyActiveSequencerShotOverride()
 {
-	if (!InternalCamera)
+	if (!InternalEvaluator.IsValid())
 	{
 		return;
 	}
@@ -1104,13 +1035,17 @@ void UComposableCameraLevelSequenceComponent::ApplyActiveSequencerShotOverride()
 	// only matters when a power user pairs the generic LSActor with a custom
 	// TypeAsset that contains multiple framing nodes (push to first; their
 	// problem to architect around).
-	UComposableCameraCompositionFramingNode* Framing = nullptr;
-	for (UComposableCameraCameraNodeBase* Node : InternalCamera->CameraNodes)
+	UComposableCameraCompositionFramingNode* Framing = CachedFramingNode.Get();
+	if (!Framing)
 	{
-		if (UComposableCameraCompositionFramingNode* Cast0 = Cast<UComposableCameraCompositionFramingNode>(Node))
+		for (UComposableCameraCameraNodeBase* Node : InternalEvaluator->CameraNodes)
 		{
-			Framing = Cast0;
-			break;
+			if (UComposableCameraCompositionFramingNode* Cast0 = Cast<UComposableCameraCompositionFramingNode>(Node))
+			{
+				Framing = Cast0;
+				CachedFramingNode = Cast0;
+				break;
+			}
 		}
 	}
 

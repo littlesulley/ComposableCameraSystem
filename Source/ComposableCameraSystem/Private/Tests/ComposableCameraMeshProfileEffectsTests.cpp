@@ -5,6 +5,7 @@
 #include "Actions/ComposableCameraMoveToAction.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
@@ -133,7 +134,7 @@ bool FComposableCameraMeshProfileDispatchTest::RunTest(const FString&)
 	APlayerController* PC = TestWorld.World->SpawnActor<APlayerController>();
 	AComposableCameraPlayerCameraManager* PCM = TestWorld.World->SpawnActor<AComposableCameraPlayerCameraManager>();
 	if (!TestTrue(TEXT("Dispatch test player exists"), PC && PCM)) { return false; }
-	AComposableCameraCameraBase* Gameplay = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
+	UComposableCameraInstance* Gameplay = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
 		static_cast<UComposableCameraTransitionDataAsset*>(nullptr), FComposableCameraActivateParams{},
 		FOnCameraFinishConstructed{}, TEXT("MeshProfileTest"));
 	UComposableCameraMeshWorldSubsystem* Subsystem = TestWorld.World->GetSubsystem<UComposableCameraMeshWorldSubsystem>();
@@ -200,7 +201,7 @@ bool FComposableCameraMeshProfileDispatchTest::RunTest(const FString&)
 			TestTrue(TEXT("Layer-owned Patch handle survives GC"), Handle.IsValid());
 			OtherPatch.Reset(Manager->AddPatch(Patch, Profile->Patch.ActivationParams, FComposableCameraParameterBlock{}));
 			(void)Manager->Apply(0.f, FComposableCameraPose{});
-			AComposableCameraCameraBase* OtherContextCamera = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
+			UComposableCameraInstance* OtherContextCamera = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
 				static_cast<UComposableCameraTransitionDataAsset*>(nullptr), FComposableCameraActivateParams{},
 				FOnCameraFinishConstructed{}, TEXT("DifferentContext"));
 			TestNotNull(TEXT("Named activation creates the second Context camera"), OtherContextCamera);
@@ -253,7 +254,7 @@ bool FComposableCameraMeshProfilePreloadTest::RunTest(const FString& /*Parameter
 	AComposableCameraPlayerCameraManager* PCM = TestWorld.World->SpawnActor<AComposableCameraPlayerCameraManager>();
 	UComposableCameraMeshWorldSubsystem* Subsystem = TestWorld.World->GetSubsystem<UComposableCameraMeshWorldSubsystem>();
 	if (!TestTrue(TEXT("Preload test player and subsystem exist"), PC && PCM && Subsystem)) return false;
-	AComposableCameraCameraBase* Gameplay = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
+	UComposableCameraInstance* Gameplay = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
 		static_cast<UComposableCameraTransitionDataAsset*>(nullptr), FComposableCameraActivateParams{},
 		FOnCameraFinishConstructed{}, TEXT("MeshPreloadTest"));
 	if (!TestNotNull(TEXT("Preload test gameplay camera exists"), Gameplay)) return false;

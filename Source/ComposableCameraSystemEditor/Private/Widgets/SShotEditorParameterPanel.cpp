@@ -66,8 +66,12 @@ void SShotEditorParameterPanel::Construct(const FArguments& Args)
 	GeneratorArgs.NotifyHook = Args._NotifyHook;
 	Generator = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").CreatePropertyRowGenerator(GeneratorArgs);
 	FShotEditorRetainedRowCustomization::Register(*Generator, Session);
-	Generator->OnRowsRefreshed().AddSP(this, &SShotEditorParameterPanel::RequestRebuild);
-	ChildSlot[SAssignNew(Body, SVerticalBox).IsEnabled_Lambda([this]() { return Session->CanEdit(); })];
+	Generator->OnRowsRefreshed().AddSP(this, &SShotEditorParameterPanel::OnGeneratorRowsRefreshed);
+	ChildSlot[SAssignNew(Body, SVerticalBox).IsEnabled_Lambda([WeakSession = TWeakPtr<FComposableCameraShotAuthoringSession>(Session)]()
+	{
+		const auto Pinned = WeakSession.Pin();
+		return Pinned && Pinned->CanEdit();
+	})];
 	RefreshSource();
 	Rebuild();
 }
@@ -75,6 +79,7 @@ void SShotEditorParameterPanel::Construct(const FArguments& Args)
 void SShotEditorParameterPanel::RefreshSource(bool bImmediate)
 {
 	HighlightPath.Reset();
+	bForceNextRebuild = true;
 	// Keep the entire Shot as the root so target-index pickers can resolve Targets.
 	// Regenerate handles after source/array edits while retaining expansion state.
 	if (auto* Shot = Session->GetShot())
@@ -87,6 +92,39 @@ void SShotEditorParameterPanel::RefreshSource(bool bImmediate)
 SShotEditorParameterPanel::~SShotEditorParameterPanel()
 {
 	Generator->OnRowsRefreshed().RemoveAll(this);
+}
+
+void SShotEditorParameterPanel::CollectTreeSignature(TArray<const IDetailTreeNode*>& OutNodes) const
+{
+	OutNodes.Reset();
+	if (!Generator) return;
+	TFunction<void(const TArray<TSharedRef<IDetailTreeNode>>&)> Walk;
+	Walk = [&](const TArray<TSharedRef<IDetailTreeNode>>& Nodes)
+	{
+		for (const TSharedRef<IDetailTreeNode>& Node : Nodes)
+		{
+			OutNodes.Add(&Node.Get());
+			TArray<TSharedRef<IDetailTreeNode>> Children;
+			Node->GetChildren(Children, true);
+			if (!Children.IsEmpty()) Walk(Children);
+		}
+	};
+	Walk(Generator->GetRootTreeNodes());
+}
+
+void SShotEditorParameterPanel::OnGeneratorRowsRefreshed()
+{
+	if (bForceNextRebuild)
+	{
+		RequestRebuild();
+		return;
+	}
+	TArray<const IDetailTreeNode*> CurrentSignature;
+	CollectTreeSignature(CurrentSignature);
+	if (CurrentSignature != BuiltTreeSignature)
+	{
+		RequestRebuild();
+	}
 }
 
 void SShotEditorParameterPanel::RequestRebuild() { bRebuildPending = true; }
@@ -310,6 +348,8 @@ void SShotEditorParameterPanel::Rebuild()
 	RenderedPropertyHandles.Reset();
 #endif
 	bRebuildPending = false;
+	bForceNextRebuild = false;
+	CollectTreeSignature(BuiltTreeSignature);
 	Body->ClearChildren();
 	ExpandableRows.Reset();
 	PropertyRows.Reset();

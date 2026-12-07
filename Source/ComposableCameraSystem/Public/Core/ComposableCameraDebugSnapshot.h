@@ -21,7 +21,7 @@ struct FComposableCameraNodeParameterDebugValue
 };
 
 /**
- * Per-node debug entry captured by AComposableCameraCameraBase::SnapshotDebugState().
+ * Per-node debug entry captured by FComposableCameraEvaluator::SnapshotDebugState().
  *
  * Correlates with editor graph nodes via NodeIndex (matching
  * UComposableCameraNodeGraphNode::NodeIndex) so the editor can map
@@ -60,7 +60,7 @@ struct FComposableCameraNodeDebugEntry
  * by the editor's debug ticker during PIE.
  *
  * Designed for pull-based polling: the editor calls
- * AComposableCameraCameraBase::SnapshotDebugState() once per editor tick
+ * UComposableCameraInstance::SnapshotDebugState() once per editor tick
  * (not once per game tick) to avoid affecting runtime perf.
  *
  * All arrays use TArray for simplicity. The snapshot is short-lived (replaced

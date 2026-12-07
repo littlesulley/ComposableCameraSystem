@@ -51,6 +51,10 @@ private:
 	EShotEditorParameterSection Section = EShotEditorParameterSection::Follow;
 	int32 SubjectIndex = INDEX_NONE;
 	bool bRebuildPending = true;
+	bool bForceNextRebuild = true;
+	TArray<const IDetailTreeNode*> BuiltTreeSignature;
+	void OnGeneratorRowsRefreshed();
+	void CollectTreeSignature(TArray<const IDetailTreeNode*>& OutNodes) const;
 	void RequestRebuild();
 	void Rebuild();
 	TSharedPtr<IDetailTreeNode> FindRoot(FName Name) const;

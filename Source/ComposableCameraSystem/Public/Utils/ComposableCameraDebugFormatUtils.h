@@ -244,34 +244,6 @@ namespace ComposableCameraDebug
 	// ---- FString-returning wrappers. Cold call sites only. ------------------
 	// These allocate. Prefer AppendX on any code that runs once per frame.
 
-	inline FString FormatFloat(double Value)
-	{
-		TStringBuilder<32> Builder;
-		AppendFloat(Builder, Value);
-		return FString(Builder);
-	}
-
-	inline FString FormatVector(const FVector& V)
-	{
-		TStringBuilder<64> Builder;
-		AppendVector(Builder, V);
-		return FString(Builder);
-	}
-
-	inline FString FormatRotator(const FRotator& R)
-	{
-		TStringBuilder<64> Builder;
-		AppendRotator(Builder, R);
-		return FString(Builder);
-	}
-
-	inline FString FormatTransform(const FTransform& T)
-	{
-		TStringBuilder<192> Builder;
-		AppendTransform(Builder, T);
-		return FString(Builder);
-	}
-
 	inline FString FormatTypedValue(
 		const FComposableCameraRuntimeDataBlock& DataBlock,
 		int32 Offset,

@@ -99,7 +99,7 @@ bool FShotEditorSubjectGizmosTest::RunTest(const FString&)
 	Authoring->SelectLookAtForTesting(false);
 	TestTrue(TEXT("Other pages suppress subject-only guides at Manual FOV"), Paint() == FIntPoint::ZeroValue);
 	Authoring->SelectCreateForTesting();
-	TestTrue(TEXT("Create subjects display same geometry"), Paint() == Manual);
+	TestTrue(TEXT("Create page suppresses subject-only guides"), Paint() == FIntPoint::ZeroValue);
 	Client->SetShowCompositionGuides(false);
 	TestTrue(TEXT("Guides off hides all subject geometry"), Paint() == FIntPoint::ZeroValue);
 	Client->SetShowCompositionGuides(true); Authoring->SelectSubjectsForTesting();

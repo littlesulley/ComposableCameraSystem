@@ -2,13 +2,11 @@
 
 #include "Nodes/ComposableCameraPivotDampingNode.h"
 
-#include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Kismet/KismetMathLibrary.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -55,7 +53,9 @@ void UComposableCameraPivotDampingNode::OnTickNode_Implementation(float DeltaTim
 	
 	if (bMaintainCameraSpacePivotPosition)
 	{
-		FRotator LastCameraRotation = OwningCamera->CameraPose.Rotation;
+		const FRotator LastCameraRotation = OwningEvaluator
+			? GetEvaluatedCameraPose().Rotation
+			: CurrentCameraPose.Rotation;
 		FVector FakeCameraSpacePivotDirection = UKismetMathLibrary::LessLess_VectorRotator(
 			Pivot - LastPivotPosition, LastCameraRotation);
 		LastPivotPosition = Pivot - UKismetMathLibrary::GreaterGreater_VectorRotator(FakeCameraSpacePivotDirection, CameraRotation);

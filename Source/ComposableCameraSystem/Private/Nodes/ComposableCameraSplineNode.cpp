@@ -2,18 +2,15 @@
 
 #include "Nodes/ComposableCameraSplineNode.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "CameraRig_Rail.h"
 #include "ComposableCameraSystemModule.h"
 #include "Components/SplineComponent.h"
 #include "Curves/CurveFloat.h"
 #include "Interpolator/ComposableCameraInterpolatorBase.h"
-#include "Kismet/KismetSystemLibrary.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -32,64 +29,46 @@ void UComposableCameraSplineNode::OnInitialize_Implementation()
 	Super::OnInitialize_Implementation();
 
 	MoveInterpolator_T = MoveInterpolator ? MoveInterpolator->BuildDoubleInterpolator() : nullptr;
+	CurrentNormalizedPosition = Rail ? Rail->CurrentPositionOnRail : 0.f;
+	ElapsedTimeForAutomaticMethod = 0.f;
+	bHasInitializedPosition = false;
+	bFirstLapIfLoop = true;
+	bLoggedMissingError = false;
 }
 
 void UComposableCameraSplineNode::OnTickNode_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	bool bShouldProceed = true;
-	
-	switch (SplineType)
+	if (SplineType != EComposableCameraSplineNodeSplineType::BuiltInSpline)
 	{
-	case EComposableCameraSplineNodeSplineType::BuiltInSpline:
+		if (!bLoggedMissingError)
 		{
-			if (!Rail)
-			{
-				UE_LOG(LogComposableCameraSystem, Error, TEXT("BuiltInSpline is used but Rail is nullptr, will not proceed."))
-				bShouldProceed = false;
-			}
+			bLoggedMissingError = true;
+			UE_LOG(LogComposableCameraSystem, Warning,
+				TEXT("SplineNode: SplineType=%d is not implemented yet; preserving upstream camera pose."),
+				static_cast<int32>(SplineType));
 		}
-	// Non-built-in spline modes are declared but currently evaluate as no-op
-	// stubs below; only BuiltInSpline validates an external rail here.
-	case EComposableCameraSplineNodeSplineType::BasicSpline:
-		break;
-	case EComposableCameraSplineNodeSplineType::Bezier:
-		break;
-	case EComposableCameraSplineNodeSplineType::CubicHermite:
-		break;
-	case EComposableCameraSplineNodeSplineType::NURBS:
-		break;
+		return;
 	}
 
-	if (!bShouldProceed)
+	if (!Rail)
+	{
+		if (!bLoggedMissingError)
+		{
+			bLoggedMissingError = true;
+			UE_LOG(LogComposableCameraSystem, Warning, TEXT("SplineNode: BuiltInSpline is used but Rail is nullptr; preserving upstream camera pose."));
+		}
+		return;
+	}
+
+	FVector OutPosition = OutCameraPose.Position;
+	FRotator OutRotation = OutCameraPose.Rotation;
+	if (!UpdateCameraPoseByBuiltInSpline(OutPosition, OutRotation, CurrentCameraPose, DeltaTime))
 	{
 		return;
 	}
 
-	FVector OutPosition = FVector::ZeroVector;
-	FRotator OutRotation = FRotator::ZeroRotator;
-
-	switch (SplineType)
-	{
-	case EComposableCameraSplineNodeSplineType::BuiltInSpline:
-		UpdateCameraPoseByBuiltInSpline(OutPosition, OutRotation, CurrentCameraPose, DeltaTime);
-		break;
-	case EComposableCameraSplineNodeSplineType::BasicSpline:
-		UpdateCameraPoseByBasicSpline(OutPosition, OutRotation, CurrentCameraPose, DeltaTime);
-		break;
-	case EComposableCameraSplineNodeSplineType::Bezier:
-		UpdateCameraPoseByBezierSpline(OutPosition, OutRotation, CurrentCameraPose, DeltaTime);
-		break;
-	case EComposableCameraSplineNodeSplineType::CubicHermite:
-		UpdateCameraPoseByHermiteSpline(OutPosition, OutRotation, CurrentCameraPose, DeltaTime);
-		break;
-	case EComposableCameraSplineNodeSplineType::NURBS:
-		UpdateCameraPoseByNURBSpline(OutPosition, OutRotation, CurrentCameraPose, DeltaTime);
-		break;
-	}
-
 	OutCameraPose.Position = OutPosition;
-
 	if (bLockOrientationOnSpline)
 	{
 		OutCameraPose.Rotation = OutRotation;
@@ -232,9 +211,37 @@ void UComposableCameraSplineNode::GetPinDeclarations_Implementation(TArray<FComp
 }
 
 
-void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPosition, FRotator& OutRotation,
+bool UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPosition, FRotator& OutRotation,
 	const FComposableCameraPose& CurrentCameraPose, float DeltaTime)
 {
+	USplineComponent* Spline = Rail ? Rail->GetRailSplineComponent() : nullptr;
+	if (!Spline)
+	{
+		if (!bLoggedMissingError)
+		{
+			bLoggedMissingError = true;
+			UE_LOG(LogComposableCameraSystem, Warning, TEXT("SplineNode: Rail has no SplineComponent; preserving upstream camera pose."));
+		}
+		return false;
+	}
+
+	const float SplineLength = Spline->GetSplineLength();
+	if (SplineLength <= UE_KINDA_SMALL_NUMBER)
+	{
+		OutPosition = Spline->GetLocationAtDistanceAlongSpline(0.f, ESplineCoordinateSpace::World);
+		if (bLockOrientationOnSpline)
+		{
+			OutRotation = Spline->GetQuaternionAtDistanceAlongSpline(0.f, ESplineCoordinateSpace::World).Rotator();
+		}
+		return true;
+	}
+
+	if (!bHasInitializedPosition)
+	{
+		CurrentNormalizedPosition = Rail->CurrentPositionOnRail;
+		bHasInitializedPosition = true;
+	}
+
 	switch (MoveMethod)
 	{
 	case EComposableCameraSplineNodeMoveMethod::ClosestPoint:
@@ -243,18 +250,18 @@ void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPo
 				ClosestMoveMethodPivotActorSource, ClosestMoveMethodPivotActor.Get(), GetOwningPlayerCameraManager(), this);
 			if (!IsValid(EffectivePivotActor))
 			{
-				UE_LOG(LogComposableCameraSystem, Error, TEXT("Resolved ClosestMoveMethodPivotActor is null, will not proceed."))
-				return;
+				if (!bLoggedMissingError)
+				{
+					bLoggedMissingError = true;
+					UE_LOG(LogComposableCameraSystem, Warning, TEXT("SplineNode: Resolved ClosestMoveMethodPivotActor is null; preserving upstream camera pose."));
+				}
+				return false;
 			}
 
-			USplineComponent* Spline = Rail->GetRailSplineComponent();
-			float SplineLength = Spline->GetSplineLength();
-			float InputKey = Spline->FindInputKeyClosestToWorldLocation(EffectivePivotActor->GetActorLocation());
-			float Distance = Spline->GetDistanceAlongSplineAtSplineInputKey(InputKey);
-			float TargetPosition = Distance / SplineLength;
-			float CurrentPosition = Rail->CurrentPositionOnRail;
-
-			TargetPosition += MoveOffset;
+			const float InputKey = Spline->FindInputKeyClosestToWorldLocation(EffectivePivotActor->GetActorLocation());
+			const float Distance = Spline->GetDistanceAlongSplineAtSplineInputKey(InputKey);
+			float TargetPosition = (Distance / SplineLength) + MoveOffset;
+			const float CurrentPosition = CurrentNormalizedPosition;
 
 			if (MoveInterpolator_T)
 			{
@@ -263,7 +270,7 @@ void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPo
 			}
 
 			TargetPosition = FMath::Clamp(TargetPosition, 0.0f, 1.0f);
-			Rail->CurrentPositionOnRail = TargetPosition;
+			CurrentNormalizedPosition = TargetPosition;
 			
 			OutPosition = Spline->GetLocationAtDistanceAlongSpline(SplineLength * TargetPosition, ESplineCoordinateSpace::World);
 			if (bLockOrientationOnSpline)
@@ -271,33 +278,36 @@ void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPo
 				OutRotation = Spline->GetQuaternionAtDistanceAlongSpline(SplineLength * TargetPosition, ESplineCoordinateSpace::World).Rotator();
 			}
 
-			break;
+			return true;
 		}
 	case EComposableCameraSplineNodeMoveMethod::Automatic:
 		{
 			if (!AutomaticMoveCurve)
 			{
-				UE_LOG(LogComposableCameraSystem, Error, TEXT("A movement curve must be provided, will not proceed."))
-				return;
+				if (!bLoggedMissingError)
+				{
+					bLoggedMissingError = true;
+					UE_LOG(LogComposableCameraSystem, Warning, TEXT("SplineNode: AutomaticMoveCurve is null; preserving upstream camera pose."));
+				}
+				return false;
 			}
 
+			const float SafeDuration = FMath::Max(Duration, UE_KINDA_SMALL_NUMBER);
 			ElapsedTimeForAutomaticMethod += DeltaTime;
-			if (ElapsedTimeForAutomaticMethod > Duration)
+			if (ElapsedTimeForAutomaticMethod > SafeDuration)
 			{
 				if (bLoop)
 				{
-					ElapsedTimeForAutomaticMethod -= Duration;
+					ElapsedTimeForAutomaticMethod = FMath::Fmod(ElapsedTimeForAutomaticMethod, SafeDuration);
 				}
 				else
 				{
-					ElapsedTimeForAutomaticMethod = Duration;
+					ElapsedTimeForAutomaticMethod = SafeDuration;
 				}
 			}
 			
-			USplineComponent* Spline = Rail->GetRailSplineComponent();
-			float SplineLength = Spline->GetSplineLength();
-			float CurrentPosition = Rail->CurrentPositionOnRail;
-			float TargetPosition = AutomaticMoveCurve->GetFloatValue(ElapsedTimeForAutomaticMethod / Duration);
+			const float CurrentPosition = CurrentNormalizedPosition;
+			float TargetPosition = AutomaticMoveCurve->GetFloatValue(ElapsedTimeForAutomaticMethod / SafeDuration);
 
 			if (bFirstLapIfLoop && TargetPosition < CurrentPosition)
 			{
@@ -308,7 +318,7 @@ void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPo
 
 			if (TargetPosition < 0.f)
 			{
-				if (bLoop && bFirstLapIfLoop || !bLoop)
+				if ((bLoop && bFirstLapIfLoop) || !bLoop)
 				{
 					TargetPosition = 0.f;
 				}
@@ -318,7 +328,7 @@ void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPo
 				}
 			}
 
-			if (CurrentPosition > TargetPosition)
+			if (CurrentPosition > TargetPosition && bLoop)
 			{
 				TargetPosition += 1.0f;
 			}
@@ -331,9 +341,10 @@ void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPo
 
 			if (bLoop)
 			{
-				if (TargetPosition >= 1.f)
+				TargetPosition = FMath::Fmod(TargetPosition, 1.0f);
+				if (TargetPosition < 0.f)
 				{
-					TargetPosition -= 1.0f;
+					TargetPosition += 1.0f;
 				}
 			}
 			else
@@ -341,7 +352,7 @@ void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPo
 				TargetPosition = FMath::Clamp(TargetPosition, 0.f, 1.f);
 			}
 
-			Rail->CurrentPositionOnRail = TargetPosition;
+			CurrentNormalizedPosition = TargetPosition;
 
 			OutPosition = Spline->GetLocationAtDistanceAlongSpline(SplineLength * TargetPosition, ESplineCoordinateSpace::World);
 			if (bLockOrientationOnSpline)
@@ -349,65 +360,40 @@ void UComposableCameraSplineNode::UpdateCameraPoseByBuiltInSpline(FVector& OutPo
 				OutRotation = Spline->GetQuaternionAtDistanceAlongSpline(SplineLength * TargetPosition, ESplineCoordinateSpace::World).Rotator();
 			}
 
-			break;
+			return true;
 		}
 	}
-}
-
-void UComposableCameraSplineNode::UpdateCameraPoseByBezierSpline(FVector& OutPosition, FRotator& OutRotation,
-	const FComposableCameraPose& CurrentCameraPose, float DeltaTime)
-{
-}
-
-void UComposableCameraSplineNode::UpdateCameraPoseByHermiteSpline(FVector& OutPosition, FRotator& OutRotation,
-	const FComposableCameraPose& CurrentCameraPose, float DeltaTime)
-{
-}
-
-void UComposableCameraSplineNode::UpdateCameraPoseByBasicSpline(FVector& OutPosition, FRotator& OutRotation,
-	const FComposableCameraPose& CurrentCameraPose, float DeltaTime)
-{
-}
-
-void UComposableCameraSplineNode::UpdateCameraPoseByNURBSpline(FVector& OutPosition, FRotator& OutRotation,
-	const FComposableCameraPose& CurrentCameraPose, float DeltaTime)
-{
+	return false;
 }
 
 #if !UE_BUILD_SHIPPING
 void UComposableCameraSplineNode::DrawNodeDebug(FComposableCameraDebugDrawSink& Draw, bool /*bViewerIsOutsideCamera*/) const
 {
-	if (!SplineInterface) { return; }
+	if (SplineType != EComposableCameraSplineNodeSplineType::BuiltInSpline) { return; }
+	const USplineComponent* Spline = Rail ? Rail->GetRailSplineComponent() : nullptr;
+	if (!Spline) { return; }
 	if (CVarShowSplineGizmo.GetValueOnGameThread() == 0
 		&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
 		&& !Draw.ShouldForceDrawAllNodeGizmos()) { return; }
-	// The spline polyline is laid out in the world where the camera travels;
-	// the small current-position sphere is ~18 units (a dot at typical FOV).
-	// Neither piece occludes the view meaningfully, so no gate.
 
-	// Sample the spline at a fixed number of steps and chain them into a
-	// polyline. 64 samples balances smoothness with draw cost. Closed-loop
-	// splines still read correctly because each segment is drawn independently.
 	constexpr int32 SampleCount = 64;
-	const float TotalLength = SplineInterface->GetSplineLength();
+	const float TotalLength = Spline->GetSplineLength();
 	if (TotalLength <= SMALL_NUMBER) { return; }
 
 	const FColor SplineColor = FComposableCameraViewportDebugColors::SplineNode();
-	FVector PrevPoint = SplineInterface->GetWorldSpacePositionByDistanceOnSpline(0.f);
+	FVector PrevPoint = Spline->GetLocationAtDistanceAlongSpline(0.f, ESplineCoordinateSpace::World);
 	for (int32 i = 1; i <= SampleCount; ++i)
 	{
 		const float Distance = TotalLength * (static_cast<float>(i) / static_cast<float>(SampleCount));
-		const FVector NextPoint = SplineInterface->GetWorldSpacePositionByDistanceOnSpline(Distance);
+		const FVector NextPoint = Spline->GetLocationAtDistanceAlongSpline(Distance, ESplineCoordinateSpace::World);
 		Draw.DrawLine(PrevPoint, NextPoint, SplineColor, /*Thickness=*/1.5f, /*DepthPriority=*/0);
 		PrevPoint = NextPoint;
 	}
 
-	// Sphere at the camera's current position on the spline so the reader can
-	// see where along the path evaluation currently is.
-	if (OwningCamera)
+	if (OwningEvaluator)
 	{
 		Draw.DrawSphere(
-			OwningCamera->GetCameraPose().Position,
+			GetEvaluatedCameraPose().Position,
 			/*Radius=*/9.f, SplineColor,
 			/*Alpha=*/120, /*DepthPriority=*/0, /*bSolid=*/true,
 			/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Spline Camera"));

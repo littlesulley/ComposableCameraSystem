@@ -1,7 +1,6 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Cameras/ComposableCameraGeneralThirdPersonCamera.h"
-#include "ComposableCameraSystemModule.h"
 #include "Nodes/ComposableCameraPivotOffsetNode.h"
 #include "Nodes/ComposableCameraControlRotateNode.h"
 #include "Nodes/ComposableCameraFieldOfViewNode.h"

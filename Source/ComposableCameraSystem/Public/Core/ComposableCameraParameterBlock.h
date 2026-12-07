@@ -42,8 +42,9 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterValue
 	UPROPERTY()
 	EComposableCameraPinType PinType = EComposableCameraPinType::Float;
 
-	/** POD bytes, or an object-address snapshot. Object reads must use ObjectReference. */
-	TArray<uint8> Data;
+	/** POD bytes (up to FTransform 96B inline without heap allocation), or an object-address snapshot.
+	 *  Object reads must use ObjectReference. */
+	TArray<uint8, TInlineAllocator<96>> Data;
 
 	/** Exact source type for generic POD Struct bytes; null for other pin types. */
 	UPROPERTY()
@@ -221,11 +222,28 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 
 	void Reserve(int32 Num)
 	{
+		// Only pre-size the primary Values map; parallel maps (Actor/Object mirrors,
+		// non-POD Structs, Delegates) stay empty and zero-alloc unless actually used.
 		Values.Reserve(Num);
-		ActorValues.Reserve(Num);
-		ObjectValues.Reserve(Num);
-		DelegateValues.Reserve(Num);
-		StructValues.Reserve(Num);
+	}
+
+	/** Clear all entries while retaining hash-table bucket capacity for zero-alloc per-frame reuse. */
+	void Reset()
+	{
+		Values.Reset();
+		if (!ActorValues.IsEmpty()) { ActorValues.Reset(); }
+		if (!ObjectValues.IsEmpty()) { ObjectValues.Reset(); }
+		if (!DelegateValues.IsEmpty()) { DelegateValues.Reset(); }
+		if (!StructValues.IsEmpty()) { StructValues.Reset(); }
+	}
+
+	bool IsEmpty() const
+	{
+		return Values.IsEmpty()
+			&& ActorValues.IsEmpty()
+			&& ObjectValues.IsEmpty()
+			&& DelegateValues.IsEmpty()
+			&& StructValues.IsEmpty();
 	}
 
 	/** Drop any value stored under Name across every storage class
@@ -240,19 +258,19 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 	 *  entry point that handles all five maps. */
 	void RemoveValue(FName Name)
 	{
-		Values.Remove(Name);
-		ActorValues.Remove(Name);
-		ObjectValues.Remove(Name);
-		StructValues.Remove(Name);
-		DelegateValues.Remove(Name);
+		if (!Values.IsEmpty()) { Values.Remove(Name); }
+		if (!ActorValues.IsEmpty()) { ActorValues.Remove(Name); }
+		if (!ObjectValues.IsEmpty()) { ObjectValues.Remove(Name); }
+		if (!StructValues.IsEmpty()) { StructValues.Remove(Name); }
+		if (!DelegateValues.IsEmpty()) { DelegateValues.Remove(Name); }
 	}
 
 	void StoreValue(FName Name, FComposableCameraParameterValue&& Entry)
 	{
-		ActorValues.Remove(Name);
-		ObjectValues.Remove(Name);
-		DelegateValues.Remove(Name);
-		StructValues.Remove(Name);
+		if (!ActorValues.IsEmpty()) { ActorValues.Remove(Name); }
+		if (!ObjectValues.IsEmpty()) { ObjectValues.Remove(Name); }
+		if (!DelegateValues.IsEmpty()) { DelegateValues.Remove(Name); }
+		if (!StructValues.IsEmpty()) { StructValues.Remove(Name); }
 
 		if (Entry.PinType == EComposableCameraPinType::Actor && Entry.Data.Num() == sizeof(AActor*))
 		{
@@ -472,10 +490,10 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 	 *  ApplyDelegateBindings on the type asset. */
 	void SetDelegate(FName Name, const FScriptDelegate& Value)
 	{
-		Values.Remove(Name);
-		ActorValues.Remove(Name);
-		ObjectValues.Remove(Name);
-		StructValues.Remove(Name);
+		if (!Values.IsEmpty()) { Values.Remove(Name); }
+		if (!ActorValues.IsEmpty()) { ActorValues.Remove(Name); }
+		if (!ObjectValues.IsEmpty()) { ObjectValues.Remove(Name); }
+		if (!StructValues.IsEmpty()) { StructValues.Remove(Name); }
 		DelegateValues.Add(Name, Value);
 	}
 

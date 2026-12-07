@@ -3,7 +3,6 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "ComposableCameraSystemModule.h" // LogComposableCameraSystem (used by inline TryCopySlot)
 #include "Concepts/StaticStructProvider.h"
 #include "GameFramework/Actor.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
@@ -270,6 +269,17 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 
 	/** Total allocated size. */
 	int32 TotalSize = 0;
+
+	/** Snapshot of (InputPinSourceOffsets.Num() + ExposedInputPinOffsets.Num() + DefaultValueOffsets.Num())
+	 *  captured when instantiated from FComposableCameraCompiledLayout. Used in WITH_EDITOR to detect
+	 *  when a test manually mutates offset maps after instantiation so ResolveAllInputPins falls back cleanly. */
+	int32 CompiledBindingMapCount = INDEX_NONE;
+
+	FORCEINLINE bool HasUnmodifiedCompiledBindings() const
+	{
+		return CompiledBindingMapCount != INDEX_NONE
+			&& (InputPinSourceOffsets.Num() + ExposedInputPinOffsets.Num() + DefaultValueOffsets.Num()) == CompiledBindingMapCount;
+	}
 
 	/** Read a typed value from the storage at the given byte offset.
 	 *  POD path: memcpy out of Storage.
@@ -633,138 +643,6 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 		return InternalVariableOffsets.Contains(VariableName);
 	}
 
-	/** Copy raw bytes from one slot to another within the same storage.
-	 *  Used by the exec-chain SetVariable dispatch to transfer a source node's
-	 *  output pin value into an internal variable slot without knowing the
-	 *  concrete C++ type at compile time.
-	 *
-	 *  Returns true on success, false on any shape / index / bounds mismatch.
-	 *  The previous void overload guarded mismatches with `check()` only - Shipping strips those, leaving a stale offset table from a legacy
-	 *  asset (variable retyped after wiring, exec entry that escaped the
-	 *  Phase 2 invalid-set, asset round-trip race) free to drive
-	 *  `CopyScriptStruct` into a wrong-type struct slot or `memcpy` past a
-	 *  POD slot's end. The shape-table look-up here is one TMap::Find per
-	 *  endpoint per copy and turns the failure into a deterministic skip
-	 *  with a runtime warning, in every build. */
-	bool TryCopySlot(int32 SourceOffset, int32 TargetOffset, int32 NumBytes)
-	{
-		const FSlotShape* SrcShape = SlotShapes.Find(SourceOffset);
-		const FSlotShape* DstShape = SlotShapes.Find(TargetOffset);
-		if (!SrcShape || !DstShape)
-		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("TryCopySlot refused: unknown offset (Src=%d, Dst=%d)."),
-				SourceOffset, TargetOffset);
-			return false;
-		}
-
-		const bool bSourceIsStruct = IsStructSlotOffset(SourceOffset);
-		const bool bTargetIsStruct = IsStructSlotOffset(TargetOffset);
-		if (bSourceIsStruct != bTargetIsStruct)
-		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("TryCopySlot refused: storage-class mismatch (Src %s, Dst %s)."),
-				bSourceIsStruct ? TEXT("struct") : TEXT("POD"),
-				bTargetIsStruct ? TEXT("struct") : TEXT("POD"));
-			return false;
-		}
-
-		if (bSourceIsStruct)
-		{
-			// Both endpoints are non-POD struct slots. Verify the
-			// struct types match in BOTH SlotShapes (recorded at layout
-			// time) AND the live FInstancedStruct (the actual typed
-			// memory). Mismatch on either axis means CopyScriptStruct
-			// would walk one struct's property layout against another's
-			// memory. Heap corruption / GC pollution under embedded
-			// FString / TArray / object refs.
-			if (SrcShape->StructType != DstShape->StructType
-				|| SrcShape->StructType == nullptr)
-			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("TryCopySlot refused: struct-type shape mismatch (Src=%s, Dst=%s)."),
-					*GetNameSafe(SrcShape->StructType), *GetNameSafe(DstShape->StructType));
-				return false;
-			}
-
-			const int32 SrcIndex = GetStructSlotIndex(SourceOffset);
-			const int32 DstIndex = GetStructSlotIndex(TargetOffset);
-			if (!StructSlots.IsValidIndex(SrcIndex) || !StructSlots.IsValidIndex(DstIndex))
-			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("TryCopySlot refused: struct-slot index out of range (SrcIdx=%d, DstIdx=%d, Num=%d)."),
-					SrcIndex, DstIndex, StructSlots.Num());
-				return false;
-			}
-			const FInstancedStruct& Src = StructSlots[SrcIndex];
-			FInstancedStruct& Dst = StructSlots[DstIndex];
-			if (!Src.IsValid() || !Dst.IsValid()
-				|| Src.GetScriptStruct() != Dst.GetScriptStruct()
-				|| Src.GetScriptStruct() != SrcShape->StructType)
-			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("TryCopySlot refused: live struct-slot type drift."));
-				return false;
-			}
-			Dst.GetScriptStruct()->CopyScriptStruct(Dst.GetMutableMemory(), Src.GetMemory());
-			return true;
-		}
-
-		// Validate both byte-slot shapes. Object slots then copy through the
-		// canonical maps; copying their byte snapshots could resurrect a
-		// reference that GC has already eliminated.
-		if (SrcShape->PinType != DstShape->PinType
-			|| SrcShape->Size != DstShape->Size)
-		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("TryCopySlot refused: POD shape mismatch (Src PinType=%d Size=%d, Dst PinType=%d Size=%d)."),
-				static_cast<int32>(SrcShape->PinType), SrcShape->Size,
-				static_cast<int32>(DstShape->PinType), DstShape->Size);
-			return false;
-		}
-		if (NumBytes <= 0 || NumBytes != SrcShape->Size)
-		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("TryCopySlot refused: NumBytes (%d) does not match slot size (%d)."),
-				NumBytes, SrcShape->Size);
-			return false;
-		}
-		if (SourceOffset < 0 || SourceOffset + NumBytes > Storage.Num()
-			|| TargetOffset < 0 || TargetOffset + NumBytes > Storage.Num())
-		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("TryCopySlot refused: byte-bounds violation (Src=%d, Dst=%d, N=%d, StorageNum=%d)."),
-				SourceOffset, TargetOffset, NumBytes, Storage.Num());
-			return false;
-		}
-
-		if (SrcShape->PinType == EComposableCameraPinType::Actor)
-		{
-			if (NumBytes != sizeof(AActor*) || !ActorReferenceSlots.Contains(SourceOffset)
-				|| !ActorReferenceSlots.Contains(TargetOffset)) return false;
-			WriteValue<AActor*>(TargetOffset, ReadValue<AActor*>(SourceOffset));
-		}
-		else if (SrcShape->PinType == EComposableCameraPinType::Object)
-		{
-			if (NumBytes != sizeof(UObject*) || !ObjectReferenceSlots.Contains(SourceOffset)
-				|| !ObjectReferenceSlots.Contains(TargetOffset)) return false;
-			WriteValue<UObject*>(TargetOffset, ReadValue<UObject*>(SourceOffset));
-		}
-		else
-		{
-			FMemory::Memcpy(Storage.GetData() + TargetOffset, Storage.GetData() + SourceOffset, NumBytes);
-		}
-		return true;
-	}
-
-	/** Backwards-compatible wrapper that discards the success bool. New
-	 *  callers should prefer `TryCopySlot` and react to a `false` result
-	 *  rather than rely on `check()` to abort under Debug only. */
-	void CopySlot(int32 SourceOffset, int32 TargetOffset, int32 NumBytes)
-	{
-		(void)TryCopySlot(SourceOffset, TargetOffset, NumBytes);
-	}
-
 	/** Direct access to the FInstancedStruct backing a non-POD struct slot.
 	 *  Used by auto-resolve / subobject-pin code paths whose dispatch happens
 	 *  on a runtime EComposableCameraPinType value (not a compile-time T) --
@@ -881,42 +759,5 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 	bool IsValid() const
 	{
 		return (TotalSize > 0 && Storage.Num() > 0) || StructSlots.Num() > 0;
-	}
-
-	/** Re-initialize all storage to its post-allocation default state. Both
-	 *  pools are reset:
-	 *    - `Storage` is memzeroed (POD slots back to all-zero bytes).
-	 *    - Each `StructSlots[i]` is re-initialized via `InitializeAs(SameType)`,
-	 *      which destroys + default-constructs in place. The slot's struct type
-	 *      identity is preserved so existing offset tables stay valid; only the
-	 *      values reset (FString empty, TArray empty, UObject* null, etc.).
-	 *
-	 *  Currently called only at allocation time, where `Storage.SetNumZeroed`
-	 *  + the `RegisterStructSlot` loop already produce this state. The
-	 *  function exists for future re-init callers (data-block reuse across
-	 *  reactivations, pooled allocators); without the StructSlots reset such
-	 *  callers would observe stale heap-owned state from the previous use. */
-	void ZeroInitialize()
-	{
-		for (auto& Pair : ActorReferenceSlots) Pair.Value = nullptr;
-		for (auto& Pair : ObjectReferenceSlots) Pair.Value = nullptr;
-		if (Storage.Num() > 0)
-		{
-			FMemory::Memzero(Storage.GetData(), Storage.Num());
-			RefreshAllReferenceSlots();
-		}
-
-		for (FInstancedStruct& Slot : StructSlots)
-		{
-			if (const UScriptStruct* Type = Slot.GetScriptStruct())
-			{
-				// InitializeAs(Type) on an already-initialized slot of the
-				// same type runs the slot's destructor then the default
-				// constructor in place. Equivalent to "zero-init for non-POD
-				// struct" without freeing/reallocating the FInstancedStruct's
-				// owning memory layout.
-				Slot.InitializeAs(Type);
-			}
-		}
 	}
 };

@@ -3,10 +3,10 @@
 #include "Patches/ComposableCameraPatchManager.h"
 
 #include "ComposableCameraSystemModule.h"
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Core/ComposableCameraDirector.h"
+#include "Core/ComposableCameraEvaluator.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
-#include "Core/ComposableCameraTypeAssetInstantiator.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "Debug/ComposableCameraDebugPanelData.h"
 #include "Engine/World.h"
@@ -130,20 +130,20 @@ namespace
 	}
 
 	// The caller detaches the instance from ActivePatches before invoking this.
-	// Publish terminal state and clear ownership before Destroy broadcasts callbacks.
+	// Publish terminal state and release node world effects/helper state deterministically.
 	void DestroyPatchEvaluator(UComposableCameraPatchInstance* Instance)
 	{
 		if (!Instance)
 		{
 			return;
 		}
-		AComposableCameraCameraBase* Evaluator = Instance->Evaluator.Get();
+		TSharedPtr<FComposableCameraEvaluator> Evaluator = MoveTemp(Instance->Evaluator);
 		Instance->Phase = EComposableCameraPatchPhase::Expired;
 		Instance->CurrentAlpha = 0.f;
-		Instance->Evaluator = nullptr;
-		if (IsValid(Evaluator))
+		if (Evaluator.IsValid())
 		{
-			Evaluator->Destroy();
+			Evaluator->StopEvaluation();
+			Evaluator->TeardownNodes();
 		}
 	}
 
@@ -166,7 +166,7 @@ namespace
 		UComposableCameraPatchInstance* Instance,
 		float DeltaTime,
 		const FComposableCameraPose& UpstreamPose,
-		AComposableCameraCameraBase* CurrentRunningCamera)
+		UComposableCameraInstance* CurrentRunningCamera)
 	{
 		if (Instance->Phase != EComposableCameraPatchPhase::Active)
 		{
@@ -269,10 +269,6 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 		? Params.LayerIndex
 		: PatchAsset->DefaultLayerIndex;
 
-	// Spawn the Patch evaluator as a stand-alone CameraBase actor. Mirrors the
-	// LS component's pattern (see UComposableCameraLevelSequenceComponent::EnsureInternalCamera):
-	// transient, no autonomous tick, PCM-independent Initialize. Construction
-	// happens at AddPatch (cold path) so the per-frame Apply pass is alloc-free.
 	UWorld* World = GetWorld();
 	if (!World)
 	{
@@ -282,46 +278,19 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 		return nullptr;
 	}
 
-	FActorSpawnParameters SpawnParams;
-	SpawnParams.Owner = GetTypedOuter<AActor>();   // Typically the PCM; nullptr is acceptable.
-	SpawnParams.ObjectFlags |= RF_Transient;
-	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	SpawnParams.bNoFail = true;
-
-	AComposableCameraCameraBase* Evaluator = World->SpawnActor<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(),
-		FTransform::Identity,
-		SpawnParams);
-
-	if (!Evaluator)
-	{
-		UE_LOG(LogComposableCameraSystem, Warning,
-			TEXT("PatchManager::AddPatch rejected: SpawnActor returned null for Patch '%s'."),
-			*PatchAsset->GetName());
-		return nullptr;
-	}
-
-	// We drive the evaluator manually via Apply each frame; suppress its actor tick
-	// to avoid a wasted scheduler visit. Same pattern as the LS component.
-	Evaluator->SetActorTickEnabled(false);
-
-	// PCM-independent init. Patch evaluators do not participate in PCM-level
-	// Action dispatch (PatchSystemProposal Section 16.9). The CameraBase's
-	// Initialize(nullptr) path skips BindCameraActionsForNewCamera, so this is
-	// just the existing LS-compatible spine.
-	Evaluator->Initialize(/*Manager=*/nullptr);
-
-	UE::ComposableCameras::ConstructCameraFromTypeAsset(Evaluator, PatchAsset, ParameterBlock);
+	// Build the runtime instance and pure non-Actor FComposableCameraEvaluator (zero SpawnActor).
+	UComposableCameraPatchInstance* Instance = NewObject<UComposableCameraPatchInstance>(this);
+	TSharedRef<FComposableCameraEvaluator> Evaluator = MakeShared<FComposableCameraEvaluator>();
+	Evaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/Instance);
+	Evaluator->BuildFromTypeAsset(PatchAsset, ParameterBlock);
 
 	// Keep node/action initialization PCM-independent, but release world effects
 	// when the owning context stops evaluating this Patch (for example, on suspend).
 	if (AComposableCameraPlayerCameraManager* OwningPCM = GetTypedOuter<AComposableCameraPlayerCameraManager>())
 	{
-		OwningPCM->RegisterCameraForEvaluation(Evaluator);
+		OwningPCM->RegisterEvaluatorForEvaluation(Evaluator);
 	}
 
-	// Build the runtime instance.
-	UComposableCameraPatchInstance* Instance = NewObject<UComposableCameraPatchInstance>(this);
 	Instance->SourcePatchAsset = PatchAsset;
 	// Cache the asset name once for per-Apply Insights trace scope so the
 	// hot path doesn't allocate an FString every frame per active patch.
@@ -344,7 +313,6 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 	Instance->ElapsedTimeActive = 0.f;
 	Instance->CurrentAlpha = 0.f;
 	Instance->ExitStartAlpha = 1.f;
-	Instance->CachedParameters = ParameterBlock;
 
 	// Cache the Director's RunningCamera at AddPatch time so bExpireOnCameraChange
 	// can detect subsequent camera changes per-patch. Resolved via the outer chain
@@ -376,7 +344,6 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 	// Hand out the user-facing handle.
 	UComposableCameraPatchHandle* Handle = NewObject<UComposableCameraPatchHandle>(this);
 	Handle->BindInstance(Instance);
-	Instance->Handle = Handle;
 
 	UE_LOG(LogComposableCameraSystem, Verbose,
 		TEXT("PatchManager::AddPatch '%s' (layer=%d, seq=%d, expirationMask=0x%02x)."),
@@ -434,7 +401,7 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 	// paths) yields a null camera, which matches correctly against any Patch's
 	// RunningCameraAtAdd snapshot (null ->null is "no change").
 	UComposableCameraDirector* OwningDirector = GetTypedOuter<UComposableCameraDirector>();
-	AComposableCameraCameraBase* CurrentRunningCamera =
+	UComposableCameraInstance* CurrentRunningCamera =
 		OwningDirector ? OwningDirector->GetRunningCamera() : nullptr;
 
 	// Iterate sorted ActivePatches (LayerIndex asc, PushSequence asc. See AddPatch).
@@ -467,8 +434,8 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 		{
 			continue;
 		}
-		AComposableCameraCameraBase* Evaluator = Instance->Evaluator.Get();
-		if (!IsValid(Evaluator))
+		TSharedPtr<FComposableCameraEvaluator> Evaluator = Instance->Evaluator;
+		if (!Evaluator.IsValid())
 		{
 			continue;
 		}
@@ -477,10 +444,6 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 		{
 			SCOPE_CYCLE_COUNTER(STAT_CCS_Patch_TickEvaluator);
 			TRACE_CPUPROFILER_EVENT_SCOPE(CCS_Patch_TickEvaluator);
-			// Per-Patch-asset breakout in Insights. Read the cached name
-			// from AddPatch time so the hot path doesn't allocate. Stays
-			// empty if AddPatch was somehow constructed without an asset
-			// (defensive); the static scope above still groups the work.
 			if (!Instance->PatchAssetTraceName.IsEmpty())
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE_STR(*Instance->PatchAssetTraceName);
@@ -488,7 +451,7 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 			Evaluated = Evaluator->TickWithInputPose(DeltaTime, Result);
 		}
 		if (Instance->Phase != EComposableCameraPatchPhase::Expired
-			&& Instance->Evaluator == Evaluator && IsValid(Evaluator))
+			&& Instance->Evaluator == Evaluator)
 		{
 			Result.BlendBy(Evaluated, Instance->CurrentAlpha);
 		}
@@ -536,8 +499,8 @@ void UComposableCameraPatchManager::ApplyParameterBlockToActivePatch(
 	{
 		return;
 	}
-	AComposableCameraCameraBase* Evaluator = Instance->Evaluator;
-	if (!Evaluator || !IsValid(Evaluator) || !Evaluator->OwnedRuntimeDataBlock)
+	TSharedPtr<FComposableCameraEvaluator> Evaluator = Instance->Evaluator;
+	if (!Evaluator.IsValid() || !Evaluator->OwnedRuntimeDataBlock)
 	{
 		return;
 	}
@@ -546,10 +509,6 @@ void UComposableCameraPatchManager::ApplyParameterBlockToActivePatch(
 	{
 		return;
 	}
-	// Cache the latest block on the instance too. Keeps any future
-	// re-construction (e.g. a hypothetical asset-modified hot-reload path)
-	// reading the most-recently-keyed values instead of the AddPatch snapshot.
-	Instance->CachedParameters = Parameters;
 	Asset->ApplyParameterInputs(*Evaluator->OwnedRuntimeDataBlock, Parameters);
 }
 

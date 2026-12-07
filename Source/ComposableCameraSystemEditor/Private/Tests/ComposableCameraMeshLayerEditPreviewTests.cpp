@@ -939,10 +939,13 @@ bool FComposableCameraMeshRestoredStrokeTest::RunTest(const FString&)
 		auto Stroke = [&](bool bErase)
 		{
 			const auto Base = Mode.EditingCheckpoint;
+			const auto BeforeSource = Mode.Settings->WorkingData;
 			const int32 Before = Mode.Settings->WorkingData.TriangleLayerIds.Num();
 			Mode.Settings->ActiveLayerIndex = bErase ? 0 : 1;
 			Mode.Settings->Tool = bErase ? EComposableCameraMeshDrawTool::Erase : EComposableCameraMeshDrawTool::Brush;
 			Mode.Settings->BrushRadius = bErase ? 15.0 : 150.0;
+			Mode.bHasHoverHit = true;
+			Mode.HoverHit.ImpactNormal = FVector::UpVector;
 			Mode.HoverHit.ImpactPoint = bErase ? FVector(15, 15, 0) : FVector(65, 25, 0);
 			const bool bRestoring = Mode.EditPreview->IsRestoringRevision();
 			Mode.BeginStroke();
@@ -967,10 +970,36 @@ bool FComposableCameraMeshRestoredStrokeTest::RunTest(const FString&)
 			TestTrue(TEXT("Finite Tick progression finishes new mesh without a document rebuild"), !Mode.bPainting
 				&& !Mode.StrokeCoverage->HasPending() && !Mode.EditPreview->HasQueuedUpdates() && !Mode.DocumentBuild->HasPending());
 			TestTrue(TEXT("Worker retains its immutable editable base"), Base && Base->Revision.IsValid() && !Base->Visualization.Cells.IsEmpty());
-			FResolvedSurfaceVisualization Expected; BuildAuthoringVisualization(Mode.Settings->WorkingData, Mode.Settings->Layers, Expected);
+			FResolvedSurfaceVisualization Expected = Base->Visualization;
+			if (bErase)
+			{
+				FComposableCameraMeshEraseStamp Cut;
+				Cut.Center = FVector(15, 15, 0); Cut.Radius = 15.0; Cut.Depth = 100.0;
+				FBox2D CutBounds(ForceInit);
+				auto Scratch = BeforeSource;
+				EraseShapeGeometry(Scratch, Mode.Settings->Layers[0].LayerId, Cut, false, nullptr, &CutBounds);
+				UpdateAuthoringVisualization(Mode.Settings->WorkingData, Mode.Settings->Layers, CutBounds, Expected);
+			}
+			else
+			{
+				FBox2D AddedBounds(ForceInit);
+				for (int32 Tri = Before; Tri < Mode.Settings->WorkingData.TriangleLayerIds.Num(); ++Tri)
+				{
+					for (int32 Corner = 0; Corner < 3; ++Corner)
+					{
+						const FVector3f& V = Mode.Settings->WorkingData.Vertices[Mode.Settings->WorkingData.Indices[Tri * 3 + Corner]];
+						AddedBounds += FVector2D(V.X, V.Y);
+					}
+				}
+				AppendAuthoringVisualization(Mode.Settings->WorkingData, Mode.Settings->Layers, Before, AddedBounds, Expected);
+			}
+			FResolvedSurfaceVisualization FullExpected; BuildAuthoringVisualization(Mode.Settings->WorkingData, Mode.Settings->Layers, FullExpected);
 			FMeshLayerEditPreview Reference; Reference.Update(*World->PersistentLevel, FTransform::Identity, Expected, Mode.Settings->Layers);
-			const auto Actual = EditPreviewComponents(*Mode.EditPreview), Complete = EditPreviewComponents(Reference);
+			FMeshLayerEditPreview FullReference; FullReference.Update(*World->PersistentLevel, FTransform::Identity, FullExpected, Mode.Settings->Layers);
+			const auto Actual = EditPreviewComponents(*Mode.EditPreview), Complete = EditPreviewComponents(Reference), FullComplete = EditPreviewComponents(FullReference);
 			TestEqual(TEXT("Restored stroke retains all distant tiles and Layer rows"), Actual.Num(), Complete.Num());
+			TestTrue(TEXT("Incremental stroke coverage area matches full document resolution"),
+				FMath::IsNearlyEqual(EditPreviewArea(Actual), EditPreviewArea(FullComplete), 1.e-2));
 			for (const auto* Component : Actual)
 			{
 				const auto* Match = Complete.FindByPredicate([Component](const auto* Candidate)

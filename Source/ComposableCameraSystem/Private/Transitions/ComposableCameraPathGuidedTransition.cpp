@@ -5,15 +5,14 @@
 #include "CameraRig_Rail.h"
 #include "ComposableCameraSystemModule.h"
 #include "Components/SplineComponent.h"
+#include "Core/ComposableCameraEvaluator.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
-#include "Engine/World.h"
-#include "Kismet/GameplayStatics.h"
+#include "Kismet/KismetMathLibrary.h"
 #include "Nodes/ComposableCameraSplineNode.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 #include "SceneManagement.h"   // SDPG_Foreground
 
@@ -82,28 +81,38 @@ bool UComposableCameraPathGuidedTransition::ResolveAndValidateRail()
 	return true;
 }
 
-void UComposableCameraPathGuidedTransition::DestroySpawnedActors()
+void UComposableCameraPathGuidedTransition::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
 {
-	if (IsValid(IntermediateCamera))
+	UComposableCameraPathGuidedTransition* This = CastChecked<UComposableCameraPathGuidedTransition>(InThis);
+	if (This->IntermediateEvaluator.IsValid())
 	{
-		IntermediateCamera->Destroy();
+		This->IntermediateEvaluator->AddReferencedObjects(Collector);
 	}
-	IntermediateCamera = nullptr;
+	Super::AddReferencedObjects(InThis, Collector);
+}
 
-	if (IsValid(DebugSplineActor))
+void UComposableCameraPathGuidedTransition::ResetEvaluatorState()
+{
+	TSharedPtr<FComposableCameraEvaluator> ReleasedEvaluator = MoveTemp(IntermediateEvaluator);
+	if (ReleasedEvaluator.IsValid() && !IsGarbageCollecting())
 	{
-		DebugSplineActor->Destroy();
+		ReleasedEvaluator->StopEvaluation();
+		ReleasedEvaluator->TeardownNodes();
 	}
-	DebugSplineActor = nullptr;
+	bHasInternalSpline = false;
+	InternalSplineCurves = FSplineCurves{};
+}
+
+void UComposableCameraPathGuidedTransition::OnTransitionRetired()
+{
+	ResetEvaluatorState();
+	Super::OnTransitionRetired();
 }
 
 void UComposableCameraPathGuidedTransition::BeginDestroy()
 {
-	// Backup cleanup. Normal completion runs DestroySpawnedActors via the
-	// OnTransitionFinishesDelegate registered in OnBeginPlay; this catches the
-	// interrupted-mid-blend case (camera destroyed, eval tree pruned) where
-	// that delegate never fires.
-	DestroySpawnedActors();
+	IntermediateEvaluator.Reset();
+	bHasInternalSpline = false;
 	Super::BeginDestroy();
 }
 
@@ -129,22 +138,12 @@ void UComposableCameraPathGuidedTransition::OnBeginPlay_Implementation(float Del
 		return;
 	}
 
-	UWorld* World = GetWorld();
-	if (!World)
-	{
-		return;
-	}
-
-	// Single cleanup hook covering both spawned actors. Captures `this` weakly
-	//. If the transition UObject is gone by the time the delegate fires
-	// (shouldn't happen on the normal path but keeps us safe), BeginDestroy
-	// already handled cleanup.
 	TWeakObjectPtr<UComposableCameraPathGuidedTransition> WeakSelf(this);
 	OnTransitionFinishesDelegate.AddLambda([WeakSelf]()
 	{
 		if (UComposableCameraPathGuidedTransition* Self = WeakSelf.Get())
 		{
-			Self->DestroySpawnedActors();
+			Self->ResetEvaluatorState();
 		}
 	});
 
@@ -152,34 +151,12 @@ void UComposableCameraPathGuidedTransition::OnBeginPlay_Implementation(float Del
 	{
 	case EComposableCameraPathGuidedTransitionType::Inertialized:
 		{
-			// IntermediateCamera. Every spawn / NewObject step is null-checked
-			// because each one can fail under late-init / world-teardown
-			// conditions (class load failure, GC pressure, blocked spawn) and
-			// the previous code dereferenced the result immediately. On failure
-			// we DestroySpawnedActors() to clean up any half-built state and
-			// fall through. The transition becomes a hard cut on the next
-			// Evaluate (the missing IntermediateCamera / DrivingTransition
-			// guards there return CurrentTargetPose).
-			IntermediateCamera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-				AComposableCameraCameraBase::StaticClass(), FTransform{});
-			if (!IntermediateCamera)
-			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("PathGuidedTransition (Inertialized): SpawnActorDeferred returned null. Falling back to hard cut."));
-				DestroySpawnedActors();
-				break;
-			}
-			IntermediateCamera->bIsTransient = false;
-			IntermediateCamera->LifeTime = -1.f;
-			IntermediateCamera->RemainingLifeTime = -1.f;
-			IntermediateCamera->Initialize(GetOwningPlayerCameraManager());
-
-			UComposableCameraSplineNode* SplineNode = NewObject<UComposableCameraSplineNode>(IntermediateCamera, UComposableCameraSplineNode::StaticClass());
+			UComposableCameraSplineNode* SplineNode = NewObject<UComposableCameraSplineNode>(this, UComposableCameraSplineNode::StaticClass());
 			if (!SplineNode)
 			{
 				UE_LOG(LogComposableCameraSystem, Warning,
 					TEXT("PathGuidedTransition (Inertialized): NewObject<UComposableCameraSplineNode> returned null. Falling back to hard cut."));
-				DestroySpawnedActors();
+				ResetEvaluatorState();
 				break;
 			}
 			SplineNode->SplineType = EComposableCameraSplineNodeSplineType::BuiltInSpline;
@@ -187,16 +164,13 @@ void UComposableCameraPathGuidedTransition::OnBeginPlay_Implementation(float Del
 			SplineNode->MoveMethod = EComposableCameraSplineNodeMoveMethod::Automatic;
 			SplineNode->AutomaticMoveCurve = SplineMoveCurve;
 			SplineNode->Duration = TransitionTime;
-			IntermediateCamera->CameraNodes.Add(SplineNode);
-			IntermediateCamera->FinishSpawning(FTransform{});
-			IntermediateCamera->Rename(*MakeUniqueObjectName(IntermediateCamera->GetOuter(),
-				IntermediateCamera->GetClass(), TEXT("PathGuidedTransition_IntermediateCameraOnSpline")).ToString());
-#if WITH_EDITOR
-			IntermediateCamera->SetActorLabel(
-				TEXT("PathGuidedTransition_IntermediateCameraOnSpline"),
-				false
-			);
-#endif
+
+			IntermediateEvaluator = MakeShared<FComposableCameraEvaluator>();
+			IntermediateEvaluator->bIsTransient = false;
+			IntermediateEvaluator->LifeTime = -1.f;
+			IntermediateEvaluator->RemainingLifeTime = -1.f;
+			IntermediateEvaluator->CameraNodes.Add(SplineNode);
+			IntermediateEvaluator->Initialize(GetOwningPlayerCameraManager(), /*InContextOwner=*/this);
 
 			// Enter transition.
 			EnterTransition = NewObject<UComposableCameraInertializedTransition>(this, UComposableCameraInertializedTransition::StaticClass());
@@ -204,7 +178,7 @@ void UComposableCameraPathGuidedTransition::OnBeginPlay_Implementation(float Del
 			{
 				UE_LOG(LogComposableCameraSystem, Warning,
 					TEXT("PathGuidedTransition (Inertialized): NewObject<UComposableCameraInertializedTransition> returned null. Falling back to hard cut."));
-				DestroySpawnedActors();
+				ResetEvaluatorState();
 				break;
 			}
 			FComposableCameraTransitionInitParams EnterInitParams = InitParams;
@@ -216,42 +190,13 @@ void UComposableCameraPathGuidedTransition::OnBeginPlay_Implementation(float Del
 		}
 	case EComposableCameraPathGuidedTransitionType::Auto:
 		{
-			DebugSplineActor = World->SpawnActor<AActor>();
-			if (!DebugSplineActor)
-			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("PathGuidedTransition (Auto): SpawnActor returned null. Falling back to hard cut."));
-				DestroySpawnedActors();
-				break;
-			}
-
-			USceneComponent* Root = NewObject<USceneComponent>(DebugSplineActor, USceneComponent::StaticClass(), TEXT("RootComponent"));
-			if (!Root)
-			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("PathGuidedTransition (Auto): NewObject<USceneComponent> returned null. Falling back to hard cut."));
-				DestroySpawnedActors();
-				break;
-			}
-			Root->RegisterComponent();
-			DebugSplineActor->SetRootComponent(Root);
-
-			if (!BuildInternalSpline(CurrentTargetPose, DeltaTime))
+			if (!BuildInternalSpline(CurrentTargetPose))
 			{
 				UE_LOG(LogComposableCameraSystem, Warning,
 					TEXT("PathGuidedTransition (Auto): BuildInternalSpline failed. Falling back to hard cut."));
-				DestroySpawnedActors();
+				ResetEvaluatorState();
 				break;
 			}
-			DebugSplineActor->Rename(*MakeUniqueObjectName(DebugSplineActor->GetOuter(),
-				DebugSplineActor->GetClass(), TEXT("PathGuidedTransition_DebugSplineActor")).ToString());
-	#if WITH_EDITOR
-			DebugSplineActor->SetActorLabel(
-				TEXT("PathGuidedTransition_DebugSplineActor"),
-				false
-			);
-	#endif
-
 			break;
 		}
 	}
@@ -271,7 +216,10 @@ FComposableCameraPose UComposableCameraPathGuidedTransition::OnEvaluate_Implemen
 		return CurrentTargetPose;
 	}
 
-	float DurationPct = (GetTransitionTime() - GetRemainingTime()) / GetTransitionTime();
+	const float TotalTransitionTime = GetTransitionTime();
+	const float DurationPct = (TotalTransitionTime > UE_KINDA_SMALL_NUMBER)
+		? ((TotalTransitionTime - GetRemainingTime()) / TotalTransitionTime)
+		: 1.f;
 
 	// Base pose.
 	FComposableCameraPose BasePose = DrivingTransition->Evaluate(DeltaTime, CurrentSourcePose, CurrentTargetPose);
@@ -282,11 +230,11 @@ FComposableCameraPose UComposableCameraPathGuidedTransition::OnEvaluate_Implemen
 	{
 	case EComposableCameraPathGuidedTransitionType::Inertialized:
 		{
-			if (!IntermediateCamera)
+			if (!IntermediateEvaluator.IsValid())
 			{
 				return CurrentTargetPose;
 			}
-			FComposableCameraPose SplinePose = IntermediateCamera->TickCamera(DeltaTime);
+			FComposableCameraPose SplinePose = IntermediateEvaluator->TickEvaluator(DeltaTime);
 			if (DurationPct < GuideRange.X)
 			{
 				FComposableCameraPose EnterPose = EnterTransition->Evaluate(DeltaTime, CurrentSourcePose, SplinePose);
@@ -300,29 +248,17 @@ FComposableCameraPose UComposableCameraPathGuidedTransition::OnEvaluate_Implemen
 			{
 				if (!ExitTransition)
 				{
-					// Lazy-create the exit transition the first time we
-					// cross GuideRange.Y. Same null-check discipline as
-					// OnBeginPlay's earlier spawns. NewObject can return
-					// null on teardown / GC pressure / abnormal source-
-					// object state, and the immediate `TransitionEnabled`
-					// deref would crash. On failure, tear down the
-					// transition and degrade to a hard cut: subsequent
-					// frames hit the `!IntermediateCamera` early-return
-					// at the top of this branch and keep returning
-					// CurrentTargetPose without retrying NewObject (a
-					// failure mode that retries every frame would be
-					// worse than a single hard cut).
 					ExitTransition = NewObject<UComposableCameraInertializedTransition>(this, UComposableCameraInertializedTransition::StaticClass());
 					if (!ExitTransition)
 					{
 						UE_LOG(LogComposableCameraSystem, Warning,
 							TEXT("PathGuidedTransition (Inertialized): NewObject<UComposableCameraInertializedTransition> returned null in OnEvaluate. Falling back to hard cut."));
-						DestroySpawnedActors();
+						ResetEvaluatorState();
 						return CurrentTargetPose;
 					}
 					FComposableCameraTransitionInitParams ExitInitParams;
-					ExitInitParams.CurrentSourcePose = IntermediateCamera->CameraPose;
-					ExitInitParams.PreviousSourcePose = IntermediateCamera->LastFrameCameraPose;
+					ExitInitParams.CurrentSourcePose = IntermediateEvaluator->CameraPose;
+					ExitInitParams.PreviousSourcePose = IntermediateEvaluator->LastFrameCameraPose;
 					ExitInitParams.DeltaTime = DeltaTime;
 					ExitTransition->TransitionEnabled(ExitInitParams);
 					ExitTransition->SetTransitionTime(GetTransitionTime() * (1.f - GuideRange.Y));
@@ -336,15 +272,16 @@ FComposableCameraPose UComposableCameraPathGuidedTransition::OnEvaluate_Implemen
 		}
 	case EComposableCameraPathGuidedTransitionType::Auto:
 		{
-			if (!InternalSpline)
+			if (!bHasInternalSpline)
 			{
-				UE_LOG(LogComposableCameraSystem, Warning, TEXT("InternalSpline is not valid in ComposableCameraPathGuidedTransition."));
+				UE_LOG(LogComposableCameraSystem, Warning, TEXT("InternalSplineCurves is not valid in ComposableCameraPathGuidedTransition."));
 				return CurrentTargetPose;
 			}
 
-			const float SplineLen = InternalSpline->GetSplineLength();
-			const FVector Position = InternalSpline->GetLocationAtDistanceAlongSpline(Percentage * SplineLen, ESplineCoordinateSpace::World);
-			ResultPose.Position = Position;
+			const float SplineLen = InternalSplineCurves.GetSplineLength();
+			const float InputKey = InternalSplineCurves.ReparamTable.Eval(Percentage * SplineLen, 0.f);
+			const FVector LocalPos = InternalSplineCurves.Position.Eval(InputKey, FVector::ZeroVector);
+			ResultPose.Position = InternalSplineTransform.TransformPosition(LocalPos);
 			break;
 		}
 	}
@@ -359,54 +296,31 @@ FComposableCameraPose UComposableCameraPathGuidedTransition::OnEvaluate_Implemen
 	return ResultPose;
 }
 
-bool UComposableCameraPathGuidedTransition::BuildInternalSpline(const FComposableCameraPose& CurrentTargetPose, float DeltaTime)
+bool UComposableCameraPathGuidedTransition::BuildInternalSpline(const FComposableCameraPose& CurrentTargetPose)
 {
-	// Precondition: ResolveAndValidateRail succeeded->Rail, RailSplineComponent,
-	// and >= 1 spline point are all guaranteed. Caller (OnBeginPlay Auto branch)
-	// also ensures DebugSplineActor was spawned. Defensive null-check on the
-	// DuplicateObject return. The engine can return null on archetype lookup
-	// failure or GC interference, and the immediate RegisterComponent deref
-	// would crash.
-	InternalSpline = DuplicateObject(Rail->GetRailSplineComponent(), DebugSplineActor, TEXT("InternalSplineForPathGuidedTransition"));
-	if (!InternalSpline)
+	const USplineComponent* SourceSpline = Rail ? Rail->GetRailSplineComponent() : nullptr;
+	if (!SourceSpline || SourceSpline->GetNumberOfSplinePoints() < 1)
 	{
-		UE_LOG(LogComposableCameraSystem, Warning,
-			TEXT("BuildInternalSpline: DuplicateObject returned null for Rail '%s'."),
-			*GetNameSafe(Rail));
 		return false;
 	}
-	InternalSpline->RegisterComponent();
-	DebugSplineActor->SetActorTransform(Rail->GetActorTransform());
-	DebugSplineActor->AddInstanceComponent(InternalSpline);
-	InternalSpline->AttachToComponent(
-		DebugSplineActor->GetRootComponent(),
-		FAttachmentTransformRules::KeepRelativeTransform
-	);
-	InternalSpline->SetRelativeTransform(FTransform::Identity);
 
-	TArray<FSplinePoint> Points;
-	Points.Reserve(8);
+	InternalSplineTransform = SourceSpline->GetComponentTransform();
+	TArray<FSplinePoint, TInlineAllocator<12>> Points;
+	const int32 SourceCount = SourceSpline->GetNumberOfSplinePoints();
+	Points.Reserve(SourceCount + 2);
 
-	int32 Num = InternalSpline->GetNumberOfSplinePoints();
-	for (int32 i = 0; i < Num; ++i)
+	for (int32 i = 0; i < SourceCount; ++i)
 	{
-		Points.Add(
-			InternalSpline->GetSplinePointAt(i, ESplineCoordinateSpace::Local)
-		);
+		Points.Add(SourceSpline->GetSplinePointAt(i, ESplineCoordinateSpace::Local));
 	}
 
-#if WITH_EDITORONLY_DATA
-	InternalSpline->bAllowDiscontinuousSpline = true;
-#endif
-	InternalSpline->ClearSplinePoints(true);
-
-	// Prepend and append control points (as long as their tangents)
+	// Prepend source camera pose point and append target camera pose point in local spline space.
 	FVector P0 = Points[0].Position;
 	FVector D0 = Points[0].LeaveTangent.GetSafeNormal();
-	FVector P1 = UKismetMathLibrary::InverseTransformLocation(DebugSplineActor->GetActorTransform(), InitParams.CurrentSourcePose.Position);
+	FVector P1 = UKismetMathLibrary::InverseTransformLocation(InternalSplineTransform, InitParams.CurrentSourcePose.Position);
 	FVector D1 = (P0 - P1).GetSafeNormal();
 	float L = (P0 - P1).Size();
-	float C = L * FMath::Sqrt((1.f + D1.Dot(-D0)) / 2.f) / 3.f;
+	float C = L * FMath::Sqrt(FMath::Max(0.f, (1.f + D1.Dot(-D0)) / 2.f)) / 3.f;
 
 	FSplinePoint FirstPoint;
 	FirstPoint.Position = P1;
@@ -415,13 +329,13 @@ bool UComposableCameraPathGuidedTransition::BuildInternalSpline(const FComposabl
 	FirstPoint.Type = ESplinePointType::CurveCustomTangent;
 	Points.Insert(FirstPoint, 0);
 
-	Num = Points.Num();
-	P0 = Points[Num - 1].Position;
-	D0 = Points[Num - 1].ArriveTangent.GetSafeNormal();
-	P1 = UKismetMathLibrary::InverseTransformLocation(DebugSplineActor->GetActorTransform(), CurrentTargetPose.Position);
+	const int32 NumWithStart = Points.Num();
+	P0 = Points[NumWithStart - 1].Position;
+	D0 = Points[NumWithStart - 1].ArriveTangent.GetSafeNormal();
+	P1 = UKismetMathLibrary::InverseTransformLocation(InternalSplineTransform, CurrentTargetPose.Position);
 	D1 = (P0 - P1).GetSafeNormal();
 	L = (P0 - P1).Size();
-	C = L * FMath::Sqrt((1.f + D1.Dot(D0)) / 2.f) / 3.f;
+	C = L * FMath::Sqrt(FMath::Max(0.f, (1.f + D1.Dot(D0)) / 2.f)) / 3.f;
 
 	FSplinePoint LastPoint;
 	LastPoint.Position = P1;
@@ -430,15 +344,38 @@ bool UComposableCameraPathGuidedTransition::BuildInternalSpline(const FComposabl
 	LastPoint.Type = ESplinePointType::CurveCustomTangent;
 	Points.Add(LastPoint);
 
-	// Re-add points
-	for (Num = 0; auto& P : Points)
+	InternalSplineCurves = FSplineCurves{};
+	const int32 TotalPoints = Points.Num();
+	InternalSplineCurves.Position.Points.Reserve(TotalPoints);
+	InternalSplineCurves.Rotation.Points.Reserve(TotalPoints);
+	InternalSplineCurves.Scale.Points.Reserve(TotalPoints);
+
+	for (int32 i = 0; i < TotalPoints; ++i)
 	{
-		P.InputKey = Num;
-		InternalSpline->AddPoint(P, false);
-		++Num;
+		const FSplinePoint& Pt = Points[i];
+		const float Key = static_cast<float>(i);
+		InternalSplineCurves.Position.Points.Emplace(
+			Key,
+			Pt.Position,
+			Pt.ArriveTangent,
+			Pt.LeaveTangent,
+			ConvertSplinePointTypeToInterpCurveMode(Pt.Type));
+		InternalSplineCurves.Rotation.Points.Emplace(
+			Key,
+			Pt.Rotation.Quaternion(),
+			FQuat::Identity,
+			FQuat::Identity,
+			CIM_CurveAuto);
+		InternalSplineCurves.Scale.Points.Emplace(
+			Key,
+			Pt.Scale,
+			FVector::ZeroVector,
+			FVector::ZeroVector,
+			CIM_CurveAuto);
 	}
 
-	InternalSpline->UpdateSpline();
+	InternalSplineCurves.UpdateSpline(/*bClosedLoop=*/false);
+	bHasInternalSpline = true;
 	return true;
 }
 
@@ -468,29 +405,41 @@ void UComposableCameraPathGuidedTransition::DrawTransitionDebug(FComposableCamer
 
 	DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
 
-	// Pick whichever spline is actually driving motion this frame.
-	// Inertialized ->IntermediateCamera's spline node owns the rail; we
-	// simply walk the RailActor's spline here, same effect.
-	// Auto->InternalSpline, built at OnBeginPlay in world space.
-	const USplineComponent* SplineToDraw = nullptr;
+	constexpr int32 NumSamples = 32;
 	if (Type == EComposableCameraPathGuidedTransitionType::Auto)
 	{
-		SplineToDraw = InternalSpline;
-	}
-	else if (Rail)
-	{
-		SplineToDraw = Rail->GetRailSplineComponent();
+		if (!bHasInternalSpline)
+		{
+			return;
+		}
+		const float SplineLength = InternalSplineCurves.GetSplineLength();
+		if (SplineLength <= 0.f)
+		{
+			return;
+		}
+		auto EvalAutoWorldPos = [this](float Distance) -> FVector
+		{
+			const float Key = InternalSplineCurves.ReparamTable.Eval(Distance, 0.f);
+			return InternalSplineTransform.TransformPosition(InternalSplineCurves.Position.Eval(Key, FVector::ZeroVector));
+		};
+		FVector PrevPoint = EvalAutoWorldPos(0.f);
+		for (int32 i = 1; i <= NumSamples; ++i)
+		{
+			const float D = SplineLength * (static_cast<float>(i) / static_cast<float>(NumSamples));
+			const FVector NextPoint = EvalAutoWorldPos(D);
+			Draw.DrawLine(PrevPoint, NextPoint, AccentColor,
+				/*Thickness=*/1.f, /*DepthPriority=*/SDPG_Foreground);
+			PrevPoint = NextPoint;
+		}
+		return;
 	}
 
+	const USplineComponent* SplineToDraw = Rail ? Rail->GetRailSplineComponent() : nullptr;
 	if (!SplineToDraw)
 	{
 		return;
 	}
 
-	// Sample the spline end-to-end in world space. 32 segments matches the
-	// Spline transition's resolution so the two look visually similar when
-	// both are enabled.
-	constexpr int32 NumSamples = 32;
 	const float SplineLength = SplineToDraw->GetSplineLength();
 	if (SplineLength <= 0.f)
 	{

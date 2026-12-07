@@ -3,8 +3,8 @@
 #include "Core/ComposableCameraEvaluationTree.h"
 
 #include "ComposableCameraSystemModule.h"
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Core/ComposableCameraDirector.h"
+#include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
@@ -29,14 +29,28 @@ namespace ComposableCameraEvaluationTreePrivate
 
 FComposableCameraEvaluationCameraLifetime::~FComposableCameraEvaluationCameraLifetime()
 {
-	if (AComposableCameraCameraBase* LiveCamera = Camera.Get())
+	if (!IsGarbageCollecting())
 	{
-		LiveCamera->Destroy();
+		if (UComposableCameraInstance* LiveCamera = Camera.Get())
+		{
+			LiveCamera->Retire();
+		}
+	}
+}
+
+FComposableCameraEvaluationTransitionLifetime::~FComposableCameraEvaluationTransitionLifetime()
+{
+	if (!IsGarbageCollecting())
+	{
+		if (UComposableCameraTransitionBase* LiveTransition = Transition.Get())
+		{
+			LiveTransition->OnTransitionRetired();
+		}
 	}
 }
 
 FComposableCameraEvaluationTreeLeafNodeWrapper::FComposableCameraEvaluationTreeLeafNodeWrapper(
-	AComposableCameraCameraBase* InCamera, bool bInFrozen)
+	UComposableCameraInstance* InCamera, bool bInFrozen)
 	: RunningCamera(InCamera)
 	, CameraLifetime(IsValid(InCamera) ? InCamera->AcquireEvaluationLifetime() : nullptr)
 	, bFrozen(bInFrozen)
@@ -45,24 +59,17 @@ FComposableCameraEvaluationTreeLeafNodeWrapper::FComposableCameraEvaluationTreeL
 
 FComposableCameraPose FComposableCameraEvaluationTreeLeafNodeWrapper::Evaluate(float DeltaTime)
 {
-	if (!IsValid(RunningCamera))
+	if (!IsValid(RunningCamera) || RunningCamera->IsRetired())
 	{
-		UE_LOG(LogComposableCameraSystem, Error, TEXT("RunningCamera is null or destroyed when evaluating leaf node."));
+		UE_LOG(LogComposableCameraSystem, Error, TEXT("RunningCamera is null or retired when evaluating leaf node."));
 		return FComposableCameraPose{};
 	}
 
 	if (bFrozen)
 	{
-		// Source camera is frozen: return its last pose without ticking nodes or updating state.
-		return RunningCamera->CameraPose;
+		return RunningCamera->GetCameraPose();
 	}
 
-	// TickCamera internally short-circuits on same-frame re-entry. See
-	// `AComposableCameraCameraBase::TickCamera` + `LastTickedFrameCounter`.
-	// Under the DAG evaluation topology the same camera can be reached via
-	// multiple paths (e.g. pop-Inner.Right and pop-Inner.Left.RefLeaf
-	// snapshot both bottom out at the same original leaf); that guard
-	// ensures per-node state advances exactly once per frame regardless.
 	return RunningCamera->TickCamera(DeltaTime);
 }
 
@@ -156,9 +163,13 @@ FComposableCameraPose FComposableCameraEvaluationTreeInnerNodeWrapper::Evaluate(
 	const FComposableCameraPose TargetPose = TargetNode->Evaluate(DeltaTime);
 
 	// A shared snapshot can outlive the transition that produced it. Once
-	// finished, only the target contributes: do not tick the old source or
-	// advance the transition again while waiting for structural cleanup.
-	if (!SourceNode || !EvaluatedTransition || EvaluatedTransition->IsFinished())
+	// finished (or if the source leaf camera was already externally retired),
+	// only the target contributes: do not tick the dead source or blend a
+	// fallback origin pose while waiting for structural cleanup.
+	const bool bSourceLeafDead = SourceNode
+		&& SourceNode->IsLeaf()
+		&& (!IsValid(SourceNode->AsLeaf().RunningCamera) || SourceNode->AsLeaf().RunningCamera->IsRetired());
+	if (!SourceNode || bSourceLeafDead || !EvaluatedTransition || EvaluatedTransition->IsFinished())
 	{
 		CachedBlendedPose = TargetPose;
 		LastEvaluatedFrameCounter = CurrentFrame;
@@ -293,7 +304,7 @@ FComposableCameraPose UComposableCameraEvaluationTree::Evaluate(float DeltaTime)
 }
 
 void UComposableCameraEvaluationTree::OnActivateNewCamera(
-	AComposableCameraCameraBase* NewCamera,
+	UComposableCameraInstance* NewCamera,
 	UComposableCameraTransitionBase* InTransition,
 	bool bFreezeSourceCamera)
 {
@@ -366,6 +377,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 
 				FComposableCameraEvaluationTreeInnerNodeWrapper IntraWrapper;
 				IntraWrapper.Transition = InTransition;
+				IntraWrapper.TransitionLifetime = MakeShared<FComposableCameraEvaluationTransitionLifetime>(InTransition);
 				IntraWrapper.LeftNode = CurrentRight;
 				IntraWrapper.RightNode = NewLeaf;
 
@@ -390,6 +402,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 		// Transition: create an inner node that blends from the current tree (source) to the new camera (target).
 		FComposableCameraEvaluationTreeInnerNodeWrapper InnerWrapper;
 		InnerWrapper.Transition = InTransition;
+		InnerWrapper.TransitionLifetime = MakeShared<FComposableCameraEvaluationTransitionLifetime>(InTransition);
 		InnerWrapper.LeftNode = RootNode;
 		InnerWrapper.RightNode = NewLeaf;
 
@@ -401,7 +414,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 }
 
 void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
-	AComposableCameraCameraBase* NewCamera,
+	UComposableCameraInstance* NewCamera,
 	UComposableCameraTransitionBase* InTransition,
 	UComposableCameraDirector* SourceDirector,
 	bool bFreezeSourceCamera)
@@ -455,6 +468,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 		// Build the inner node: reference leaf (source) ->transition ->new camera (target).
 		FComposableCameraEvaluationTreeInnerNodeWrapper InnerWrapper;
 		InnerWrapper.Transition = InTransition;
+		InnerWrapper.TransitionLifetime = MakeShared<FComposableCameraEvaluationTransitionLifetime>(InTransition);
 		InnerWrapper.LeftNode = RefLeaf;
 		InnerWrapper.RightNode = NewLeaf;
 
@@ -537,6 +551,7 @@ void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
 	// state. No "fresh instance snap" artifact on first post-pop tick.
 	FComposableCameraEvaluationTreeInnerNodeWrapper InnerWrapper;
 	InnerWrapper.Transition = InTransition;
+	InnerWrapper.TransitionLifetime = MakeShared<FComposableCameraEvaluationTransitionLifetime>(InTransition);
 	InnerWrapper.LeftNode   = RefLeaf;
 	InnerWrapper.RightNode  = RootNode;   // preserved, NOT destroyed
 
@@ -739,16 +754,16 @@ void UComposableCameraEvaluationTree::BuildNodeDebugSnapshot(
 		Entry.Kind = EComposableCameraTreeNodeKind::Leaf;
 
 		const auto& Leaf = Node->AsLeaf();
-		const AComposableCameraCameraBase* Camera = Leaf.RunningCamera.Get();
-		if (IsValid(Camera))
+		const UComposableCameraInstance* Camera = Leaf.RunningCamera.Get();
+		if (IsValid(Camera) && !Camera->IsRetired())
 		{
-			if (const UComposableCameraTypeAsset* TA = Camera->SourceTypeAsset.Get())
+			if (const UComposableCameraTypeAsset* TA = Camera->GetSourceTypeAsset())
 			{
 				Entry.DisplayLabel = TA->GetName();
 			}
-			else if (!Camera->CameraTags.IsEmpty())
+			else if (!Camera->GetCameraTags().IsEmpty())
 			{
-				Entry.DisplayLabel = Camera->CameraTags.ToStringSimple();
+				Entry.DisplayLabel = Camera->GetCameraTags().ToStringSimple();
 			}
 			else
 			{
@@ -968,11 +983,9 @@ void UComposableCameraEvaluationTree::AddTreeReferencedObjects(
 	// `AddPropertyReferencesWithStructARO` walks the pose's reflected
 	// property graph and surfaces every UObject reference inside the
 	// embedded FPostProcessSettings (and any future UObject pose fields).
-	auto WalkPose = [&Collector](FComposableCameraPose& Pose)
+	auto WalkPose = [&Collector](const FComposableCameraPose& Pose)
 	{
-		Collector.AddPropertyReferencesWithStructARO(
-			FComposableCameraPose::StaticStruct(),
-			&Pose);
+		Pose.AddStructReferencedObjects(Collector);
 	};
 
 	if (Node->IsLeaf())

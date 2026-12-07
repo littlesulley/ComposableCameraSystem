@@ -3,7 +3,6 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "Nodes/ComposableCameraImpulseResolutionNode.h"
 #include "UObject/Interface.h"
 #include "ComposableCameraImpulseShapeInterface.generated.h"
@@ -32,9 +31,9 @@ public:
 		bool bFromSweep,
 		const FHitResult& SweepResult)
 	{
-		if (auto* Camera = Cast<AComposableCameraCameraBase>(OtherActor))
+		if (const auto* ImpulseSphere = Cast<UComposableCameraImpulseSphereComponent>(OtherComp))
 		{
-			if (auto* Node = Cast<UComposableCameraImpulseResolutionNode>(Camera->GetNodeByClass(UComposableCameraImpulseResolutionNode::StaticClass())))
+			if (UComposableCameraImpulseResolutionNode* Node = ImpulseSphere->OwningImpulseNode.Get(); IsValid(Node))
 			{
 				Node->AddImpulseShape(GetSelf());
 			}
@@ -48,9 +47,9 @@ public:
 		UPrimitiveComponent* OtherComp,
 		int32 OtherBodyIndex)
 	{
-		if (auto* Camera = Cast<AComposableCameraCameraBase>(OtherActor))
+		if (const auto* ImpulseSphere = Cast<UComposableCameraImpulseSphereComponent>(OtherComp))
 		{
-			if (auto* Node = Cast<UComposableCameraImpulseResolutionNode>(Camera->GetNodeByClass(UComposableCameraImpulseResolutionNode::StaticClass())))
+			if (UComposableCameraImpulseResolutionNode* Node = ImpulseSphere->OwningImpulseNode.Get(); IsValid(Node))
 			{
 				Node->RemoveImpulseShape(GetSelf());
 			}

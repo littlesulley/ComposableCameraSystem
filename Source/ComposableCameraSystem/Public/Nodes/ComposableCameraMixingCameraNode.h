@@ -6,6 +6,10 @@
 #include "ComposableCameraCameraNodeBase.h"
 #include "ComposableCameraMixingCameraNode.generated.h"
 
+class FReferenceCollector;
+class UComposableCameraTypeAsset;
+struct FComposableCameraEvaluator;
+
 DECLARE_DYNAMIC_DELEGATE_RetVal(TArray<float>, FOnReceiveMixingCameraWeights);
 
 /** Weight normalization method. */
@@ -56,21 +60,14 @@ struct FComposableCameraPersistentActivateParams
 {
 	GENERATED_BODY()
 
-	FComposableCameraPersistentActivateParams() = default;
-	FComposableCameraPersistentActivateParams(const FTransform& InInitialTransform) : InitialTransform(InInitialTransform)
-	{}
-
 public:
 	// Whether to preserve current camera pose when activating a new camera.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Input Parameters")
 	bool bPreserveCameraPose { true };
 	
-	// Initial transform to spawn the camera if bPreserveCameraPose is false.
+	// Initial transform to seed the child evaluator if bPreserveCameraPose is false.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Input Parameters")
 	FTransform InitialTransform;
-
-	// Whether to use InitialTransform's rotation to override the new camera's rotation, regardless of bPreserveCameraPose.
-	bool bUseInitialTransformRotation { false };
 };
 
 USTRUCT()
@@ -79,6 +76,9 @@ struct FComposableCameraMixingCameraNodeCameraDefinition
 	GENERATED_BODY()
 
 public:
+	UPROPERTY(EditAnywhere, Category = "Input Parameters")
+	TObjectPtr<UComposableCameraTypeAsset> CameraTypeAsset;
+
 	UPROPERTY(EditAnywhere, Category = "Input Parameters")
 	TSubclassOf<AComposableCameraCameraBase> CameraClass;
 
@@ -103,8 +103,11 @@ public:
 	UComposableCameraMixingCameraNode() { PaletteCategory = TEXT("Composition"); }
 
 public:
+	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
+
 	virtual void OnInitialize_Implementation() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
+	virtual void OnTeardown() override;
 	virtual void BeginDestroy() override;
 #if WITH_EDITOR
 	virtual void OnLiveEditRefresh(FName PropertyName) override;
@@ -157,8 +160,8 @@ public:
 	void SetUpdateWeights(FOnReceiveMixingCameraWeights OnUpdateMixingCameraWeights);
 	
 private:
-	UPROPERTY(Transient)
-	TArray<TObjectPtr<AComposableCameraCameraBase>> CameraInstances;
+	/** Pure non-Actor child evaluators (zero SpawnActor). Tracked via AddReferencedObjects. */
+	TArray<TSharedPtr<FComposableCameraEvaluator>> ChildEvaluators;
 
 	/** Reused evaluation storage. Pose references remain visible to GC between ticks. */
 	UPROPERTY(Transient)

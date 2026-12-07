@@ -21,7 +21,7 @@ class UComposableCameraTypeAsset;
 class UComposableCameraModifierBase;
 class UComposableCameraActionBase;
 class UComposableCameraActionTypeAsset;
-class AComposableCameraCameraBase;
+class UComposableCameraInstance;
 class UDataTable;
 class UComposableCameraPatchTypeAsset;
 class UComposableCameraPatchHandle;
@@ -57,7 +57,7 @@ public:
 	 * @return The activated camera instance.
 	 */
 	UFUNCTION(BlueprintCallable, BlueprintInternalUseOnly, Category = "ComposableCameraSystem|Camera", meta = (WorldContext = "WorldContextObject"))
-	static AComposableCameraCameraBase* ActivateComposableCameraFromTypeAsset(
+	static UComposableCameraInstance* ActivateComposableCameraFromTypeAsset(
 		const UObject* WorldContextObject,
 		int32 PlayerIndex,
 		UComposableCameraTypeAsset* CameraTypeAsset,
@@ -98,7 +98,7 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, BlueprintInternalUseOnly, Category = "ComposableCameraSystem|Camera",
 		meta = (WorldContext = "WorldContextObject", DisplayName = "Activate Camera From Data Table"))
-	static AComposableCameraCameraBase* ActivateComposableCameraFromDataTable(
+	static UComposableCameraInstance* ActivateComposableCameraFromDataTable(
 		const UObject* WorldContextObject,
 		int32 PlayerIndex,
 		UDataTable* DataTable,

@@ -6,6 +6,7 @@
 #include "CollisionQueryParams.h"
 #include "CollisionShape.h"
 #include "Components/StaticMeshComponent.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
@@ -20,6 +21,7 @@
 #include "MeshCamera/ComposableCameraMeshWorldSubsystem.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/OutputDeviceRedirector.h"
+#include "Misc/ScopeExit.h"
 #include "Utils/ComposableCameraProjectSettings.h"
 
 #include <limits>
@@ -350,7 +352,7 @@ bool FComposableCameraMeshQueryDiagnosticsTest::RunTest(const FString&)
 	auto Arm = [&]() { return Command->Execute({}, TestWorld.World, *GLog); };
 	AddExpectedMessagePlain(TEXT("Mesh Layer Query: Reason=NoLayerOnGround"), ELogVerbosity::Display,
 		EAutomationExpectedMessageFlags::Contains, 1);
-	AddExpectedMessagePlain(TEXT("NativeHit=1 NearestEnabledSourceZ=-7.070 DeltaValid=1 SourceMinusGroundCm=-7.070"), ELogVerbosity::Display,
+	AddExpectedMessagePlain(TEXT("Registered=1 BegunPlay=0 Layers=1 Enabled=1 Triangles=2 NativeHit=1 NearestEnabledSourceZ=-7.070 DeltaValid=1 SourceMinusGroundCm=-7.070"), ELogVerbosity::Display,
 		EAutomationExpectedMessageFlags::Contains, 1);
 	AddExpectedMessagePlain(TEXT("Mesh Layer Query: Reason=NoRegisteredDocuments"), ELogVerbosity::Display,
 		EAutomationExpectedMessageFlags::Contains, 1);
@@ -404,6 +406,8 @@ bool FComposableCameraMeshManualUpdateTest::RunTest(const FString&)
 	if (!PC->HasActorBegunPlay()) PC->DispatchBeginPlay();
 	if (!PCM->HasActorBegunPlay()) PCM->DispatchBeginPlay();
 	PC->PlayerCameraManager = PCM;
+	PCM->InitializeFor(PC);
+	ON_SCOPE_EXIT { if (IsValid(PC)) PC->PlayerCameraManager = nullptr; };
 	if (!TestNotNull(TEXT("Gameplay camera exists"), PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
 		static_cast<UComposableCameraTransitionDataAsset*>(nullptr), FComposableCameraActivateParams{},
 		FOnCameraFinishConstructed{}, TEXT("MeshManualTest")))) return false;
@@ -488,9 +492,12 @@ bool FComposableCameraMeshManualUpdateTest::RunTest(const FString&)
 	if (!TestTrue(TEXT("Replacement owner actors exist"), OtherPC && Replacement)) return false;
 	if (!OtherPC->HasActorBegunPlay()) OtherPC->DispatchBeginPlay();
 	if (!Replacement->HasActorBegunPlay()) Replacement->DispatchBeginPlay();
+	ON_SCOPE_EXIT { if (IsValid(OtherPC)) OtherPC->PlayerCameraManager = nullptr; };
 	OtherPC->PlayerCameraManager = PCM;
+	PCM->InitializeFor(OtherPC);
 	TestTrue(TEXT("Another player can enter through the same explicit API"), Subsystem->UpdateMeshLayers(OtherPC, Ground, Params));
 	OtherPC->PlayerCameraManager = Replacement;
+	Replacement->InitializeFor(OtherPC);
 	TestTrue(TEXT("Replacing PCM revalidates and enters against the new manager"), Subsystem->UpdateMeshLayers(OtherPC, Ground, Params));
 	TestEqual(TEXT("Replacement releases old manager's owned Action"), PCM->GetCameraActions().Num(), 0);
 	TestEqual(TEXT("Replacement installs one Action in the new manager"), Replacement->GetCameraActions().Num(), 1);

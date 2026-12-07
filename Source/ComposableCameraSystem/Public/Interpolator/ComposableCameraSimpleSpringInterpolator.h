@@ -53,16 +53,6 @@ struct TSimpleSpringInterpolatorTraits<FRotator>
 	}
 };
 
-template <>
-struct TSimpleSpringInterpolatorTraits<FQuat>
-{
-	static FQuat Damp(const FQuat& CurrentValue, const FQuat& TargetValue,  float DeltaTime, float DampTime)
-	{
-		const double Progress = ComposableCameraSystem::SimpleExpDamp(DeltaTime, DampTime, 1.);
-		return FQuat::Slerp(CurrentValue, TargetValue, Progress);
-	}
-};
-
 /**
  * Simple exact spring interpolator.
  */
@@ -83,13 +73,13 @@ class TSimpleSpringInterpolator : public TCameraInterpolator<TValueTypeWrapper<V
 {
 public:
 	TSimpleSpringInterpolator(const UComposableCameraSimpleSpringInterpolator* Interpolator)
-		: TCameraInterpolator<TValueTypeWrapper<ValueType>>(Interpolator)
+		: TCameraInterpolator<TValueTypeWrapper<ValueType>>()
 		, SimpleSpringInterpolator(Interpolator)
 		, DampTime(Interpolator->DampTime)
 	{}
 
 	TSimpleSpringInterpolator(const float DampTime)
-		: TCameraInterpolator<TValueTypeWrapper<ValueType>>(nullptr)
+		: TCameraInterpolator<TValueTypeWrapper<ValueType>>()
 		, SimpleSpringInterpolator(nullptr)
 		, DampTime(DampTime)
 	{}

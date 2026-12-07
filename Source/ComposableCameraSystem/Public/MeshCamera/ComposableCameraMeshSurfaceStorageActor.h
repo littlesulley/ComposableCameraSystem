@@ -26,12 +26,6 @@ public:
 	const TArray<FComposableCameraMeshLayerDefinition>& GetLayers() const { return LayerDefinitions; }
 	const FComposableCameraMeshSurfaceRuntimeData& GetRuntimeData() const { return RuntimeData; }
 
-	bool QueryLayer(
-		const FVector& WorldPosition,
-		double MaxWorldDistance,
-		double SameSurfaceTolerance,
-		FComposableCameraMeshLayerQueryResult& OutResult) const;
-
 	/** Returns all enabled Layers covering the nearest floor surface. */
 	bool QueryLayers(
 		const FVector& WorldPosition,

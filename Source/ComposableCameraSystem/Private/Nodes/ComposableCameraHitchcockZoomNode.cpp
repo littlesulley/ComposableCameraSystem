@@ -10,7 +10,6 @@
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
 
 namespace
@@ -216,7 +215,7 @@ void UComposableCameraHitchcockZoomNode::OnTickNode_Implementation(
 #if !UE_BUILD_SHIPPING
 	DebugTargetPoint = TargetPoint;
 	DebugCameraPosition = OutCameraPose.Position;
-	DebugCurrentDistance = Distance;
+	DebugCameraRotation = OutCameraPose.Rotation;
 	DebugCurrentFOV = FOVDegrees;
 	bDebugDrivenThisTick = true;
 #endif

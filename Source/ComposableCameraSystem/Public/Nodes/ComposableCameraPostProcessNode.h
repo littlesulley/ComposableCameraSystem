@@ -15,7 +15,7 @@
  * pass through from the camera component's baseline or from earlier nodes.
  *
  * The settings are applied once per tick via
- * FPostProcessUtils::OverridePostProcessSettings onto OutCameraPose.PostProcessSettings.
+ * FPostProcessUtils::OverridePostProcessSettings onto OutCameraPose.EnsureMutablePostProcessSettings().
  * Multiple PostProcess nodes in the same camera stack compose in execution order
  * (later nodes override earlier ones for the same bOverride_* property).
  *

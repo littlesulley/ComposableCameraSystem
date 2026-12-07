@@ -1,6 +1,14 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Patches/ComposableCameraPatchInstance.h"
+#include "Core/ComposableCameraEvaluator.h"
 
-// Pure data class. Patch lifecycle and evaluation logic live on
-// UComposableCameraPatchManager and UComposableCameraPatchHandle.
+void UComposableCameraPatchInstance::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
+{
+	UComposableCameraPatchInstance* This = CastChecked<UComposableCameraPatchInstance>(InThis);
+	if (This->Evaluator.IsValid())
+	{
+		This->Evaluator->AddReferencedObjects(Collector);
+	}
+	Super::AddReferencedObjects(InThis, Collector);
+}

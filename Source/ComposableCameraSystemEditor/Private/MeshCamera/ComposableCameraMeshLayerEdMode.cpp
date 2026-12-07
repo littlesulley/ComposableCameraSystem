@@ -634,7 +634,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 		{ DeferredStrokes.Last().bReleased = true; return true; }
 		if (bEditingShape)
 		{
-			UpdateHoverHit(ViewportClient);
+			UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
 			UpdateEditPreview();
 			if (bHasHoverHit) { QueueShapeCreation(EditShape, GetWorld()); }
 			ResetInteraction();
@@ -650,7 +650,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 		{
 			if (Settings->Tool != EComposableCameraMeshDrawTool::Polygon)
 			{
-				UpdateHoverHit(ViewportClient);
+				UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
 				UpdateShapePreview();
 				if (bHasHoverHit) { CommitShape(ShapePreview); }
 				else { ShapeFeedback = LOCTEXT("ShapeMissingEndpoint", "Release over a valid floor to create the shape."); }
@@ -663,7 +663,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 	{
 		if (Event == IE_Pressed && Settings)
 		{
-			UpdateHoverHit(ViewportClient);
+			UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
 			if (Settings->Tool == EComposableCameraMeshDrawTool::Select)
 			{
 				FGuid Picked;
@@ -730,7 +730,14 @@ bool FComposableCameraMeshLayerEdMode::MouseMove(
 	int32 X,
 	int32 Y)
 {
-	UpdateHoverHit(ViewportClient);
+	const bool bNeedsHoverPreview = bEditingShape
+		|| bDrawingShape
+		|| (bPainting && (!bStrokeReleased || !DeferredStrokes.IsEmpty()))
+		|| (Settings && (Settings->Tool == EComposableCameraMeshDrawTool::Brush || Settings->Tool == EComposableCameraMeshDrawTool::Erase));
+	if (bNeedsHoverPreview)
+	{
+		UpdateHoverHit(ViewportClient, /*bForceTrace=*/false);
+	}
 	if (bEditingShape)
 	{
 		UpdateEditPreview();
@@ -774,15 +781,36 @@ bool FComposableCameraMeshLayerEdMode::TraceLayerSurface(const UWorld& World, co
 		&& World.LineTraceSingleByChannel(OutHit, Start, End, Layer->TraceChannel.GetValue(), QueryParams);
 }
 
-bool FComposableCameraMeshLayerEdMode::UpdateHoverHit(FEditorViewportClient* ViewportClient)
+bool FComposableCameraMeshLayerEdMode::UpdateHoverHit(FEditorViewportClient* ViewportClient, bool bForceTrace)
 {
-	bHasHoverHit = false;
-	if (!ViewportClient || !GetWorld() || !Settings)
+	const UWorld* World = GetWorld();
+	if (!ViewportClient || !World || !Settings)
 	{
+		bHasHoverHit = false;
+		bHoverRayCacheValid = false;
 		return false;
 	}
 
+	const FGuid ActiveLayerId = Settings->GetActiveLayerId();
+	const auto* ActiveLayer = ActiveLayerId.IsValid()
+		? Settings->Layers.FindByPredicate([&ActiveLayerId](const auto& Item) { return Item.LayerId == ActiveLayerId; })
+		: nullptr;
+	const ECollisionChannel TraceChannel = ActiveLayer ? ActiveLayer->TraceChannel.GetValue() : ECC_MAX;
 	const FViewportCursorLocation Cursor = ViewportClient->GetCursorWorldLocationFromMousePos();
+
+	if (!bForceTrace
+		&& bHoverRayCacheValid
+		&& LastHoverWorld.Get() == World
+		&& LastHoverLayerId == ActiveLayerId
+		&& LastHoverTraceChannel == TraceChannel
+		&& FMath::IsNearlyEqual(LastHoverMinNormalZ, Settings->MinimumFloorNormalZ)
+		&& Cursor.GetOrigin().Equals(LastHoverRayOrigin, 0.01)
+		&& Cursor.GetDirection().Equals(LastHoverRayDirection, 1e-6))
+	{
+		return bHasHoverHit;
+	}
+
+	bHasHoverHit = false;
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerBrush), true);
 	QueryParams.bTraceComplex = true;
 	if (AComposableCameraMeshSurfaceStorageActor* Actor = StorageActor.Get())
@@ -790,7 +818,7 @@ bool FComposableCameraMeshLayerEdMode::UpdateHoverHit(FEditorViewportClient* Vie
 		QueryParams.AddIgnoredActor(Actor);
 	}
 
-	bHasHoverHit = TraceLayerSurface(*GetWorld(), Settings->GetActiveLayerId(),
+	bHasHoverHit = TraceLayerSurface(*World, ActiveLayerId,
 		Cursor.GetOrigin(),
 		Cursor.GetOrigin() + Cursor.GetDirection() * HALF_WORLD_MAX,
 		QueryParams, HoverHit);
@@ -800,6 +828,15 @@ bool FComposableCameraMeshLayerEdMode::UpdateHoverHit(FEditorViewportClient* Vie
 	{
 		bHasHoverHit = false;
 	}
+
+	LastHoverWorld = World;
+	LastHoverRayOrigin = Cursor.GetOrigin();
+	LastHoverRayDirection = Cursor.GetDirection();
+	LastHoverLayerId = ActiveLayerId;
+	LastHoverTraceChannel = TraceChannel;
+	LastHoverMinNormalZ = Settings->MinimumFloorNormalZ;
+	bHoverRayCacheValid = true;
+
 	ViewportClient->Invalidate(false, false);
 	return bHasHoverHit;
 }

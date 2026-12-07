@@ -4,22 +4,33 @@
 // BUG 4: ReactivateCurrentCamera null dereference
 // BUG 6: SplineTransition Smooth vs Smoother produce different results
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 #include "Math/ComposableCameraMath.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraEvaluationTree.h"
+#include "Core/ComposableCameraInstance.h"
+#include "Core/ComposableCameraTypeAssetInstantiator.h"
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Debug/ComposableCameraViewportDebug.h"
 #include "Debug/ComposableCameraViewportDebugLegendUtils.h"
 #include "Interpolator/ComposableCameraIIRInterpolator.h"
 #include "Interpolator/ComposableCameraSimpleSpringInterpolator.h"
+#include "Nodes/ComposableCameraCameraOffsetNode.h"
 #include "Nodes/ComposableCameraCollisionPushNode.h"
+#include "Nodes/ComposableCameraFieldOfViewNode.h"
 #include "Nodes/ComposableCameraLookAtNode.h"
+#include "Nodes/ComposableCameraMathNodes.h"
+#include "Nodes/ComposableCameraPostProcessNode.h"
 #include "Nodes/ComposableCameraRotationConstraints.h"
 #include "Nodes/ComposableCameraSetRotationNode.h"
 #include "Nodes/ComposableCameraScreenSpacePivotNode.h"
 #include "Nodes/ComposableCameraSpiralNode.h"
 #include "Nodes/ComposableCameraSplineNode.h"
+#include "Nodes/ComposableCameraVolumeConstraintNode.h"
+#include "Transitions/ComposableCameraCylindricalTransition.h"
+#include "Transitions/ComposableCameraInertializedTransition.h"
 #include "Transitions/ComposableCameraLinearTransition.h"
 #include "Transitions/ComposableCameraSmoothTransition.h"
 #include "Transitions/ComposableCameraSplineTransition.h"
@@ -397,14 +408,12 @@ bool FDirectorReactivateNoRunningCameraTest::RunTest(const FString& Parameters)
 	UComposableCameraDirector* Director = NewObject<UComposableCameraDirector>();
 
 	// ReactivateCurrentCamera should return early (nullptr) without crashing.
-	AComposableCameraCameraBase* Result = Director->ReactivateCurrentCamera(
+	UComposableCameraInstance* Result = Director->ReactivateCurrentCamera(
 		nullptr,
-		AComposableCameraCameraBase::StaticClass(),
-		nullptr,
-		FOnCameraFinishConstructed{});
+		nullptr);
 
 	UTEST_EQUAL("Returns nullptr when no running camera",
-		Result, static_cast<AComposableCameraCameraBase*>(nullptr));
+		Result, static_cast<UComposableCameraInstance*>(nullptr));
 
 	return true;
 }
@@ -672,11 +681,7 @@ bool FScreenSpacePivotActorPositionUpOffsetTest::RunTest(const FString& Paramete
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	FTransform CameraTransform;
-	CameraTransform.SetLocation(FVector::ZeroVector);
-	AComposableCameraCameraBase* Camera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(), CameraTransform);
-	Camera->FinishSpawning(CameraTransform);
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 
 	AActor* PivotActor = SpawnTestActorWithRoot(
 		World,
@@ -730,11 +735,7 @@ bool FCollisionPushPreTickRestoresInFlightPoseTest::RunTest(const FString& Param
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	FTransform CameraTransform;
-	CameraTransform.SetLocation(FVector::ZeroVector);
-	AComposableCameraCameraBase* Camera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(), CameraTransform);
-	Camera->FinishSpawning(CameraTransform);
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 
 	AActor* PivotActor = SpawnTestActorWithRoot(
 		World,
@@ -889,12 +890,8 @@ bool FBeginPlaySetRotationFromRotatorTest::RunTest(const FString& Parameters)
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	FTransform CameraTransform;
-	CameraTransform.SetLocation(FVector::ZeroVector);
-	AComposableCameraCameraBase* Camera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(), CameraTransform);
-	Camera->FinishSpawning(CameraTransform);
-	Camera->CameraPose.Rotation = FRotator::ZeroRotator;
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
+	Camera->GetEvaluator().CameraPose.Rotation = FRotator::ZeroRotator;
 
 	UComposableCameraBeginPlaySetRotationNode* Node = NewObject<UComposableCameraBeginPlaySetRotationNode>();
 	Node->RotationSource = EComposableCameraSetRotationSource::FromRotator;
@@ -902,8 +899,8 @@ bool FBeginPlaySetRotationFromRotatorTest::RunTest(const FString& Parameters)
 	Node->Initialize(Camera, nullptr);
 	Node->ExecuteBeginPlay();
 
-	const FRotator ResultRotation = Camera->CameraPose.Rotation;
-	const FRotator ResultLastFrameRotation = Camera->LastFrameCameraPose.Rotation;
+	const FRotator ResultRotation = Camera->GetEvaluator().CameraPose.Rotation;
+	const FRotator ResultLastFrameRotation = Camera->GetEvaluator().LastFrameCameraPose.Rotation;
 
 	GEngine->DestroyWorldContext(World);
 	World->DestroyWorld(false);
@@ -929,13 +926,9 @@ bool FBeginPlaySetRotationSeedsRotationConstraintsTest::RunTest(const FString& P
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	FTransform CameraTransform;
-	CameraTransform.SetLocation(FVector::ZeroVector);
-	AComposableCameraCameraBase* Camera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(), CameraTransform);
-	Camera->FinishSpawning(CameraTransform);
-	Camera->CameraPose.Rotation = FRotator(0.f, 180.f, 0.f);
-	Camera->LastFrameCameraPose.Rotation = Camera->CameraPose.Rotation;
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
+	Camera->GetEvaluator().CameraPose.Rotation = FRotator(0.f, 180.f, 0.f);
+	Camera->GetEvaluator().LastFrameCameraPose.Rotation = Camera->GetEvaluator().CameraPose.Rotation;
 
 	AActor* PivotActor = SpawnTestActorWithRoot(
 		World,
@@ -958,8 +951,8 @@ bool FBeginPlaySetRotationSeedsRotationConstraintsTest::RunTest(const FString& P
 	ConstraintNode->bConstrainPitch = false;
 	ConstraintNode->Initialize(Camera, nullptr);
 
-	FComposableCameraPose OutPose = Camera->CameraPose;
-	ConstraintNode->TickNode(0.016f, Camera->CameraPose, OutPose);
+	FComposableCameraPose OutPose = Camera->GetCameraPose();
+	ConstraintNode->TickNode(0.016f, Camera->GetCameraPose(), OutPose);
 
 	GEngine->DestroyWorldContext(World);
 	World->DestroyWorld(false);
@@ -983,24 +976,23 @@ bool FBeginPlaySetRotationFeedsFirstRuntimeTickTest::RunTest(const FString& Para
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	FTransform CameraTransform;
-	CameraTransform.SetLocation(FVector::ZeroVector);
-	AComposableCameraCameraBase* Camera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(), CameraTransform);
-	Camera->FinishSpawning(CameraTransform);
-	Camera->CameraPose.Rotation = FRotator(0.f, 180.f, 0.f);
-	Camera->LastFrameCameraPose.Rotation = Camera->CameraPose.Rotation;
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
+	FComposableCameraEvaluator& Eval = Camera->GetEvaluator();
+	Eval.CameraPose.Rotation = FRotator(0.f, 180.f, 0.f);
+	Eval.LastFrameCameraPose.Rotation = Eval.CameraPose.Rotation;
 
 	AActor* PivotActor = SpawnTestActorWithRoot(
 		World,
 		FVector::ZeroVector,
 		FRotator(0.f, 90.f, 0.f));
 
-	UComposableCameraBeginPlaySetRotationNode* InitialRotationNode = NewObject<UComposableCameraBeginPlaySetRotationNode>();
+	UComposableCameraTypeAsset* TypeAsset = NewObject<UComposableCameraTypeAsset>(World);
+
+	UComposableCameraBeginPlaySetRotationNode* InitialRotationNode = NewObject<UComposableCameraBeginPlaySetRotationNode>(TypeAsset);
 	InitialRotationNode->RotationSource = EComposableCameraSetRotationSource::FromActor;
 	InitialRotationNode->RotationActorSource = EComposableCameraActorInputSource::ExplicitActor;
 
-	UComposableCameraRotationConstraints* ConstraintNode = NewObject<UComposableCameraRotationConstraints>();
+	UComposableCameraRotationConstraints* ConstraintNode = NewObject<UComposableCameraRotationConstraints>(TypeAsset);
 	ConstraintNode->bConstrainYaw = true;
 	ConstraintNode->ConstrainYawType = EComposableCameraRotationConstrainType::ActorSpace;
 	ConstraintNode->ActorForYawConstrainSource = EComposableCameraActorInputSource::ExplicitActor;
@@ -1008,46 +1000,40 @@ bool FBeginPlaySetRotationFeedsFirstRuntimeTickTest::RunTest(const FString& Para
 	ConstraintNode->YawRange = FVector2D(-10.f, 10.f);
 	ConstraintNode->bConstrainPitch = false;
 
-	Camera->ComputeNodes.Add(InitialRotationNode);
-	Camera->CameraNodes.Add(ConstraintNode);
-	Camera->OwnedRuntimeDataBlock = MakeUnique<FComposableCameraRuntimeDataBlock>();
-	Camera->OwnedRuntimeDataBlock->Storage.SetNumZeroed(static_cast<int32>(sizeof(AActor*)));
-	Camera->OwnedRuntimeDataBlock->TotalSize = static_cast<int32>(sizeof(AActor*));
-	Camera->TypeAssetNodeTemplateCount = Camera->CameraNodes.Num();
+	TypeAsset->NodeTemplates = { ConstraintNode };
+	TypeAsset->ComputeNodeTemplates = { InitialRotationNode };
 
-	const int32 ComputeRotationActorOffset = 0;
-	Camera->OwnedRuntimeDataBlock->SlotShapes.Add(ComputeRotationActorOffset, {
-		EComposableCameraPinType::Actor,
-		static_cast<int32>(sizeof(AActor*)),
-		nullptr
-	});
-	Camera->OwnedRuntimeDataBlock->RegisterReferenceSlot(
-		EComposableCameraPinType::Actor, ComputeRotationActorOffset);
-	Camera->OwnedRuntimeDataBlock->WriteValue<AActor*>(ComputeRotationActorOffset, PivotActor);
-	Camera->OwnedRuntimeDataBlock->DefaultValueOffsets.Add(
-		FComposableCameraPinKey{Camera->TypeAssetNodeTemplateCount, TEXT("RotationActor")},
-		ComputeRotationActorOffset);
+	FComposableCameraExposedParameter& RotActorParam = TypeAsset->ExposedParameters.AddDefaulted_GetRef();
+	RotActorParam.ParameterName = TEXT("RotationActor");
+	RotActorParam.PinType = EComposableCameraPinType::Actor;
+	RotActorParam.TargetNodeIndex = 1; // ComputeNodeTemplates[0] unified index = NodeTemplates.Num() + 0
+	RotActorParam.TargetPinName = TEXT("RotationActor");
 
 	FComposableCameraExecEntry ComputeEntry;
 	ComputeEntry.EntryType = EComposableCameraExecEntryType::CameraNode;
 	ComputeEntry.CameraNodeIndex = 0;
-	Camera->ComputeFullExecChain.Add(ComputeEntry);
+	TypeAsset->ComputeFullExecChain.Add(ComputeEntry);
 
 	FComposableCameraExecEntry TickEntry;
 	TickEntry.EntryType = EComposableCameraExecEntryType::CameraNode;
 	TickEntry.CameraNodeIndex = 0;
-	Camera->FullExecChain.Add(TickEntry);
+	TypeAsset->FullExecChain.Add(TickEntry);
 
-	InitialRotationNode->SetRuntimeDataBlock(Camera->OwnedRuntimeDataBlock.Get(), Camera->TypeAssetNodeTemplateCount);
-	ConstraintNode->SetRuntimeDataBlock(Camera->OwnedRuntimeDataBlock.Get(), 0);
-	Camera->InitializeNodes();
+	FComposableCameraParameterBlock Params;
+	Params.SetActor(TEXT("RotationActor"), PivotActor);
+
+	Eval.BindContext(nullptr, Camera);
+	Eval.BuildFromTypeAsset(TypeAsset, Params);
+
+	UComposableCameraBeginPlaySetRotationNode* RuntimeInitialRotation =
+		Eval.ComputeNodes.Num() > 0 ? Cast<UComposableCameraBeginPlaySetRotationNode>(Eval.ComputeNodes[0]) : nullptr;
 	TestTrue(TEXT("Compute initialization resolves the rotation actor from its runtime slot"),
-		IsValid(PivotActor) && InitialRotationNode->RotationActor.Get() == PivotActor);
+		IsValid(PivotActor) && RuntimeInitialRotation && RuntimeInitialRotation->RotationActor.Get() == PivotActor);
 	Camera->BeginPlayCamera();
 
-	const FRotator BeginPlayRotation = Camera->CameraPose.Rotation;
+	const FRotator BeginPlayRotation = Eval.CameraPose.Rotation;
 
-	Camera->LastTickedFrameCounter = TNumericLimits<uint64>::Max();
+	Camera->InvalidateTickCache();
 	const FComposableCameraPose FirstTickPose = Camera->TickCamera(0.016f);
 
 	GEngine->DestroyWorldContext(World);
@@ -1220,4 +1206,451 @@ bool FRotationConstraintsActorSpaceYawRangeWrapsAroundTest::RunTest(const FStrin
 	return true;
 }
 
+// ============================================================================
+// Phase 0 Regression Tests
+// ============================================================================
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FPhase0ScreenSpacePivotPreservesUpstreamPositionTest,
+	"System.Engine.ComposableCameraSystem.Phase0.ScreenSpacePivotPreservesUpstreamPosition",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPhase0ScreenSpacePivotPreservesUpstreamPositionTest::RunTest(const FString& Parameters)
+{
+	UComposableCameraScreenSpacePivotNode* Node = NewObject<UComposableCameraScreenSpacePivotNode>();
+	Node->PivotSource = EComposableCameraScreenSpacePivotSource::WorldPosition;
+	Node->PivotWorldPosition = FVector(500.f, 0.f, 100.f);
+	Node->Method = EComposableCameraScreenSpaceMethod::Translate;
+	Node->TranslationParams.CameraDistance = 200.f;
+	Node->Initialize(nullptr, nullptr);
+
+	FComposableCameraPose InPose;
+	InPose.Position = FVector(100.f, 0.f, 100.f);
+	InPose.Rotation = FRotator::ZeroRotator;
+	FComposableCameraPose OutPose = InPose;
+
+	// Previously crashed on null OwningCamera->GetCameraComponent() and overwrote upstream Position.
+	Node->TickNode(0.016f, InPose, OutPose);
+
+	UTEST_TRUE("Upstream X=100 + (400 - 200) shift places camera at X=300",
+		FMath::IsNearlyEqual(OutPose.Position.X, 300.0, 0.5));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FPhase0SplineNodeStubPreservesPoseTest,
+	"System.Engine.ComposableCameraSystem.Phase0.SplineNodeStubPreservesPose",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPhase0SplineNodeStubPreservesPoseTest::RunTest(const FString& Parameters)
+{
+	UComposableCameraSplineNode* Node = NewObject<UComposableCameraSplineNode>();
+	Node->SplineType = EComposableCameraSplineNodeSplineType::Bezier;
+	Node->Initialize(nullptr, nullptr);
+
+	FComposableCameraPose InPose;
+	InPose.Position = FVector(120.f, -340.f, 560.f);
+	FComposableCameraPose OutPose = InPose;
+	Node->TickNode(0.016f, InPose, OutPose);
+
+	UTEST_TRUE("Unimplemented SplineType preserves upstream position instead of snapping to origin",
+		OutPose.Position.Equals(InPose.Position, 0.01));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FPhase0VolumeConstraintInteriorNoLagTest,
+	"System.Engine.ComposableCameraSystem.Phase0.VolumeConstraintInteriorNoLag",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPhase0VolumeConstraintInteriorNoLagTest::RunTest(const FString& Parameters)
+{
+	UComposableCameraVolumeConstraintNode* Node = NewObject<UComposableCameraVolumeConstraintNode>();
+	Node->VolumeSource = EComposableCameraVolumeSource::Inline;
+	Node->Shape = EComposableCameraVolumeShape::Box;
+	Node->VolumeCenter = FVector::ZeroVector;
+	Node->BoxExtents = FVector(500.f, 500.f, 500.f);
+
+	UComposableCameraIIRInterpolator* Interp = NewObject<UComposableCameraIIRInterpolator>(Node);
+	Interp->Speed = 2.f;
+	Node->ClampInterpolator = Interp;
+	Node->Initialize(nullptr, nullptr);
+
+	FComposableCameraPose PoseA;
+	PoseA.Position = FVector(50.f, 0.f, 0.f);
+	Node->TickNode(0.016f, PoseA, PoseA);
+
+	FComposableCameraPose PoseB;
+	PoseB.Position = FVector(250.f, 100.f, -50.f);
+	Node->TickNode(0.016f, PoseB, PoseB);
+
+	UTEST_TRUE("Interior motion inside volume is passed through without interpolator lag",
+		PoseB.Position.Equals(FVector(250.f, 100.f, -50.f), 0.01));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FPhase0InertializedAndSplineTransitionMathTest,
+	"System.Engine.ComposableCameraSystem.Phase0.InertializedAndSplineTransitionMath",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPhase0InertializedAutoTimeAndSplineArcTest_Impl(FAutomationTestBase& Test)
+{
+	UComposableCameraInertializedTransition* Inertial = NewObject<UComposableCameraInertializedTransition>();
+	Inertial->bAutoTransitionTime = true;
+	Inertial->MaxAcceleration = 200.f;
+
+	FComposableCameraTransitionInitParams Init;
+	Init.PreviousSourcePose.Position = FVector(108.f, 0.f, 0.f);
+	Init.CurrentSourcePose.Position = FVector(100.f, 0.f, 0.f); // Velocity = -500 cm/s toward origin
+	Init.DeltaTime = 0.016f;
+	Inertial->TransitionEnabled(Init);
+
+	FComposableCameraPose TargetPose;
+	TargetPose.Position = FVector::ZeroVector;
+	Inertial->OnBeginPlay_Implementation(0.016f, Init.CurrentSourcePose, TargetPose);
+
+	Test.TestTrue(TEXT("Negative velocity discriminant uses Velocity^2 and computes > 1s stopping time"),
+		Inertial->GetTransitionTime() > 2.0f && FMath::IsFinite(Inertial->GetTransitionTime()));
+
+	UComposableCameraSplineTransition* SplineTrans = NewObject<UComposableCameraSplineTransition>();
+	SplineTrans->SplineType = EComposableCameraSplineTransitionType::Arc;
+	SplineTrans->ArcAngle = 180.f;
+	SplineTrans->SetTransitionTime(0.f);
+	SplineTrans->ResetTransitionState();
+	(void)SplineTrans->Evaluate(0.016f, Init.CurrentSourcePose, TargetPose);
+	Test.TestEqual(TEXT("OnBeginPlay does not mutate authored ArcAngle UPROPERTY"), SplineTrans->ArcAngle, 180.f);
+
+	const FComposableCameraPose EvalPose = SplineTrans->OnEvaluate_Implementation(0.016f, Init.CurrentSourcePose, TargetPose);
+	Test.TestFalse(TEXT("Zero TransitionTime does not produce NaN in SplineTransition"), EvalPose.Position.ContainsNaN());
+	return true;
+}
+
+bool FPhase0InertializedAndSplineTransitionMathTest::RunTest(const FString& Parameters)
+{
+	return FPhase0InertializedAutoTimeAndSplineArcTest_Impl(*this);
+}
+
+// ============================================================================
+// Phase 1: Slim FComposableCameraPose COW PostProcess + Direct Vtable & PreTick Gate
+// ============================================================================
+
+static_assert(sizeof(FComposableCameraPose) <= 160, "FComposableCameraPose must stay compact without inline FPostProcessSettings");
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FPhase1PoseCowPostProcessAndBlendTest,
+	"System.Engine.ComposableCameraSystem.Phase1.PoseCowPostProcessAndBlend",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPhase1PoseCowPostProcessAndBlendTest::RunTest(const FString& Parameters)
+{
+	FComposableCameraPose PlainA;
+	FComposableCameraPose PlainB;
+	PlainB.Position = FVector(200.f, 0.f, 0.f);
+
+	UTEST_FALSE("Default pose carries no PostProcessPayload", PlainA.HasPostProcessSettings());
+	PlainA.BlendBy(PlainB, 0.5f);
+	UTEST_FALSE("Blending two non-PP poses stays payload-free", PlainA.HasPostProcessSettings());
+
+	FComposableCameraPose PoseA;
+	FPostProcessSettings& MutableA = PoseA.EnsureMutablePostProcessSettings();
+	MutableA.bOverride_BloomIntensity = true;
+	MutableA.BloomIntensity = 3.0f;
+
+	FComposableCameraPose PoseB = PoseA;
+	UTEST_TRUE("Copied pose shares COW payload pointer before mutation",
+		PoseA.GetPostProcessSettings() == PoseB.GetPostProcessSettings());
+
+	PoseB.EnsureMutablePostProcessSettings().BloomIntensity = 8.0f;
+	UTEST_TRUE("Mutating copied pose splits COW payload",
+		PoseA.GetPostProcessSettings() != PoseB.GetPostProcessSettings());
+	UTEST_NEARLY_EQUAL("Original pose retains BloomIntensity=3.0",
+		PoseA.GetPostProcessSettings()->BloomIntensity, 3.0f, 1e-3f);
+	UTEST_NEARLY_EQUAL("Mutated copy holds BloomIntensity=8.0",
+		PoseB.GetPostProcessSettings()->BloomIntensity, 8.0f, 1e-3f);
+
+	FComposableCameraPose FromNoPP;
+	FComposableCameraPose ToWithDoF;
+	FPostProcessSettings& TargetPP = ToWithDoF.EnsureMutablePostProcessSettings();
+	TargetPP.bOverride_DepthOfFieldFocalDistance = true;
+	TargetPP.DepthOfFieldFocalDistance = 600.f;
+	TargetPP.bOverride_MobileHQGaussian = true;
+	TargetPP.bMobileHQGaussian = true;
+
+	FromNoPP.BlendBy(ToWithDoF, 0.25f);
+	UTEST_TRUE("One-sided blend into PP target acquires payload", FromNoPP.HasPostProcessSettings());
+	UTEST_TRUE("DepthOfFieldFocalDistance override flag preserved across one-sided blend",
+		FromNoPP.GetPostProcessSettings()->bOverride_DepthOfFieldFocalDistance != 0);
+	UTEST_TRUE("MobileHQGaussian snaps on at positive weight",
+		FromNoPP.GetPostProcessSettings()->bOverride_MobileHQGaussian != 0
+		&& FromNoPP.GetPostProcessSettings()->bMobileHQGaussian != 0);
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FPhase1PreTickCapabilityGateAndPatchCowTest,
+	"System.Engine.ComposableCameraSystem.Phase1.PreTickCapabilityGateAndPatchCow",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPhase1PreTickCapabilityGateAndPatchCowTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Game);
+	WorldContext.SetCurrentWorld(World);
+	World->InitializeActorsForPlay(FURL());
+	World->BeginPlay();
+
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
+	UComposableCameraCameraOffsetNode* OffsetNode = NewObject<UComposableCameraCameraOffsetNode>(Camera);
+	OffsetNode->CameraOffset = FVector(50.f, 0.f, 0.f);
+	UComposableCameraPostProcessNode* PPNode = NewObject<UComposableCameraPostProcessNode>(Camera);
+	PPNode->PostProcessSettings.bOverride_BloomIntensity = true;
+	PPNode->PostProcessSettings.BloomIntensity = 4.5f;
+
+	Camera->GetCameraNodes().Add(OffsetNode);
+	Camera->GetCameraNodes().Add(PPNode);
+	Camera->InitializeNodes();
+
+	const bool bNoUnneededPreTick = Camera->GetEvaluator().PreTickNodes.IsEmpty();
+	const bool bNoUnneededPostTick = Camera->GetEvaluator().PostTickNodes.IsEmpty();
+
+	GFrameCounter++;
+	FComposableCameraPose Frame1Pose = Camera->TickCamera(0.016f);
+	const bool bFrame1HasBloom = Frame1Pose.HasPostProcessSettings()
+		&& Frame1Pose.GetPostProcessSettings()->bOverride_BloomIntensity != 0;
+
+	// Disabling bOverride_BloomIntensity on Frame 2 must not leave stale Frame 1 override stuck on CameraPose.
+	PPNode->PostProcessSettings.bOverride_BloomIntensity = false;
+	GFrameCounter++;
+	FComposableCameraPose Frame2Pose = Camera->TickCamera(0.016f);
+	const bool bFrame2ClearedBloom = Frame2Pose.HasPostProcessSettings()
+		&& Frame2Pose.GetPostProcessSettings()->bOverride_BloomIntensity == 0;
+
+	// Patch evaluator without PostProcessNode preserves upstream PostProcessPayload pointer without cloning.
+	UComposableCameraInstance* PatchCamera = NewObject<UComposableCameraInstance>(World);
+	UComposableCameraCameraOffsetNode* PatchOffset = NewObject<UComposableCameraCameraOffsetNode>(PatchCamera);
+	PatchOffset->CameraOffset = FVector(0.f, 25.f, 0.f);
+	PatchCamera->GetCameraNodes().Add(PatchOffset);
+	PatchCamera->InitializeNodes();
+
+	GFrameCounter++;
+	FComposableCameraPose PatchOut = PatchCamera->TickWithInputPose(0.016f, Frame1Pose);
+	const bool bSharedUpstreamPayload = (PatchOut.GetPostProcessSettings() == Frame1Pose.GetPostProcessSettings());
+
+	// CollisionPushNode opts into WantsPreTick -> registers in PreTickNodes only.
+	UComposableCameraCollisionPushNode* CollisionNode = NewObject<UComposableCameraCollisionPushNode>(Camera);
+	Camera->GetCameraNodes().Add(CollisionNode);
+	Camera->InitializeNodes();
+	const bool bCollisionBoundPreTick = Camera->GetEvaluator().PreTickNodes.Contains(CollisionNode)
+		&& Camera->GetEvaluator().PostTickNodes.IsEmpty();
+
+	GEngine->DestroyWorldContext(World);
+	World->DestroyWorld(false);
+
+	UTEST_TRUE("Standard nodes do not bind OnPreTick", bNoUnneededPreTick);
+	UTEST_TRUE("Standard nodes do not bind OnPostTick", bNoUnneededPostTick);
+	UTEST_TRUE("Frame 1 applies BloomIntensity override", bFrame1HasBloom);
+	UTEST_TRUE("Frame 2 clears disabled PostProcess override", bFrame2ClearedBloom);
+	UTEST_TRUE("Patch without PP shares upstream COW payload", bSharedUpstreamPayload);
+	UTEST_TRUE("CollisionPushNode binds OnPreTick and leaves OnPostTick unbound", bCollisionBoundPreTick);
+
+	return true;
+}
+
+// ============================================================================
+// Phase 2: FComposableCameraCompiledLayout SeedStorage + Zero-Lookup Pin & Inline Math
+// ============================================================================
+
+#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FPhase2CompiledLayoutSeedAndFastPathTest,
+	"System.Engine.ComposableCameraSystem.Phase2.CompiledLayoutSeedAndFastPath",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FPhase2CompiledLayoutSeedAndFastPathTest::RunTest(const FString& Parameters)
+{
+	UComposableCameraTypeAsset* Asset = NewObject<UComposableCameraTypeAsset>();
+
+	UComposableCameraScalarMathNode* MathAdd = NewObject<UComposableCameraScalarMathNode>(Asset);
+	MathAdd->Operation = EComposableCameraScalarOperation::Add;
+	UComposableCameraFieldOfViewNode* FovNode = NewObject<UComposableCameraFieldOfViewNode>(Asset);
+	UComposableCameraCameraOffsetNode* OrphanNode = NewObject<UComposableCameraCameraOffsetNode>(Asset);
+
+	Asset->NodeTemplates = { MathAdd, FovNode, OrphanNode };
+	Asset->NodePinOverrides.SetNum(3);
+
+	FComposableCameraInternalVariable BaseVar;
+	BaseVar.VariableGuid = FGuid::NewGuid();
+	BaseVar.VariableName = TEXT("BaseFOV");
+	BaseVar.VariableType = EComposableCameraPinType::Float;
+	BaseVar.InitialValueString = TEXT("72.0");
+	Asset->InternalVariables.Add(BaseVar);
+
+	FComposableCameraInternalVariable ComputedVar;
+	ComputedVar.VariableGuid = FGuid::NewGuid();
+	ComputedVar.VariableName = TEXT("ComputedFOV");
+	ComputedVar.VariableType = EComposableCameraPinType::Float;
+	ComputedVar.InitialValueString = TEXT("0.0");
+	Asset->InternalVariables.Add(ComputedVar);
+
+	FComposableCameraInternalVariable BonusVar;
+	BonusVar.VariableGuid = FGuid::NewGuid();
+	BonusVar.VariableName = TEXT("BonusFOV");
+	BonusVar.VariableType = EComposableCameraPinType::Float;
+	BonusVar.InitialValueString = TEXT("15.0");
+	Asset->ExposedVariables.Add(BonusVar);
+
+	// Wire Get(BaseFOV) -> MathAdd.A and Get(BonusFOV) -> MathAdd.B via editor VariableNodes.
+	{
+		FComposableCameraVariableNodeRecord GetBase;
+		GetBase.VariableGuid = BaseVar.VariableGuid;
+		GetBase.VariableName = BaseVar.VariableName;
+		GetBase.bIsSetter = false;
+		FComposableCameraVariablePinConnection ConnA;
+		ConnA.CameraNodeIndex = 0;
+		ConnA.CameraPinName = TEXT("A");
+		GetBase.Connections.Add(ConnA);
+		Asset->VariableNodes.Add(GetBase);
+
+		FComposableCameraVariableNodeRecord GetBonus;
+		GetBonus.VariableGuid = BonusVar.VariableGuid;
+		GetBonus.VariableName = BonusVar.VariableName;
+		GetBonus.bIsSetter = false;
+		FComposableCameraVariablePinConnection ConnB;
+		ConnB.CameraNodeIndex = 0;
+		ConnB.CameraPinName = TEXT("B");
+		GetBonus.Connections.Add(ConnB);
+		Asset->VariableNodes.Add(GetBonus);
+	}
+
+	// Wire MathAdd.Result -> FovNode.FieldOfView.
+	{
+		FComposableCameraPinConnection Wire;
+		Wire.SourceNodeIndex = 0;
+		Wire.SourcePinName = TEXT("Result");
+		Wire.TargetNodeIndex = 1;
+		Wire.TargetPinName = TEXT("FieldOfView");
+		Asset->PinConnections.Add(Wire);
+	}
+
+	// Exec chain: MathAdd -> SetVariable(ComputedFOV = MathAdd.Result) -> FovNode (OrphanNode index 2 excluded).
+	{
+		FComposableCameraExecEntry Step0;
+		Step0.EntryType = EComposableCameraExecEntryType::CameraNode;
+		Step0.CameraNodeIndex = 0;
+		Asset->FullExecChain.Add(Step0);
+
+		FComposableCameraExecEntry Step1;
+		Step1.EntryType = EComposableCameraExecEntryType::SetVariable;
+		Step1.CameraNodeIndex = 0;
+		Step1.SourcePinName = TEXT("Result");
+		Step1.VariableName = TEXT("ComputedFOV");
+		Step1.VariableSlotSize = sizeof(float);
+		Asset->FullExecChain.Add(Step1);
+
+		FComposableCameraExecEntry Step2;
+		Step2.EntryType = EComposableCameraExecEntryType::CameraNode;
+		Step2.CameraNodeIndex = 1;
+		Asset->FullExecChain.Add(Step2);
+	}
+
+	Asset->Build(false);
+	TSharedRef<const FComposableCameraCompiledLayout> Compiled = Asset->GetCompiledLayout();
+
+	UTEST_EQUAL("VariableNodes lowered into 2 cooked CompiledVariableReads", Asset->CompiledVariableReads.Num(), 2);
+	UTEST_EQUAL("Compiled exec chain has 3 steps", Compiled->CameraExecSteps.Num(), 3);
+	UTEST_TRUE("Step 0 lowered to inline MathScalar",
+		Compiled->CameraExecSteps[0].Kind == EComposableCameraCompiledStepKind::MathScalar);
+	UTEST_TRUE("Step 1 lowered to pre-resolved CopyPodSlot",
+		Compiled->CameraExecSteps[1].Kind == EComposableCameraCompiledStepKind::CopyPodSlot);
+	UTEST_EQUAL("FovNode emits exactly 1 PinCopyOp (unwired pins emit zero ops)",
+		Compiled->GetPinCopyOpsForNode(1).Num(), 1);
+
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	FWorldContext& WorldContext = GEngine->CreateNewWorldContext(EWorldType::Game);
+	WorldContext.SetCurrentWorld(World);
+	World->InitializeActorsForPlay(FURL());
+	World->BeginPlay();
+
+	UComposableCameraInstance* CameraDefault = NewObject<UComposableCameraInstance>(World);
+	UE::ComposableCameras::ConstructCameraFromTypeAsset(CameraDefault, Asset, FComposableCameraParameterBlock());
+
+	const bool bOrphanSkipped = (CameraDefault->GetCameraNodes().Num() == 3 && CameraDefault->GetCameraNodes()[2] == nullptr);
+
+	GFrameCounter++;
+	const FComposableCameraPose PoseDefault = CameraDefault->TickCamera(0.016f);
+	const double EvalFovDefault = PoseDefault.GetEffectiveFieldOfView();
+	const float StoredVarDefault = CameraDefault->GetEvaluator().OwnedRuntimeDataBlock->ReadInternalVariable<float>(TEXT("ComputedFOV"));
+
+	FComposableCameraParameterBlock OverrideParams;
+	OverrideParams.SetFloat(TEXT("BonusFOV"), 28.0f);
+	UComposableCameraInstance* CameraOverride = NewObject<UComposableCameraInstance>(World);
+	UE::ComposableCameras::ConstructCameraFromTypeAsset(CameraOverride, Asset, OverrideParams);
+
+	GFrameCounter++;
+	const FComposableCameraPose PoseOverride = CameraOverride->TickCamera(0.016f);
+	const double EvalFovOverride = PoseOverride.GetEffectiveFieldOfView();
+
+	// Simulate cooked build: drop editor VariableNodes while keeping cooked CompiledVariableReads.
+	Asset->VariableNodes.Empty();
+	const FComposableCameraRuntimeDataBlock CookedBlock = Asset->BuildRuntimeDataLayout();
+	const bool bCookedVarReadsIntact = CookedBlock.InputPinSourceOffsets.Contains(FComposableCameraPinKey{ 0, TEXT("A") })
+		&& CookedBlock.InputPinSourceOffsets.Contains(FComposableCameraPinKey{ 0, TEXT("B") });
+
+	GEngine->DestroyWorldContext(World);
+	World->DestroyWorld(false);
+
+	UTEST_TRUE("Orphan node outside FullExecChain skipped during duplication", bOrphanSkipped);
+	UTEST_NEARLY_EQUAL("SeedStorage + Inline Math evaluates 72 + 15 = 87 deg FOV", EvalFovDefault, 87.0, 1e-3);
+	UTEST_NEARLY_EQUAL("Pre-resolved SetVariable CopyPodSlot writes 87.0f", StoredVarDefault, 87.0f, 1e-3f);
+	UTEST_NEARLY_EQUAL("Caller override on SeedStorage evaluates 72 + 28 = 100 deg FOV", EvalFovOverride, 100.0, 1e-3);
+	UTEST_TRUE("Cooked CompiledVariableReads resolves variable getters when VariableNodes is stripped", bCookedVarReadsIntact);
+
+	return true;
+}
+
+#endif // WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS
+
+// ============================================================================
+// CylindricalTransition: Opposite-ray FirstPoint & Negative-T BackupT1/BackupT2
+// ============================================================================
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCylindricalTransitionClosestPointsRayBugTest,
+	"System.Engine.ComposableCameraSystem.Transitions.CylindricalClosestPointsOnRays",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCylindricalTransitionClosestPointsRayBugTest::RunTest(const FString& Parameters)
+{
+	// 1. Opposite diverging rays (Dot == -1, W2 <= 0): FirstPoint must be O1, not ZeroVector.
+	FComposableCameraRayDefinition DivergingA(FVector(100.f, 0.f, 0.f), FVector(-1.f, 0.f, 0.f), 0.f);
+	FComposableCameraRayDefinition DivergingB(FVector(200.f, 0.f, 0.f), FVector(1.f, 0.f, 0.f), 0.f);
+	const FComposableCameraNearestPointsOnRaysResult DivergingRes = DivergingA.FindNearestPointsByOtherRay(DivergingB);
+	UTEST_TRUE("Opposite diverging rays preserve FirstPoint == O1",
+		DivergingRes.FirstPoint.Equals(FVector(100.f, 0.f, 0.f), 1e-3f)
+		&& DivergingRes.SecondPoint.Equals(FVector(200.f, 0.f, 0.f), 1e-3f));
+
+	// 2. Opposite overlapping rays (Dot == -1, W2 > 0): midpoint on both rays.
+	FComposableCameraRayDefinition OverlapA(FVector(200.f, 0.f, 0.f), FVector(-1.f, 0.f, 0.f), 0.f);
+	FComposableCameraRayDefinition OverlapB(FVector(100.f, 0.f, 0.f), FVector(1.f, 0.f, 0.f), 0.f);
+	const FComposableCameraNearestPointsOnRaysResult OverlapRes = OverlapA.FindNearestPointsByOtherRay(OverlapB);
+	UTEST_TRUE("Opposite overlapping rays compute midpoint for FirstPoint and SecondPoint",
+		OverlapRes.FirstPoint.Equals(FVector(150.f, 0.f, 0.f), 1e-3f)
+		&& OverlapRes.SecondPoint.Equals(FVector(150.f, 0.f, 0.f), 1e-3f));
+
+	// 3. Skew/coplanar rays with unconstrained T1 < 0 && T2 < 0 where Case 3 (projected O1 vs O2) is strictly closer than O1 vs O2.
+	FComposableCameraRayDefinition NegTA(FVector::ZeroVector, FVector(1.f, 0.f, 0.f), 0.f);
+	FComposableCameraRayDefinition NegTB(FVector(10.f, 100.f, 0.f), FVector(0.8f, 0.6f, 0.f), 0.f);
+	const FComposableCameraNearestPointsOnRaysResult NegTRes = NegTA.FindNearestPointsByOtherRay(NegTB);
+	UTEST_TRUE("Negative T1/T2 fallback evaluates BackupT1 candidate instead of stale T1",
+		NegTRes.FirstPoint.Equals(FVector(10.f, 0.f, 0.f), 1e-3f)
+		&& NegTRes.SecondPoint.Equals(FVector(10.f, 100.f, 0.f), 1e-3f));
+
+	return true;
+}
+
 #undef LOCTEXT_NAMESPACE
+
+#endif // WITH_DEV_AUTOMATION_TESTS

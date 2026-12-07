@@ -1,7 +1,7 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Editors/ComposableCameraLiveEditSession.h"
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Editors/ComposableCameraNodeGraph.h"
 #include "Editors/ComposableCameraNodeGraphNode.h"
@@ -332,29 +332,30 @@ bool FComposableCameraLiveEditSession::IsLiveEditProperty(const FProperty* Prope
 		&& !Property->HasAnyPropertyFlags(CPF_EditConst | CPF_Transient | CPF_Deprecated);
 }
 
-bool FComposableCameraLiveEditSession::BindCamera(AComposableCameraCameraBase* InCamera)
+bool FComposableCameraLiveEditSession::BindCamera(UComposableCameraInstance* InCamera)
 {
-	if (HasChanges() || !IsValid(InCamera) || !InCamera->GetWorld()
-		|| InCamera->GetWorld()->WorldType != EWorldType::PIE || InCamera->GetWorld()->bIsTearingDown || !InCamera->SourceTypeAsset) return false;
+	if (HasChanges() || !IsValid(InCamera) || InCamera->IsRetired() || !InCamera->GetWorld()
+		|| InCamera->GetWorld()->WorldType != EWorldType::PIE || InCamera->GetWorld()->bIsTearingDown || !InCamera->GetSourceTypeAsset()) return false;
+	const FComposableCameraEvaluator& Eval = InCamera->GetEvaluator();
 	Reset();
 	Nodes.Reset();
 	Camera = InCamera;
-	SourceAsset = InCamera->SourceTypeAsset.Get();
+	SourceAsset = InCamera->GetSourceTypeAsset();
 	SourceTemplates.Reset();
 	RuntimeNodes.Reset();
 	StartNodeOrder.Reset();
-	for (int32 Index = 0; Index < InCamera->CameraNodes.Num(); ++Index)
+	for (int32 Index = 0; Index < Eval.CameraNodes.Num(); ++Index)
 	{
-		UComposableCameraCameraNodeBase* Runtime = InCamera->CameraNodes[Index];
+		UComposableCameraCameraNodeBase* Runtime = Eval.CameraNodes[Index];
 		auto* Template = SourceAsset->NodeTemplates.IsValidIndex(Index) ? SourceAsset->NodeTemplates[Index].Get() : nullptr;
 		const bool bMatches = Runtime && Template && Runtime->GetClass() == Template->GetClass() && Runtime->GetFName() == Template->GetFName();
 		SourceTemplates.Add(bMatches ? Template : nullptr);
 		RuntimeNodes.Add(bMatches ? Runtime : nullptr);
 	}
 	// Start exec-wire order, never template-array or canvas-position order.
-	if (!InCamera->FullExecChain.IsEmpty())
+	if (!SourceAsset->FullExecChain.IsEmpty())
 	{
-		for (const auto& Step : InCamera->FullExecChain)
+		for (const auto& Step : SourceAsset->FullExecChain)
 			if (Step.EntryType == EComposableCameraExecEntryType::CameraNode) StartNodeOrder.AddUnique(Step.CameraNodeIndex);
 	}
 	else StartNodeOrder = SourceAsset->ExecutionOrder;
@@ -365,11 +366,6 @@ bool FComposableCameraLiveEditSession::BindCamera(AComposableCameraCameraBase* I
 	return true;
 }
 TArray<int32> FComposableCameraLiveEditSession::GetNodeIndices() const { return StartNodeOrder; }
-FText FComposableCameraLiveEditSession::GetNodeLabel(int32 Index) const
-{
-	const auto* Template = SourceTemplates.IsValidIndex(Index) ? SourceTemplates[Index].Get() : nullptr;
-	return Template ? FText::Format(LOCTEXT("NodeLabel", "{0}. {1}  [Asset #{2}]"), FText::AsNumber(StartNodeOrder.IndexOfByKey(Index) + 1), Template->GetClass()->GetDisplayNameText(), FText::AsNumber(Index)) : FText();
-}
 bool FComposableCameraLiveEditSession::SelectNode(int32 Index)
 {
 	if (!IsLive() || !StartNodeOrder.Contains(Index)) return false;
@@ -439,20 +435,20 @@ bool FComposableCameraLiveEditSession::HasOverrides() const { return Nodes.Conta
 bool FComposableCameraLiveEditSession::IsLive() const
 {
 	const auto* Cam = Camera.Get();
-	return Cam && Cam->GetWorld() && Cam->GetWorld()->WorldType == EWorldType::PIE && !Cam->GetWorld()->bIsTearingDown;
+	return IsValid(Cam) && !Cam->IsRetired() && Cam->GetWorld() && Cam->GetWorld()->WorldType == EWorldType::PIE && !Cam->GetWorld()->bIsTearingDown;
 }
 bool FComposableCameraLiveEditSession::CanEditProperty(FName Name, FString& Reason) const
 {
 	const auto* State = FindSelectedState();
 	if (!IsLive() || !State || !State->RuntimeNode.IsValid()) { Reason = TEXT("PIE ended or camera unavailable"); return false; }
 	const FProperty* Property = FindFProperty<FProperty>(State->RuntimeNode->GetClass(), Name);
-	if (!IsLiveEditProperty(Property) || !Camera->CameraNodes.IsValidIndex(State->RuntimeIndex) || Camera->CameraNodes[State->RuntimeIndex] != State->RuntimeNode.Get()) { Reason = TEXT("Runtime node unavailable"); return false; }
+	if (!IsLiveEditProperty(Property) || !Camera->GetCameraNodes().IsValidIndex(State->RuntimeIndex) || Camera->GetCameraNodes()[State->RuntimeIndex] != State->RuntimeNode.Get()) { Reason = TEXT("Runtime node unavailable"); return false; }
 	Reason = TEXT("Trial overrides all driven layers; Reset resumes current driver");
 	return true;
 }
 bool FComposableCameraLiveEditSession::WriteRuntimeProperty(FNodeState& State, FName Name, UObject* Values, bool bRestoring)
 {
-	if (!IsLive() || !State.RuntimeNode.IsValid() || !Camera->CameraNodes.IsValidIndex(State.RuntimeIndex) || Camera->CameraNodes[State.RuntimeIndex] != State.RuntimeNode.Get()) return false;
+	if (!IsLive() || !State.RuntimeNode.IsValid() || !Camera->GetCameraNodes().IsValidIndex(State.RuntimeIndex) || Camera->GetCameraNodes()[State.RuntimeIndex] != State.RuntimeNode.Get()) return false;
 	FProperty* Property = FindFProperty<FProperty>(State.EditingNode->GetClass(), Name);
 	if (!IsLiveEditProperty(Property)) return false;
 	if (bRestoring) State.RuntimeNode->RemoveLiveEditProperty(Name);
@@ -597,11 +593,7 @@ bool FComposableCameraLiveEditSession::ApplyToAsset(FString& Reason)
 			Targets[Index]->ReconstructPins();
 		}
 	}
-	Graph->SyncToTypeAsset();
-	{
-		TGuardValue<bool> SyncGuard(Graph->bIsSyncingToTypeAsset, true);
-		Graph->NotifyGraphChanged(); // Refresh open editors without a redundant sync.
-	}
+	Graph->SyncAndNotifyGraphChanged();
 	Asset->PostEditChange();
 	Asset->MarkPackageDirty();
 	for (FNodeState& State : Nodes)

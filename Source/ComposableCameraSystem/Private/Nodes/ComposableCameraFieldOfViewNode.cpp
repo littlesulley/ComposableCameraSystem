@@ -50,7 +50,7 @@ void UComposableCameraFieldOfViewNode::OnTickNode_Implementation(float DeltaTime
 	// Build only the projection scale at 90 degrees. The engine handles
 	// constrained aspect, MaintainX/Y/MajorAxis and the legacy MaintainY CVar.
 	// Never sample the PCM's previous-frame projection or camera transform.
-	const UCameraComponent* CameraComponent = OwningCamera ? OwningCamera->GetCameraComponent() : nullptr;
+	const FComposableCameraLensViewConfig LensConfig = GetLensViewConfig();
 	const APlayerController* PlayerController = OwningPlayerCameraManager
 		? OwningPlayerCameraManager->GetOwningPlayerController() : nullptr;
 	const ULocalPlayer* LocalPlayer = PlayerController ? PlayerController->GetLocalPlayer() : nullptr;
@@ -64,16 +64,17 @@ void UComposableCameraFieldOfViewNode::OnTickNode_Implementation(float DeltaTime
 	}
 	FMinimalViewInfo ReferenceView;
 	ReferenceView.FOV = 90.f;
-	ReferenceView.AspectRatio = CameraComponent && FMath::IsFinite(CameraComponent->AspectRatio)
-		&& CameraComponent->AspectRatio > 0.f ? CameraComponent->AspectRatio : 16.f / 9.f;
+	ReferenceView.AspectRatio = FMath::IsFinite(LensConfig.AspectRatio) && LensConfig.AspectRatio > 0.f
+		? LensConfig.AspectRatio
+		: 16.f / 9.f;
 	ReferenceView.bConstrainAspectRatio = CurrentCameraPose.ConstrainAspectRatio;
 	if (CurrentCameraPose.OverrideAspectRatioAxisConstraint)
 	{
 		ReferenceView.AspectRatioAxisConstraint = CurrentCameraPose.AspectRatioAxisConstraint;
 	}
-	else if (CameraComponent && CameraComponent->bOverrideAspectRatioAxisConstraint)
+	else if (LensConfig.bOverrideAspectRatioAxisConstraint)
 	{
-		ReferenceView.AspectRatioAxisConstraint = CameraComponent->AspectRatioAxisConstraint;
+		ReferenceView.AspectRatioAxisConstraint = LensConfig.AspectRatioAxisConstraint;
 	}
 	const FIntRect ViewRect(0, 0, ViewportSize.X, ViewportSize.Y);
 	FSceneViewProjectionData ProjectionData;

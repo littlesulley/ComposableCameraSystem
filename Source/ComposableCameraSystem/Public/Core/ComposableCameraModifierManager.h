@@ -4,19 +4,13 @@
 
 #include "CoreMinimal.h"
 #include "ComposableCameraNamespaces.h"
-#include "GameplayTagContainer.h"
 #include "UObject/Object.h"
 #include "ComposableCameraModifierManager.generated.h"
 
-class AComposableCameraCameraBase;
-class UComposableCameraCameraNodeBase;
-class UComposableCameraModifierBase;
+struct FComposableCameraEvaluator;
+class UComposableCameraInstance;
 class UComposableCameraNodeModifierDataAsset;
 class UComposableCameraTransitionBase;
-class UComposableCameraModifierTransitionBase;
-class AComposableCameraPlayerCameraManager;
-
-using namespace ComposableCameraModifier;
 
 /** Result of one effective-Modifier selection pass for the current camera. */
 struct FComposableCameraModifierUpdateResult
@@ -26,12 +20,6 @@ struct FComposableCameraModifierUpdateResult
 	/** First legacy edge that requested reactivation; diagnostic only. */
 	FString ReactivationReason;
 	UComposableCameraTransitionBase* CameraTransition = nullptr;
-	/**
-	 * Compatibility summary for callers that still force one value transition
-	 * over an entire update. PCM production evaluation derives property-local
-	 * Enter/Replace/Exit transitions directly from the effective assets.
-	 */
-	UComposableCameraModifierTransitionBase* ModifierTransition = nullptr;
 };
 
 /**
@@ -58,21 +46,23 @@ public:
 	{
 		// All registered candidates grouped by exact target node class. Each
 		// candidate's CameraTagQuery is evaluated when the active camera changes.
-		T_NodeModifierArray ModifierData;
+		ComposableCameraModifier::T_NodeModifierArray ModifierData;
 
 		// Effective modifiers used by the current camera. Generic Node Type
 		// entries compete per property. NAME_None stores the legacy whole-node
 		// Custom Modifier winner when that branch wins the node-class bucket.
-		T_EffectiveModifier EffectiveModifiers;
+		ComposableCameraModifier::T_EffectiveModifier EffectiveModifiers;
 
 	public:
 		// Update EffectiveModifiers and classify the change as legacy
 		// reactivation or opt-in same-instance value mutation.
 		FComposableCameraModifierUpdateResult UpdateEffectiveModifiers(
-			AComposableCameraCameraBase* Camera);
+			FComposableCameraEvaluator& Evaluator);
+		FComposableCameraModifierUpdateResult UpdateEffectiveModifiers(
+			UComposableCameraInstance* Camera);
 
 		// Get current effective modifiers.
-		T_EffectiveModifier& GetEffectiveModifiers()
+		ComposableCameraModifier::T_EffectiveModifier& GetEffectiveModifiers()
 		{
 			return EffectiveModifiers;
 		}

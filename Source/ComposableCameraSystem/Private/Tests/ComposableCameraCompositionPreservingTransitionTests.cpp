@@ -176,13 +176,23 @@ bool FCompositionPreservingTransitionResolvesControlledPawnFromOuterPCMTest::Run
 	APlayerController* OwningController =
 		TestWorld.World->SpawnActor<APlayerController>(APlayerController::StaticClass(), FTransform::Identity);
 	APawn* FirstPawn =
-		TestWorld.World->SpawnActor<APawn>(APawn::StaticClass(), FTransform(FVector(500.f, 0.f, 0.f)));
+		TestWorld.World->SpawnActor<APawn>(APawn::StaticClass(), FTransform::Identity);
 	APawn* OwningPawn =
-		TestWorld.World->SpawnActor<APawn>(APawn::StaticClass(), FTransform(FVector(100.f, 0.f, 0.f)));
+		TestWorld.World->SpawnActor<APawn>(APawn::StaticClass(), FTransform::Identity);
 	UTEST_NOT_NULL("First controller spawned", FirstController);
 	UTEST_NOT_NULL("Owning controller spawned", OwningController);
 	UTEST_NOT_NULL("First pawn spawned", FirstPawn);
 	UTEST_NOT_NULL("Owning pawn spawned", OwningPawn);
+
+	auto AttachRootAt = [](APawn* Pawn, const FVector& Location)
+	{
+		USceneComponent* Root = NewObject<USceneComponent>(Pawn, TEXT("TestPawnRoot"));
+		Pawn->SetRootComponent(Root);
+		Root->RegisterComponent();
+		Pawn->SetActorLocation(Location);
+	};
+	AttachRootAt(FirstPawn, FVector(500.f, 0.f, 0.f));
+	AttachRootAt(OwningPawn, FVector(100.f, 0.f, 0.f));
 
 	FirstController->Possess(FirstPawn);
 	OwningController->Possess(OwningPawn);

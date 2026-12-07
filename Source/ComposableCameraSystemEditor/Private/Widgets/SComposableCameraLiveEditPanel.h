@@ -17,7 +17,7 @@ class SComposableCameraLiveEditPanel : public SCompoundWidget, public FGCObject
 public:
 	SLATE_BEGIN_ARGS(SComposableCameraLiveEditPanel) {} SLATE_END_ARGS()
 	void Construct(const FArguments& InArgs);
-	void SelectCamera(TWeakObjectPtr<AComposableCameraCameraBase> Camera);
+	void SelectCamera(TWeakObjectPtr<UComposableCameraInstance> Camera);
 	virtual ~SComposableCameraLiveEditPanel() override;
 	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
 	virtual void AddReferencedObjects(FReferenceCollector& Collector) override;

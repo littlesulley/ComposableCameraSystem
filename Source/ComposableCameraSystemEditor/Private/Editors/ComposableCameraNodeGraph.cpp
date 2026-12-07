@@ -1,31 +1,26 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Editors/ComposableCameraNodeGraph.h"
+
+#include "DataAssets/ComposableCameraTypeAsset.h"
+#include "EdGraphSchema_K2.h"
+#include "Editors/ComposableCameraBeginPlayStartGraphNode.h"
 #include "Editors/ComposableCameraNodeGraphNode.h"
 #include "Editors/ComposableCameraNodeGraphSchema.h"
-#include "Editors/ComposableCameraStartGraphNode.h"
-#include "Editors/ComposableCameraBeginPlayStartGraphNode.h"
 #include "Editors/ComposableCameraOutputGraphNode.h"
+#include "Editors/ComposableCameraStartGraphNode.h"
 #include "Editors/ComposableCameraVariableGraphNode.h"
-#include "DataAssets/ComposableCameraTypeAsset.h"
+#include "Logging/TokenizedMessage.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
-#include "EdGraphSchema_K2.h"
-#include "Logging/TokenizedMessage.h"
 
 #define LOCTEXT_NAMESPACE "ComposableCameraNodeGraph"
 
-// =============================================================================
-// Pin context-menu signalling
-// =============================================================================
-//
-// The Mark/Consume pair encapsulates a single-shot signal from the schema's
-// GetContextMenuActions to the toolkit's deferred selection handler. See the
-// field comment on bPinContextMenuRequested for the ordering problem this
-// works around. Keeping both sides behind methods means neither the schema
-// nor the toolkit touches the field directly - the field's entire lifecycle
-// lives in these two lines.
+UComposableCameraNodeGraph::UComposableCameraNodeGraph()
+{
+	Schema = UComposableCameraNodeGraphSchema::StaticClass();
+}
 
 void UComposableCameraNodeGraph::MarkPinContextMenuRequested()
 {
@@ -55,53 +50,26 @@ void UComposableCameraNodeGraph::BuildVariableLookup(TMap<FGuid, FVariableLookup
 		return;
 	}
 
-	OutLookup.Reserve(OwningTypeAsset->InternalVariables.Num() +
-		OwningTypeAsset->ExposedVariables.Num());
+	OutLookup.Reserve(OwningTypeAsset->InternalVariables.Num() + OwningTypeAsset->ExposedVariables.Num());
 
-	auto AddArray = [&OutLookup](const TArray<FComposableCameraInternalVariable>& Array)
+	auto AddArray = [&OutLookup](const TArray<FComposableCameraInternalVariable>& Array, bool bSkipExisting)
 	{
-		for (const FComposableCameraInternalVariable& Var: Array)
+		for (const FComposableCameraInternalVariable& Var : Array)
 		{
-			if (!Var.VariableGuid.IsValid())
+			if (!Var.VariableGuid.IsValid() || (bSkipExisting && OutLookup.Contains(Var.VariableGuid)))
 			{
 				continue;
 			}
 			FVariableLookupInfo Info;
 			Info.Name = Var.VariableName;
-			// GetVariableSlotSize returns FComposableCameraExecEntry::StructSlotSentinel
-			// for non-POD struct variables so the runtime CopySlot dispatch can route
-			// to StructSlots; plain GetPinTypeSize would return 0 here and the runtime
-			// SetVariable handler's `<= 0` early-out would silently swallow every write.
 			Info.SlotSize = GetVariableSlotSize(Var.VariableType, Var.StructType);
 			OutLookup.Add(Var.VariableGuid, Info);
 		}
 	};
 
-	// Internal first so a GUID collision (shouldn't happen, but defensive)
-	// resolves to the Internal record - matching the original lambda's
-	// "InternalVariables before ExposedVariables" search order.
-	AddArray(OwningTypeAsset->InternalVariables);
-	for (const FComposableCameraInternalVariable& Var: OwningTypeAsset->ExposedVariables)
-	{
-		if (!Var.VariableGuid.IsValid() || OutLookup.Contains(Var.VariableGuid))
-		{
-			continue;
-		}
-		FVariableLookupInfo Info;
-		Info.Name = Var.VariableName;
-		Info.SlotSize = GetVariableSlotSize(Var.VariableType, Var.StructType);
-		OutLookup.Add(Var.VariableGuid, Info);
-	}
+	AddArray(OwningTypeAsset->InternalVariables, /*bSkipExisting=*/false);
+	AddArray(OwningTypeAsset->ExposedVariables, /*bSkipExisting=*/true);
 }
-
-// =============================================================================
-// Details-rebuild coalescing scope
-// =============================================================================
-//
-// See the struct's header comment for the motivation and call-site pattern.
-// The work here is intentionally minimal: increment on entry, decrement on
-// exit, and run one coalesced SyncToTypeAsset if the toolkit's OnGraphChanged
-// recorded a pending request while the outermost scope was active.
 
 FComposableCameraDetailsRebuildScope::FComposableCameraDetailsRebuildScope(UComposableCameraNodeGraph* InGraph)
 	: Graph(InGraph)
@@ -120,10 +88,6 @@ FComposableCameraDetailsRebuildScope::~FComposableCameraDetailsRebuildScope()
 		return;
 	}
 
-	// Guard against underflow even though construction always increments.
-	// A graph being garbage-collected between ctor and dtor would have made
-	// Graph.Get() return null above, not produced a dangling pointer - so the
-	// only way to reach here with depth <= 0 is a misuse of the struct.
 	if (G->DetailsRebuildScopeDepth > 0)
 	{
 		--G->DetailsRebuildScopeDepth;
@@ -131,8 +95,6 @@ FComposableCameraDetailsRebuildScope::~FComposableCameraDetailsRebuildScope()
 
 	if (G->DetailsRebuildScopeDepth > 0)
 	{
-		// Inner scope unwinding; leave the pending flag for the outermost
-		// scope to consume.
 		return;
 	}
 
@@ -143,24 +105,75 @@ FComposableCameraDetailsRebuildScope::~FComposableCameraDetailsRebuildScope()
 	}
 }
 
-// =============================================================================
-// Orchestrators
-// =============================================================================
+template <typename TSentinelNode>
+TSentinelNode* UComposableCameraNodeGraph::CreateSentinelGraphNode(const FVector2D& Position)
+{
+	TSentinelNode* Sentinel = NewObject<TSentinelNode>(this, NAME_None, RF_Transactional);
+	Sentinel->CreateNewGuid();
+	Sentinel->NodePosX = static_cast<int32>(Position.X);
+	Sentinel->NodePosY = static_cast<int32>(Position.Y);
+	Sentinel->AllocateDefaultPins();
+	AddNode(Sentinel, /*bFromUI=*/false, /*bSelectNewNode=*/false);
+	return Sentinel;
+}
+
+template <typename TNodeTemplate>
+void UComposableCameraNodeGraph::RebuildChainGraphNodes(
+	TConstArrayView<TObjectPtr<TNodeTemplate>> Templates,
+	TConstArrayView<FVector2D> SavedPositions,
+	TConstArrayView<FComposableCameraNodeTemplatePinOverrides> SavedOverrides,
+	float FallbackY,
+	TArray<UComposableCameraNodeGraphNode*>& OutCreatedGraphNodes)
+{
+	constexpr float XSpacing = 300.0f;
+	const bool bUseSavedLayout = (SavedPositions.Num() == Templates.Num());
+	const bool bUseSavedOverrides = (SavedOverrides.Num() == Templates.Num());
+
+	OutCreatedGraphNodes.Init(nullptr, Templates.Num());
+
+	for (int32 i = 0; i < Templates.Num(); ++i)
+	{
+		UComposableCameraCameraNodeBase* NodeTemplate = Templates[i];
+		if (!NodeTemplate)
+		{
+			continue;
+		}
+
+		UComposableCameraNodeGraphNode* GraphNode = NewObject<UComposableCameraNodeGraphNode>(this, NAME_None, RF_Transactional);
+		GraphNode->NodeTemplate = NodeTemplate;
+		GraphNode->NodeIndex = i;
+		GraphNode->CreateNewGuid();
+
+		if (bUseSavedLayout)
+		{
+			const FVector2D& SavedPos = SavedPositions[i];
+			GraphNode->NodePosX = static_cast<int32>(SavedPos.X);
+			GraphNode->NodePosY = static_cast<int32>(SavedPos.Y);
+		}
+		else
+		{
+			GraphNode->NodePosX = static_cast<int32>(i * XSpacing);
+			GraphNode->NodePosY = static_cast<int32>(FallbackY);
+		}
+
+		if (bUseSavedOverrides)
+		{
+			GraphNode->RuntimePinOverrides = SavedOverrides[i].Overrides;
+		}
+		else
+		{
+			GraphNode->RuntimePinOverrides.Reset();
+		}
+
+		GraphNode->AllocateDefaultPins();
+		AddNode(GraphNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
+		OutCreatedGraphNodes[i] = GraphNode;
+	}
+}
 
 void UComposableCameraNodeGraph::RebuildFromTypeAsset()
 {
-	if (!OwningTypeAsset)
-	{
-		return;
-	}
-
-	// Guard against re-entrant SyncToTypeAsset. Step 1 below calls RemoveNode,
-	// which fires NotifyGraphChanged -> the toolkit's OnGraphChanged -> 
-	// SyncToTypeAsset. Without this guard, SyncToTypeAsset would walk the
-	// partially-drained Nodes array and write an empty NodeTemplates back to
-	// OwningTypeAsset, clobbering the durable data we're trying to rebuild
-	// from. The symmetric guard in SyncToTypeAsset handles the reverse case.
-	if (bIsRebuildingFromTypeAsset)
+	if (!OwningTypeAsset || bIsRebuildingFromTypeAsset)
 	{
 		return;
 	}
@@ -168,88 +181,80 @@ void UComposableCameraNodeGraph::RebuildFromTypeAsset()
 
 	Modify();
 
-	// Phase 1: drain the existing graph.
 	RebuildPhase_RemoveAllGraphNodes();
 
-	// Phase 2: re-create the Start sentinel.
-	UComposableCameraStartGraphNode* StartNode = RebuildPhase_CreateStartNode();
-
-	// Phase 2b: re-create the BeginPlay Start sentinel. Spawned unconditionally
-	// so the palette can always offer "drop the first compute node" from a
-	// visible root, even on graphs that currently have zero compute nodes.
+	UComposableCameraStartGraphNode* StartNode =
+		CreateSentinelGraphNode<UComposableCameraStartGraphNode>(OwningTypeAsset->StartNodePosition);
 	UComposableCameraBeginPlayStartGraphNode* BeginPlayStartNode =
-		RebuildPhase_CreateBeginPlayStartNode();
+		CreateSentinelGraphNode<UComposableCameraBeginPlayStartGraphNode>(OwningTypeAsset->BeginPlayStartNodePosition);
 
-	// Phase 3: re-create one camera graph node per NodeTemplate entry. The
-	// returned array is parallel to NodeTemplates by index, so phases 5 - 8 can
-	// resolve connection endpoints by raw index lookup.
 	TArray<UComposableCameraNodeGraphNode*> CreatedGraphNodes;
-	RebuildPhase_CreateCameraGraphNodes(CreatedGraphNodes);
+	RebuildChainGraphNodes<UComposableCameraCameraNodeBase>(
+		OwningTypeAsset->NodeTemplates,
+		OwningTypeAsset->NodeTemplatePositions,
+		OwningTypeAsset->NodePinOverrides,
+		/*FallbackY=*/0.0f,
+		CreatedGraphNodes);
 
-	// Phase 3b: re-create one compute graph node per ComputeNodeTemplate entry.
-	// Parallel to ComputeNodeTemplates by index within the compute space.
 	TArray<UComposableCameraNodeGraphNode*> CreatedComputeGraphNodes;
-	RebuildPhase_CreateComputeGraphNodes(CreatedComputeGraphNodes);
+	RebuildChainGraphNodes<UComposableCameraComputeNodeBase>(
+		OwningTypeAsset->ComputeNodeTemplates,
+		OwningTypeAsset->ComputeNodeTemplatePositions,
+		OwningTypeAsset->ComputeNodePinOverrides,
+		/*FallbackY=*/400.0f,
+		CreatedComputeGraphNodes);
 
-	// Phase 4: re-create the Output sentinel at the end of the graph.
-	UComposableCameraOutputGraphNode* OutputNode = RebuildPhase_CreateOutputNode();
+	UComposableCameraOutputGraphNode* OutputNode =
+		CreateSentinelGraphNode<UComposableCameraOutputGraphNode>(OwningTypeAsset->OutputNodePosition);
 
-	// Phase 5: replay camera camera data wires.
-	RebuildPhase_RestoreCameraNodePinConnections(CreatedGraphNodes);
+	RebuildChainPinConnections(OwningTypeAsset->PinConnections, CreatedGraphNodes);
+	RebuildChainPinConnections(OwningTypeAsset->ComputePinConnections, CreatedComputeGraphNodes);
 
-	// Phase 5b: replay compute compute data wires.
-	RebuildPhase_RestoreComputeNodePinConnections(CreatedComputeGraphNodes);
-
-	// Phase 6: re-create variable graph nodes and wire them to the appropriate
-	// chain's node pins. The lookups are consumed by phases 7/7b to wire
-	// Set-variable exec entries by exact node GUID, with a variable-GUID
-	// fallback for assets saved before exec entries stored Set node identity.
 	TMap<FGuid, UComposableCameraVariableGraphNode*> VariableNodeGuidToGraphNode;
 	TMap<FGuid, UComposableCameraVariableGraphNode*> VariableGuidToSetGraphNode;
-	RebuildPhase_RestoreVariableGraphNodes(CreatedGraphNodes, CreatedComputeGraphNodes,
-		VariableNodeGuidToGraphNode, VariableGuidToSetGraphNode);
+	RebuildPhase_RestoreVariableGraphNodes(
+		CreatedGraphNodes,
+		CreatedComputeGraphNodes,
+		VariableNodeGuidToGraphNode,
+		VariableGuidToSetGraphNode);
 
-	// Phase 7: replay the camera execution chain (FullExecChain preferred,
-	// ExecutionOrder as legacy fallback).
-	RebuildPhase_RestoreExecutionChain(StartNode, OutputNode, CreatedGraphNodes,
-		VariableNodeGuidToGraphNode, VariableGuidToSetGraphNode);
+	UEdGraphPin* StartExecOutPin = StartNode
+		? StartNode->FindPin(UComposableCameraStartGraphNode::PN_ExecOut, EGPD_Output)
+		: nullptr;
+	UEdGraphPin* OutputExecInPin = OutputNode
+		? OutputNode->FindPin(UComposableCameraOutputGraphNode::PN_ExecIn, EGPD_Input)
+		: nullptr;
+	RebuildChainExecution(
+		StartExecOutPin,
+		OutputExecInPin,
+		OwningTypeAsset->FullExecChain,
+		OwningTypeAsset->ExecutionOrder,
+		CreatedGraphNodes,
+		VariableNodeGuidToGraphNode,
+		VariableGuidToSetGraphNode);
 
-	// Phase 7b: replay the compute execution chain. Runs independently of
-	// the camera chain - the two chains never share nodes or wires by
-	// schema construction, so neither phase needs to know about the other.
-	// Needs the variable-node lookups for Set-variable exec entries.
-	RebuildPhase_RestoreComputeExecutionChain(BeginPlayStartNode, CreatedComputeGraphNodes,
-		VariableNodeGuidToGraphNode, VariableGuidToSetGraphNode);
+	UEdGraphPin* BeginPlayExecOutPin = BeginPlayStartNode
+		? BeginPlayStartNode->FindPin(UComposableCameraBeginPlayStartGraphNode::PN_ExecOut, EGPD_Output)
+		: nullptr;
+	RebuildChainExecution(
+		BeginPlayExecOutPin,
+		/*OptionalOutputExecInPin=*/nullptr,
+		OwningTypeAsset->ComputeFullExecChain,
+		OwningTypeAsset->ComputeExecutionOrder,
+		CreatedComputeGraphNodes,
+		VariableNodeGuidToGraphNode,
+		VariableGuidToSetGraphNode);
 
-	// Run a silent validation pass so the freshly-opened graph already shows
-	// its inline warning / error badges without the user having to edit or
-	// click Build first. BuildMessages is `UPROPERTY(Transient)`, so at this
-	// point it is always empty regardless of what the last session showed.
 	if (OwningTypeAsset)
 	{
-		OwningTypeAsset->Build(/* bLogResult = */ false);
+		OwningTypeAsset->Build(/*bLogResult=*/false);
 		ApplyBuildMessagesToGraphNodes();
 	}
 }
 
-void UComposableCameraNodeGraph::SyncToTypeAsset()
+void UComposableCameraNodeGraph::SyncToTypeAsset(bool bLogBuildResult)
 {
-	if (!OwningTypeAsset)
-	{
-		return;
-	}
-
-	// Do not let a sync run while we're rebuilding - the graph is in a
-	// transient, partially-drained state. See the comment in
-	// RebuildFromTypeAsset for why this matters.
-	if (bIsRebuildingFromTypeAsset || GIsTransacting)
-	{
-		// Undo/Redo restores asset and graph together. Node PostEditUndo callbacks
-		// notify the toolkit while other nodes are still reconstructing their
-		// pins; writing that intermediate graph would overwrite restored data.
-		return;
-	}
-	if (bIsSyncingToTypeAsset)
+	if (!OwningTypeAsset || bIsRebuildingFromTypeAsset || GIsTransacting || bIsSyncingToTypeAsset)
 	{
 		return;
 	}
@@ -257,81 +262,72 @@ void UComposableCameraNodeGraph::SyncToTypeAsset()
 
 	OwningTypeAsset->Modify();
 
-	// Phase 1: walk Nodes, classify into camera / compute / variable / sentinel
-	// buckets, sort each graph-node bucket by its currently-assigned NodeIndex.
-	// Camera and compute graph nodes share the UComposableCameraNodeGraphNode
-	// class and are distinguished purely by their NodeTemplate's class identity.
 	TArray<UComposableCameraNodeGraphNode*> GraphNodes;
 	TArray<UComposableCameraNodeGraphNode*> ComputeGraphNodes;
 	TArray<UComposableCameraVariableGraphNode*> VariableGraphNodes;
 	UComposableCameraStartGraphNode* StartNode = nullptr;
 	UComposableCameraBeginPlayStartGraphNode* BeginPlayStartNode = nullptr;
 	UComposableCameraOutputGraphNode* OutputNode = nullptr;
-	SyncPhase_CollectGraphNodes(GraphNodes, ComputeGraphNodes, VariableGraphNodes,
-		StartNode, BeginPlayStartNode, OutputNode);
+	SyncPhase_CollectGraphNodes(
+		GraphNodes,
+		ComputeGraphNodes,
+		VariableGraphNodes,
+		StartNode,
+		BeginPlayStartNode,
+		OutputNode);
 
-	// Phase 2: snapshot the old NodeTemplates index -> pointer mapping for
-	// exposed-parameter migration in phase 8. Compute nodes have no analog - 
-	// the compute chain does not participate in ExposedParameters in v1.
 	TMap<int32, UComposableCameraCameraNodeBase*> OldIndexToTemplate;
 	SyncPhase_SnapshotOldTemplateIndices(OldIndexToTemplate);
 
-	// Phase 3: rebuild NodeTemplates / NodeTemplatePositions / sentinel positions
-	// from the graph and assign each GraphNode its new NodeIndex. Populates the
-	// template-pointer->new-index map for phase 8.
 	TMap<const UComposableCameraCameraNodeBase*, int32> TemplateToNewIndex;
 	SyncPhase_RebuildNodeTemplatesAndPositions(GraphNodes, StartNode, OutputNode, TemplateToNewIndex);
-
-	// Phase 3b: rebuild ComputeNodeTemplates / ComputeNodeTemplatePositions
-	// and the BeginPlay sentinel position. Runs independently of the camera
-	// phases - the two index spaces do not overlap and compute graph nodes'
-	// NodeIndex fields are written exclusively by this phase.
 	SyncPhase_RebuildComputeTemplatesAndPositions(ComputeGraphNodes, BeginPlayStartNode);
 
-	// Phase 4: rebuild PinConnections from camera camera data wires.
-	SyncPhase_RebuildPinConnections(GraphNodes);
+	SyncChainPinConnections(GraphNodes, /*bIsComputeChain=*/false, OwningTypeAsset->PinConnections);
+	SyncChainPinConnections(ComputeGraphNodes, /*bIsComputeChain=*/true, OwningTypeAsset->ComputePinConnections);
 
-	// Phase 4b: rebuild ComputePinConnections from compute compute data wires.
-	SyncPhase_RebuildComputePinConnections(ComputeGraphNodes);
+	TMap<FGuid, FVariableLookupInfo> VariableLookup;
+	BuildVariableLookup(VariableLookup);
 
-	// Phase 5: rebuild ExecutionOrder + FullExecChain by walking from Start.
-	SyncPhase_RebuildExecutionChain(StartNode);
+	UEdGraphPin* StartExecOutPin = StartNode
+		? StartNode->FindPin(UComposableCameraStartGraphNode::PN_ExecOut, EGPD_Output)
+		: nullptr;
+	SyncChainExecution(
+		StartExecOutPin,
+		/*bIsComputeChain=*/false,
+		VariableLookup,
+		OwningTypeAsset->ExecutionOrder,
+		OwningTypeAsset->FullExecChain);
 
-	// Phase 6b: rebuild VariableNodes records from each variable graph node.
 	SyncPhase_RebuildVariableNodeRecords(VariableGraphNodes);
 
-	// Phase 6c: rebuild ComputeExecutionOrder + ComputeFullExecChain by
-	// walking from BeginPlayStart. Mirrors phase 6's camera chain walk but
-	// for the compute chain, including variable Set-node interleaving.
-	SyncPhase_RebuildComputeExecutionChain(BeginPlayStartNode);
+	UEdGraphPin* BeginPlayExecOutPin = BeginPlayStartNode
+		? BeginPlayStartNode->FindPin(UComposableCameraBeginPlayStartGraphNode::PN_ExecOut, EGPD_Output)
+		: nullptr;
+	SyncChainExecution(
+		BeginPlayExecOutPin,
+		/*bIsComputeChain=*/true,
+		VariableLookup,
+		OwningTypeAsset->ComputeExecutionOrder,
+		OwningTypeAsset->ComputeFullExecChain);
 
-	// Phase 7: migrate ExposedParameters target indices into the new index
-	// space using template-pointer identity.
 	SyncPhase_MigrateExposedParameters(OldIndexToTemplate, TemplateToNewIndex);
 
-	// Phase 8: rebuild the parallel NodePinOverrides array from each
-	// GraphNode's cached RuntimePinOverrides. Must run after phase 3 has
-	// reassigned NodeIndex values so the parallel-array ordering lines up
-	// with the freshly rebuilt NodeTemplates.
-	SyncPhase_RebuildNodePinOverrides(GraphNodes);
-
-	// Phase 8b: rebuild the parallel ComputeNodePinOverrides array. Must run
-	// after phase 3b so the per-compute-node NodeIndex lines up with the
-	// freshly rebuilt ComputeNodeTemplates.
-	SyncPhase_RebuildComputeNodePinOverrides(ComputeGraphNodes);
+	SyncChainPinOverrides(GraphNodes, OwningTypeAsset->NodePinOverrides);
+	SyncChainPinOverrides(ComputeGraphNodes, OwningTypeAsset->ComputeNodePinOverrides);
 
 	OwningTypeAsset->MarkPackageDirty();
 
-	// Post-sync validation drives the inline warning / error badges rendered
-	// by SComposableCameraGraphNode::OnPaint. Build() is silent in this path
-	// (bLogResult = false) - spamming the log on every keystroke isn't useful
-	// and the badges themselves are the ambient status indicator. The Build
-	// Messages tab repopulates on the same BuildMessages array, but it only
-	// refreshes its widget on explicit OnBuild() / SaveAsset_Execute, so
-	// running the tail validation here does not overwrite a user-visible
-	// tab with stale-looking data.
-	OwningTypeAsset->Build(/* bLogResult = */ false);
+	OwningTypeAsset->Build(bLogBuildResult);
 	ApplyBuildMessagesToGraphNodes();
+}
+
+void UComposableCameraNodeGraph::SyncAndNotifyGraphChanged(bool bLogBuildResult)
+{
+	SyncToTypeAsset(bLogBuildResult);
+
+	TGuardValue<bool> SyncGuard(bIsSyncingToTypeAsset, true);
+	NotifyGraphChanged();
 }
 
 void UComposableCameraNodeGraph::ApplyBuildMessagesToGraphNodes()
@@ -341,23 +337,17 @@ void UComposableCameraNodeGraph::ApplyBuildMessagesToGraphNodes()
 		return;
 	}
 
-	// Collect every graph node once so we can both clear existing error state
-	// and look up by chain-local NodeIndex without repeated scans of Nodes[].
-	// Camera nodes and compute nodes each start at NodeIndex 0, so BuildMessages
-	// carry bIsComputeChain to disambiguate the two index spaces.
 	TMap<int32, UComposableCameraNodeGraphNode*> IndexToCameraNode;
 	TMap<int32, UComposableCameraNodeGraphNode*> IndexToComputeNode;
 	IndexToCameraNode.Reserve(Nodes.Num());
 	IndexToComputeNode.Reserve(Nodes.Num());
 
-	for (UEdGraphNode* EdNode: Nodes)
+	for (UEdGraphNode* EdNode : Nodes)
 	{
 		if (!EdNode)
 		{
 			continue;
 		}
-		// Clear every node unconditionally so stale errors from a previous
-		// validation don't linger after the user fixes the underlying issue.
 		EdNode->bHasCompilerMessage = false;
 		EdNode->ErrorType = EMessageSeverity::Info;
 		EdNode->ErrorMsg.Reset();
@@ -378,27 +368,16 @@ void UComposableCameraNodeGraph::ApplyBuildMessagesToGraphNodes()
 		}
 	}
 
-	// Walk BuildMessages and deposit each into the corresponding graph node's
-	// error fields. We aggregate by node: highest severity wins for the icon,
-	// all messages concatenate (newline-separated) for the tooltip / Details.
-	//
-	// Severity mapping between FComposableCameraBuildMessage::Severity (0/1/2)
-	// and EMessageSeverity (0=CriticalError / 1=Error / 2=PerformanceWarning /
-	// 3=Warning / 4=Info) picks the UE severity that matches UE's own Blueprint
-	// compiler output: 2 ->Error (EMessageSeverity::Error), 1 ->Warning, 0 -> 
-	// Info. "Highest" here means the numerically lowest EMessageSeverity (UE's
-	// enum is ordered severity-descending).
-	for (const FComposableCameraBuildMessage& Msg: OwningTypeAsset->BuildMessages)
+	for (const FComposableCameraBuildMessage& Msg : OwningTypeAsset->BuildMessages)
 	{
 		if (Msg.NodeIndex == INDEX_NONE)
 		{
-			// Asset-level - stays in the Build Messages tab only.
 			continue;
 		}
 
-		TMap<int32, UComposableCameraNodeGraphNode*>* IndexToNode =
-			Msg.bIsComputeChain ? &IndexToComputeNode : &IndexToCameraNode;
-		UComposableCameraNodeGraphNode** Found = IndexToNode->Find(Msg.NodeIndex);
+		TMap<int32, UComposableCameraNodeGraphNode*>& IndexToNode =
+			Msg.bIsComputeChain ? IndexToComputeNode : IndexToCameraNode;
+		UComposableCameraNodeGraphNode** Found = IndexToNode.Find(Msg.NodeIndex);
 		if (!Found || !*Found)
 		{
 			continue;
@@ -406,14 +385,10 @@ void UComposableCameraNodeGraph::ApplyBuildMessagesToGraphNodes()
 
 		UComposableCameraNodeGraphNode* Target = *Found;
 		const int32 MappedSeverity = (Msg.Severity >= 2)
-			? EMessageSeverity::Error: (Msg.Severity == 1 ? EMessageSeverity::Warning: EMessageSeverity::Info);
+			? EMessageSeverity::Error
+			: (Msg.Severity == 1 ? EMessageSeverity::Warning : EMessageSeverity::Info);
 
-		// UE's EMessageSeverity is ordered with Error < Warning < Info, so the
-		// strictest-so-far message on this node is the one with the smallest
-		// integer value. The first time we touch the node we adopt its mapped
-		// severity verbatim; subsequent messages only escalate, never downgrade.
-		const bool bFirstMessageOnTarget = !Target->bHasCompilerMessage;
-		if (bFirstMessageOnTarget || MappedSeverity < Target->ErrorType)
+		if (!Target->bHasCompilerMessage || MappedSeverity < Target->ErrorType)
 		{
 			Target->ErrorType = MappedSeverity;
 		}
@@ -427,35 +402,19 @@ void UComposableCameraNodeGraph::ApplyBuildMessagesToGraphNodes()
 	}
 }
 
-// =============================================================================
-// SyncToTypeAsset phases
-// =============================================================================
-
-void UComposableCameraNodeGraph::SyncPhase_CollectGraphNodes(TArray<UComposableCameraNodeGraphNode*>& OutCameraGraphNodes,
+void UComposableCameraNodeGraph::SyncPhase_CollectGraphNodes(
+	TArray<UComposableCameraNodeGraphNode*>& OutCameraGraphNodes,
 	TArray<UComposableCameraNodeGraphNode*>& OutComputeGraphNodes,
 	TArray<UComposableCameraVariableGraphNode*>& OutVariableGraphNodes,
 	UComposableCameraStartGraphNode*& OutStartNode,
 	UComposableCameraBeginPlayStartGraphNode*& OutBeginPlayStartNode,
 	UComposableCameraOutputGraphNode*& OutOutputNode) const
 {
-	// The graph is the source of truth. We rebuild NodeTemplates, indices,
-	// PinConnections, OutputConnection, ExecutionOrder, VariableNodes, and
-	// the parallel Compute* arrays from it. Exposed parameters are migrated
-	// by NodeTemplate identity (so deleting a node drops the parameter,
-	// renaming an index preserves it).
-	//
-	// Camera and compute graph nodes share UComposableCameraNodeGraphNode - 
-	// they're classified here by inspecting the template's C++ class:
-	// UComposableCameraComputeNodeBase-derived templates route to the compute
-	// bucket, everything else routes to the camera bucket. Graph nodes with a
-	// null NodeTemplate are skipped (they'd be silently dropped by downstream
-	// phases anyway, but skipping here keeps the buckets free of empties).
-
 	OutStartNode = nullptr;
 	OutBeginPlayStartNode = nullptr;
 	OutOutputNode = nullptr;
 
-	for (UEdGraphNode* Node: Nodes)
+	for (UEdGraphNode* Node : Nodes)
 	{
 		if (UComposableCameraNodeGraphNode* GraphNode = Cast<UComposableCameraNodeGraphNode>(Node))
 		{
@@ -482,12 +441,6 @@ void UComposableCameraNodeGraph::SyncPhase_CollectGraphNodes(TArray<UComposableC
 		}
 		else if (UComposableCameraBeginPlayStartGraphNode* BpStNode = Cast<UComposableCameraBeginPlayStartGraphNode>(Node))
 		{
-			// BeginPlayStart must be checked before Start - it inherits from the
-			// same base (UComposableCameraGraphNodeBase), but
-			// UComposableCameraStartGraphNode is a distinct class in its own
-			// right, so the Cast<UComposableCameraStartGraphNode> branch below
-			// won't mis-classify it. Keeping the BeginPlay branch first anyway
-			// so the ordering is obvious at the read site.
 			OutBeginPlayStartNode = BpStNode;
 		}
 		else if (UComposableCameraStartGraphNode* StNode = Cast<UComposableCameraStartGraphNode>(Node))
@@ -496,27 +449,6 @@ void UComposableCameraNodeGraph::SyncPhase_CollectGraphNodes(TArray<UComposableC
 		}
 	}
 
-	// Sort by visual position (NodePosY ascending, then NodePosX ascending,
-	// then NodeIndex ascending as a final stable tiebreaker). NodeTemplates
-	// order has no semantic meaning for tick dispatch when exec wires are
-	// present (FullExecChain drives that), but it IS the order the
-	// per-frame Tick fallback walks for legacy / unwired assets, and it's
-	// the order users see in the rare "show NodeTemplates" debugger view.
-	// Tying it to visual position means dragging a node above another in
-	// the canvas immediately reorders the underlying array (and therefore
-	// the fallback tick path) the next time SyncToTypeAsset runs - the
-	// dominant user mental model is "boxes higher up in the canvas run
-	// first," and prior to this the array kept its creation-order layout
-	// regardless of where the boxes were dragged.
-	//
-	// NodeIndex is kept as the final tiebreaker so two graph nodes that
-	// share a position - the most common case being multiple nodes
-	// spawned from the same context menu at a single location before the
-	// user drags them apart - retain a deterministic creation-order
-	// arrangement instead of flickering on every sync. The buckets are
-	// sorted independently because their NodeIndex fields live in
-	// disjoint spaces (camera vs compute) and Y/X are per-graph-node
-	// regardless of bucket.
 	auto VisualLess = [](const UComposableCameraNodeGraphNode& A, const UComposableCameraNodeGraphNode& B)
 	{
 		if (A.NodePosY != B.NodePosY)
@@ -546,22 +478,18 @@ void UComposableCameraNodeGraph::SyncPhase_SnapshotOldTemplateIndices(TMap<int32
 	}
 }
 
-void UComposableCameraNodeGraph::SyncPhase_RebuildNodeTemplatesAndPositions(const TArray<UComposableCameraNodeGraphNode*>& GraphNodes,
+void UComposableCameraNodeGraph::SyncPhase_RebuildNodeTemplatesAndPositions(
+	const TArray<UComposableCameraNodeGraphNode*>& GraphNodes,
 	const UComposableCameraStartGraphNode* StartNode,
 	const UComposableCameraOutputGraphNode* OutputNode,
 	TMap<const UComposableCameraCameraNodeBase*, int32>& OutTemplateToNewIndex)
 {
-	// Also snapshot each graph node's canvas position into the parallel
-	// NodeTemplatePositions array so the layout survives save/reopen. The two
-	// arrays are written together here to preserve the invariant that
-	// NodeTemplatePositions.Num() == NodeTemplates.Num() after a successful sync.
-
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> NewTemplates;
 	TArray<FVector2D> NewTemplatePositions;
 	NewTemplates.Reserve(GraphNodes.Num());
 	NewTemplatePositions.Reserve(GraphNodes.Num());
 
-	for (UComposableCameraNodeGraphNode* GraphNode: GraphNodes)
+	for (UComposableCameraNodeGraphNode* GraphNode : GraphNodes)
 	{
 		const int32 NewIndex = NewTemplates.Num();
 		GraphNode->NodeIndex = NewIndex;
@@ -572,7 +500,6 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildNodeTemplatesAndPositions(cons
 	OwningTypeAsset->NodeTemplates = MoveTemp(NewTemplates);
 	OwningTypeAsset->NodeTemplatePositions = MoveTemp(NewTemplatePositions);
 
-	// Snapshot sentinel positions so Start and Output also survive round-trip.
 	if (StartNode)
 	{
 		OwningTypeAsset->StartNodePosition = FVector2D(StartNode->NodePosX, StartNode->NodePosY);
@@ -583,32 +510,21 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildNodeTemplatesAndPositions(cons
 	}
 }
 
-void UComposableCameraNodeGraph::SyncPhase_RebuildComputeTemplatesAndPositions(const TArray<UComposableCameraNodeGraphNode*>& ComputeGraphNodes,
+void UComposableCameraNodeGraph::SyncPhase_RebuildComputeTemplatesAndPositions(
+	const TArray<UComposableCameraNodeGraphNode*>& ComputeGraphNodes,
 	const UComposableCameraBeginPlayStartGraphNode* BeginPlayStartNode)
 {
-	// Mirror of SyncPhase_RebuildNodeTemplatesAndPositions for the compute
-	// chain. Writes ComputeNodeTemplates / ComputeNodePinOverrides-parallel
-	// ComputeNodeTemplatePositions and reassigns each compute graph node's
-	// NodeIndex to its position in ComputeNodeTemplates. Compute nodes do
-	// not participate in ExposedParameters (see orchestrator comment), so
-	// we do not populate a template -> index map here.
-	//
-	// The cast to UComposableCameraComputeNodeBase is safe because phase 1
-	// classified the bucket: every entry in ComputeGraphNodes has a
-	// non-null NodeTemplate that is a UComposableCameraComputeNodeBase
-	// subclass. A checkf would be louder if that invariant breaks.
-
 	TArray<TObjectPtr<UComposableCameraComputeNodeBase>> NewComputeTemplates;
 	TArray<FVector2D> NewComputePositions;
 	NewComputeTemplates.Reserve(ComputeGraphNodes.Num());
 	NewComputePositions.Reserve(ComputeGraphNodes.Num());
 
-	for (UComposableCameraNodeGraphNode* ComputeGraphNode: ComputeGraphNodes)
+	for (UComposableCameraNodeGraphNode* ComputeGraphNode : ComputeGraphNodes)
 	{
 		UComposableCameraComputeNodeBase* ComputeTemplate =
 			Cast<UComposableCameraComputeNodeBase>(ComputeGraphNode->NodeTemplate);
 		checkf(ComputeTemplate,
-			TEXT("Compute graph node bucket contained a graph node whose NodeTemplate is not a compute node - classification bug in SyncPhase_CollectGraphNodes"));
+			TEXT("Compute graph node bucket contained a non-compute NodeTemplate in SyncPhase_RebuildComputeTemplatesAndPositions"));
 
 		const int32 NewIndex = NewComputeTemplates.Num();
 		ComputeGraphNode->NodeIndex = NewIndex;
@@ -625,18 +541,18 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildComputeTemplatesAndPositions(c
 	}
 }
 
-void UComposableCameraNodeGraph::SyncPhase_RebuildPinConnections(const TArray<UComposableCameraNodeGraphNode*>& GraphNodes)
+void UComposableCameraNodeGraph::SyncChainPinConnections(
+	const TArray<UComposableCameraNodeGraphNode*>& ChainNodes,
+	bool bIsComputeChain,
+	TArray<FComposableCameraPinConnection>& OutConnections) const
 {
-	// Wires whose source OR target is a variable graph node are captured in
-	// the VariableNodes records instead - see SyncPhase_RebuildVariableNodeRecords.
-
 	TArray<FComposableCameraPinConnection> NewConnections;
 
-	for (UComposableCameraNodeGraphNode* TargetGraphNode: GraphNodes)
+	for (UComposableCameraNodeGraphNode* TargetGraphNode : ChainNodes)
 	{
-		for (UEdGraphPin* InputPin: TargetGraphNode->Pins)
+		for (UEdGraphPin* InputPin : TargetGraphNode->Pins)
 		{
-			if (InputPin->Direction != EGPD_Input || InputPin->LinkedTo.Num() == 0)
+			if (!InputPin || InputPin->Direction != EGPD_Input || InputPin->LinkedTo.Num() == 0)
 			{
 				continue;
 			}
@@ -653,18 +569,13 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildPinConnections(const TArray<UC
 
 			const UComposableCameraNodeGraphNode* SourceGraphNode =
 				Cast<UComposableCameraNodeGraphNode>(LinkedOutputPin->GetOwningNode());
-			if (!SourceGraphNode)
+			if (!SourceGraphNode || !SourceGraphNode->NodeTemplate)
 			{
-				// Source is a variable node (or something else) - handled in the variable phase.
 				continue;
 			}
-			// Defensive cross-chain guard: a compute source paired with a
-			// camera target is schema-disallowed, but a malformed asset could
-			// still carry such a wire. Skip silently rather than writing a
-			// compute-space NodeIndex into PinConnections (which indexes
-			// NodeTemplates, not ComputeNodeTemplates).
-			if (SourceGraphNode->NodeTemplate &&
-				SourceGraphNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
+
+			const bool bSourceIsCompute = SourceGraphNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>();
+			if (bSourceIsCompute != bIsComputeChain)
 			{
 				continue;
 			}
@@ -678,110 +589,23 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildPinConnections(const TArray<UC
 		}
 	}
 
-	OwningTypeAsset->PinConnections = MoveTemp(NewConnections);
+	OutConnections = MoveTemp(NewConnections);
 }
 
-void UComposableCameraNodeGraph::SyncPhase_RebuildComputePinConnections(const TArray<UComposableCameraNodeGraphNode*>& ComputeGraphNodes)
+void UComposableCameraNodeGraph::SyncChainExecution(
+	UEdGraphPin* StartExecOutPin,
+	bool bIsComputeChain,
+	const TMap<FGuid, FVariableLookupInfo>& VariableLookup,
+	TArray<int32>& OutExecutionOrder,
+	TArray<FComposableCameraExecEntry>& OutFullExecChain) const
 {
-	// Mirror of SyncPhase_RebuildPinConnections for the compute chain.
-	// Cross-chain data wires are schema-disallowed, so we only need to look
-	// at links whose source is also a compute graph node - anything else
-	// indicates corrupted state we'd rather drop than preserve. Variable
-	// Get node wires are captured in VariableNodes instead, not here.
+	OutExecutionOrder.Empty();
+	OutFullExecChain.Empty();
 
-	TArray<FComposableCameraPinConnection> NewComputeConnections;
+	UEdGraphNode* NextExecNode = (StartExecOutPin && StartExecOutPin->LinkedTo.Num() > 0 && StartExecOutPin->LinkedTo[0])
+		? StartExecOutPin->LinkedTo[0]->GetOwningNode()
+		: nullptr;
 
-	for (UComposableCameraNodeGraphNode* TargetComputeNode: ComputeGraphNodes)
-	{
-		for (UEdGraphPin* InputPin: TargetComputeNode->Pins)
-		{
-			if (InputPin->Direction != EGPD_Input || InputPin->LinkedTo.Num() == 0)
-			{
-				continue;
-			}
-			if (InputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec)
-			{
-				continue;
-			}
-
-			UEdGraphPin* LinkedOutputPin = InputPin->LinkedTo[0];
-			if (!LinkedOutputPin)
-			{
-				continue;
-			}
-
-			UComposableCameraNodeGraphNode* SourceGraphNode =
-				Cast<UComposableCameraNodeGraphNode>(LinkedOutputPin->GetOwningNode());
-			if (!SourceGraphNode || !SourceGraphNode->NodeTemplate)
-			{
-				continue;
-			}
-			// Source must also be a compute node - cross-chain wires are
-			// impossible in a schema-conformant graph, but an extra check here
-			// prevents an accidentally-mismatched source from silently being
-			// written into ComputePinConnections with a camera-space NodeIndex.
-			if (!SourceGraphNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
-			{
-				continue;
-			}
-
-			FComposableCameraPinConnection Conn;
-			Conn.SourceNodeIndex = SourceGraphNode->NodeIndex;
-			Conn.SourcePinName = LinkedOutputPin->PinName;
-			Conn.TargetNodeIndex = TargetComputeNode->NodeIndex;
-			Conn.TargetPinName = InputPin->PinName;
-			NewComputeConnections.Add(Conn);
-		}
-	}
-
-	OwningTypeAsset->ComputePinConnections = MoveTemp(NewComputeConnections);
-}
-
-void UComposableCameraNodeGraph::SyncPhase_RebuildExecutionChain(const UComposableCameraStartGraphNode* StartNode)
-{
-	// The exec chain can traverse two kinds of nodes:
-	// - Camera nodes (UComposableCameraNodeGraphNode) -> produce a CameraNode
-	// entry in FullExecChain and also append to ExecutionOrder.
-	// - Set variable nodes (UComposableCameraVariableGraphNode with bIsSetter)
-	// -> produce a SetVariable entry in FullExecChain only. The entry
-	// captures the variable GUID plus the (CameraNodeIndex, SourcePinName)
-	// that feeds the Set node's Value input.
-	//
-	// Get variable nodes and unknown node kinds break the walk since they don't
-	// participate in exec flow.
-
-	OwningTypeAsset->ExecutionOrder.Empty();
-	OwningTypeAsset->FullExecChain.Empty();
-
-	// Build the GUID -> (name, slot-size) lookup once so each SetVariable exec
-	// entry in the walk below becomes an O(1) map probe instead of the old
-	// O(N_vars) linear scan.
-	TMap<FGuid, FVariableLookupInfo> VariableLookup;
-	BuildVariableLookup(VariableLookup);
-	auto ResolveVariable = [&VariableLookup](const FGuid& Guid, FName& OutName, int32& OutSlotSize)
-	{
-		if (const FVariableLookupInfo* Info = VariableLookup.Find(Guid))
-		{
-			OutName = Info->Name;
-			OutSlotSize = Info->SlotSize;
-		}
-	};
-
-	// Start the walk from whatever is wired to Start.ExecOut.
-	UEdGraphNode* NextExecNode = nullptr;
-	if (StartNode)
-	{
-		UEdGraphPin* StartExecOut = StartNode->FindPin(UComposableCameraStartGraphNode::PN_ExecOut, EGPD_Output);
-		if (StartExecOut && StartExecOut->LinkedTo.Num() > 0)
-		{
-			NextExecNode = StartExecOut->LinkedTo[0]->GetOwningNode();
-		}
-	}
-
-	// Guard against malformed graphs (cycles, duplicates) by tracking visited
-	// EdGraphNode pointers. Camera-node cycles were previously prevented via a
-	// NodeIndex set; variable nodes don't have a NodeIndex, so we use the
-	// pointer identity instead.
 	TSet<UEdGraphNode*> VisitedExecNodes;
 
 	while (NextExecNode && !VisitedExecNodes.Contains(NextExecNode))
@@ -790,215 +614,69 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildExecutionChain(const UComposab
 
 		UEdGraphPin* ExecOutPin = nullptr;
 
-		if (UComposableCameraNodeGraphNode* CameraExecNode = Cast<UComposableCameraNodeGraphNode>(NextExecNode))
+		if (UComposableCameraNodeGraphNode* ExecGraphNode = Cast<UComposableCameraNodeGraphNode>(NextExecNode))
 		{
-			// Defensive cross-chain guard: a compute node reachable through
-			// the main Start chain is a schema violation. Terminate the walk
-			// rather than appending a compute-space NodeIndex into the
-			// camera-space ExecutionOrder array.
-			if (CameraExecNode->NodeTemplate &&
-				CameraExecNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
+			if (!ExecGraphNode->NodeTemplate)
+			{
+				break;
+			}
+			const bool bNodeIsCompute = ExecGraphNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>();
+			if (bNodeIsCompute != bIsComputeChain)
 			{
 				break;
 			}
 
-			// Camera node step: record both projections.
-			OwningTypeAsset->ExecutionOrder.Add(CameraExecNode->NodeIndex);
+			OutExecutionOrder.Add(ExecGraphNode->NodeIndex);
 
 			FComposableCameraExecEntry Entry;
 			Entry.EntryType = EComposableCameraExecEntryType::CameraNode;
-			Entry.CameraNodeIndex = CameraExecNode->NodeIndex;
-			OwningTypeAsset->FullExecChain.Add(Entry);
+			Entry.CameraNodeIndex = ExecGraphNode->NodeIndex;
+			OutFullExecChain.Add(Entry);
 
-			ExecOutPin = CameraExecNode->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
+			ExecOutPin = ExecGraphNode->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
 		}
 		else if (UComposableCameraVariableGraphNode* VarExecNode = Cast<UComposableCameraVariableGraphNode>(NextExecNode))
 		{
-			// Only Set nodes carry exec pins - a Get node being wired into an
-			// exec chain is a malformed graph, bail out.
 			if (!VarExecNode->bIsSetter)
 			{
 				break;
 			}
 
-			// Resolve the source (camera-node output pin) feeding this Set's
-			// Value input. Unwired Value inputs still round-trip as Set entries;
-			// validation reports them without dropping the authored exec chain.
 			FComposableCameraExecEntry Entry;
 			Entry.EntryType = EComposableCameraExecEntryType::SetVariable;
 			Entry.VariableGuid = VarExecNode->VariableGuid;
 			Entry.VariableNodeGuid = VarExecNode->NodeGuid;
 			Entry.CameraNodeIndex = INDEX_NONE;
 
-			// Resolve variable name + slot size for runtime dispatch.
-			ResolveVariable(Entry.VariableGuid, Entry.VariableName, Entry.VariableSlotSize);
+			if (const FVariableLookupInfo* Info = VariableLookup.Find(Entry.VariableGuid))
+			{
+				Entry.VariableName = Info->Name;
+				Entry.VariableSlotSize = Info->SlotSize;
+			}
 
 			if (UEdGraphPin* ValuePin = VarExecNode->FindPin(UComposableCameraVariableGraphNode::PN_Value, EGPD_Input))
 			{
 				if (ValuePin->LinkedTo.Num() > 0 && ValuePin->LinkedTo[0])
 				{
 					UEdGraphPin* SourcePin = ValuePin->LinkedTo[0];
-					if (const UComposableCameraNodeGraphNode* SourceCameraNode =
+					if (const UComposableCameraNodeGraphNode* SourceNode =
 						Cast<UComposableCameraNodeGraphNode>(SourcePin->GetOwningNode()))
 					{
-						if (SourceCameraNode->NodeTemplate &&
-							!SourceCameraNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
+						if (SourceNode->NodeTemplate &&
+							SourceNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>() == bIsComputeChain)
 						{
-							Entry.CameraNodeIndex = SourceCameraNode->NodeIndex;
+							Entry.CameraNodeIndex = SourceNode->NodeIndex;
 							Entry.SourcePinName = SourcePin->PinName;
 						}
 					}
 				}
 			}
 
-			// Record the entry even if the Value input is unwired - the editor
-			// validator will flag it, but round-tripping should preserve the
-			// user's partially-authored graph so the warning doesn't silently
-			// disappear on save/load.
-			OwningTypeAsset->FullExecChain.Add(Entry);
-
+			OutFullExecChain.Add(Entry);
 			ExecOutPin = VarExecNode->FindPin(UComposableCameraVariableGraphNode::PN_ExecOut, EGPD_Output);
 		}
 		else
 		{
-			// Output sentinel or unknown - terminate the walk.
-			break;
-		}
-
-		if (!ExecOutPin || ExecOutPin->LinkedTo.Num() == 0 || !ExecOutPin->LinkedTo[0])
-		{
-			break;
-		}
-		NextExecNode = ExecOutPin->LinkedTo[0]->GetOwningNode();
-	}
-}
-
-void UComposableCameraNodeGraph::SyncPhase_RebuildComputeExecutionChain(const UComposableCameraBeginPlayStartGraphNode* BeginPlayStartNode)
-{
-	// Walk from BeginPlayStartNode->ExecOut, building both the flat
-	// ComputeExecutionOrder (compute-node indices only) and the full
-	// ComputeFullExecChain (compute nodes interleaved with Set-variable
-	// entries). Mirrors SyncPhase_RebuildExecutionChain for the camera chain.
-	//
-	// For CameraNode entries, CameraNodeIndex indexes ComputeNodeTemplates
-	// (NOT NodeTemplates). For SetVariable entries, CameraNodeIndex is the
-	// index of the source compute node in ComputeNodeTemplates whose output
-	// pin feeds the Set node's Value input. The runtime applies the
-	// offset (NodeTemplates.Num() + ComputeIdx) when looking up output pin
-	// slots in the RuntimeDataBlock.
-	//
-	// There is no terminating sentinel on the compute chain - the walk
-	// stops at the first unwired ExecOut.
-
-	OwningTypeAsset->ComputeExecutionOrder.Empty();
-	OwningTypeAsset->ComputeFullExecChain.Empty();
-
-	if (!BeginPlayStartNode)
-	{
-		return;
-	}
-
-	// Shared lookup with the camera exec-chain phase - see that phase for the
-	// rationale (O(1) GUID probe instead of linear scan per Set entry).
-	TMap<FGuid, FVariableLookupInfo> VariableLookup;
-	BuildVariableLookup(VariableLookup);
-	auto ResolveVariable = [&VariableLookup](const FGuid& Guid, FName& OutName, int32& OutSlotSize)
-	{
-		if (const FVariableLookupInfo* Info = VariableLookup.Find(Guid))
-		{
-			OutName = Info->Name;
-			OutSlotSize = Info->SlotSize;
-		}
-	};
-
-	UEdGraphNode* NextExecNode = nullptr;
-	if (UEdGraphPin* BpExecOut = BeginPlayStartNode->FindPin(UComposableCameraBeginPlayStartGraphNode::PN_ExecOut, EGPD_Output))
-	{
-		if (BpExecOut->LinkedTo.Num() > 0 && BpExecOut->LinkedTo[0])
-		{
-			NextExecNode = BpExecOut->LinkedTo[0]->GetOwningNode();
-		}
-	}
-
-	// Cycle guard mirrors the camera exec-chain walk.
-	TSet<UEdGraphNode*> VisitedExecNodes;
-
-	while (NextExecNode && !VisitedExecNodes.Contains(NextExecNode))
-	{
-		VisitedExecNodes.Add(NextExecNode);
-
-		UEdGraphPin* ExecOutPin = nullptr;
-
-		if (UComposableCameraNodeGraphNode* ComputeExecNode =
-			Cast<UComposableCameraNodeGraphNode>(NextExecNode))
-		{
-			if (!ComputeExecNode->NodeTemplate)
-			{
-				break;
-			}
-			// A camera graph node reachable through the BeginPlay chain is a
-			// schema violation - terminate the walk rather than writing a
-			// camera-space NodeIndex into a compute-space array.
-			if (!ComputeExecNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
-			{
-				break;
-			}
-
-			// Compute node step: record both projections.
-			OwningTypeAsset->ComputeExecutionOrder.Add(ComputeExecNode->NodeIndex);
-
-			FComposableCameraExecEntry Entry;
-			Entry.EntryType = EComposableCameraExecEntryType::CameraNode;
-			Entry.CameraNodeIndex = ComputeExecNode->NodeIndex;
-			OwningTypeAsset->ComputeFullExecChain.Add(Entry);
-
-			ExecOutPin = ComputeExecNode->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
-		}
-		else if (UComposableCameraVariableGraphNode* VarExecNode =
-			Cast<UComposableCameraVariableGraphNode>(NextExecNode))
-		{
-			// Only Set nodes carry exec pins.
-			if (!VarExecNode->bIsSetter)
-			{
-				break;
-			}
-
-			// Resolve the source (compute-node output pin) feeding this Set's
-			// Value input.
-			FComposableCameraExecEntry Entry;
-			Entry.EntryType = EComposableCameraExecEntryType::SetVariable;
-			Entry.VariableGuid = VarExecNode->VariableGuid;
-			Entry.VariableNodeGuid = VarExecNode->NodeGuid;
-			Entry.CameraNodeIndex = INDEX_NONE;
-
-			// Resolve variable name + slot size for runtime dispatch.
-			ResolveVariable(Entry.VariableGuid, Entry.VariableName, Entry.VariableSlotSize);
-
-			if (UEdGraphPin* ValuePin = VarExecNode->FindPin(UComposableCameraVariableGraphNode::PN_Value, EGPD_Input))
-			{
-				if (ValuePin->LinkedTo.Num() > 0 && ValuePin->LinkedTo[0])
-				{
-					UEdGraphPin* SourcePin = ValuePin->LinkedTo[0];
-					if (const UComposableCameraNodeGraphNode* SourceComputeNode =
-						Cast<UComposableCameraNodeGraphNode>(SourcePin->GetOwningNode()))
-					{
-						if (SourceComputeNode->NodeTemplate &&
-							SourceComputeNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
-						{
-							Entry.CameraNodeIndex = SourceComputeNode->NodeIndex;
-							Entry.SourcePinName = SourcePin->PinName;
-						}
-					}
-				}
-			}
-
-			OwningTypeAsset->ComputeFullExecChain.Add(Entry);
-
-			ExecOutPin = VarExecNode->FindPin(UComposableCameraVariableGraphNode::PN_ExecOut, EGPD_Output);
-		}
-		else
-		{
-			// Unknown node type - terminate the walk.
 			break;
 		}
 
@@ -1012,21 +690,10 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildComputeExecutionChain(const UC
 
 void UComposableCameraNodeGraph::SyncPhase_RebuildVariableNodeRecords(const TArray<UComposableCameraVariableGraphNode*>& VariableGraphNodes)
 {
-	// Each variable graph node becomes one record. A Get node's connections
-	// are the node input pins its Value output feeds into. A Set node's
-	// connections are the node output pins that feed into its Value input.
-	// Wires to non-camera/compute nodes (e.g. Output sentinel) are ignored.
-	//
-	// The record's bIsComputeChain flag is determined by the schema's
-	// ClassifyChainForNode - for Set nodes this follows the exec wires
-	// backward. Get nodes are chain-agnostic pure data readers, so each
-	// connection records its own chain from the endpoint node. The connection's
-	// CameraNodeIndex indexes into the chain-appropriate template array.
-
 	TArray<FComposableCameraVariableNodeRecord> NewVariableRecords;
 	NewVariableRecords.Reserve(VariableGraphNodes.Num());
 
-	for (UComposableCameraVariableGraphNode* VarNode: VariableGraphNodes)
+	for (UComposableCameraVariableGraphNode* VarNode : VariableGraphNodes)
 	{
 		if (!VarNode)
 		{
@@ -1040,15 +707,12 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildVariableNodeRecords(const TArr
 		Record.bIsSetter = VarNode->bIsSetter;
 		Record.Position = FVector2D(VarNode->NodePosX, VarNode->NodePosY);
 
-		// Classify which chain this variable node belongs to.
-		const EComposableCameraGraphChain Chain =
-			UComposableCameraNodeGraphSchema::ClassifyChainForNode(VarNode);
+		const EComposableCameraGraphChain Chain = UComposableCameraNodeGraphSchema::ClassifyChainForNode(VarNode);
 		Record.bIsComputeChain = (Chain == EComposableCameraGraphChain::Compute);
 
-		UEdGraphPin* ValuePin = VarNode->FindPin(UComposableCameraVariableGraphNode::PN_Value);
-		if (ValuePin)
+		if (UEdGraphPin* ValuePin = VarNode->FindPin(UComposableCameraVariableGraphNode::PN_Value))
 		{
-			for (UEdGraphPin* LinkedPin: ValuePin->LinkedTo)
+			for (UEdGraphPin* LinkedPin : ValuePin->LinkedTo)
 			{
 				if (!LinkedPin)
 				{
@@ -1067,7 +731,7 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildVariableNodeRecords(const TArr
 				VarConn.CameraPinName = LinkedPin->PinName;
 				const EComposableCameraGraphChain EndpointChain =
 					UComposableCameraNodeGraphSchema::ClassifyChainForNode(EndpointGraphNode);
-				VarConn.bIsComputeChain = EndpointChain == EComposableCameraGraphChain::Compute;
+				VarConn.bIsComputeChain = (EndpointChain == EComposableCameraGraphChain::Compute);
 
 				if (Record.bIsSetter
 					&& Chain != EComposableCameraGraphChain::Unclassified
@@ -1079,32 +743,30 @@ void UComposableCameraNodeGraph::SyncPhase_RebuildVariableNodeRecords(const TArr
 			}
 		}
 
-		NewVariableRecords.Add(Record);
+		NewVariableRecords.Add(MoveTemp(Record));
 	}
 
 	OwningTypeAsset->VariableNodes = MoveTemp(NewVariableRecords);
 }
 
-void UComposableCameraNodeGraph::SyncPhase_MigrateExposedParameters(const TMap<int32, UComposableCameraCameraNodeBase*>& OldIndexToTemplate,
+void UComposableCameraNodeGraph::SyncPhase_MigrateExposedParameters(
+	const TMap<int32, UComposableCameraCameraNodeBase*>& OldIndexToTemplate,
 	const TMap<const UComposableCameraCameraNodeBase*, int32>& TemplateToNewIndex)
 {
 	TArray<FComposableCameraExposedParameter> MigratedExposed;
 	MigratedExposed.Reserve(OwningTypeAsset->ExposedParameters.Num());
 
-	for (FComposableCameraExposedParameter& Param: OwningTypeAsset->ExposedParameters)
+	for (FComposableCameraExposedParameter& Param : OwningTypeAsset->ExposedParameters)
 	{
-		UComposableCameraCameraNodeBase* const* OldTemplatePtr =
-			OldIndexToTemplate.Find(Param.TargetNodeIndex);
+		UComposableCameraCameraNodeBase* const* OldTemplatePtr = OldIndexToTemplate.Find(Param.TargetNodeIndex);
 		if (!OldTemplatePtr || !*OldTemplatePtr)
 		{
-			// Old index was invalid (shouldn't happen) - drop the parameter.
 			continue;
 		}
 
 		const int32* NewIndexPtr = TemplateToNewIndex.Find(*OldTemplatePtr);
 		if (!NewIndexPtr)
 		{
-			// The node this parameter targeted has been deleted - drop it.
 			continue;
 		}
 
@@ -1115,260 +777,37 @@ void UComposableCameraNodeGraph::SyncPhase_MigrateExposedParameters(const TMap<i
 	OwningTypeAsset->ExposedParameters = MoveTemp(MigratedExposed);
 }
 
-void UComposableCameraNodeGraph::SyncPhase_RebuildNodePinOverrides(const TArray<UComposableCameraNodeGraphNode*>& GraphNodes)
+void UComposableCameraNodeGraph::SyncChainPinOverrides(
+	const TArray<UComposableCameraNodeGraphNode*>& ChainNodes,
+	TArray<FComposableCameraNodeTemplatePinOverrides>& OutOverrides)
 {
-	// The overrides live on the graph nodes themselves (RuntimePinOverrides is
-	// Transient, so it only persists as long as the editor session does). On
-	// sync we snapshot them into a parallel array on the type asset so that
-	// the next RebuildFromTypeAsset can hydrate a fresh set of graph nodes
-	// with the same per-pin state.
-	//
-	// Because the input GraphNodes array is iterated in the exact same order
-	// as SyncPhase_RebuildNodeTemplatesAndPositions used to write NodeTemplates,
-	// NodePinOverrides[i] lines up with NodeTemplates[i] by construction. No
-	// identity lookup is needed.
-
 	TArray<FComposableCameraNodeTemplatePinOverrides> NewOverrides;
-	NewOverrides.Reserve(GraphNodes.Num());
+	NewOverrides.Reserve(ChainNodes.Num());
 
-	for (UComposableCameraNodeGraphNode* GraphNode: GraphNodes)
+	for (UComposableCameraNodeGraphNode* GraphNode : ChainNodes)
 	{
 		FComposableCameraNodeTemplatePinOverrides Entry;
 		Entry.Overrides = GraphNode->RuntimePinOverrides;
 		NewOverrides.Add(MoveTemp(Entry));
 	}
 
-	OwningTypeAsset->NodePinOverrides = MoveTemp(NewOverrides);
+	OutOverrides = MoveTemp(NewOverrides);
 }
-
-void UComposableCameraNodeGraph::SyncPhase_RebuildComputeNodePinOverrides(const TArray<UComposableCameraNodeGraphNode*>& ComputeGraphNodes)
-{
-	// Mirror of SyncPhase_RebuildNodePinOverrides for the compute chain.
-	// Because ComputeGraphNodes is iterated in the exact same order as
-	// SyncPhase_RebuildComputeTemplatesAndPositions wrote ComputeNodeTemplates,
-	// ComputeNodePinOverrides[i] lines up with ComputeNodeTemplates[i] by
-	// construction - no identity lookup needed.
-
-	TArray<FComposableCameraNodeTemplatePinOverrides> NewComputeOverrides;
-	NewComputeOverrides.Reserve(ComputeGraphNodes.Num());
-
-	for (UComposableCameraNodeGraphNode* ComputeGraphNode: ComputeGraphNodes)
-	{
-		FComposableCameraNodeTemplatePinOverrides Entry;
-		Entry.Overrides = ComputeGraphNode->RuntimePinOverrides;
-		NewComputeOverrides.Add(MoveTemp(Entry));
-	}
-
-	OwningTypeAsset->ComputeNodePinOverrides = MoveTemp(NewComputeOverrides);
-}
-
-// =============================================================================
-// RebuildFromTypeAsset phases
-// =============================================================================
 
 void UComposableCameraNodeGraph::RebuildPhase_RemoveAllGraphNodes()
 {
-	TArray<UEdGraphNode*> NodesToRemove = Nodes;
-	for (UEdGraphNode* Node: NodesToRemove)
+	const TArray<UEdGraphNode*> NodesToRemove = Nodes;
+	for (UEdGraphNode* Node : NodesToRemove)
 	{
 		RemoveNode(Node);
 	}
 }
 
-UComposableCameraStartGraphNode* UComposableCameraNodeGraph::RebuildPhase_CreateStartNode()
+void UComposableCameraNodeGraph::RebuildChainPinConnections(
+	TConstArrayView<FComposableCameraPinConnection> Connections,
+	const TArray<UComposableCameraNodeGraphNode*>& CreatedGraphNodes)
 {
-	// Sentinel positions are scalars on the type asset, not an array, so
-	// they're always "valid" - freshly created assets get the defaults set in
-	// the UPROPERTY declarations.
-
-	UComposableCameraStartGraphNode* StartNode = NewObject<UComposableCameraStartGraphNode>(this, NAME_None, RF_Transactional);
-	StartNode->CreateNewGuid();
-	StartNode->NodePosX = static_cast<int32>(OwningTypeAsset->StartNodePosition.X);
-	StartNode->NodePosY = static_cast<int32>(OwningTypeAsset->StartNodePosition.Y);
-	StartNode->AllocateDefaultPins();
-	AddNode(StartNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
-	return StartNode;
-}
-
-UComposableCameraBeginPlayStartGraphNode* UComposableCameraNodeGraph::RebuildPhase_CreateBeginPlayStartNode()
-{
-	// Parallel to RebuildPhase_CreateStartNode - a single instance of the
-	// BeginPlay Start sentinel is spawned on every rebuild, positioned from
-	// OwningTypeAsset->BeginPlayStartNodePosition. The sentinel is present on
-	// every graph regardless of whether any compute nodes exist, so authors
-	// can always see the compute-chain root and the schema's default palette
-	// can always offer "drop the first compute node" from a visible anchor.
-
-	UComposableCameraBeginPlayStartGraphNode* BeginPlayStartNode =
-		NewObject<UComposableCameraBeginPlayStartGraphNode>(this, NAME_None, RF_Transactional);
-	BeginPlayStartNode->CreateNewGuid();
-	BeginPlayStartNode->NodePosX = static_cast<int32>(OwningTypeAsset->BeginPlayStartNodePosition.X);
-	BeginPlayStartNode->NodePosY = static_cast<int32>(OwningTypeAsset->BeginPlayStartNodePosition.Y);
-	BeginPlayStartNode->AllocateDefaultPins();
-	AddNode(BeginPlayStartNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
-	return BeginPlayStartNode;
-}
-
-void UComposableCameraNodeGraph::RebuildPhase_CreateCameraGraphNodes(TArray<UComposableCameraNodeGraphNode*>& OutCreatedGraphNodes)
-{
-	// Each camera graph node uses its saved canvas position when available
-	// (set by SyncToTypeAsset on the previous save). For legacy assets saved
-	// before position persistence existed, NodeTemplatePositions is empty and
-	// we fall back to a default horizontal layout. The layout is derived from:
-	// - bUseSavedLayout: true iff the saved position array length matches
-	// the template array length (so every node has a saved position).
-	// - Default layout constants (XSpacing, YCenter) only used as fallback.
-
-	const float XSpacing = 300.0f;
-	const float YCenter = 0.0f;
-
-	const bool bUseSavedLayout =
-		OwningTypeAsset->NodeTemplatePositions.Num() == OwningTypeAsset->NodeTemplates.Num();
-
-	// Pin overrides are stored parallel to NodeTemplates. Legacy assets saved
-	// before this field existed start with an empty array; in that case every
-	// pin inherits its class-level defaults, which is exactly the behavior
-	// of a sparse zero-override entry, so no special migration path is needed.
-	const bool bUseSavedOverrides =
-		OwningTypeAsset->NodePinOverrides.Num() == OwningTypeAsset->NodeTemplates.Num();
-
-	// Serialized endpoints address template indices, including missing templates.
-	OutCreatedGraphNodes.Init(nullptr, OwningTypeAsset->NodeTemplates.Num());
-
-	for (int32 i = 0; i < OwningTypeAsset->NodeTemplates.Num(); ++i)
-	{
-		UComposableCameraCameraNodeBase* NodeTemplate = OwningTypeAsset->NodeTemplates[i];
-		if (!NodeTemplate)
-		{
-			continue;
-		}
-
-		UComposableCameraNodeGraphNode* GraphNode = NewObject<UComposableCameraNodeGraphNode>(this, NAME_None, RF_Transactional);
-		GraphNode->NodeTemplate = NodeTemplate;
-		GraphNode->NodeIndex = i;
-		GraphNode->CreateNewGuid();
-
-		if (bUseSavedLayout)
-		{
-			const FVector2D& SavedPos = OwningTypeAsset->NodeTemplatePositions[i];
-			GraphNode->NodePosX = static_cast<int32>(SavedPos.X);
-			GraphNode->NodePosY = static_cast<int32>(SavedPos.Y);
-		}
-		else
-		{
-			// Legacy fallback: lay out nodes in a horizontal line after Start.
-			// The first subsequent SyncToTypeAsset will migrate this asset forward
-			// by populating NodeTemplatePositions from these computed positions.
-			GraphNode->NodePosX = i * XSpacing;
-			GraphNode->NodePosY = YCenter;
-		}
-
-		// Hydrate the per-instance pin override cache BEFORE AllocateDefaultPins
-		// runs - the pin materialization loop consults RuntimePinOverrides to
-		// decide whether to materialize a declared pin at all (bAsPin) and
-		// which default value to seed it with. Doing this in the wrong order
-		// would produce a graph where the correct number of pins exist but
-		// all of them still show C++ class defaults.
-		if (bUseSavedOverrides)
-		{
-			GraphNode->RuntimePinOverrides = OwningTypeAsset->NodePinOverrides[i].Overrides;
-		}
-		else
-		{
-			GraphNode->RuntimePinOverrides.Reset();
-		}
-
-		GraphNode->AllocateDefaultPins();
-		AddNode(GraphNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
-
-		OutCreatedGraphNodes[i] = GraphNode;
-	}
-}
-
-void UComposableCameraNodeGraph::RebuildPhase_CreateComputeGraphNodes(TArray<UComposableCameraNodeGraphNode*>& OutCreatedComputeGraphNodes)
-{
-	// Mirror of RebuildPhase_CreateCameraGraphNodes for the compute chain.
-	// Saved positions live in ComputeNodeTemplatePositions (parallel to
-	// ComputeNodeTemplates); the legacy fallback places compute nodes in a
-	// horizontal row *below* the main camera row so a freshly-opened legacy
-	// asset doesn't stack them on top of existing camera nodes. The first
-	// subsequent SyncToTypeAsset will migrate the asset forward by writing
-	// those computed positions into ComputeNodeTemplatePositions.
-	//
-	// Per-instance RuntimePinOverrides are hydrated from
-	// ComputeNodePinOverrides (parallel to ComputeNodeTemplates). The
-	// hydration must happen BEFORE AllocateDefaultPins runs so the pin
-	// materialization loop can see the per-pin bAsPin / default-value state
-	// - this is the same ordering requirement that camera graph nodes have.
-
-	const float XSpacing = 300.0f;
-	const float YBelowCameraRow = 400.0f;
-
-	const bool bUseSavedLayout =
-		OwningTypeAsset->ComputeNodeTemplatePositions.Num() == OwningTypeAsset->ComputeNodeTemplates.Num();
-
-	const bool bUseSavedOverrides =
-		OwningTypeAsset->ComputeNodePinOverrides.Num() == OwningTypeAsset->ComputeNodeTemplates.Num();
-	OutCreatedComputeGraphNodes.Init(nullptr, OwningTypeAsset->ComputeNodeTemplates.Num());
-
-	for (int32 i = 0; i < OwningTypeAsset->ComputeNodeTemplates.Num(); ++i)
-	{
-		UComposableCameraComputeNodeBase* ComputeTemplate = OwningTypeAsset->ComputeNodeTemplates[i];
-		if (!ComputeTemplate)
-		{
-			continue;
-		}
-
-		UComposableCameraNodeGraphNode* ComputeGraphNode = NewObject<UComposableCameraNodeGraphNode>(this, NAME_None, RF_Transactional);
-		ComputeGraphNode->NodeTemplate = ComputeTemplate;
-		ComputeGraphNode->NodeIndex = i;
-		ComputeGraphNode->CreateNewGuid();
-
-		if (bUseSavedLayout)
-		{
-			const FVector2D& SavedPos = OwningTypeAsset->ComputeNodeTemplatePositions[i];
-			ComputeGraphNode->NodePosX = static_cast<int32>(SavedPos.X);
-			ComputeGraphNode->NodePosY = static_cast<int32>(SavedPos.Y);
-		}
-		else
-		{
-			// Legacy fallback: lay out compute nodes horizontally in a row
-			// below the main camera row. SyncToTypeAsset will persist these
-			// positions on the next save, silently migrating the asset forward.
-			ComputeGraphNode->NodePosX = i * XSpacing;
-			ComputeGraphNode->NodePosY = YBelowCameraRow;
-		}
-
-		if (bUseSavedOverrides)
-		{
-			ComputeGraphNode->RuntimePinOverrides = OwningTypeAsset->ComputeNodePinOverrides[i].Overrides;
-		}
-		else
-		{
-			ComputeGraphNode->RuntimePinOverrides.Reset();
-		}
-
-		ComputeGraphNode->AllocateDefaultPins();
-		AddNode(ComputeGraphNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
-
-		OutCreatedComputeGraphNodes[i] = ComputeGraphNode;
-	}
-}
-
-UComposableCameraOutputGraphNode* UComposableCameraNodeGraph::RebuildPhase_CreateOutputNode()
-{
-	UComposableCameraOutputGraphNode* OutputNode = NewObject<UComposableCameraOutputGraphNode>(this, NAME_None, RF_Transactional);
-	OutputNode->CreateNewGuid();
-	OutputNode->NodePosX = static_cast<int32>(OwningTypeAsset->OutputNodePosition.X);
-	OutputNode->NodePosY = static_cast<int32>(OwningTypeAsset->OutputNodePosition.Y);
-	OutputNode->AllocateDefaultPins();
-	AddNode(OutputNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
-	return OutputNode;
-}
-
-void UComposableCameraNodeGraph::RebuildPhase_RestoreCameraNodePinConnections(const TArray<UComposableCameraNodeGraphNode*>& CreatedGraphNodes)
-{
-	for (const FComposableCameraPinConnection& Connection: OwningTypeAsset->PinConnections)
+	for (const FComposableCameraPinConnection& Connection : Connections)
 	{
 		if (!CreatedGraphNodes.IsValidIndex(Connection.SourceNodeIndex) ||
 			!CreatedGraphNodes.IsValidIndex(Connection.TargetNodeIndex))
@@ -1378,41 +817,13 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreCameraNodePinConnections(co
 
 		UComposableCameraNodeGraphNode* SourceGraphNode = CreatedGraphNodes[Connection.SourceNodeIndex];
 		UComposableCameraNodeGraphNode* TargetGraphNode = CreatedGraphNodes[Connection.TargetNodeIndex];
-		if (!SourceGraphNode || !TargetGraphNode) continue;
-
-		UEdGraphPin* SourcePin = SourceGraphNode->FindPin(Connection.SourcePinName, EGPD_Output);
-		UEdGraphPin* TargetPin = TargetGraphNode->FindPin(Connection.TargetPinName, EGPD_Input);
-
-		if (SourcePin && TargetPin)
-		{
-			SourcePin->MakeLinkTo(TargetPin);
-		}
-	}
-}
-
-void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeNodePinConnections(const TArray<UComposableCameraNodeGraphNode*>& CreatedComputeGraphNodes)
-{
-	// Mirror of RebuildPhase_RestoreCameraNodePinConnections for the compute
-	// chain. The CreatedComputeGraphNodes array is parallel to
-	// ComputeNodeTemplates by construction (see RebuildPhase_CreateComputeGraphNodes),
-	// so the SourceNodeIndex / TargetNodeIndex fields in each
-	// ComputePinConnection index directly into it.
-
-	for (const FComposableCameraPinConnection& Connection: OwningTypeAsset->ComputePinConnections)
-	{
-		if (!CreatedComputeGraphNodes.IsValidIndex(Connection.SourceNodeIndex) ||
-			!CreatedComputeGraphNodes.IsValidIndex(Connection.TargetNodeIndex))
+		if (!SourceGraphNode || !TargetGraphNode)
 		{
 			continue;
 		}
 
-		UComposableCameraNodeGraphNode* SourceGraphNode = CreatedComputeGraphNodes[Connection.SourceNodeIndex];
-		UComposableCameraNodeGraphNode* TargetGraphNode = CreatedComputeGraphNodes[Connection.TargetNodeIndex];
-		if (!SourceGraphNode || !TargetGraphNode) continue;
-
 		UEdGraphPin* SourcePin = SourceGraphNode->FindPin(Connection.SourcePinName, EGPD_Output);
 		UEdGraphPin* TargetPin = TargetGraphNode->FindPin(Connection.TargetPinName, EGPD_Input);
-
 		if (SourcePin && TargetPin)
 		{
 			SourcePin->MakeLinkTo(TargetPin);
@@ -1420,33 +831,24 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeNodePinConnections(c
 	}
 }
 
-void UComposableCameraNodeGraph::RebuildPhase_RestoreVariableGraphNodes(const TArray<UComposableCameraNodeGraphNode*>& CreatedGraphNodes,
+void UComposableCameraNodeGraph::RebuildPhase_RestoreVariableGraphNodes(
+	const TArray<UComposableCameraNodeGraphNode*>& CreatedGraphNodes,
 	const TArray<UComposableCameraNodeGraphNode*>& CreatedComputeGraphNodes,
 	TMap<FGuid, UComposableCameraVariableGraphNode*>& OutVariableNodeGuidToGraphNode,
 	TMap<FGuid, UComposableCameraVariableGraphNode*>& OutVariableGuidToSetGraphNode)
 {
-	for (const FComposableCameraVariableNodeRecord& Record: OwningTypeAsset->VariableNodes)
+	for (const FComposableCameraVariableNodeRecord& Record : OwningTypeAsset->VariableNodes)
 	{
-		UComposableCameraVariableGraphNode* VarNode = NewObject<UComposableCameraVariableGraphNode>(this, NAME_None, RF_Transactional);
+		UComposableCameraVariableGraphNode* VarNode =
+			NewObject<UComposableCameraVariableGraphNode>(this, NAME_None, RF_Transactional);
 
-		// Prefer the record's GUID as identity. For legacy records saved before
-		// the GUID migration (Record.VariableGuid is invalid), fall back to
-		// looking up the variable by name on the owning type asset so the node
-		// still resolves correctly. FindVariable() will then backfill VariableGuid
-		// on the first call.
 		VarNode->VariableGuid = Record.VariableGuid;
 		VarNode->VariableName = Record.VariableName;
 		if (!VarNode->VariableGuid.IsValid() && !Record.VariableName.IsNone())
 		{
-			// Legacy fallback covers variables living in either array - 
-			// InternalVariables is checked first because it predates
-			// ExposedVariables, so any asset old enough to need this fallback
-			// almost certainly stores its variables there. If a name-match hits
-			// in ExposedVariables instead, that's fine too: both arrays share
-			// the same struct type and identity rules.
 			auto BackfillFromArray = [&](const TArray<FComposableCameraInternalVariable>& Array) -> bool
 			{
-				for (const FComposableCameraInternalVariable& Variable: Array)
+				for (const FComposableCameraInternalVariable& Variable : Array)
 				{
 					if (Variable.VariableName == Record.VariableName && Variable.VariableGuid.IsValid())
 					{
@@ -1472,24 +874,18 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreVariableGraphNodes(const TA
 		{
 			VarNode->CreateNewGuid();
 		}
-		VarNode->NodePosX = Record.Position.X;
-		VarNode->NodePosY = Record.Position.Y;
+		VarNode->NodePosX = static_cast<int32>(Record.Position.X);
+		VarNode->NodePosY = static_cast<int32>(Record.Position.Y);
 		VarNode->AllocateDefaultPins();
 		AddNode(VarNode, /*bFromUI=*/false, /*bSelectNewNode=*/false);
 
-		// Prefer exact graph-node identity for exec-chain restore. The legacy
-		// variable-GUID map is limited to Set nodes so same-variable Get nodes
-		// cannot steal the lookup during save/load.
 		if (VarNode->NodeGuid.IsValid())
 		{
 			OutVariableNodeGuidToGraphNode.Add(VarNode->NodeGuid, VarNode);
 		}
-		if (VarNode->VariableGuid.IsValid())
+		if (VarNode->VariableGuid.IsValid() && VarNode->bIsSetter)
 		{
-			if (VarNode->bIsSetter)
-			{
-				OutVariableGuidToSetGraphNode.Add(VarNode->VariableGuid, VarNode);
-			}
+			OutVariableGuidToSetGraphNode.Add(VarNode->VariableGuid, VarNode);
 		}
 
 		UEdGraphPin* ValuePin = VarNode->FindPin(UComposableCameraVariableGraphNode::PN_Value);
@@ -1498,22 +894,24 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreVariableGraphNodes(const TA
 			continue;
 		}
 
-		for (const FComposableCameraVariablePinConnection& Conn: Record.Connections)
+		for (const FComposableCameraVariablePinConnection& Conn : Record.Connections)
 		{
 			const bool bConnectionIsComputeChain =
 				Conn.bIsComputeChain || (Record.bIsSetter && Record.bIsComputeChain);
 			const TArray<UComposableCameraNodeGraphNode*>& EndpointGraphNodes =
-				bConnectionIsComputeChain ? CreatedComputeGraphNodes: CreatedGraphNodes;
+				bConnectionIsComputeChain ? CreatedComputeGraphNodes : CreatedGraphNodes;
 			if (!EndpointGraphNodes.IsValidIndex(Conn.CameraNodeIndex))
 			{
 				continue;
 			}
 
 			UComposableCameraNodeGraphNode* EndpointGraphNode = EndpointGraphNodes[Conn.CameraNodeIndex];
-			if (!EndpointGraphNode) continue;
+			if (!EndpointGraphNode)
+			{
+				continue;
+			}
 
-			// Get node -> input pin; Set node -> output pin.
-			const EEdGraphPinDirection PinDir = Record.bIsSetter ? EGPD_Output: EGPD_Input;
+			const EEdGraphPinDirection PinDir = Record.bIsSetter ? EGPD_Output : EGPD_Input;
 			if (UEdGraphPin* EndpointPin = EndpointGraphNode->FindPin(Conn.CameraPinName, PinDir))
 			{
 				ValuePin->MakeLinkTo(EndpointPin);
@@ -1522,196 +920,34 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreVariableGraphNodes(const TA
 	}
 }
 
-void UComposableCameraNodeGraph::RebuildPhase_RestoreExecutionChain(UComposableCameraStartGraphNode* StartNode,
-	UComposableCameraOutputGraphNode* OutputNode,
+void UComposableCameraNodeGraph::RebuildChainExecution(
+	UEdGraphPin* StartExecOutPin,
+	UEdGraphPin* OptionalOutputExecInPin,
+	TConstArrayView<FComposableCameraExecEntry> FullExecChain,
+	TConstArrayView<int32> LegacyExecutionOrder,
 	const TArray<UComposableCameraNodeGraphNode*>& CreatedGraphNodes,
 	const TMap<FGuid, UComposableCameraVariableGraphNode*>& VariableNodeGuidToGraphNode,
 	const TMap<FGuid, UComposableCameraVariableGraphNode*>& VariableGuidToSetGraphNode)
 {
-	// Prefer FullExecChain (which can interleave camera nodes with Set-variable
-	// nodes). Fall back to the legacy ExecutionOrder projection for assets
-	// saved before FullExecChain existed.
-
-	// Resolve a chain entry's ExecIn / ExecOut pin. Switch-on-enum rather than
-	// if/else so adding a new EComposableCameraExecEntryType alternative trips
-	// the compiler's -Wswitch warning at every call site. This project has a
-	// rule about keeping exhaustive handling tight (see.auto-memory feedback
-	// entry on TVariant exhaustive handling, same principle applies to enums).
-	auto FindExecPin = [&](int32 ChainIndex, EEdGraphPinDirection Dir) ->UEdGraphPin*
+	if (FullExecChain.Num() > 0)
 	{
-		if (!OwningTypeAsset->FullExecChain.IsValidIndex(ChainIndex))
+		auto FindExecPin = [&](int32 ChainIndex, EEdGraphPinDirection Dir) -> UEdGraphPin*
 		{
-			return nullptr;
-		}
-		const FComposableCameraExecEntry& Entry = OwningTypeAsset->FullExecChain[ChainIndex];
-		switch (Entry.EntryType)
-		{
-		case EComposableCameraExecEntryType::CameraNode:
-		{
-			if (CreatedGraphNodes.IsValidIndex(Entry.CameraNodeIndex) && CreatedGraphNodes[Entry.CameraNodeIndex])
-			{
-				const FName PinName = (Dir == EGPD_Input)
-					? UComposableCameraNodeGraphNode::PN_ExecIn: UComposableCameraNodeGraphNode::PN_ExecOut;
-				return CreatedGraphNodes[Entry.CameraNodeIndex]->FindPin(PinName, Dir);
-			}
-			return nullptr;
-		}
-		case EComposableCameraExecEntryType::SetVariable:
-		{
-			UComposableCameraVariableGraphNode* VarNode = nullptr;
-			if (Entry.VariableNodeGuid.IsValid())
-			{
-				if (UComposableCameraVariableGraphNode* const* VarNodePtr =
-					VariableNodeGuidToGraphNode.Find(Entry.VariableNodeGuid))
-				{
-					VarNode = *VarNodePtr;
-				}
-			}
-			if (VarNode && !VarNode->bIsSetter)
-			{
-				VarNode = nullptr;
-			}
-			if (!VarNode)
-			{
-				if (UComposableCameraVariableGraphNode* const* VarNodePtr =
-					VariableGuidToSetGraphNode.Find(Entry.VariableGuid))
-				{
-					VarNode = *VarNodePtr;
-				}
-			}
-			if (VarNode && VarNode->bIsSetter)
-			{
-				const FName PinName = (Dir == EGPD_Input)
-					? UComposableCameraVariableGraphNode::PN_ExecIn: UComposableCameraVariableGraphNode::PN_ExecOut;
-				return VarNode->FindPin(PinName, Dir);
-			}
-			return nullptr;
-		}
-		}
-		return nullptr;
-	};
-
-	auto FindExecInPin = [&](int32 ChainIndex) { return FindExecPin(ChainIndex, EGPD_Input); };
-	auto FindExecOutPin = [&](int32 ChainIndex) { return FindExecPin(ChainIndex, EGPD_Output); };
-
-	if (OwningTypeAsset->FullExecChain.Num() > 0)
-	{
-		// Wire Start -> first entry.
-		if (UEdGraphPin* FirstExecIn = FindExecInPin(0))
-		{
-			if (UEdGraphPin* StartExecOut = StartNode->FindPin(UComposableCameraStartGraphNode::PN_ExecOut, EGPD_Output))
-			{
-				StartExecOut->MakeLinkTo(FirstExecIn);
-			}
-		}
-
-		// Wire each entry to the next.
-		for (int32 i = 0; i < OwningTypeAsset->FullExecChain.Num() - 1; ++i)
-		{
-			UEdGraphPin* OutPin = FindExecOutPin(i);
-			UEdGraphPin* InPin = FindExecInPin(i + 1);
-			if (OutPin && InPin)
-			{
-				OutPin->MakeLinkTo(InPin);
-			}
-		}
-
-		// Wire last entry->Output.
-		if (UEdGraphPin* LastExecOut = FindExecOutPin(OwningTypeAsset->FullExecChain.Num() - 1))
-		{
-			if (UEdGraphPin* OutputExecIn = OutputNode->FindPin(UComposableCameraOutputGraphNode::PN_ExecIn, EGPD_Input))
-			{
-				LastExecOut->MakeLinkTo(OutputExecIn);
-			}
-		}
-	}
-	else if (OwningTypeAsset->ExecutionOrder.Num() > 0)
-	{
-		// Legacy fallback: wire the camera-node-only chain. This path is hit
-		// for assets saved before FullExecChain was added - the first SyncToTypeAsset
-		// after load will rewrite FullExecChain from the restored wires, migrating
-		// the asset forward silently.
-
-		// Wire Start -> first node in execution order.
-		const int32 FirstExecIndex = OwningTypeAsset->ExecutionOrder[0];
-		if (CreatedGraphNodes.IsValidIndex(FirstExecIndex) && CreatedGraphNodes[FirstExecIndex])
-		{
-			UEdGraphPin* StartExecOut = StartNode->FindPin(UComposableCameraStartGraphNode::PN_ExecOut, EGPD_Output);
-			UEdGraphPin* FirstExecIn = CreatedGraphNodes[FirstExecIndex]->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input);
-			if (StartExecOut && FirstExecIn)
-			{
-				StartExecOut->MakeLinkTo(FirstExecIn);
-			}
-		}
-
-		// Wire each node to the next in the chain.
-		for (int32 i = 0; i < OwningTypeAsset->ExecutionOrder.Num() - 1; ++i)
-		{
-			const int32 CurrentIdx = OwningTypeAsset->ExecutionOrder[i];
-			const int32 NextIdx = OwningTypeAsset->ExecutionOrder[i + 1];
-
-			if (CreatedGraphNodes.IsValidIndex(CurrentIdx) && CreatedGraphNodes[CurrentIdx]
-				&& CreatedGraphNodes.IsValidIndex(NextIdx) && CreatedGraphNodes[NextIdx])
-			{
-				UEdGraphPin* ExecOut = CreatedGraphNodes[CurrentIdx]->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
-				UEdGraphPin* ExecIn = CreatedGraphNodes[NextIdx]->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input);
-				if (ExecOut && ExecIn)
-				{
-					ExecOut->MakeLinkTo(ExecIn);
-				}
-			}
-		}
-
-		// Wire last node->Output.
-		const int32 LastExecIndex = OwningTypeAsset->ExecutionOrder.Last();
-		if (CreatedGraphNodes.IsValidIndex(LastExecIndex) && CreatedGraphNodes[LastExecIndex])
-		{
-			UEdGraphPin* LastExecOut = CreatedGraphNodes[LastExecIndex]->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
-			UEdGraphPin* OutputExecIn = OutputNode->FindPin(UComposableCameraOutputGraphNode::PN_ExecIn, EGPD_Input);
-			if (LastExecOut && OutputExecIn)
-			{
-				LastExecOut->MakeLinkTo(OutputExecIn);
-			}
-		}
-	}
-}
-
-void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeExecutionChain(UComposableCameraBeginPlayStartGraphNode* BeginPlayStartNode,
-	const TArray<UComposableCameraNodeGraphNode*>& CreatedComputeGraphNodes,
-	const TMap<FGuid, UComposableCameraVariableGraphNode*>& VariableNodeGuidToGraphNode,
-	const TMap<FGuid, UComposableCameraVariableGraphNode*>& VariableGuidToSetGraphNode)
-{
-	// Mirror of RebuildPhase_RestoreExecutionChain for the compute chain.
-	// Prefers ComputeFullExecChain (which interleaves compute nodes with
-	// Set-variable nodes) and falls back to the flat ComputeExecutionOrder
-	// for legacy assets. The compute chain has no Output sentinel - the walk
-	// stops at the last entry.
-
-	if (!BeginPlayStartNode)
-	{
-		return;
-	}
-
-	if (OwningTypeAsset->ComputeFullExecChain.Num() > 0)
-	{
-		// Resolve a chain entry's ExecIn / ExecOut pin. Mirrors the camera
-		// chain's lambda in RebuildPhase_RestoreExecutionChain.
-		auto FindExecPin = [&](int32 ChainIndex, EEdGraphPinDirection Dir) ->UEdGraphPin*
-		{
-			if (!OwningTypeAsset->ComputeFullExecChain.IsValidIndex(ChainIndex))
+			if (!FullExecChain.IsValidIndex(ChainIndex))
 			{
 				return nullptr;
 			}
-			const FComposableCameraExecEntry& Entry = OwningTypeAsset->ComputeFullExecChain[ChainIndex];
+			const FComposableCameraExecEntry& Entry = FullExecChain[ChainIndex];
 			switch (Entry.EntryType)
 			{
 			case EComposableCameraExecEntryType::CameraNode:
 			{
-				if (CreatedComputeGraphNodes.IsValidIndex(Entry.CameraNodeIndex) && CreatedComputeGraphNodes[Entry.CameraNodeIndex])
+				if (CreatedGraphNodes.IsValidIndex(Entry.CameraNodeIndex) && CreatedGraphNodes[Entry.CameraNodeIndex])
 				{
 					const FName PinName = (Dir == EGPD_Input)
-						? UComposableCameraNodeGraphNode::PN_ExecIn: UComposableCameraNodeGraphNode::PN_ExecOut;
-					return CreatedComputeGraphNodes[Entry.CameraNodeIndex]->FindPin(PinName, Dir);
+						? UComposableCameraNodeGraphNode::PN_ExecIn
+						: UComposableCameraNodeGraphNode::PN_ExecOut;
+					return CreatedGraphNodes[Entry.CameraNodeIndex]->FindPin(PinName, Dir);
 				}
 				return nullptr;
 			}
@@ -1741,7 +977,8 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeExecutionChain(UComp
 				if (VarNode && VarNode->bIsSetter)
 				{
 					const FName PinName = (Dir == EGPD_Input)
-						? UComposableCameraVariableGraphNode::PN_ExecIn: UComposableCameraVariableGraphNode::PN_ExecOut;
+						? UComposableCameraVariableGraphNode::PN_ExecIn
+						: UComposableCameraVariableGraphNode::PN_ExecOut;
 					return VarNode->FindPin(PinName, Dir);
 				}
 				return nullptr;
@@ -1750,17 +987,15 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeExecutionChain(UComp
 			return nullptr;
 		};
 
-		// Wire BeginPlayStart -> first entry.
-		if (UEdGraphPin* FirstExecIn = FindExecPin(0, EGPD_Input))
+		if (StartExecOutPin)
 		{
-			if (UEdGraphPin* BpExecOut = BeginPlayStartNode->FindPin(UComposableCameraBeginPlayStartGraphNode::PN_ExecOut, EGPD_Output))
+			if (UEdGraphPin* FirstExecIn = FindExecPin(0, EGPD_Input))
 			{
-				BpExecOut->MakeLinkTo(FirstExecIn);
+				StartExecOutPin->MakeLinkTo(FirstExecIn);
 			}
 		}
 
-		// Wire each entry to the next.
-		for (int32 i = 0; i < OwningTypeAsset->ComputeFullExecChain.Num() - 1; ++i)
+		for (int32 i = 0; i < FullExecChain.Num() - 1; ++i)
 		{
 			UEdGraphPin* OutPin = FindExecPin(i, EGPD_Output);
 			UEdGraphPin* InPin = FindExecPin(i + 1, EGPD_Input);
@@ -1770,43 +1005,51 @@ void UComposableCameraNodeGraph::RebuildPhase_RestoreComputeExecutionChain(UComp
 			}
 		}
 
-		// No terminating sentinel - the chain simply stops at the last entry.
-	}
-	else if (OwningTypeAsset->ComputeExecutionOrder.Num() > 0)
-	{
-		// Legacy fallback: flat int32 array, compute-nodes only.
-		auto FindComputeExecPin = [&](int32 ComputeIdx, EEdGraphPinDirection Dir) ->UEdGraphPin*
+		if (OptionalOutputExecInPin)
 		{
-			if (!CreatedComputeGraphNodes.IsValidIndex(ComputeIdx) || !CreatedComputeGraphNodes[ComputeIdx])
+			if (UEdGraphPin* LastExecOut = FindExecPin(FullExecChain.Num() - 1, EGPD_Output))
+			{
+				LastExecOut->MakeLinkTo(OptionalOutputExecInPin);
+			}
+		}
+	}
+	else if (LegacyExecutionOrder.Num() > 0)
+	{
+		auto FindNodeExecPin = [&](int32 NodeIdx, EEdGraphPinDirection Dir) -> UEdGraphPin*
+		{
+			if (!CreatedGraphNodes.IsValidIndex(NodeIdx) || !CreatedGraphNodes[NodeIdx])
 			{
 				return nullptr;
 			}
 			const FName PinName = (Dir == EGPD_Input)
-				? UComposableCameraNodeGraphNode::PN_ExecIn: UComposableCameraNodeGraphNode::PN_ExecOut;
-			return CreatedComputeGraphNodes[ComputeIdx]->FindPin(PinName, Dir);
+				? UComposableCameraNodeGraphNode::PN_ExecIn
+				: UComposableCameraNodeGraphNode::PN_ExecOut;
+			return CreatedGraphNodes[NodeIdx]->FindPin(PinName, Dir);
 		};
 
-		// Wire BeginPlayStart -> first entry.
-		const int32 FirstComputeIdx = OwningTypeAsset->ComputeExecutionOrder[0];
-		if (UEdGraphPin* FirstExecIn = FindComputeExecPin(FirstComputeIdx, EGPD_Input))
+		if (StartExecOutPin)
 		{
-			if (UEdGraphPin* BpExecOut = BeginPlayStartNode->FindPin(UComposableCameraBeginPlayStartGraphNode::PN_ExecOut, EGPD_Output))
+			if (UEdGraphPin* FirstExecIn = FindNodeExecPin(LegacyExecutionOrder[0], EGPD_Input))
 			{
-				BpExecOut->MakeLinkTo(FirstExecIn);
+				StartExecOutPin->MakeLinkTo(FirstExecIn);
 			}
 		}
 
-		// Wire each entry to the next.
-		for (int32 i = 0; i < OwningTypeAsset->ComputeExecutionOrder.Num() - 1; ++i)
+		for (int32 i = 0; i < LegacyExecutionOrder.Num() - 1; ++i)
 		{
-			const int32 CurIdx = OwningTypeAsset->ComputeExecutionOrder[i];
-			const int32 NextIdx = OwningTypeAsset->ComputeExecutionOrder[i + 1];
-
-			UEdGraphPin* OutPin = FindComputeExecPin(CurIdx, EGPD_Output);
-			UEdGraphPin* InPin = FindComputeExecPin(NextIdx, EGPD_Input);
+			UEdGraphPin* OutPin = FindNodeExecPin(LegacyExecutionOrder[i], EGPD_Output);
+			UEdGraphPin* InPin = FindNodeExecPin(LegacyExecutionOrder[i + 1], EGPD_Input);
 			if (OutPin && InPin)
 			{
 				OutPin->MakeLinkTo(InPin);
+			}
+		}
+
+		if (OptionalOutputExecInPin)
+		{
+			if (UEdGraphPin* LastExecOut = FindNodeExecPin(LegacyExecutionOrder.Last(), EGPD_Output))
+			{
+				LastExecOut->MakeLinkTo(OptionalOutputExecInPin);
 			}
 		}
 	}

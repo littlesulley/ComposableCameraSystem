@@ -3,17 +3,12 @@
 #include "Transitions/ComposableCameraDynamicDeocclusionTransition.h"
 
 #include "ComposableCameraSystemModule.h"
-#include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Curves/CurveFloat.h"
-#include "EditorHooks/EditorHooks.h"
 #include "Kismet/GameplayStatics.h"
-#include "Utils/ComposableCameraBlueprintLibrary.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
-#include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "SceneManagement.h"   // SDPG_Foreground
 
@@ -42,12 +37,6 @@ void UComposableCameraDynamicDeocclusionTransition::OnBeginPlay_Implementation(f
 		DrivingTransition->SetTransitionTime(TransitionTime);
 		DrivingTransition->ResetTransitionState();
 	}
-
-	// Kismet-trace built-in debug draw is disabled in favour of the unified
-	// CCS.Debug.Viewport framework. A future DrawTransitionDebug(FComposableCameraDebugDrawSink&)
-	// virtual on UComposableCameraTransitionBase can route through it if
-	// transition-level gizmos are wanted back.
-	DrawDebugType = EDrawDebugTrace::None;
 
 	// Ignored actors. Reset both arrays first so a re-used transition object
 	// (NewObject from a previous activation) doesn't accumulate entries
@@ -122,7 +111,7 @@ FComposableCameraPose UComposableCameraDynamicDeocclusionTransition::OnEvaluate_
 			TraceChannel,
 			true,
 			ResolvedActorsToIgnore,
-			DrawDebugType,
+			EDrawDebugTrace::None,
 			Hit,
 			true);
 
@@ -142,7 +131,11 @@ FComposableCameraPose UComposableCameraDynamicDeocclusionTransition::OnEvaluate_
 		ElapsedWaitingTime = 0.f;
 	}
 
-	if (ElapsedWaitingTime >= ResumeWaitingTime || (GetTransitionTime() - GetRemainingTime()) / GetTransitionTime() >= DeadPercentage)
+	const float TotalTransitionTime = GetTransitionTime();
+	const float TransitionPct = (TotalTransitionTime > UE_KINDA_SMALL_NUMBER)
+		? ((TotalTransitionTime - GetRemainingTime()) / TotalTransitionTime)
+		: 1.f;
+	if (ElapsedWaitingTime >= ResumeWaitingTime || TransitionPct >= DeadPercentage)
 	{
 		AggregateOffset = FMath::VInterpTo(
 			PreviousOffset,

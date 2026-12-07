@@ -2,7 +2,7 @@
 
 #include "Nodes/ComposableCameraSetRotationNode.h"
 
-#include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Components/SceneComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -183,13 +183,9 @@ bool FBeginPlaySetRotationFromTwoActorsWithOffsetTest::RunTest(const FString& Pa
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
 
-	FTransform CameraTransform;
-	CameraTransform.SetLocation(FVector::ZeroVector);
-	AComposableCameraCameraBase* Camera = World->SpawnActorDeferred<AComposableCameraCameraBase>(
-		AComposableCameraCameraBase::StaticClass(), CameraTransform);
-	Camera->FinishSpawning(CameraTransform);
-	Camera->CameraPose.Rotation = FRotator::ZeroRotator;
-	Camera->LastFrameCameraPose.Rotation = FRotator::ZeroRotator;
+	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
+	Camera->GetEvaluator().CameraPose.Rotation = FRotator::ZeroRotator;
+	Camera->GetEvaluator().LastFrameCameraPose.Rotation = FRotator::ZeroRotator;
 
 	AActor* FirstActor = SpawnSetRotationTestActor(World, FVector::ZeroVector);
 	AActor* SecondActor = SpawnSetRotationTestActor(World, FVector::ForwardVector * 100.f);
@@ -204,8 +200,8 @@ bool FBeginPlaySetRotationFromTwoActorsWithOffsetTest::RunTest(const FString& Pa
 	Node->Initialize(Camera, nullptr);
 	Node->ExecuteBeginPlay();
 
-	const FRotator ResultRotation = Camera->CameraPose.Rotation;
-	const FRotator ResultLastFrameRotation = Camera->LastFrameCameraPose.Rotation;
+	const FRotator ResultRotation = Camera->GetEvaluator().CameraPose.Rotation;
+	const FRotator ResultLastFrameRotation = Camera->GetEvaluator().LastFrameCameraPose.Rotation;
 
 	GEngine->DestroyWorldContext(World);
 	World->DestroyWorld(false);

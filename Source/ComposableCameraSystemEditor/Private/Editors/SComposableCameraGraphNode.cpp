@@ -2,7 +2,6 @@
 
 #include "Editors/SComposableCameraGraphNode.h"
 #include "Editors/ComposableCameraNodeGraphNode.h"
-#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraEditorStyle.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 
@@ -486,10 +485,21 @@ void SComposableCameraGraphNode::PinRuntimeDebugWindow()
 		LOCTEXT("PinnedRuntimeDebugWindowTitle", "{0} - Runtime Debug"),
 		NodeTitle);
 
+	FDisplayMetrics DisplayMetrics;
+	FSlateApplication::Get().GetDisplayMetrics(DisplayMetrics);
+	const FPlatformRect& VirtualRect = DisplayMetrics.VirtualDisplayRect;
+	const bool bHasValidDisplayBounds = VirtualRect.Right > VirtualRect.Left && VirtualRect.Bottom > VirtualRect.Top;
+	if (bHasValidDisplayBounds)
+	{
+		WindowPosition.X = FMath::Clamp(WindowPosition.X, static_cast<double>(VirtualRect.Left), static_cast<double>(VirtualRect.Right - 1));
+		WindowPosition.Y = FMath::Clamp(WindowPosition.Y, static_cast<double>(VirtualRect.Top), static_cast<double>(VirtualRect.Bottom - 1));
+	}
+
 	TSharedRef<SWindow> DebugWindow = SNew(SWindow)
 		.Title(WindowTitle)
 		.AutoCenter(EAutoCenter::None)
 		.ScreenPosition(WindowPosition)
+		.SaneWindowPlacement(bHasValidDisplayBounds)
 		.AdjustInitialSizeAndPositionForDPIScale(false)
 		.SizingRule(ESizingRule::Autosized)
 		.SupportsMaximize(false)

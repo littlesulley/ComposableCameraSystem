@@ -9,22 +9,33 @@
 #include "ComposableCameraEvaluationTree.generated.h"
 
 class UComposableCameraTransitionBase;
-class AComposableCameraCameraBase;
+class UComposableCameraInstance;
 class UComposableCameraDirector;
 class FComposableCameraDebugDrawSink;
 
 // Forward declaration: inner nodes hold TSharedPtr to tree nodes.
 struct FComposableCameraEvaluationTreeNode;
 
-/** One shared retirement token per camera, held by all of its evaluation leaves. */
+/** One shared retirement token per camera instance, held by all of its evaluation leaves. */
 struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationCameraLifetime
 {
-	explicit FComposableCameraEvaluationCameraLifetime(AComposableCameraCameraBase* InCamera)
+	explicit FComposableCameraEvaluationCameraLifetime(UComposableCameraInstance* InCamera)
 		: Camera(InCamera) {}
 	~FComposableCameraEvaluationCameraLifetime();
 
 private:
-	TWeakObjectPtr<AComposableCameraCameraBase> Camera;
+	TWeakObjectPtr<UComposableCameraInstance> Camera;
+};
+
+/** Shared retirement token for an active transition across DAG snapshots. */
+struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationTransitionLifetime
+{
+	explicit FComposableCameraEvaluationTransitionLifetime(UComposableCameraTransitionBase* InTransition)
+		: Transition(InTransition) {}
+	~FComposableCameraEvaluationTransitionLifetime();
+
+private:
+	TWeakObjectPtr<UComposableCameraTransitionBase> Transition;
 };
 
 /**
@@ -33,7 +44,7 @@ private:
  * No per-wrapper memoization is kept here. Multiple TSharedPtrs may point
  * at the SAME Leaf-wrapped node (that's exactly what makes the evaluation
  * graph a DAG under the snapshot-RefLeaf scheme) but they all call into
- * the same `AComposableCameraCameraBase::TickCamera`, which itself
+ * the same `UComposableCameraInstance::TickCamera`, which itself
  * short-circuits on `LastTickedFrameCounter == GFrameCounter` and returns
  * the cached pose without re-walking the node chain. Caching at that
  * layer is authoritative for any caller.
@@ -41,9 +52,9 @@ private:
 struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationTreeLeafNodeWrapper
 {
 	FComposableCameraEvaluationTreeLeafNodeWrapper() = default;
-	explicit FComposableCameraEvaluationTreeLeafNodeWrapper(AComposableCameraCameraBase* InCamera, bool bInFrozen = false);
+	explicit FComposableCameraEvaluationTreeLeafNodeWrapper(UComposableCameraInstance* InCamera, bool bInFrozen = false);
 
-	TObjectPtr<AComposableCameraCameraBase> RunningCamera { nullptr };
+	TObjectPtr<UComposableCameraInstance> RunningCamera { nullptr };
 	TSharedPtr<FComposableCameraEvaluationCameraLifetime> CameraLifetime;
 
 	/** When true, Evaluate returns the camera's cached pose without ticking it. */
@@ -121,6 +132,7 @@ struct FComposableCameraEvaluationTreeReferenceLeafNodeWrapper
 struct FComposableCameraEvaluationTreeInnerNodeWrapper
 {
 	TObjectPtr<UComposableCameraTransitionBase> Transition { nullptr };
+	TSharedPtr<FComposableCameraEvaluationTransitionLifetime> TransitionLifetime;
 	TSharedPtr<FComposableCameraEvaluationTreeNode> LeftNode;
 	TSharedPtr<FComposableCameraEvaluationTreeNode> RightNode;
 
@@ -220,7 +232,7 @@ public:
 	 * When the inter-context transition finishes (the reference leaf side collapses),
 	 * only the right subtree survives. Which is the intra-context blend, exactly as expected.
 	 */
-	void OnActivateNewCamera(AComposableCameraCameraBase* NewCamera, UComposableCameraTransitionBase* Transition, bool bFreezeSourceCamera = false);
+	void OnActivateNewCamera(UComposableCameraInstance* NewCamera, UComposableCameraTransitionBase* Transition, bool bFreezeSourceCamera = false);
 
 	/**
 	 * Activate a new camera with a snapshot of another context's tree as the
@@ -244,7 +256,7 @@ public:
 	 *                            correctness.
 	 */
 	void OnActivateNewCameraWithReferenceSource(
-		AComposableCameraCameraBase* NewCamera,
+		UComposableCameraInstance* NewCamera,
 		UComposableCameraTransitionBase* Transition,
 		UComposableCameraDirector* SourceDirector,
 		bool bFreezeSourceCamera = false);
@@ -283,7 +295,7 @@ public:
 	bool HasActiveCamera() const;
 
 	/** Get the current running camera (set when a camera is activated, updated on tree rebuild). */
-	AComposableCameraCameraBase* GetRunningCamera() const { return RunningCamera; }
+	UComposableCameraInstance* GetRunningCamera() const { return RunningCamera; }
 
 	/** Read-only access to the current root node. Used by director-to-director
 	 *  inter-context APIs to capture a `TSharedPtr` snapshot of this tree's
@@ -345,7 +357,7 @@ private:
 
 	/** Currently running (target) camera. */
 	UPROPERTY(Transient)
-	TObjectPtr<AComposableCameraCameraBase> RunningCamera;
+	TObjectPtr<UComposableCameraInstance> RunningCamera;
 
 	/**
 	 * Collapse finished transitions in the tree.

@@ -6,6 +6,7 @@
 #include "BlueprintActionDatabaseRegistrar.h"
 #include "BlueprintNodeSpawner.h"
 #include "ComposableCameraEdGraphPinTypeUtils.h"
+#include "ComposableCameraK2ParameterPins.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
@@ -126,7 +127,8 @@ void UK2Node_AddCameraAction::CreateDynamicParameterPins()
 			continue;
 		}
 		const FName Name = Property->GetFName();
-		if (FindPin(Name))
+		const FName PinName = ComposableCameraK2ParameterPins::PinName(Name);
+		if (FindPin(PinName))
 		{
 			continue;
 		}
@@ -137,7 +139,7 @@ void UK2Node_AddCameraAction::CreateDynamicParameterPins()
 		{
 			GraphType.PinSubCategoryObject = ObjectProperty->PropertyClass;
 		}
-		UEdGraphPin* Pin = CreatePin(EGPD_Input, GraphType, Name);
+		UEdGraphPin* Pin = CreatePin(EGPD_Input, GraphType, PinName);
 		Pin->PinFriendlyName = Property->GetDisplayNameText();
 		Pin->PinToolTip = Property->GetToolTipText().ToString();
 		Pin->bAdvancedView = true;
@@ -280,7 +282,7 @@ void UK2Node_AddCameraAction::ExpandNode(
 	UEdGraphPin* PreviousThen = nullptr;
 	for (FName Name : DynamicParameterPinNames)
 	{
-		UEdGraphPin* Input = FindPin(Name);
+		UEdGraphPin* Input = FindPin(ComposableCameraK2ParameterPins::PinName(Name));
 		if (!Input || Input->LinkedTo.IsEmpty())
 		{
 			continue;

@@ -55,36 +55,6 @@ void UMovieSceneComposableCameraShotSection::ImportEntityImpl(
 	);
 }
 
-const FComposableCameraShot* UMovieSceneComposableCameraShotSection::ResolveActiveShot() const
-{
-	switch (Source)
-	{
-		case EComposableCameraShotSource::Inline:
-			return &InlineShot;
-
-		case EComposableCameraShotSource::AssetReference:
-		{
-			return ShotAssetRef.IsNull() ? nullptr : &ShotOverrides;
-		}
-	}
-	return nullptr;
-}
-
-FComposableCameraShot* UMovieSceneComposableCameraShotSection::ResolveActiveShot()
-{
-	switch (Source)
-	{
-		case EComposableCameraShotSource::Inline:
-			return &InlineShot;
-
-		case EComposableCameraShotSource::AssetReference:
-		{
-			return ShotAssetRef.IsNull() ? nullptr : &ShotOverrides;
-		}
-	}
-	return nullptr;
-}
-
 FComposableCameraShot* UMovieSceneComposableCameraShotSection::ResolveShotEditorShot()
 {
 	switch (Source)

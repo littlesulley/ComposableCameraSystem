@@ -39,9 +39,8 @@ class UComposableCameraNodeGraphNode;
  *
  * LIFECYCLE:
  * One instance is created per details-panel layout pass via MakeInstance.
- * All widget callbacks capture `this` as a raw pointer - safe because Slate
- * destroys the widgets together with the IDetailCustomization instance that
- * built them.
+ * All widget callbacks capture WeakSelf / WeakGraphNode / WeakUtils so
+ * deferred Slate callbacks safely no-op after a layout rebuild.
  *
  * RELATED:
  * - FComposableCameraParameterTableRowCustomization - precedent for the

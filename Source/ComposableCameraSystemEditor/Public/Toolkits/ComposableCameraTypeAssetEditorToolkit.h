@@ -12,7 +12,7 @@ class UComposableCameraTypeAsset;
 class UComposableCameraNodeGraph;
 class UComposableCameraNodeGraphNode;
 class UAssetEditor;
-class AComposableCameraCameraBase;
+class UComposableCameraInstance;
 class AActor;
 class SComposableCameraRuntimeDebugPanel;
 class SComposableCameraRuntimePreviewer;
@@ -221,11 +221,11 @@ private:
 	 * Polls the debugged camera's state and pushes it into graph nodes. */
 	bool DebugTick(float DeltaTime);
 
-	/** Scan the PIE world for cameras spawned from our TypeAsset. */
-	TArray<TWeakObjectPtr<AComposableCameraCameraBase>> FindMatchingCameraInstances() const;
+	/** Scan the PIE world for cameras instantiated from our TypeAsset. */
+	TArray<TWeakObjectPtr<UComposableCameraInstance>> FindMatchingCameraInstances() const;
 
 	/** Bind the debugger to a specific camera instance. */
-	void BindToCamera(AComposableCameraCameraBase* Camera);
+	void BindToCamera(UComposableCameraInstance* Camera);
 
 	/** Clear debug state from all graph nodes. */
 	void ClearGraphNodeDebugState();
@@ -281,7 +281,7 @@ private:
 	void OpenShotEditorForSelectedNode();
 
 	/** The camera instance currently being debugged. */
-	TWeakObjectPtr<AComposableCameraCameraBase> DebuggedCamera;
+	TWeakObjectPtr<UComposableCameraInstance> DebuggedCamera;
 
 	/** Optional Runtime Previewer dock tab content. Created only when the user opens it. */
 	TSharedPtr<SComposableCameraRuntimePreviewer> RuntimePreviewerWidget;

@@ -43,14 +43,7 @@ public:
 	/** Set the actor and cache its UCameraComponent. */
 	void SetViewTargetActor(AActor* InActor);
 
-	/** Get the current view target actor. */
-	AActor* GetViewTargetActor() const { return ViewTargetActor.Get(); }
-
 private:
-	/** The actor whose UCameraComponent provides the camera view each tick. */
-	UPROPERTY(Transient)
-	TWeakObjectPtr<AActor> ViewTargetActor;
-
 	/** Cached camera component. Resolved once in SetViewTargetActor. */
 	UPROPERTY(Transient)
 	TWeakObjectPtr<UCameraComponent> CachedCameraComponent;

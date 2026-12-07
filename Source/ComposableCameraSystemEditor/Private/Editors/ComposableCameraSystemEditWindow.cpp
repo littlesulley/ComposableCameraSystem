@@ -54,7 +54,7 @@ TSharedRef<SDockTab> FComposableCameraSystemEditWindow::SpawnTab(const FSpawnTab
 		[Content];
 }
 
-void FComposableCameraSystemEditWindow::OpenLiveEditing(AComposableCameraCameraBase* Camera)
+void FComposableCameraSystemEditWindow::OpenLiveEditing(UComposableCameraInstance* Camera)
 {
 	FGlobalTabmanager::Get()->TryInvokeTab(FTabId(TabId));
 	if (const auto Window = LiveWindow.Pin()) Window->OpenLiveEditing(Camera);

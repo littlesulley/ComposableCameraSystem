@@ -18,6 +18,7 @@
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "Math/ComposableCameraMath.h"
 #include "Math/ComposableCameraShotSolver.h"
 #include "Misc/AutomationTest.h"
 

@@ -8,6 +8,7 @@
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraEvaluationTree.h"
+#include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Debug/DebugDrawService.h"
 #include "DrawDebugHelpers.h"
@@ -228,7 +229,7 @@ namespace
 			auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
 			if (!PCM) { continue; }
 
-			AComposableCameraCameraBase* RunningCamera = PCM->GetRunningCamera();
+			UComposableCameraInstance* RunningCamera = PCM->GetRunningCamera();
 			if (!IsValid(RunningCamera)) { continue; }
 
 			if (!bLoggedFirstDraw)
@@ -309,7 +310,7 @@ namespace
 		}
 		if (!PCM) { return; }
 
-		AComposableCameraCameraBase* RunningCamera = PCM->GetRunningCamera();
+		UComposableCameraInstance* RunningCamera = PCM->GetRunningCamera();
 		if (!IsValid(RunningCamera)) { return; }
 
 		APlayerController* EffectivePC = PC ? PC : PCM->GetOwningPlayerController();

@@ -362,7 +362,6 @@ void FComposableCameraLevelSequenceComponentTrackEditor::GatherParameterEntries(
 		Entry.Name = LeafProp->GetFName();
 		Entry.DisplayName = LeafProp->GetDisplayNameText();
 		Entry.PropertyPath = Path;
-		Entry.bIsFloat = LeafProp->IsA<FFloatProperty>() || LeafProp->IsA<FDoubleProperty>();
 		OutEntries.Add(Entry);
 	}
 

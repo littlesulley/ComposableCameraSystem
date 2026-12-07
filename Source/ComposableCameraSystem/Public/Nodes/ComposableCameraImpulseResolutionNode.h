@@ -3,13 +3,27 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Components/SphereComponent.h"
 #include "ComposableCameraCameraNodeBase.h"
 #include "Interpolator/ComposableCameraInterpolatorBase.h"
 #include "ComposableCameraImpulseResolutionNode.generated.h"
 
+class UComposableCameraImpulseResolutionNode;
 class UComposableCameraInterpolatorBase;
-class USphereComponent;
 class IComposableCameraImpulseShapeInterface;
+
+/**
+ * Lightweight overlap sphere component linking world trigger overlaps directly back to its owning
+ * UComposableCameraImpulseResolutionNode without requiring an AComposableCameraCameraBase actor.
+ */
+UCLASS(Hidden, Transient, ClassGroup = ComposableCameraSystem)
+class COMPOSABLECAMERASYSTEM_API UComposableCameraImpulseSphereComponent : public USphereComponent
+{
+	GENERATED_BODY()
+
+public:
+	TWeakObjectPtr<UComposableCameraImpulseResolutionNode> OwningImpulseNode;
+};
 
 /**
  * Node for resolving impulse shapes including impulse box and impulse sphere.
@@ -25,6 +39,8 @@ public:
 public:
 	virtual void OnInitialize_Implementation() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
+	virtual void OnEvaluationStopped() override;
+	virtual void OnTeardown() override;
 	virtual void BeginDestroy() override;
 #if WITH_EDITOR
 	virtual void OnLiveEditRefresh(FName PropertyName) override;
@@ -34,6 +50,7 @@ public:
 public:
 	void AddImpulseShape(AActor* Shape);
 	void RemoveImpulseShape(AActor* Shape);
+	USphereComponent* GetImpulseSphereComponent() const { return Sphere; }
 
 public:
 	// Controls how fast the camera moves.

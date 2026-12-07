@@ -4,6 +4,7 @@
 #include "Tests/ComposableCameraReviewLifecycleTestObjects.h"
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "Components/SphereComponent.h"
+#include "Core/ComposableCameraEvaluator.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
@@ -14,6 +15,7 @@
 #include "MeshCamera/ComposableCameraMeshSurfaceStorageActor.h"
 #include "MeshCamera/ComposableCameraMeshWorldSubsystem.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "Nodes/ComposableCameraMixingCameraNode.h"
 #include "Nodes/ComposableCameraFieldOfViewNode.h"
 #include "Utils/ComposableCameraProjectSettings.h"
@@ -54,6 +56,8 @@ bool FCCSReviewMeshReentryTest::RunTest(const FString&)
 	if (!PC->HasActorBegunPlay()) PC->DispatchBeginPlay();
 	if (!PCM->HasActorBegunPlay()) PCM->DispatchBeginPlay();
 	PC->PlayerCameraManager = PCM;
+	PCM->InitializeFor(PC);
+	ON_SCOPE_EXIT { if (PC) PC->PlayerCameraManager = nullptr; };
 	auto* Gameplay = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
 		static_cast<UComposableCameraTransitionDataAsset*>(nullptr), {}, {}, TEXT("ReviewMeshBase"));
 	if (!TestNotNull(TEXT("Base camera"), Gameplay)) return false;
@@ -77,7 +81,7 @@ bool FCCSReviewMeshReentryTest::RunTest(const FString&)
 	FloorComponent->RegisterComponent();
 	FHitResult Ground(Floor, FloorComponent, FVector::ZeroVector, FVector::UpVector);
 	Ground.bBlockingHit = true;
-	// All mutation entry points use actual membership and external OnDestroyed.
+	// All mutation entry points use actual membership and external OnCameraRetired.
 	for (int32 Scenario = 0; Scenario < 4; ++Scenario)
 	{
 		Subsystem->RegisterStorageActor(Storage);
@@ -87,7 +91,7 @@ bool FCCSReviewMeshReentryTest::RunTest(const FString&)
 		auto* LayerCamera = PCM->GetRunningCamera();
 		if (!TestTrue(TEXT("Layer activated independently"), LayerCamera && LayerCamera != Gameplay)) return false;
 		int32 Callbacks = 0;
-		PC->DestroyedCallback = [&](AActor*)
+		PC->RetiredCallback = [&](UComposableCameraInstance*)
 		{
 			++Callbacks;
 			Subsystem->ClearMeshLayers(PC);
@@ -95,7 +99,7 @@ bool FCCSReviewMeshReentryTest::RunTest(const FString&)
 			if (Scenario != 0) Subsystem->UpdateMeshLayers(PC, Ground, {});
 			if (Scenario == 3) Subsystem->ClearMeshLayers(PC);
 		};
-		LayerCamera->OnDestroyed.AddDynamic(PC, &AComposableCameraReviewLifecycleController::ObserveDestroyed);
+		LayerCamera->OnCameraRetired.AddDynamic(PC, &AComposableCameraReviewLifecycleController::ObserveCameraRetired);
 		if (Scenario == 1) Subsystem->UpdateMeshLayers(PC, FHitResult{}, {});
 		else if (Scenario == 2) Subsystem->UnregisterStorageActor(Storage);
 		else Subsystem->ClearMeshLayers(PC);
@@ -105,7 +109,7 @@ bool FCCSReviewMeshReentryTest::RunTest(const FString&)
 		if (bReentered)
 			TestTrue(TEXT("Replacement camera survives old cleanup"), IsValid(PCM->GetRunningCamera())
 				&& PCM->GetRunningCamera() != Gameplay && PCM->GetRunningCamera() != LayerCamera);
-		PC->DestroyedCallback = nullptr;
+		PC->RetiredCallback = nullptr;
 		Subsystem->ClearMeshLayers(PC);
 		TestTrue(TEXT("Gameplay survives cleanup"), PCM->GetRunningCamera() == Gameplay);
 	}
@@ -118,9 +122,11 @@ bool FCCSReviewMeshReentryTest::RunTest(const FString&)
 	ReplacementPCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
 		static_cast<UComposableCameraTransitionDataAsset*>(nullptr), {}, {}, TEXT("ReviewMeshBase"));
 	PC->PlayerCameraManager = ReplacementPCM;
+	ReplacementPCM->InitializeFor(PC);
 	Subsystem->UpdateMeshLayers(PC, Ground, {});
 	TestTrue(TEXT("Player EndPlay remains bound after manager replacement"),
 		PC->OnEndPlay.IsAlreadyBound(Subsystem, &UComposableCameraMeshWorldSubsystem::OnPlayerOwnerEndPlay));
+	PC->PlayerCameraManager = nullptr;
 	PC->Destroy();
 	TestEqual(TEXT("Player destruction releases ownership"), Subsystem->PlayerStates.Num(), 0);
 	return true;
@@ -149,21 +155,21 @@ bool FCCSReviewLegacyVariableTest::RunTest(const FString&)
 	Component->RegisterComponent();
 	for (int32 Frame = 1; Frame <= 3; ++Frame)
 	{
-		if (auto* Camera = Component->GetInternalCamera()) Camera->InvalidateTickCache();
+		if (auto* Evaluator = Component->GetInternalEvaluator()) Evaluator->InvalidateTickCache();
 		Component->TypeAssetReference.Variables.SetValueFloat(TEXT("External"), float(Frame * 10));
 		Component->EvaluateOnce(1.f / 60.f);
-		auto* Camera = Component->GetInternalCamera();
-		if (!TestTrue(TEXT("Legacy evaluator exists"), Camera && Camera->OwnedRuntimeDataBlock)) return false;
-		TestEqual(TEXT("Internal state accumulates"), Camera->OwnedRuntimeDataBlock->ReadInternalVariable<float>(TEXT("Counter")), float(Frame));
-		TestEqual(TEXT("Animated exposed input still refreshes"), Camera->OwnedRuntimeDataBlock->ReadInternalVariable<float>(TEXT("External")), float(Frame * 10));
+		auto* Evaluator = Component->GetInternalEvaluator();
+		if (!TestTrue(TEXT("Legacy evaluator exists"), Evaluator && Evaluator->OwnedRuntimeDataBlock)) return false;
+		TestEqual(TEXT("Internal state accumulates"), Evaluator->OwnedRuntimeDataBlock->ReadInternalVariable<float>(TEXT("Counter")), float(Frame));
+		TestEqual(TEXT("Animated exposed input still refreshes"), Evaluator->OwnedRuntimeDataBlock->ReadInternalVariable<float>(TEXT("External")), float(Frame * 10));
 	}
-	auto& Block = *Component->GetInternalCamera()->OwnedRuntimeDataBlock;
+	auto& Block = *Component->GetInternalEvaluator()->OwnedRuntimeDataBlock;
 	Type->ApplyParameterInputs(Block, FComposableCameraParameterBlock{});
 	TestEqual(TEXT("Absent exposed input keeps its current value"), Block.ReadInternalVariable<float>(TEXT("External")), 30.f);
 	Component->SetEvaluationEnabled(false);
 	Component->SetEvaluationEnabled(true);
 	Component->EvaluateOnce(0.f);
-	TestEqual(TEXT("New evaluator initializes internal defaults"), Component->GetInternalCamera()->OwnedRuntimeDataBlock->ReadInternalVariable<float>(TEXT("Counter")), 1.f);
+	TestEqual(TEXT("New evaluator initializes internal defaults"), Component->GetInternalEvaluator()->OwnedRuntimeDataBlock->ReadInternalVariable<float>(TEXT("Counter")), 1.f);
 	Host->Destroy();
 	return true;
 }
@@ -176,8 +182,8 @@ bool FCCSReviewMixingScratchTest::RunTest(const FString&)
 	FReviewLifecycleWorld TestWorld;
 	auto* Node = NewObject<UComposableCameraMixingCameraNode>();
 	auto* WeightOwner = TestWorld.World->SpawnActor<AComposableCameraReviewLifecycleController>();
-	Node->CameraInstances.Add(TestWorld.World->SpawnActor<AComposableCameraCameraBase>());
-	Node->CameraInstances.Add(nullptr);
+	Node->ChildEvaluators.Add(MakeShared<FComposableCameraEvaluator>());
+	Node->ChildEvaluators.Add(nullptr);
 	Node->PrepareEvaluationBuffers();
 	FOnReceiveMixingCameraWeights Weights;
 	Weights.BindDynamic(WeightOwner, &AComposableCameraReviewLifecycleController::ProvideWeights);
@@ -194,7 +200,7 @@ bool FCCSReviewMixingScratchTest::RunTest(const FString&)
 		TestTrue(TEXT("Fixed count reuses rotation buffer"), RotationData == Node->RotationsScratch.GetData());
 		TestFalse(TEXT("Missing child does not poison rotation"), Output.Rotation.ContainsNaN());
 	}
-	Node->CameraInstances[0]->Destroy();
+	Node->OnTeardown();
 	return true;
 }
 #endif

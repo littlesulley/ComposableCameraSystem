@@ -11,9 +11,9 @@
  *
  * Parallel to UComposableCameraStartGraphNode, which anchors the per-frame
  * camera-node execution chain. This sentinel exists because type-asset cameras
- * can now author a separate one-shot compute chain that runs exactly once on
- * AActor::BeginPlay - see UComposableCameraComputeNodeBase and
- * AComposableCameraCameraBase::BeginPlayCamera for the runtime model. By giving
+ * can author a separate one-shot compute chain that runs once on camera
+ * activation - see UComposableCameraComputeNodeBase and
+ * FComposableCameraEvaluator::BeginPlayCamera for the runtime model. By giving
  * the compute chain its own sentinel, the editor can:
  *
  * - walk exec wires starting from this node to build

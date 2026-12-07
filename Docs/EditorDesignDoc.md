@@ -1,6 +1,6 @@
 # ComposableCameraSystem Editor Design
 
-Updated: 2026-12-06
+Updated: 2026-12-07
 
 This document describes the current editor module. It replaces the old
 phase-by-phase implementation plan. Runtime architecture lives in
@@ -27,7 +27,6 @@ Main areas:
 - `Factories`: type asset, patch asset, shot asset, transition asset, etc.
 - `Customizations`: details customizations.
 - `Widgets`: Slate widgets for debug and shot editing.
-- `ScriptedActions`: asset scripts.
 - `Trace`: Rewind Debugger trace provider, analyzer, and TraceServices module.
 
 UncookedOnly module adds K2 nodes and graph pin widgets used in editor/PIE.
@@ -121,6 +120,12 @@ Asset open / rebuild
 ```
 
 `EditorGraph` is transient. Do not rely on it for serialized truth.
+`UComposableCameraNodeGraph` unifies Camera and Compute chain sync/rebuild
+phases through parameterized chain helpers (`SyncChainPinConnections`,
+`SyncChainExecution`, `SyncChainPinOverrides`, `RebuildChainGraphNodes`,
+`RebuildChainPinConnections`, `RebuildChainExecution`), and schema/toolkit
+mutations invoke `SyncAndNotifyGraphChanged()` so Slate node banners update
+without re-entering `SyncToTypeAsset` / `Build` a second time.
 
 Rebuild keeps camera and compute lookup arrays parallel to the serialized
 template arrays, including null holes. Every execution/data/variable endpoint
@@ -136,21 +141,17 @@ save/reload verification.
 
 ## 5. Node Identity
 
-Each runtime/editor node needs stable identity.
+Current runtime vs editor identity model:
 
-Rules:
+- **Variables & Variable Graph Nodes**: carry persistent `FGuid` (`VariableGuid` on `FComposableCameraInternalVariable`, `NodeGuid` + `VariableGuid` on `FComposableCameraVariableNodeRecord`).
+- **Camera & Compute Node Templates**: currently addressed by array index (`NodeIndex` in `NodeTemplates` / `ComputeNodeTemplates`; runtime `RuntimeDataBlock` offsets compute nodes by `NodeTemplates.Num()`). `UComposableCameraCameraNodeBase` does **not** currently carry a persistent `FGuid` (planned for editor-graph persistence refactor).
+- **Sequencer Camera Instance Subjects**: addressed by stable `FGuid SubjectId`.
 
-- Use existing GUID when rebuilding.
-- Generate a GUID only for a genuinely new node.
-- Preserve GUIDs through copy/paste when the copied node should be a new node
-  instance but still internally stable after paste.
-- Connections and pin overrides must address the intended node after save/load.
+Any new editor-side data must state explicitly whether identity follows:
 
-Any new editor-side data must decide whether identity follows:
-
-- node template GUID.
-- variable GUID/name.
-- pin name.
+- `VariableGuid` / `SubjectId` (`FGuid`).
+- `NodeIndex` (until node-template `FGuid` migration in Phase 4).
+- `PinName` (`FName`).
 - section-local asset data.
 
 ## 6. Graph Schema
@@ -304,8 +305,9 @@ Camera activation, DataTable activation and AddCameraPatch separate fixed pin
 identity from asset parameter names. Dynamic internal names use
 `__CCS_Parameter_` plus the parameter name; friendly labels and ParameterBlock
 keys retain the asset name. A parameter named `PlayerIndex` therefore cannot
-replace the fixed player control. Creation, removal, reconstruction and
-expansion use the shared `ComposableCameraK2ParameterPins` mapping.
+replace the fixed player control. Creation, removal, reconstruction, literal
+default node emission (`MakeLiteralValueForPin`), and expansion use the shared
+`ComposableCameraK2ParameterPins` helpers.
 
 Old serialized nodes migrate dynamic roots and split subpins before name-based
 reconstruction. The migration respects the old fixed-first creation order and
@@ -320,9 +322,14 @@ uses current bindings. Native table sharing does not retain obsolete fields.
 
 UncookedOnly contains custom Blueprint nodes:
 
-- `UK2Node_ActivateComposableCamera`.
-- `UK2Node_ActivateComposableCameraFromDataTable`.
-- `UK2Node_AddCameraPatch`.
+- `UK2Node_ComposableCameraParameterizedBase` — shared abstract base class owning
+  namespaced dynamic parameter/variable override pins (`DynamicParameterPinNames`,
+  `bDynamicPinsNamespaced`, `UserOverrideNames`), two-tier EDL `OldPins` asset
+  recovery, `OnObjectPropertyChanged` live refresh, context-menu override actions,
+  and typed `FComposableCameraParameterBlock` setter-chain `ExpandNode` helpers.
+- `UK2Node_ActivateComposableCamera` (inherits `UK2Node_ComposableCameraParameterizedBase`).
+- `UK2Node_ActivateComposableCameraFromDataTable` (inherits `UK2Node_ComposableCameraParameterizedBase`).
+- `UK2Node_AddCameraPatch` (inherits `UK2Node_ComposableCameraParameterizedBase`).
 - `UK2Node_AddCameraAction`.
 - `UK2Node_AddCameraModifier`.
 - `UK2Node_PlayCutsceneSequence`.
@@ -432,6 +439,13 @@ Patch sections:
 - use parameter-section style keyed values.
 - bind to a target LS actor.
 - evaluate through LS component overlay path.
+
+Camera Instance Track (`UMovieSceneComposableCameraInstanceTrack` + `UComposableCameraInstanceData`):
+
+- Binds directly under a native Sequencer Spawnable/Possessable camera actor binding; sibling `UMovieSceneComposableCameraInstanceParameterTrack` lanes hold native Double/Integer/Bool animation channels.
+- Uses `FInstancedPropertyBag` for exposed parameters/variables and `FGuid SubjectId` for Sequencer actor bindings (resolved per sample against `FSequenceInstance`).
+- Supports both composition presets (`bComposition = true`, Follow/Aim/Lens/Subjects pages in Shot Editor) and ordinary `CameraTypeAsset` instances (`bComposition = false`, exposed-parameter Details + Subject binding picker).
+- `ManagedCut` synchronizes Camera Cut ranges with single-Activation edits until manually trimmed/moved by the user.
 
 ## 14. Shot Editor
 
@@ -860,7 +874,11 @@ Current behavior:
   opening a modal dialog.
 
 - Preview compatibility: the authoring layout retains the original
-  `SShotEditorViewport` and `FComposableCameraShotEditorViewportClient`.
+  `SShotEditorViewport` and `FComposableCameraShotEditorViewportClient` (split
+  across `ComposableCameraShotEditorViewportClient.cpp` for lifecycle/proxies/solver,
+  `ComposableCameraShotEditorViewportOverlay.cpp` for 2D Canvas HUD and framing
+  handles, and `ComposableCameraShotEditorViewportGizmos.cpp` for 3D subject
+  guides and interactive drag gestures).
   Compose / Inspect are labels for Drag / Free, with
   1 / 2 shortcuts. The third Preview mode and its mouse-input branch are removed;
   key 3 falls through without changing mode. Compose retains distance wheel, Alt+RMB authored Roll,
@@ -976,9 +994,11 @@ Bone picker UX must degrade safely when the target is not a skeletal mesh.
 
 ### PIE Live Editing
 
-- Select one camera from PIE-world sections. The asset editor Live Edit toolbar
-  opens the same page for its selected Debug instance, using per-toolkit menu
-  context. Pending asset changes require Apply or Reset before switching cameras.
+- Select one PIE camera instance (`UComposableCameraInstance`, discovered via
+  `TObjectIterator<UComposableCameraInstance>` filtered by active PIE world,
+  non-CDO, and `!IsRetired()`) from PIE-world sections. The asset editor Live Edit
+  toolbar opens the same page for its selected Debug instance, using per-toolkit
+  menu context. Pending asset changes require Apply or Reset before switching cameras.
 - Two sections share a resizable vertical splitter. The upper **Node Chain**
   shows Start, executed camera nodes, and Output left to right using the same
   graph node widgets, title colors and exec connections as Camera Type Asset.
@@ -1051,7 +1071,7 @@ Bone picker UX must degrade safely when the target is not a skeletal mesh.
   Public/IGameplayCamerasLiveEditManager.h: property edits and post-build reloads
   are separate notifications. CCS preserves its own evaluator and frame cache.
 
-Type asset editor can inspect runtime instances.
+Type asset editor can inspect runtime `UComposableCameraInstance` instances (discovered across PIE/Game worlds via `TObjectIterator<UComposableCameraInstance>`).
 
 Flow:
 
@@ -2210,283 +2230,3 @@ Layers remains visualization-only and does not enable automatic runtime detectio
 - Slate/editor delegates must be unbound on teardown.
 - Editor changes that alter schema, sync, serialization, or UX must update this
   document.
-
-## Camera Instance Track integration — 2026-10-12
-
-The visible instance root is a native object binding, like CineCameraActor, named
-for the Shot/type. No generated folder or parallel output row is created.
-Its name belongs to the native Spawnable/Possessable name field. Creation does not
-set a MovieScene display-name override: UE's native Rename updates the binding
-name, while that override would keep displaying the previous caption. Existing
-managed bindings have obsolete overrides cleared on the first idle editor tick
-after opening/focusing their Sequence, before new authoring transactions. This
-compatibility normalization does not dirty the asset or add an Undo entry; the
-next normal save after an edit persists the normalized metadata. Attachment/repair
-also clears obsolete overrides. Ordinary bindings and legacy Shot tracks are untouched.
-Shot Editor refreshes its retained header when the owning Scene signature changes,
-including Rename and Undo/Redo. Playhead-only updates do not format the name again.
-Recent resolves its saved hosts when the menu opens and removes unavailable entries
-from both the menu and editor settings. A valid path or an Undo-retained UObject is
-not enough: instances must still be owned by their Track in the MovieScene, legacy
-Sections by their Track, and composition nodes by their live graph/template or camera.
-Deleted assets and transient scratch drafts do not appear. Existing unloaded assets
-remain reopenable; opening Recent can synchronously load their packages to validate
-subobject membership. No history loading/cleanup runs on playhead changes. Menu
-actions recheck ownership; instance labels use the current native binding name.
-Renamed live hosts refresh their saved paths without reordering the history.
-Recent uses fixed-width, multi-line rows in a height-limited native menu. Each row
-shows a class icon, prominent live name, source-kind badge (Instance, Section,
-Asset or Node), and Current marker for the active host. Secondary text identifies
-the Sequence/binding/track, asset folder, or node owner; Section details separate
-the seconds range, zero-based row and Inline/Asset reference mode from the title.
-Open range bounds remain explicit. Long text elides; a tooltip retains the full
-name, context and object path. All captions are rebuilt from live hosts on menu
-open, with the saved label only a fallback. Recent order and guarded native menu
-actions are unchanged. The toolbar tooltip describes per-project persistence
-across restarts and the 20-entry limit.
-Activation stores the single inline instance configuration and activation range;
-parameter Tracks are siblings under that binding. Their Sections contain native
-double/integer/bool channels. The root + > Camera Parameters adds an input Track;
-a Track's + adds a Section; the standard KeyFrame/Nav columns add/navigate keys.
-Scalar channels collapse to their parameter Track, retaining native value editors
-and curves. Labels replace Subject GUIDs with alphabetic Subject labels; serialized
-paths still use stable IDs.
-
-The first Section on a new parameter Track is unbounded; it does not inherit
-Activation's five-second range. Native infinite-range controls are enabled and
-parameter Sections have no redundant Camera Instance title. Activation and
-explicit additional parameter intervals retain finite defaults. Existing bounded
-sections stay intact on load; their context menu offers Make Section Infinite,
-an undoable range-only change that preserves keys and respects locks/read-only
-Sequences. Prototype channel migration retains its authored ranges.
-
-InstanceTrackEditor exclusively consumes ShotAsset/CameraTypeAsset drops,
-regardless of selected/target binding; another drop makes another instance.
-Legacy ShotTrackEditor inherits the base rejection. UE5.6 calls every registered
-handler and asserts on a second consumer; registration order is not priority.
-Patch assets retain their exclusive workflow. Drops initially create a five-second
-activation interval and replace active Camera Cuts within that interval.
-
-Sequencer + Track > New Camera Shot opens a fresh Sequence draft in Shot Editor.
-Create Empty Shot in Create/Sequence uses the current source Sequence, falling back
-to the selected or currently open Sequence. Without an LS, Create can also
-start a standalone draft. The destination field
-is read-only; Sequencer's menu provides an explicit owning Sequence. The draft
-starts with zero Subjects and the existing composition pages, with no LS camera/Track.
-A named template instead supplies its configured Subject slots. The draft retains the same InstanceData/SubjectId model used after
-insertion. The Subject picker reads its Sequence metadata, including inactive
-Spawnables, and saves binding IDs; selected world actors can acquire Possessable
-bindings through the same subject actions. After template creation, binding/append edits preserve binding
-identity and strip transient Actor paths. Preview resolves current actors each
-sample and uses the existing solver in the real-level viewport. Starting a draft
-selects Compose and keeps that draft as the edited source while scrubbing.
-
-Clip duration is a text summary and follows the legacy Shot Section or current
-instance Activation range. Outside the instance's intervals it shows the first
-interval. Draft insertion defaults to five seconds; unbounded existing clips
-display an unbounded range and omit finite duration.
-Change existing clip lengths in Sequencer. Creation and drag insertion use this
-same displayed duration. Drag into Sequence freezes configuration and duration.
-Native Track-area drop uses the pointer's frame; empty space uses the timeline
-slider geometry, snapped to display frames. Shift-drop and clicking the button
-use the playhead. Track hover supplies a finite preview interval using the same
-duration/range validation as creation; rejected handled drags supply a bounded
-empty interval so native preview painting can safely read both endpoints.
-Each drop creates a new named instance binding, Activation,
-managed generic output and a Cut covering that interval. It never appends
-to the target instance. The source editor transfers to the new instance at its
-start time. Cancel leaves the draft intact. Read-only/foreign Sequence destinations
-are rejected; the displayed destination stays pinned to the source Sequence.
-Drag insertion needs no temporary saved asset or special ShotActor. The optional
-template library supplies starting configuration; the inserted instance keeps its own copy.
-
-After insertion the draft Create group and insertion explanation collapse;
-the Navigate / Duplicate group becomes visible. Go to Clip selects
-the active Activation Section, or the instance's first Section when the playhead
-is outside its intervals. It frames that interval without changing the playhead.
-Duplicate At Playhead uses the same Section as its alignment anchor: copy the
-instance's authored defaults, Subjects, all Activation Sections and all sibling
-parameter tracks, then shift their ranges and keys by playhead minus anchor start.
-Unbounded parameter Sections stay unbounded. It creates an independent output
-and transfers Shot Editor to the copy. Pending unkeyed preview values are not
-animation and are not copied. A fresh Cut for the copied anchor replaces active
-Camera Cuts within that interval. Multiple Activation
-intervals retain relative timing; additional Camera Cuts remain author-controlled.
-Cut replacement keeps the requested insertion frame and duration. Overlapping active
-Cuts are trimmed, split or removed; their outside portions retain their camera binding.
-Inactive Cuts are retained. A locked active overlap rejects creation/duplication before
-any binding is created, and draft hover reports that rejection. An affected old managed
-Cut loses its Activation-range management; its retained pieces become authored Cuts,
-so later Activation edits cannot regrow the overwritten range. Their existing output
-references receive the normal authored-Cut protection during orphan cleanup. Undo/Redo
-restores section membership, ranges and management along with the new instance.
-This applies to instance creation, asset/draft drops and Duplicate At Playhead;
-ordinary moves and legacy Shot creation retain their previous conflict rules.
-
-Set Camera Cut in Sequence operates on the same displayed active/first Activation
-as Go to Clip. It reuses that instance's owned output and the existing interval
-replacement policy without copying configuration, bindings or parameter lanes.
-It works outside the source Activation, does not seek, and is one Undo operation.
-An already correct managed Cut with no active overlap is a no-op. Missing Cut
-sections/tracks can be rebuilt. Disabled/locked/unbounded Activations, foreign or
-read-only Sequences, locked active overlaps and active edit gestures are rejected.
-A missing/foreign output is not implicitly recreated: use Repair Managed Output
-on the Activation track first. This keeps output identity repair explicit.
-
-Generated Cuts remain editable in the native Camera Cuts track. Moving or trimming
-a Cut to a range different from Activation releases its range management in the
-same transaction, retaining the output binding and authored result. Subsequent
-Activation edits do not overwrite it. Undo restores both the range and management;
-Set Camera Cut explicitly rebuilds a managed interval. An untouched Cut still
-follows edits to its single Activation, subject to locks and conflict checks.
-Manual Cut editing releases management for multi-Activation instances too.
-Batch Activation moves check all proposed Cut ranges before applying them, so
-adjacent managed Cuts do not block one another with their old positions. A rejected
-move retains its old range and blocks any other move that would overlap it.
-Moving both together to the same range retains management. Unrelated data changes
-never force an old mismatch back into sync. Cutting does not move Activation or
-parameter keys: the camera still evaluates only inside its Activation intervals.
-
-For ordinary bound cameras, editor property changes on a resolved Subject or its
-subobjects invalidate the next sample. A same-time Sequencer evaluation then reads
-the updated component/socket without advancing damping again. This works without
-Shot Editor open and does not request evaluation from inside a property callback.
-
-Navigation needs a live bound clip. Duplication additionally requires an editable
-focused Sequence, an unlocked finite anchor and no active edit transaction; the
-playhead may be outside the source activation. Both actions are hidden for drafts
-or detached/deleted clips. Creation, output, lanes and Cut undo as one edit.
-
-Double-click any instance Section, or use Open in Shot Editor on the binding/Track.
-Composition presets show the existing Follow/Aim/Lens/Subjects pages. Ordinary
-types show exposed-parameter Details plus the binding picker. Both use the same
-sampled session and managed-camera preview. The view samples the focused
-Sequencer time; it never edits the source preset. Read-only/detached instances and
-inactive/locked activation Sections reject edits. Actor fields use Sequence
-binding IDs, and the picker enumerates metadata including inactive Spawnables.
-
-Shot Editor may remain open while its Level Sequence editor closes and reopens.
-Before sampling, the instance adapter updates its weak Sequencer from the same
-live connection used for Subjects/preview. A replacement triggers one source
-refresh and drops pending unkeyed values, including a reopen at the same frame.
-An instance opened before its Sequencer exists recovers in the same way. Ordinary
-ticks with an unchanged connection retain controls and pending edits; closing LS
-disables editing until a valid focused connection returns.
-
-Playhead-only updates retain the sampled object's backing storage and native
-property controls. The session distinguishes no change, sampled values and source
-invalidation; only source invalidation requests Root's Details/page refresh.
-Restore cached defaults, sample channels in place, then update the edit baseline
-without copying bags/Subject arrays or repeating reflection. Commits refresh
-cached addresses/defaults because an edit can change collection/bag storage.
-External source edits and Undo/Redo still regenerate handles; Subject actor
-replacement continues through the existing binding-aware panel refresh path.
-
-Unanimated fields edit local defaults. Auto Key inserts only changed numeric,
-enum and bool fields into parameter Sections and uses Sequencer interpolation.
-With Auto Key off, an animated field stays pending in the view: native key
-buttons retrieve it through channel external-value data. Seek, history/source
-refresh and closing discard unkeyed preview values. A native key operation calls
-Modify before reading external data, so pending-value lookup uses instance,
-Sequence, input and sample time, not a pre-Modify signature equality test.
-Quick pages, advanced composition fields and generic Details share one view.
-Numeric channel editor data supplies both pending external values and a custom
-current-value/weight callback. Native keying recomposes the requested value
-against that Section's existing curve with unit weight. These channels have no
-property-blender entities; falling back to property interrogation asserts in
-UE5.6 BuiltInChannelEditors. Auto Key continues using direct channel insertion.
-ManualFOV remains an input only for Manual FOV mode; bounds-fit FOV is computed
-output, not a second authorable value. Switching modes does not erase curves.
-
-CameraInstanceOutput creates/adopts the generic LSActor Spawnable directly as
-the instance root. It retains native Spawn and Camera Cut behavior. Duplication
-adopts the duplicate binding's template/live output; the whole binding is the
-unit to duplicate when copying an instance with all its parameter animation.
-New/adopted output templates and their components have RF_Transient cleared so
-they survive saving. Legacy Shot creation uses the same persistence normalization.
-Repair Managed Output also restores a missing legacy Spawnable template under its
-existing native binding when that binding matches the instance's local OutputBinding.
-The repair retains the binding GUID, parameter lanes, ManagedCut and locked/user
-Cut references; read-only scenes refuse it and one Undo restores the prior state.
-Existing broken assets need this explicit repair followed by saving the Sequence.
-Transactional maintenance retains weak owner identities to remove generated Cuts
-when native binding deletion removes the owner before notification. Locked/user
-Cuts remain protected. Maintenance skips Undo/Redo and external non-transactional
-edits; Repair Managed Output remains available. Prototype root Tracks upgrade
-under their existing output binding once per editor session, in a transaction;
-undo does not trigger the upgrade again immediately. Existing prototype channel
-curves remain readable and transfer by value when added as individual lanes.
-
-References read from installed UE5.6: GameplayCamerasEditor/Private/Sequencer/
-GameplayCameraComponentTrackEditor.cpp (binding parameter menus); Sequencer/
-Private/MovieSceneTrackEditor.cpp (separate native Edit/Add/KeyFrame/Nav columns);
-MovieSceneTools/Private/TrackEditors/ParticleParameterTrackEditor.cpp (native
-MakeAddButton pattern). Reference engine sources were not modified.
-
-Validation pending: full IDE compile and CameraInstance.NativeHierarchy,
-SampledEditing, GenericEditor, SequencerReconnect, ScrubRetainsControls, NativeManualKey,
-InfiniteParameterSection, plus existing CameraInstance.* and ShotEditor.* suites. Manual
-checks must exercise native key buttons, Auto Key, Undo/Redo, output deletion and
-binding duplication, inactive Subject respawn, save/reopen, nested playback and
-MRQ. Run CameraInstance.SequenceDraft, CameraInstance.ClipActions, CameraInstance.Rename,
-ShotEditor.SequenceActionWidth and ShotEditor.ClipActionAlignment for draft
-transport/respawn/Undo, bound-clip actions, native Rename/header/history sync,
-caption allocation and aligned Clip rows across widths/DPI.
-Cross-sequence picker UX remains outside this integration. Ordinary type interface
-refresh follows the limited non-destructive policy below.
-
-### Ordinary CameraType in the shared Shot Editor (2026-11-17)
-
-Create adds a Camera Type picker plus an explicit Create Draft button. Selecting an
-asset alone creates nothing; Patch assets are excluded. First scope requires the
-currently focused editable LS, and adds no asset class or TemplateLibrary entry kind.
-The draft uses existing transient InstanceData/AuthoringSession. Generic Edit shows
-Parameters (native Details) and Subjects (real Actor input paths), while Create and
-Sequence/Clip navigation remain shared. Composition-only tabs/guides/actions stay
-gated by composition capability. Camera/Inspect switches do not reverse-solve a Shot.
-
-SubjectPicker accepts either a composition subject index or a generic input path.
-Generic rows come from Parameters.* and Variables.* Actor fields; no arbitrary Add
-Subject action exists. Non-Actor object assets stay in Details. Binding metadata lists
-inactive Spawnables, filters the input class, and supports Clear. Level-actor selection
-creates/reuses a possessable inside the same transaction. The picker rejects a stale
-source/revision. Both draft and bound edits route through AuthoringSession; the bound
-case commits through the existing sampled session. Authored data never stores the
-resolved Actor. Binding labels show unresolved state without replacing the saved ID.
-Each ordinary Actor input is a card with its friendly name, class and Required /
-Optional metadata, with full Parameters.* / Variables.* identity in a tooltip.
-Class/required/label changes refresh presentation even when paths are unchanged.
-An explanation clarifies that choosing Level actors adds references, not duplicates.
-Per-input diagnostics distinguish required/optional unbound, resolved, missing
-binding, unspawned, unresolved Actor, class mismatch, unavailable Sequence and stale
-type interface. Unresolved Possessables may be deleted or unloaded; the UI does not
-claim deletion without evidence. UE5.6 custom Spawnables use the engine's binding
-classification. Locate in Sequence selects the binding, expands ancestors and
-scrolls it into view, even when no Actor is spawned. Locate Actor selects and frames
-the currently resolved Actor in level viewports. Both recheck the current session
-on click and never seek or write bindings. Relative binding IDs retain their source
-Sequence context; foreign bindings cannot select a same-GUID local row. Local
-metadata labels remain readable when the source Sequence is closed, while navigation
-requires the appropriate live context. Generic navigation remains available in
-read-only Sequences; stale type interfaces withhold Actor navigation.
-
-FComposableCameraInstanceDraftPreview owns a hidden transient generic LSActor and
-evaluation copy. It resolves Actors at focused Sequence time and calls the existing
-instance evaluator/projection. Same-time actor transform or property edits invalidate
-preview; repeated unchanged viewport ticks do not advance simulation. Source refresh
-rebuilds caches between gestures. Closed/unfocused Sequence, missing required inputs,
-incompatible interface or failed output produce a status and withhold the active camera.
-Insertion and source switching release the temporary actor/evaluator. Modified drafts
-prompt before UI replacement or tab close. Draft numeric edits remain defaults even
-when Sequencer Auto Key is enabled; insertion then uses the existing native key rules.
-
-Ordinary interface additions seed defaults without destroying previous bags/channels.
-Destructive interface changes retain data and disable Shot Editor input editing and
-evaluation until source restoration or a fresh draft. Reported source graph build
-errors also pause evaluation until the graph builds successfully. New inputs become available to native parameter menus;
-the first key migrates authored defaults in its transaction. Time-only sampling retains
-Details backing memory and widgets. No automatic rename mapping or existing Type swap.
-
-New automation: CameraInstance.GenericDraft, InterfaceRetention and ColdReset. Tests
-are written, not run. Full IDE compile, native manual-key/curve UI, close/replace prompt,
-save/reopen, legacy Shot/template workflows, nested Sequence and MRQ remain to validate.

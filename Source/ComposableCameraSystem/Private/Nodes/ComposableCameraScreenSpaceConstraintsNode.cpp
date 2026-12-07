@@ -2,19 +2,16 @@
 
 #include "Nodes/ComposableCameraScreenSpaceConstraintsNode.h"
 
-#include "Camera/CameraComponent.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Math/ComposableCameraMath.h"
-#include "Nodes/ComposableCameraScreenSpacePivotNode.h"
 #include "Utils/ComposableCameraViewportUtils.h"
 
 #if !UE_BUILD_SHIPPING
 #include "CanvasItem.h"
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Debug/ComposableCameraViewportDebug.h"
-#include "DrawDebugHelpers.h"
 #include "Engine/Canvas.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
@@ -33,11 +30,6 @@ namespace
 		ECVF_Default);
 }
 #endif
-
-void UComposableCameraScreenSpaceConstraintsNode::OnInitialize_Implementation()
-{
-	Super::OnInitialize_Implementation();
-}
 
 void UComposableCameraScreenSpaceConstraintsNode::OnTickNode_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
@@ -205,17 +197,18 @@ std::pair<float, float> UComposableCameraScreenSpaceConstraintsNode::GetTanHalfH
 	// Aspect ratio is different when bConstrainAspectRatio is true or false.
 	// If bConstrainAspectRatio is false, ViewportX / ViewportY is the real aspect ratio, and FOV is computed according to AspectRatioAxisConstraint.
 	// If bConstrainAspectRatio is true, camera's own aspect ratio is used, FOV is not modified, and black bars will be added to sides of the viewport.
-	if (!OwningCamera->GetCameraComponent()->bConstrainAspectRatio)
+	const FComposableCameraLensViewConfig LensConfig = GetLensViewConfig();
+	if (OwningEvaluator && !LensConfig.bConstrainAspectRatio)
 	{
-		if (OwningCamera->GetCameraComponent()->bOverrideAspectRatioAxisConstraint)
+		if (LensConfig.bOverrideAspectRatioAxisConstraint)
 		{
-			switch (OwningCamera->GetCameraComponent()->AspectRatioAxisConstraint)
+			switch (LensConfig.AspectRatioAxisConstraint)
 			{
 			case AspectRatio_MaintainXFOV:
 				DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f);
 				break;
 			case AspectRatio_MaintainYFOV:
-				DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / OwningCamera->GetCameraComponent()->AspectRatio * AspectRatio;
+				DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / LensConfig.AspectRatio * AspectRatio;
 				break;
 			case AspectRatio_MajorAxisFOV:
 				if (ViewportX > ViewportY)
@@ -224,7 +217,7 @@ std::pair<float, float> UComposableCameraScreenSpaceConstraintsNode::GetTanHalfH
 				}
 				else
 				{
-					DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / OwningCamera->GetCameraComponent()->AspectRatio * AspectRatio;
+					DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / LensConfig.AspectRatio * AspectRatio;
 				}
 				break;
 			default:
@@ -233,9 +226,9 @@ std::pair<float, float> UComposableCameraScreenSpaceConstraintsNode::GetTanHalfH
 			}
 		}
 	}
-	else
+	else if (OwningEvaluator)
 	{
-		AspectRatio = OwningCamera->GetCameraComponent()->AspectRatio;
+		AspectRatio = LensConfig.AspectRatio;
 	}
 
 	return { DegTanHalfHOR, AspectRatio };
@@ -286,7 +279,8 @@ void UComposableCameraScreenSpaceConstraintsNode::DrawNodeDebug2D(UCanvas* Canva
 	if (!Canvas) { return; }
 	if (CVarShowScreenSpaceConstraintsGizmo.GetValueOnGameThread() == 0
 		&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()) { return; }
-	if (!IsValid(OwningCamera) || !OwningCamera->GetCameraComponent()) { return; }
+	if (!OwningEvaluator) { return; }
+	const FComposableCameraLensViewConfig LensConfig = GetLensViewConfig();
 
 	// Exact port of the original HUD-PostRender path, adapted to the
 	// UCanvas* + PC* signature of DrawNodeDebug2D. The constrained-aspect-
@@ -303,7 +297,7 @@ void UComposableCameraScreenSpaceConstraintsNode::DrawNodeDebug2D(UCanvas* Canva
 
 	const FVector Pivot = GetCurrentPivot();
 
-	if (!OwningCamera->GetCameraComponent()->bConstrainAspectRatio)
+	if (!LensConfig.bConstrainAspectRatio)
 	{
 		const float ScreenX = (SafeZoneCenter.X + 0.5f + SafeZoneWidth.X)  * ScreenWidth;
 		const float ScreenY = (-SafeZoneCenter.Y + 0.5f - SafeZoneHeight.Y) * ScreenHeight;
@@ -326,7 +320,7 @@ void UComposableCameraScreenSpaceConstraintsNode::DrawNodeDebug2D(UCanvas* Canva
 	else
 	{
 		const float ViewportAspectRatio = 1.0f * ScreenWidth / ScreenHeight;
-		const float AspectRatio = OwningCamera->GetCameraComponent()->AspectRatio;
+		const float AspectRatio = LensConfig.AspectRatio;
 
 		float ClampedScreenWidth  = ScreenWidth;
 		float ClampedScreenHeight = ScreenHeight;

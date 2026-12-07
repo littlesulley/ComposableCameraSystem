@@ -40,9 +40,18 @@ bool UComposableCameraModifierBase::IsNodePropertyOverridable(const FProperty* P
 	// as PaletteCategory (EditDefaultsOnly) must never appear as a runtime
 	// override. Read-only, runtime-only, and explicitly opted-out fields are
 	// excluded too.
-	return !Property->HasAnyPropertyFlags(
-		CPF_DisableEditOnInstance | CPF_EditConst | CPF_Transient | CPF_Deprecated)
-		&& !Property->HasMetaData(TEXT("NoModifierOverride"));
+	if (Property->HasAnyPropertyFlags(
+		CPF_DisableEditOnInstance | CPF_EditConst | CPF_Transient | CPF_Deprecated))
+	{
+		return false;
+	}
+#if WITH_METADATA
+	if (Property->HasMetaData(TEXT("NoModifierOverride")))
+	{
+		return false;
+	}
+#endif
+	return true;
 }
 
 bool UComposableCameraModifierBase::IsNodePropertyContinuouslyBlendable(const FProperty* Property)
