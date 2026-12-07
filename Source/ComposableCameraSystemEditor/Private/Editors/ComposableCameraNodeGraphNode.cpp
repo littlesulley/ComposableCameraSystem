@@ -1,6 +1,7 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Editors/ComposableCameraNodeGraphNode.h"
+#include "Editors/ComposableCameraNodeGraph.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"

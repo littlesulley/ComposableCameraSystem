@@ -45,15 +45,30 @@ public:
 	void Refresh() { bRefreshPending = true; }
 	virtual void Tick(const FGeometry& Geometry, double Time, float DeltaTime) override;
 #if WITH_DEV_AUTOMATION_TESTS
-	friend class FCameraInstanceClipActionsTest;
-	friend class FShotEditorFollowGuideSelectionTest;
-	friend class FShotEditorTemplateLibraryTest;
-	friend class FCameraInstanceGenericDraftTest;
+	enum class EPage : uint8 { Create, Edit, Sequence, Presets, Advanced };
+	enum class EEditSection : uint8 { Follow, LookAt, Lens, Motion, Subjects };
+	void SelectPageAndSectionForTesting(EPage Page, EEditSection Section) { ActivePage = Page; ActiveEditSection = Section; UpdateGuideSelection(); }
 	void SelectLookAtForTesting(bool bSelected) { ActivePage = EPage::Edit; ActiveEditSection = bSelected ? EEditSection::LookAt : EEditSection::Follow; UpdateGuideSelection(); }
 	void SelectCreateForTesting() { ActivePage = EPage::Create; UpdateGuideSelection(); }
 	void SelectSequenceForTesting() { ActivePage = EPage::Sequence; UpdateGuideSelection(); }
 	void SelectPresetsForTesting() { ActivePage = EPage::Presets; UpdateGuideSelection(); }
 	void SelectSubjectsForTesting() { ActivePage = EPage::Edit; ActiveEditSection = EEditSection::Subjects; UpdateGuideSelection(); }
+	bool IsOnEditPageForTesting() const { return ActivePage == EPage::Edit; }
+	bool IsOnCreatePageForTesting() const { return ActivePage == EPage::Create; }
+	bool IsOnFollowSectionForTesting() const { return ActiveEditSection == EEditSection::Follow; }
+	void SetSelectedTypeForTesting(UComposableCameraTypeAsset* Type) { SelectedType = Type; }
+	FReply CreateTypeDraftForTesting() { return CreateTypeDraft(); }
+	const TArray<FName>& GetGenericInputsForTesting() const { return GenericInputs; }
+	TSharedPtr<SVerticalBox> GetGenericSubjectRowsForTesting() const { return GenericSubjectRows; }
+	void UpdateGuideSelectionForTesting() { UpdateGuideSelection(); }
+	FReply DuplicateAtPlayheadForTesting() { return DuplicateAtPlayhead(); }
+	FReply GoToClipForTesting() { return GoToClip(); }
+	FReply SetCameraCutForTesting() { return SetCameraCut(); }
+	void SetTemplateLibraryForTesting(UComposableCameraShotTemplateLibrary* Library) { SetTemplateLibrary(Library); }
+	TSharedRef<SWidget> BuildTemplateMenuForTesting() { return BuildTemplateMenu(); }
+	void PopulateTemplateMenuForTesting(FMenuBuilder& Menu) { PopulateTemplateMenu(Menu); }
+	FReply CreateTemplateDraftForTesting(int32 Index) { return CreateTemplateDraft(Index); }
+	FReply NewSequenceDraftForTesting() { return NewSequenceDraft(); }
 	TSharedPtr<SWidget> GetEditSubjectsForTesting() const;
 	TSharedPtr<SWidget> GetCreatePageForTesting() const { return CreatePageWidget; }
 	TSharedPtr<SWidget> GetSubjectCardForTesting(int32 Index) const
@@ -72,8 +87,10 @@ public:
 	TSharedPtr<SShotEditorParameterPanel> GetFollowPanelForTesting() const { return FollowPanel; }
 #endif
 private:
+#if !WITH_DEV_AUTOMATION_TESTS
 	enum class EPage : uint8 { Create, Edit, Sequence, Presets, Advanced };
 	enum class EEditSection : uint8 { Follow, LookAt, Lens, Motion, Subjects };
+#endif
 	TSharedPtr<FComposableCameraShotAuthoringSession> Session;
 	TSharedPtr<SWidget> AdvancedContent;
 	TSharedPtr<SWidget> InstanceContent;

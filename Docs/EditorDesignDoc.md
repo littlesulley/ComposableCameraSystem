@@ -887,7 +887,8 @@ Current behavior:
 
 - Preview compatibility: the authoring layout retains the original
   `SShotEditorViewport` and `FComposableCameraShotEditorViewportClient` (split
-  across `ComposableCameraShotEditorViewportClient.cpp` for lifecycle/proxies/solver,
+  across `ComposableCameraShotEditorViewportClient.cpp` for lifecycle/tick/reverse-solve,
+  `ComposableCameraShotEditorViewportProxies.cpp` for proxy spawning and solver camera driving,
   `ComposableCameraShotEditorViewportOverlay.cpp` for 2D Canvas HUD and framing
   handles, and `ComposableCameraShotEditorViewportGizmos.cpp` for 3D subject
   guides and interactive drag gestures).

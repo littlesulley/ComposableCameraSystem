@@ -341,23 +341,23 @@ bool FCameraInstanceGenericDraftTest::RunTest(const FString&)
 	const int32 TracksBefore = Scene->GetTracks().Num();
 	TStrongObjectPtr<UComposableCameraTypeAsset> Type(MakeGenericDraftType());
 	const auto Root = SNew(SShotEditorRoot).PersistViewState(false);
-	const auto Session = Root->AuthoringSession;
-	const auto Panel = Root->AuthoringPanel;
+	const auto Session = Root->GetAuthoringSession();
+	const auto Panel = Root->GetAuthoringPanel();
 	FString Error;
 	TestFalse(TEXT("Ordinary offline drafts are outside first scope"), Session->StartTypeDraft(Type.Get(), nullptr, Error));
 	// Anchor the shared Create page to this fixture, even when a user's other
 	// Sequencer tabs are open. The production Create button then replaces it.
 	if (!Session->StartSequenceDraft(Sequencer, Error)) return false;
-	Panel->SelectedType = Type.Get();
-	Panel->CreateTypeDraft(); Root->Tick(FGeometry(), 0., 0.f); Panel->Tick(FGeometry(), 0., 0.f);
+	Panel->SetSelectedTypeForTesting(Type.Get());
+	Panel->CreateTypeDraftForTesting(); Root->Tick(FGeometry(), 0., 0.f); Panel->Tick(FGeometry(), 0., 0.f);
 	if (!TestTrue(TEXT("Production Create uses the shared draft session"), Session->IsSequenceDraft() && Session->IsGenericInstance())) return false;
 	TestNull(TEXT("Generic draft has no fabricated Shot"), Session->GetShot());
 	TestNull(TEXT("Required Actor missing withholds output"), Session->GetOutputCamera());
-	TestTrue(TEXT("Shared Edit opens real Actor inputs"), Panel->ActivePage == SShotEditorAuthoringPanel::EPage::Edit && Panel->GenericInputs.Contains(TEXT("Parameters.Subject")));
+	TestTrue(TEXT("Shared Edit opens real Actor inputs"), Panel->IsOnEditPageForTesting() && Panel->GetGenericInputsForTesting().Contains(TEXT("Parameters.Subject")));
 	const auto InspectInput = [&]() { return ComposableCameraSystem::ShotSubjectBinding::Inspect(*Session, TEXT("Parameters.Subject"), INDEX_NONE, AActor::StaticClass(), true); };
 	TestTrue(TEXT("Input diagnostic distinguishes required unbound"), InspectInput().Status == EShotSubjectBindingStatus::RequiredUnbound);
 	TestTrue(TEXT("Optional unbound is not an error"), ComposableCameraSystem::ShotSubjectBinding::Inspect(*Session, TEXT("Parameters.Subject"), INDEX_NONE, AActor::StaticClass(), false).Status == EShotSubjectBindingStatus::Unbound);
-	const auto Picker = FindGenericWidget<SShotEditorSubjectPicker>(Panel->GenericSubjectRows.ToSharedRef(), TEXT("SShotEditorSubjectPicker"));
+	const auto Picker = FindGenericWidget<SShotEditorSubjectPicker>(Panel->GetGenericSubjectRowsForTesting().ToSharedRef(), TEXT("SShotEditorSubjectPicker"));
 	if (!Picker) return false;
 	TestTrue(TEXT("Picker lists binding metadata"), GenericMenuHasText(Picker->BuildMenuForTesting(), TEXT("Generic Draft Hero")));
 	TestTrue(TEXT("Picker binds real exposed input"), Picker->ChooseBindingForTesting(Subject)); Session->Tick();

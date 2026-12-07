@@ -2275,9 +2275,14 @@ Rules:
   `UComposableCameraTransitionBase::OnTransitionRetired()`, or
   `!IsGarbageCollecting()` guards instead.
 - All runtime debug HUD/overlay TUs (`ComposableCameraDebugPanel.cpp`,
+  `ComposableCameraDebugPanelStackAndPose.cpp`, `ComposableCameraDebugPanelInspectors.cpp`,
   `ComposableCameraShotZoneOverlay.cpp`, `ComposableCameraDebugDumpCommands.cpp`)
   must be wrapped in `#if !UE_BUILD_SHIPPING`; `Slate`, `SlateCore`, and
   `ApplicationCore` belong only in non-Shipping `PrivateDependencyModuleNames`.
+- Do NOT proliferate `friend class F*Test;` declarations in editor headers to reach
+  private widget/EdMode state. Prefer narrow `#if WITH_DEV_AUTOMATION_TESTS` accessors
+  or a test-only subclass harness (e.g., `FTestableMeshLayerEdMode` over `protected:`
+  state in `Private/Tests/ComposableCameraMeshLayerTestHarness.h`).
 - `TickNode(DeltaTime, CurrentCameraPose, OutCameraPose)` is frequently called
   with the same `FComposableCameraPose` lvalue for both parameters (`TickNode(dt, Pose, Pose)`).
   Keep the address-equality snapshot inside `TickNode` so `OnTickNode_Implementation`

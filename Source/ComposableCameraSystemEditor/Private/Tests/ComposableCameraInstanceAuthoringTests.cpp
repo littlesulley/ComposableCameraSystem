@@ -153,7 +153,7 @@ bool FCameraInstanceRenameTest::RunTest(const FString&)
 	F.Sequencer->ForceEvaluate();
 	const auto Root = SNew(SShotEditorRoot).PersistViewState(false);
 	Root->SetActiveShot(&F.Track->Instance->Shot, F.Track->Instance);
-	const auto Header = Root->HostNameLabel;
+	const auto Header = Root->GetHostNameLabelForTesting();
 	const auto Rename = [&](const TCHAR* Name)
 	{
 		const auto View = F.Sequencer->GetViewModel();
@@ -168,7 +168,7 @@ bool FCameraInstanceRenameTest::RunTest(const FString&)
 	if (!Rename(TEXT("Renamed Shot"))) return false;
 	TestEqual(TEXT("Native Rename is immediately visible in LS"), Scene->GetObjectDisplayName(Binding).ToString(), FString(TEXT("Renamed Shot")));
 	TestTrue(TEXT("Already-open Shot Editor updates its header"), Header->GetText().ToString().Contains(TEXT("Renamed Shot")));
-	TestTrue(TEXT("Rename retains the existing header widget"), Root->HostNameLabel == Header);
+	TestTrue(TEXT("Rename retains the existing header widget"), Root->GetHostNameLabelForTesting() == Header);
 	TFunction<bool(TSharedRef<SWidget>)> MenuHasRenamedLabel;
 	MenuHasRenamedLabel = [&](TSharedRef<SWidget> Widget)
 	{
@@ -262,14 +262,14 @@ bool FCameraInstanceClipActionsTest::RunTest(const FString&)
 	TestFalse(TEXT("Source parameters are inactive outside its intervals"), Session->CanEdit());
 	TestTrue(TEXT("Go and Duplicate still work outside source activation"), Go->IsEnabled() && Duplicate->IsEnabled());
 	TestTrue(TEXT("Cut action remains available outside source activation"), CutAction->IsEnabled());
-	Panel->SetCameraCut();
+	Panel->SetCameraCutForTesting();
 	TestTrue(TEXT("Production Cut action uses displayed first Activation"), F.Track->ManagedCut && F.Track->ManagedCut->GetRange() == F.Activation->GetRange());
-	Panel->GoToClip();
+	Panel->GoToClipForTesting();
 	TArray<UMovieSceneSection*> Selected; F.Sequencer->GetSelectedSections(Selected);
 	TestTrue(TEXT("Go selects the bound clip"), Selected.Contains(F.Activation));
 	TestEqual(TEXT("Go does not move the playhead"), F.Sequencer->GetLocalTime().Time.FloorToFrame().Value, 500);
 	const int32 OriginalBindings = Scene->GetBindings().Num();
-	Panel->DuplicateAtPlayhead();
+	Panel->DuplicateAtPlayheadForTesting();
 	auto* Copy = Session->GetInstanceTrack();
 	if (!TestTrue(TEXT("Duplicate transfers the editor to an independent instance"), Copy && Copy != F.Track)) return false;
 	const FGuid CopyBinding = Copy->FindObjectBindingGuid();
@@ -544,12 +544,12 @@ bool FCameraInstanceScrubTest::RunTest(const FString&)
 	const auto Root = SNew(SShotEditorRoot).PersistViewState(false);
 	Root->SetActiveShot(&F.Track->Instance->Shot, F.Track->Instance);
 	Root->Tick(FGeometry(), 0., 0.f);
-	Root->AuthoringPanel->Tick(FGeometry(), 0., 0.f);
+	Root->GetAuthoringPanel()->Tick(FGeometry(), 0., 0.f);
 	TArray<TSharedPtr<SShotEditorParameterPanel>> Panels;
-	Root->AuthoringPanel->GetEditParameterPanelsForTesting(Panels);
+	Root->GetAuthoringPanel()->GetEditParameterPanelsForTesting(Panels);
 	if (Panels.Num() != 4) return false;
 	const auto Lens = Panels[2];
-	const auto Subject = Root->AuthoringPanel->GetSubjectPanelForTesting(0);
+	const auto Subject = Root->GetAuthoringPanel()->GetSubjectPanelForTesting(0);
 	if (!Lens || !Subject) return false;
 	Panels.Add(Subject);
 	const auto Pump = [&]()
@@ -558,7 +558,7 @@ bool FCameraInstanceScrubTest::RunTest(const FString&)
 		{
 			Root->Tick(FGeometry(), 0., 0.f);
 			FTickableEditorObject::TickObjects(0.f);
-			Root->AuthoringPanel->Tick(FGeometry(), 0., 0.f);
+			Root->GetAuthoringPanel()->Tick(FGeometry(), 0., 0.f);
 			for (const auto& Panel : Panels) Panel->Tick(FGeometry(), 0., 0.f);
 		}
 	};
@@ -570,7 +570,7 @@ bool FCameraInstanceScrubTest::RunTest(const FString&)
 	const TSharedPtr<IPropertyHandle> NativeFOV = *Handle;
 	const auto FOVRow = Lens->RevealProperty(TEXT("Lens.ManualFOV"));
 	if (!TestTrue(TEXT("Native FOV row exists"), FOVRow.IsValid())) return false;
-	const auto* Targets = Root->AuthoringSession->GetShot()->Targets.GetData();
+	const auto* Targets = Root->GetAuthoringSession()->GetShot()->Targets.GetData();
 	for (int32 Step = 0; Step <= 20; ++Step)
 	{
 		const int32 Frame = Step <= 10 ? Step : 20 - Step;
@@ -578,22 +578,22 @@ bool FCameraInstanceScrubTest::RunTest(const FString&)
 		float DisplayedFOV = 0.f;
 		TestTrue(TEXT("Retained native FOV handle is readable"), NativeFOV->GetValue(DisplayedFOV) == FPropertyAccess::Success);
 		TestEqual(TEXT("Native control reads the current sample"), DisplayedFOV, 40.f + 4.f * Frame);
-		TestTrue(TEXT("Seeking retains Subject storage"), Root->AuthoringSession->GetShot()->Targets.GetData() == Targets);
+		TestTrue(TEXT("Seeking retains Subject storage"), Root->GetAuthoringSession()->GetShot()->Targets.GetData() == Targets);
 		TestTrue(TEXT("Seeking retains the same native row"), Lens->RevealProperty(TEXT("Lens.ManualFOV")) == FOVRow);
 		for (int32 Index = 0; Index < Panels.Num(); ++Index)
 			TestEqual(TEXT("Seeking never rebuilds parameter controls"), Panels[Index]->GetRebuildCountForTesting(), RebuildCounts[Index]);
-		TestTrue(TEXT("Inactive Subject binding survives sampling"), Root->AuthoringSession->GetTargetBinding(0).GetGuid() == SubjectBinding);
+		TestTrue(TEXT("Inactive Subject binding survives sampling"), Root->GetAuthoringSession()->GetTargetBinding(0).GetGuid() == SubjectBinding);
 	}
 	F.Sequencer->SetLocalTimeDirectly(FFrameTime(20)); Pump();
-	TestEqual(TEXT("A parameter gap restores the authored default"), Root->AuthoringSession->GetShot()->Lens.ManualFOV, 50.f);
+	TestEqual(TEXT("A parameter gap restores the authored default"), Root->GetAuthoringSession()->GetShot()->Lens.ManualFOV, 50.f);
 	F.Sequencer->SetLocalTimeDirectly(FFrameTime(5)); Pump();
-	Root->AuthoringSession->BeginEdit(NSLOCTEXT("CameraInstanceTest", "ScrubPending", "Preview FOV"));
-	Root->AuthoringSession->GetShot()->Lens.ManualFOV = 95.f;
-	Root->AuthoringSession->Changed(); Root->AuthoringSession->EndEdit();
+	Root->GetAuthoringSession()->BeginEdit(NSLOCTEXT("CameraInstanceTest", "ScrubPending", "Preview FOV"));
+	Root->GetAuthoringSession()->GetShot()->Lens.ManualFOV = 95.f;
+	Root->GetAuthoringSession()->Changed(); Root->GetAuthoringSession()->EndEdit();
 	const auto Pending = FComposableCameraInstanceEditorSession::ReadEditorValue(Section, Parameter->Input);
 	TestTrue(TEXT("Manual keying can still capture a pending sample"), Pending.IsSet() && Pending.GetValue() == 95.0);
 	F.Sequencer->SetLocalTimeDirectly(FFrameTime(6)); Pump();
-	TestEqual(TEXT("Seeking discards pending values without altering keys"), Root->AuthoringSession->GetShot()->Lens.ManualFOV, 64.f);
+	TestEqual(TEXT("Seeking discards pending values without altering keys"), Root->GetAuthoringSession()->GetShot()->Lens.ManualFOV, 64.f);
 	for (int32 Index = 0; Index < Panels.Num(); ++Index)
 		TestEqual(TEXT("Pending preview/seek retains native controls"), Panels[Index]->GetRebuildCountForTesting(), RebuildCounts[Index]);
 
@@ -606,12 +606,12 @@ bool FCameraInstanceScrubTest::RunTest(const FString&)
 		F.Track->MarkAsChanged();
 	}
 	Pump();
-	TestEqual(TEXT("Structural refresh samples the new Subject array"), Root->AuthoringSession->GetShot()->Targets.Num(), 3);
+	TestEqual(TEXT("Structural refresh samples the new Subject array"), Root->GetAuthoringSession()->GetShot()->Targets.Num(), 3);
 	TestTrue(TEXT("Structural refresh regenerates native handles"), Lens->GetRebuildCountForTesting() > RebuildCounts[2]);
 	TestTrue(TEXT("Subject append can undo"), GEditor->UndoTransaction()); Pump();
-	TestEqual(TEXT("Undo restores the Subject layout"), Root->AuthoringSession->GetShot()->Targets.Num(), 2);
+	TestEqual(TEXT("Undo restores the Subject layout"), Root->GetAuthoringSession()->GetShot()->Targets.Num(), 2);
 	TestTrue(TEXT("Subject append can redo"), GEditor->RedoTransaction()); Pump();
-	TestEqual(TEXT("Redo restores the appended Subject"), Root->AuthoringSession->GetShot()->Targets.Num(), 3);
+	TestEqual(TEXT("Redo restores the appended Subject"), Root->GetAuthoringSession()->GetShot()->Targets.Num(), 3);
 	return true;
 }
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCameraInstanceManualKeyTest,

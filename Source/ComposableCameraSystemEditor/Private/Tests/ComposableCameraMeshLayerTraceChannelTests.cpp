@@ -2,7 +2,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
-#include "MeshCamera/ComposableCameraMeshLayerEdMode.h"
+#include "Tests/ComposableCameraMeshLayerTestHarness.h"
 #include "MeshCamera/ComposableCameraMeshLayerToolSettings.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceStorageActor.h"
 #include "MeshCamera/ComposableCameraMeshWorldSubsystem.h"
@@ -131,7 +131,7 @@ bool FComposableCameraMeshLayerTraceChannelTest::RunTest(const FString&)
 		if (!TestNotNull(TEXT("Visibility floor exists"), Lower)
 			|| !TestNotNull(TEXT("Visibility-ignoring custom floor exists"), Upper)) { return false; }
 		FMeshLayerTraceModeTools Owner(*World);
-		FComposableCameraMeshLayerEdMode Mode;
+		FTestableMeshLayerEdMode Mode;
 		Mode.Owner = &Owner;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		Mode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();
@@ -252,7 +252,7 @@ bool FComposableCameraMeshUnevenBrushTest::RunTest(const FString&)
 		Mesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly); Mesh->SetCollisionResponseToAllChannels(ECR_Ignore);
 		Mesh->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block); Mesh->RegisterComponent();
 		FMeshLayerTraceModeTools Owner(*World);
-		FComposableCameraMeshLayerEdMode Mode;
+		FTestableMeshLayerEdMode Mode;
 		Mode.Owner = &Owner;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>();
 		Mode.Settings->Layers.SetNum(1); Mode.Settings->NormalizeLayers();
@@ -291,7 +291,7 @@ bool FComposableCameraMeshUnevenBrushTest::RunTest(const FString&)
 		UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
 		if (!TestNotNull(TEXT("Stair cube mesh loads"), Cube)
 			|| !TestTrue(TEXT("Three separate real stair collision components exist"), AddMeshLayerStairFloors(*World, *Cube))) { return false; }
-		FComposableCameraMeshLayerEdMode StairMode; StairMode.Owner = &Owner; StairMode.TargetLevel = World->PersistentLevel;
+		FTestableMeshLayerEdMode StairMode; StairMode.Owner = &Owner; StairMode.TargetLevel = World->PersistentLevel;
 		StairMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		StairMode.Settings->Layers.AddDefaulted(); StairMode.Settings->NormalizeLayers();
 		StairMode.Settings->BrushRadius = 90; StairMode.Settings->ProjectionDistance = 100;
@@ -325,7 +325,7 @@ bool FComposableCameraMeshUnevenBrushTest::RunTest(const FString&)
 		{
 			// The last tread ends at X=150. A radius-30 stamp centered at X=140
 			// has both supported samples and real misses, independently of the step seam repair.
-			FComposableCameraMeshLayerEdMode PartialMode; PartialMode.Owner = &Owner; PartialMode.TargetLevel = World->PersistentLevel;
+			FTestableMeshLayerEdMode PartialMode; PartialMode.Owner = &Owner; PartialMode.TargetLevel = World->PersistentLevel;
 			PartialMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 			PartialMode.Settings->Layers.AddDefaulted(); PartialMode.Settings->NormalizeLayers();
 			PartialMode.Settings->BrushRadius = 30; PartialMode.Settings->ProjectionDistance = 100;
@@ -350,7 +350,7 @@ bool FComposableCameraMeshUnevenBrushTest::RunTest(const FString&)
 			TestTrue(TEXT("Budgeted partial Brush retains its supported geometry"), PartialMode.Settings->WorkingData.IsConsistent()
 				&& !PartialMode.Settings->WorkingData.Indices.IsEmpty());
 			TestFalse(TEXT("Budgeted partial Brush preserves a visible partial-surface warning"), PartialMode.ShapeFeedback.IsEmpty());
-			FComposableCameraMeshLayerEdMode LegacyPartial; LegacyPartial.Owner = &Owner;
+			FTestableMeshLayerEdMode LegacyPartial; LegacyPartial.Owner = &Owner;
 			LegacyPartial.Settings = NewObject<UComposableCameraMeshLayerToolSettings>();
 			LegacyPartial.Settings->Layers = PartialMode.Settings->Layers;
 			LegacyPartial.Settings->BrushRadius = 30; LegacyPartial.Settings->ProjectionDistance = 100;

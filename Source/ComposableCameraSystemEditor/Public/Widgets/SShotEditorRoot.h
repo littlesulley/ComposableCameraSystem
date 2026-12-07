@@ -47,12 +47,6 @@ class COMPOSABLECAMERASYSTEMEDITOR_API SShotEditorRoot: public SCompoundWidget, 
 	 // listeners (graph-node refresh, etc.) work.
 {
 public:
-#if WITH_DEV_AUTOMATION_TESTS
-	friend class FShotEditorActionableDiagnosticsTest;
-	friend class FCameraInstanceScrubTest;
-	friend class FCameraInstanceRenameTest;
-	friend class FCameraInstanceGenericDraftTest;
-#endif
 	SLATE_BEGIN_ARGS(SShotEditorRoot) : _PersistViewState(true) {}
 		SLATE_ARGUMENT(bool, PersistViewState)
 	SLATE_END_ARGS()
@@ -64,6 +58,15 @@ public:
 	 * by editor-side customizations that need the Section / ShotAsset
 	 * context the IStructureDetailsView's `FStructOnScope` doesn't carry. */
 	UObject* GetActiveHost() const { return ActiveHost.Get(); }
+	TSharedPtr<FComposableCameraShotAuthoringSession> GetAuthoringSession() const { return AuthoringSession; }
+	TSharedPtr<SShotEditorAuthoringPanel> GetAuthoringPanel() const { return AuthoringPanel; }
+	TSharedPtr<SShotEditorViewport> GetViewport() const { return Viewport; }
+	TSharedRef<SWidget> BuildHistoryMenu();
+	EVisibility GetStatusBarVisibility() const;
+	bool CanRevealDiagnostic() const;
+#if WITH_DEV_AUTOMATION_TESTS
+	TSharedPtr<STextBlock> GetHostNameLabelForTesting() const { return HostNameLabel; }
+#endif
 
 	/**
 	 * Bind the editor to a specific Shot owned by HostObject. Triggers
@@ -198,11 +201,6 @@ private:
 	 * empty placeholder when no LevelSequence is resolved. */
 	TSharedRef<SWidget> BuildLSShotsMenu();
 
-	/** Build the dropdown menu listing the last 20 hosts the Shot Editor
-	 * was bound to (most-recent-first). Stale entries (host GC'd) render
-	 * in the muted style and are non-interactive. */
-	TSharedRef<SWidget> BuildHistoryMenu();
-
 	/** Visibility predicate for `LSShotsCombo` - `EVisibility::Visible` when
 	 * ActiveHost belongs to a `UMovieSceneComposableCameraInstanceTrack`. */
 	EVisibility GetLSShotsComboVisibility() const;
@@ -229,13 +227,11 @@ private:
 	TSharedRef<class SWidget> BuildHeaderArea();
 	TSharedRef<class SWidget> BuildTopBar();
 	TSharedRef<class SWidget> BuildStatusBar();
-	EVisibility GetStatusBarVisibility() const;
 	EVisibility GetStatusBarFreeExitActionsVisibility() const;
 	FSlateColor GetStatusBarBackgroundColor() const;
 	FSlateColor GetStatusBarTextColor() const;
 	FText GetStatusBarText() const;
 	EVisibility GetStatusBarDiagnosticActionVisibility() const;
-	bool CanRevealDiagnostic() const;
 	FReply OnRevealDiagnosticClicked();
 	FText GetFreeExitStatusSaveTooltip() const;
 	bool CanSaveFreeExitStatus() const;

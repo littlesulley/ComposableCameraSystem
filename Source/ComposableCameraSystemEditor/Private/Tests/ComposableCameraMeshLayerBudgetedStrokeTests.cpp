@@ -2,7 +2,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
-#include "MeshCamera/ComposableCameraMeshLayerEdMode.h"
+#include "Tests/ComposableCameraMeshLayerTestHarness.h"
 #include "MeshCamera/ComposableCameraMeshLayerShapes.h"
 #include "MeshCamera/ComposableCameraMeshLayerToolSettings.h"
 #include "MeshCamera/ComposableCameraMeshLayerEditPreview.h"
@@ -80,7 +80,7 @@ bool FComposableCameraMeshContinuousEraseTest::RunTest(const FString&)
 	if (!TestNotNull(TEXT("Erase fixture exists"), World)) { return false; }
 	const bool bResult = [this, World]()
 	{
-		FStrokeFixtureModeTools Owner(*World); FComposableCameraMeshLayerEdMode Mode; Mode.Owner = &Owner;
+		FStrokeFixtureModeTools Owner(*World); FTestableMeshLayerEdMode Mode; Mode.Owner = &Owner;
 		Mode.TargetLevel = World->PersistentLevel;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		Mode.Settings->Layers.SetNum(2); Mode.Settings->NormalizeLayers();
@@ -181,7 +181,7 @@ bool FComposableCameraMeshBudgetedStrokeTest::RunTest(const FString&)
 		Mesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly); Mesh->SetCollisionResponseToAllChannels(ECR_Ignore);
 		Mesh->SetCollisionResponseToChannel(ECC_Camera, ECR_Block); Mesh->RegisterComponent();
 		FStrokeFixtureModeTools Owner(*World);
-		FComposableCameraMeshLayerEdMode Mode, Reference;
+		FTestableMeshLayerEdMode Mode, Reference;
 		Mode.Owner = Reference.Owner = &Owner;
 		Mode.TargetLevel = Reference.TargetLevel = World->PersistentLevel;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);

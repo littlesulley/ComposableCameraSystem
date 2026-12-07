@@ -6,7 +6,7 @@
 #include "MeshCamera/ComposableCameraMeshLayerEditWork.h"
 #include "MeshCamera/ComposableCameraMeshLayerStrokeCoverage.h"
 #include "MeshCamera/ComposableCameraMeshLayerPreviewBuild.h"
-#include "MeshCamera/ComposableCameraMeshLayerEdMode.h"
+#include "Tests/ComposableCameraMeshLayerTestHarness.h"
 #include "MeshCamera/ComposableCameraMeshLayerShapes.h"
 #include "MeshCamera/ComposableCameraMeshLayerToolSettings.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
@@ -176,7 +176,7 @@ bool FComposableCameraMeshSavePreparationTest::RunTest(const FString&)
 	if (!TestNotNull(TEXT("Save fixture exists"), World)) { return false; }
 	const bool bResult = [this, World]()
 	{
-		FComposableCameraMeshLayerEdMode Mode; Mode.TargetLevel = World->PersistentLevel;
+		FTestableMeshLayerEdMode Mode; Mode.TargetLevel = World->PersistentLevel;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>();
 		Mode.Settings->Layers.SetNum(2); Mode.Settings->NormalizeLayers();
 		const FGuid LayerId = Mode.Settings->Layers[0].LayerId;
@@ -332,7 +332,7 @@ bool FComposableCameraMeshRealtimeEditingTest::RunTest(const FString&)
 	if (!TestNotNull(TEXT("Fixture exists"), World)) { return false; }
 	const bool bResult = [this, World]()
 	{
-		FRealtimeFixtureModeTools Owner(*World); FComposableCameraMeshLayerEdMode Mode; Mode.Owner = &Owner;
+		FRealtimeFixtureModeTools Owner(*World); FTestableMeshLayerEdMode Mode; Mode.Owner = &Owner;
 		Mode.TargetLevel = World->PersistentLevel;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		Mode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();
@@ -435,7 +435,7 @@ bool FComposableCameraMeshRealtimeEditingTest::RunTest(const FString&)
 			&& FMath::IsNearlyEqual(RealtimeActorArea(*Mode.EditPreview), 1600.0, 0.01));
 		// A stable-grid move must update its two footprints without rebuilding the
 		// intervening document. The old footprint lies wholly outside final bounds.
-		FComposableCameraMeshLayerEdMode MoveMode; MoveMode.Owner = &Owner; MoveMode.TargetLevel = World->PersistentLevel;
+		FTestableMeshLayerEdMode MoveMode; MoveMode.Owner = &Owner; MoveMode.TargetLevel = World->PersistentLevel;
 		MoveMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		MoveMode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();
 		MoveMode.Settings->Layers.AddDefaulted(); MoveMode.Settings->NormalizeLayers();
@@ -522,7 +522,7 @@ bool FComposableCameraMeshRealtimeEditingTest::RunTest(const FString&)
 		{
 			const bool bDeleteOtherShape = Interleaving != 0;
 			const bool bDeferDeleteCoverage = Interleaving == 2;
-			FComposableCameraMeshLayerEdMode RetagMode; RetagMode.Owner = &Owner; RetagMode.TargetLevel = World->PersistentLevel;
+			FTestableMeshLayerEdMode RetagMode; RetagMode.Owner = &Owner; RetagMode.TargetLevel = World->PersistentLevel;
 			RetagMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 			RetagMode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();
 			RetagMode.Settings->Layers.AddDefaulted(); RetagMode.Settings->NormalizeLayers();
@@ -665,7 +665,7 @@ bool FComposableCameraMeshResidentLoadingTest::RunTest(const FString&)
 	if (!TestNotNull(TEXT("Resident fixture exists"), World)) { return false; }
 	const bool bResult = [this, World]()
 	{
-		FRealtimeFixtureModeTools Owner(*World); FComposableCameraMeshLayerEdMode Mode; Mode.Owner = &Owner;
+		FRealtimeFixtureModeTools Owner(*World); FTestableMeshLayerEdMode Mode; Mode.Owner = &Owner;
 		Mode.TargetLevel = World->PersistentLevel;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		Mode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();

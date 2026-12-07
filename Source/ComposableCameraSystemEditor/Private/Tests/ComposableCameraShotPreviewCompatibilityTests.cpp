@@ -82,7 +82,7 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 		const float BeforeRoll = Shot.Roll;
 		Client->StartRollDrag();
 		TestTrue(TEXT("Compose and Inspect retain authored Roll gesture"), Client->IsEditingGesture());
-		const int32 StartX = Client->RollDragLastMouseX;
+		const int32 StartX = Client->GetRollDragLastMouseXForTesting();
 		Client->ApplyRollDrag(StartX + 10); Client->ApplyRollDrag(StartX + 20);
 		TestEqual(TEXT("Roll retains native half-degree per pixel behavior"), Shot.Roll, BeforeRoll + 10.f);
 		TestEqual(TEXT("Live Roll sends no host commit"), Commits, 0);
@@ -110,8 +110,8 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 	// Real scene rendering, native orbit/pan/dolly and keyboard routing need an attached editor window.
 	for (const bool bLevelWorld : { false, true })
 	{
-		Client->bUseLevelWorld = bLevelWorld;
-		Client->SetMode(EShotEditorMode::Drag); Client->bHasCachedPriorPose = false;
+		Client->SetUseLevelWorldForTesting(bLevelWorld);
+		Client->SetMode(EShotEditorMode::Drag); Client->ResetCachedPriorPoseForTesting();
 		Client->RunSolverAndDriveCamera(0.f);
 		const FVector SolvedPosition = Client->GetViewLocation();
 		TestTrue(TEXT("Compose solves fixed world anchor"), !SolvedPosition.IsZero());
@@ -124,8 +124,8 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 			&& FMath::IsNearlyEqual(Client->GetViewRotation().Pitch, 5.));
 		TestEqual(TEXT("Inspect keeps authored Roll live"), float(Client->GetViewRotation().Roll), Shot.Roll);
 		TestEqual(TEXT("Inspect keeps FOV live"), Client->ViewFOV, Shot.Lens.ManualFOV);
-		TestEqual(TEXT("Inspect keeps focus live"), Client->CachedFocusDistance, Shot.Focus.ManualDistance);
-		TestEqual(TEXT("Inspect keeps aperture live"), Client->CachedAperture, Shot.Lens.Aperture);
+		TestEqual(TEXT("Inspect keeps focus live"), Client->GetCachedFocusDistanceForTesting(), Shot.Focus.ManualDistance);
+		TestEqual(TEXT("Inspect keeps aperture live"), Client->GetCachedApertureForTesting(), Shot.Lens.Aperture);
 		Client->ResetViewToShot();
 		TestTrue(TEXT("Reset restores solved position"), Client->GetViewLocation().Equals(SolvedPosition, .01));
 		TestTrue(TEXT("Reset retains Inspect mode"), Client->GetMode() == EShotEditorMode::Free);
@@ -136,7 +136,7 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 	SavedRotation.Roll = Shot.Roll;
 	Client->SetViewRotation(SavedRotation); Client->ViewFOV = 66.f;
 	TestTrue(TEXT("Inspect can save camera pose back to Shot"), Client->ReverseSolveCurrentCameraToShot());
-	Client->SetMode(EShotEditorMode::Drag); Client->bHasCachedPriorPose = false;
+	Client->SetMode(EShotEditorMode::Drag); Client->ResetCachedPriorPoseForTesting();
 	Client->RunSolverAndDriveCamera(0.f);
 	TestTrue(TEXT("Reverse-solved orbit reproduces inspected position"), Client->GetViewLocation().Equals(SavedPosition, .01));
 	TestEqual(TEXT("Reverse-solve saves manual FOV"), Shot.Lens.ManualFOV, 66.f);
@@ -183,9 +183,9 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 		Section->SetIsLocked(false); Scene->SetReadOnly(false);
 	}
 	Client->SetMode(EShotEditorMode::Free); Client->StartRollDrag();
-	Client->ApplyRollDrag(Client->RollDragLastMouseX + 20);
+	Client->ApplyRollDrag(Client->GetRollDragLastMouseXForTesting() + 20);
 	const float BeforeLock = LiveShot->Roll;
-	Section->SetIsLocked(true); Client->ApplyRollDrag(Client->RollDragLastMouseX + 20);
+	Section->SetIsLocked(true); Client->ApplyRollDrag(Client->GetRollDragLastMouseXForTesting() + 20);
 	TestFalse(TEXT("Lock during capture closes writer"), Client->IsEditingGesture());
 	TestEqual(TEXT("Lock during capture prevents next write"), LiveShot->Roll, BeforeLock);
 	Section->SetIsLocked(false);
@@ -194,13 +194,13 @@ bool FShotEditorPreviewCompatibilityTest::RunTest(const FString&)
 	LiveShot = Session->GetShot();
 	TestEqual(TEXT("Partial gesture Undo restores previous Roll"), LiveShot->Roll, LockedRoll);
 	Client->SetMode(EShotEditorMode::Drag); Client->StartRollDrag();
-	Client->ApplyRollDrag(Client->RollDragLastMouseX + 10);
+	Client->ApplyRollDrag(Client->GetRollDragLastMouseXForTesting() + 10);
 	Section->SetIsLocked(true);
 	TestTrue(TEXT("Release immediately after lock is handled"), Mouse(EKeys::RightMouseButton, IE_Released));
 	TestFalse(TEXT("Read-only guard does not trap capture"), Client->IsEditingGesture());
 	Section->SetIsLocked(false);
-	Client->StartRollDrag(); Client->ActiveHost.Reset();
-	Client->ApplyRollDrag(Client->RollDragLastMouseX + 20);
+	Client->StartRollDrag(); Client->ResetActiveHostForTesting();
+	Client->ApplyRollDrag(Client->GetRollDragLastMouseXForTesting() + 20);
 	TestFalse(TEXT("Lost host cancels captured Roll"), Client->IsEditingGesture());
 	return true;
 }

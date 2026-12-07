@@ -3,7 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "MeshCamera/ComposableCameraMeshLayerEditPreview.h"
-#include "MeshCamera/ComposableCameraMeshLayerEdMode.h"
+#include "Tests/ComposableCameraMeshLayerTestHarness.h"
 #include "MeshCamera/ComposableCameraMeshLayerDocumentBuild.h"
 #include "MeshCamera/ComposableCameraMeshLayerAuthoringIndex.h"
 #include "MeshCamera/ComposableCameraMeshLayerStrokeCoverage.h"
@@ -259,7 +259,7 @@ bool FComposableCameraMeshEditPreviewInvalidationTest::RunTest(const FString&)
 	UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
 	const bool bResult = [this, World]()
 	{
-		FComposableCameraMeshLayerEdMode Mode;
+		FTestableMeshLayerEdMode Mode;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(); Mode.Settings->Layers.AddDefaulted();
 		Mode.Settings->NormalizeLayers();
 		Mode.TargetLevel = World->PersistentLevel;
@@ -318,7 +318,7 @@ bool FComposableCameraMeshEditPreviewInvalidationTest::RunTest(const FString&)
 					Package->SetDirtyFlag(Dirty);
 				}
 			} Restore{Views[0], Views[1], Views[0]->bNeedsRedraw, Views[1]->bNeedsRedraw, Package, Package->IsDirty()};
-			FComposableCameraMeshLayerEdMode ViewportMode;
+			FTestableMeshLayerEdMode ViewportMode;
 			ViewportMode.TargetLevel = Views[0]->GetWorld()->GetCurrentLevel();
 			ViewportMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>();
 			ViewportMode.Settings->Layers.AddDefaulted(); ViewportMode.Settings->NormalizeLayers();
@@ -535,7 +535,7 @@ bool FComposableCameraMeshDocumentPreviewTest::RunTest(const FString&)
 	const bool bResult = [this, World]()
 	{
 		if (!TestNotNull(TEXT("Restoration fixture material exists"), GEngine ? GEngine->GeomMaterial.Get() : nullptr)) { return false; }
-		FComposableCameraMeshLayerEdMode Mode;
+		FTestableMeshLayerEdMode Mode;
 		Mode.TargetLevel = World->PersistentLevel;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		Mode.Settings->Layers.AddDefaulted(); Mode.Settings->Layers.AddDefaulted(); Mode.Settings->NormalizeLayers();
@@ -817,7 +817,7 @@ bool FComposableCameraMeshRestorationDisplayTest::RunTest(const FString&)
 	if (!TestNotNull(TEXT("Restoration display fixture World exists"), World)) { return false; }
 	const bool bResult = [this, World]()
 	{
-		FComposableCameraMeshLayerEdMode Mode; Mode.TargetLevel = World->PersistentLevel;
+		FTestableMeshLayerEdMode Mode; Mode.TargetLevel = World->PersistentLevel;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		Mode.Settings->Layers.SetNum(2); Mode.Settings->NormalizeLayers();
 		AddEditPreviewTriangle(Mode.Settings->WorkingData, Mode.Settings->Layers[0].LayerId, 0);
@@ -904,7 +904,7 @@ bool FComposableCameraMeshRestoredStrokeTest::RunTest(const FString&)
 		Mesh->SetCollisionEnabled(ECollisionEnabled::QueryOnly); Mesh->SetCollisionResponseToAllChannels(ECR_Ignore);
 		Mesh->SetCollisionResponseToChannel(ECC_Camera, ECR_Block); Mesh->RegisterComponent();
 		FRestoredStrokeFixtureModeTools Owner(*World);
-		FComposableCameraMeshLayerEdMode Mode; Mode.Owner = &Owner; Mode.TargetLevel = World->PersistentLevel;
+		FTestableMeshLayerEdMode Mode; Mode.Owner = &Owner; Mode.TargetLevel = World->PersistentLevel;
 		Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		Mode.Settings->Layers.SetNum(2); Mode.Settings->NormalizeLayers();
 		for (auto& Layer : Mode.Settings->Layers) { Layer.TraceChannel = ECC_Camera; }

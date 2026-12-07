@@ -74,7 +74,7 @@ bool FShotEditorSubjectGizmosTest::RunTest(const FString&)
 	Preview->SetAuthoringSession(Session); Preview->SetActiveShot(&Asset->Shot, Asset.Get());
 	const auto Client = Preview->GetClientForTesting();
 	if (!TestTrue(TEXT("Production viewport exists"), Client.IsValid() && Client->Viewport)) return false;
-	Client->bUseLevelWorld = false;
+	Client->SetUseLevelWorldForTesting(false);
 	FSubjectGeometry Geometry;
 	TestTrue(TEXT("Subject component geometry resolves"), Resolve(CurrentSubject().Target, Geometry));
 	FVector RuntimePoint; CurrentSubject().Target.ResolveWorldPoint(RuntimePoint);
@@ -83,7 +83,7 @@ bool FShotEditorSubjectGizmosTest::RunTest(const FString&)
 	TestTrue(TEXT("Heading basis matches selected component"), Geometry.BasisRotation.Equals(Component->GetComponentQuat()));
 	const auto Paint = [&]()
 	{
-		Client->bEffectiveShotCacheValid = false;
+		Client->InvalidateEffectiveShotCacheForTesting();
 		FSubjectGuidePDI PDI; Client->DrawSubjectGuides(&PDI);
 		return FIntPoint(PDI.Lines, PDI.Points);
 	};
@@ -116,7 +116,7 @@ bool FShotEditorSubjectGizmosTest::RunTest(const FString&)
 		FSceneView View(Options);
 		const auto PaintOrbitPoints = [&]()
 		{
-			Client->bEffectiveShotCacheValid = false;
+			Client->InvalidateEffectiveShotCacheForTesting();
 			FSubjectGuidePDI Native(&View), Actual(&View);
 			Client->FEditorViewportClient::Draw(&View, &Native);
 			Client->Draw(&View, &Actual);
@@ -139,7 +139,7 @@ bool FShotEditorSubjectGizmosTest::RunTest(const FString&)
 		Client->SetMode(EShotEditorMode::Drag);
 		Asset->Shot.Placement.PlacementAnchor = BeforeAnchor; Asset->Shot.Placement.Mode = BeforeMode;
 		Asset->Shot.Lens.FOVMode = BeforeFOVMode;
-		Client->bEffectiveShotCacheValid = false;
+		Client->InvalidateEffectiveShotCacheForTesting();
 		Authoring->SelectSubjectsForTesting();
 	}
 	const auto MakeHit = [&](auto Type, int32 AxisIndex = 0, float Sign = 1.f)
@@ -194,7 +194,7 @@ bool FShotEditorSubjectGizmosTest::RunTest(const FString&)
 	Commits = 0; Hit = MakeHit(EHandle::SubjectOffsetAxis);
 	Client->StartHandleDrag(Hit, 100, 100); Client->ApplyDragToShot(100, 100); Client->EndDrag();
 	TestEqual(TEXT("Click without movement produces no commit"), Commits, 0);
-	Client->CachedHandles.Reset(); Client->CachedHandles.Add(Hit);
+	Client->GetCachedHandlesForTesting().Reset(); Client->GetCachedHandlesForTesting().Add(Hit);
 	FComposableCameraShotEditorViewportClient::FHandleScreenPosCache Found;
 	TestTrue(TEXT("Subject handle participates in production hit testing"), Client->HitTestHandles(100, 100, Found));
 	Hit.SubjectRenderRect.Max += FIntPoint(1, 0);

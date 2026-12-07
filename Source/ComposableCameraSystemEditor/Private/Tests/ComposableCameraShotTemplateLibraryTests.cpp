@@ -141,13 +141,13 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	auto& Empty = Library->Shots.AddDefaulted_GetRef();
 	Empty.Name = TEXT("No Subjects"); Empty.Shot = EmptyAsset.Get();
 	Library->Shots.AddDefaulted_GetRef().Name = TEXT("Unassigned");
-	Panel->SetTemplateLibrary(Library.Get()); Panel->Tick(FGeometry(), 0., 0.f);
+	Panel->SetTemplateLibraryForTesting(Library.Get()); Panel->Tick(FGeometry(), 0., 0.f);
 	TestTrue(TEXT("Selecting library alone leaves current instance intact"), Session->GetHost() == Owner->Instance);
 	const auto Combo = FindTemplateWidget(Create, TEXT("ShotEditor.TemplateChoice"));
 	if (!TestTrue(TEXT("Templates use a native dropdown"), Combo && Combo->GetType() == FName(TEXT("SComboButton")))) return false;
 	TestFalse(TEXT("Create has no standalone template buttons"), FindTemplateWidget(Create, TEXT("ShotEditor.Template.0")).IsValid());
 	FMenuBuilder Choices(true, nullptr);
-	Panel->PopulateTemplateMenu(Choices);
+	Panel->PopulateTemplateMenuForTesting(Choices);
 	const auto ChoiceMenu = Choices.MakeWidget();
 	TestTrue(TEXT("Dropdown lists authored names"), TemplateHasText(ChoiceMenu, TEXT("Dialogue Pair")) && TemplateHasText(ChoiceMenu, TEXT("No Subjects")));
 	TArray<TSharedRef<const FMultiBlock>> EntryBlocks;
@@ -157,7 +157,7 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	Panel->SlatePrepass();
 	TestTrue(TEXT("Unassigned template remains visible for correction"), TemplateHasText(ChoiceMenu, TEXT("Unassigned (Missing Shot)")));
 	TestFalse(TEXT("Unassigned template is disabled"), EntryBlocks[2]->GetDirectActions().CanExecute());
-	Panel->CreateTemplateDraft(2);
+	Panel->CreateTemplateDraftForTesting(2);
 	TestTrue(TEXT("Missing reference cannot replace current instance"), Session->GetHost() == Owner->Instance);
 	TArray<FName> ChoiceOrder;
 	TFunction<void(const TSharedRef<SWidget>&)> CollectChoices;
@@ -182,7 +182,7 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	TestTrue(TEXT("Authored pivot is copied"), Session->GetShot()->Targets[0].Target.Offset.Equals(FVector(2, 3, 4)));
 	TestTrue(TEXT("Actor is assigned only after template creation"), Session->GetShot()->Targets[0].Target.Actor.IsNull());
 	TestFalse(TEXT("Old template Subject identity is not reused"), Session->GetShot()->Targets[0].SubjectId == PairAsset->Shot.Targets[0].SubjectId);
-	TestTrue(TEXT("Creation opens Edit Subjects"), Panel->ActivePage == SShotEditorAuthoringPanel::EPage::Edit && Session->bShowSubjectGuide);
+	TestTrue(TEXT("Creation opens Edit Subjects"), Panel->IsOnEditPageForTesting() && Session->bShowSubjectGuide);
 	TestEqual(TEXT("Existing instance is preserved"), Owner->Instance->Shot.Lens.ManualFOV, 31.f);
 	TestEqual(TEXT("Draft creates no output binding"), Scene->GetBindings().Num(), 2);
 	FString Error;
@@ -195,13 +195,13 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	if (!Created) return false;
 	TestEqual(TEXT("Template name becomes the LS instance name"), Scene->GetObjectDisplayName(Created->FindObjectBindingGuid()).ToString(), FString(TEXT("Dialogue Pair")));
 	TestEqual(TEXT("Dropped instance keeps template subject slots"), Created->Instance->Shot.Targets.Num(), 2);
-	Panel->NewSequenceDraft(); Panel->Tick(FGeometry(), 0., 0.f);
+	Panel->NewSequenceDraftForTesting(); Panel->Tick(FGeometry(), 0., 0.f);
 	TestTrue(TEXT("Empty draft clears the template selection"), TemplateHasText(Combo.ToSharedRef(), TEXT("Choose a Shot...")));
 	TestEqual(TEXT("Create Empty Shot ignores selected library"), Session->GetShot()->Targets.Num(), 0);
 	TestEqual(TEXT("Empty draft uses default FOV"), Session->GetShot()->Lens.ManualFOV, FComposableCameraShot().Lens.ManualFOV);
 	TestEqual(TEXT("Empty draft does not alter dropped instance"), Created->Instance->Shot.Targets.Num(), 2);
 	UObject* BeforeFailure = Session->GetHost();
-	Scene->SetReadOnly(true); Panel->CreateTemplateDraft(0);
+	Scene->SetReadOnly(true); Panel->CreateTemplateDraftForTesting(0);
 	TestTrue(TEXT("Read-only LS rejects creation without losing current source"), Session->GetHost() == BeforeFailure);
 	Scene->SetReadOnly(false);
 	{
@@ -210,9 +210,9 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 		FPropertyChangedEvent Event(nullptr, EPropertyChangeType::ValueSet); PairAsset->PostEditChangeProperty(Event);
 	}
 	Panel->Tick(FGeometry(), 0., 0.f);
-	TestTrue(TEXT("Referenced asset edits refresh dropdown counts"), TemplateHasText(Panel->BuildTemplateMenu(), TEXT("Dialogue Pair (3 Subjects)")));
+	TestTrue(TEXT("Referenced asset edits refresh dropdown counts"), TemplateHasText(Panel->BuildTemplateMenuForTesting(), TEXT("Dialogue Pair (3 Subjects)")));
 	TestEqual(TEXT("Editing referenced asset leaves an existing draft alone"), Session->GetShot()->Targets.Num(), 0);
-	Panel->CreateTemplateDraft(0); Panel->Tick(FGeometry(), 0., 0.f);
+	Panel->CreateTemplateDraftForTesting(0); Panel->Tick(FGeometry(), 0., 0.f);
 	TestEqual(TEXT("Next draft copies current asset configuration"), Session->GetShot()->Lens.ManualFOV, 65.f);
 	TestEqual(TEXT("Next draft copies current asset subject count"), Session->GetShot()->Targets.Num(), 3);
 	TestTrue(TEXT("Referenced asset edit undoes"), GEditor->UndoTransaction()); Panel->Tick(FGeometry(), 0., 0.f);
@@ -228,10 +228,10 @@ bool FShotEditorTemplateLibraryTest::RunTest(const FString&)
 	TestTrue(TEXT("Editing library refreshes names"), TemplateHasText(Create, TEXT("Renamed Pair")));
 	TestTrue(TEXT("Library rename undoes"), GEditor->UndoTransaction()); Panel->Tick(FGeometry(), 0., 0.f);
 	TestTrue(TEXT("Undo refreshes template choices"), TemplateHasText(Create, TEXT("Dialogue Pair")));
-	FMenuBuilder BeforeClear(true, nullptr); Panel->PopulateTemplateMenu(BeforeClear);
+	FMenuBuilder BeforeClear(true, nullptr); Panel->PopulateTemplateMenuForTesting(BeforeClear);
 	const FUIAction StaleChoice = BeforeClear.GetMultiBox()->GetBlocks()[0]->GetDirectActions();
 	UObject* BeforeClearHost = Session->GetHost();
-	Panel->SetTemplateLibrary(nullptr); Panel->Tick(FGeometry(), 0., 0.f);
+	Panel->SetTemplateLibraryForTesting(nullptr); Panel->Tick(FGeometry(), 0., 0.f);
 	Panel->SelectCreateForTesting();
 	Panel->Invalidate(EInvalidateWidgetReason::Prepass);
 	Panel->SlatePrepass();

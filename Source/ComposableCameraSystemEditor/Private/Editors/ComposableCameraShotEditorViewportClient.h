@@ -92,15 +92,36 @@ class FComposableCameraShotAuthoringSession;
 class FComposableCameraShotEditorViewportClient: public FEditorViewportClient
 {
 public:
-#if WITH_DEV_AUTOMATION_TESTS
-	friend class FShotEditorViewportValueCommitsTest;
-	friend class FShotEditorFollowGuideSelectionTest;
-	friend class FCameraSequenceDraftTest;
-	friend class FShotEditorOrbitControlTest;
-	friend class FShotEditorSubjectGizmosTest;
-	friend class FShotEditorPreviewCompatibilityTest;
-	friend class FShotEditorActionableDiagnosticsTest;
-#endif
+	enum class EHandleType: uint8
+	{
+		None,
+		PlacementAnchor, // Shot.Placement.ScreenPosition
+		AimAnchor, // Shot.Aim.ScreenPosition
+		OrbitDirection, // Shot.Placement.LocalCameraDirection
+		SubjectOffsetAxis, // Targets[i].Target.Offset, in its authored coordinate frame
+		SubjectBoundsFace // Targets[i].ManualBoundsExtent, world-aligned half-extent
+	};
+
+	struct FHandleScreenPosCache
+	{
+		FVector2D PixelPos;
+		FBox2D HitArea { ForceInit };
+		EHandleType Type = EHandleType::None;
+		bool bIsZoneEdge = false;
+		bool bIsSoftZone = false;
+		int32 EdgeIndex = -1;
+		int32 SubjectIndex = INDEX_NONE;
+		int32 SubjectCount = 0;
+		int32 AxisIndex = INDEX_NONE;
+		float FaceSign = 1.f;
+		FVector2D PixelsPerUnit = FVector2D::ZeroVector;
+		FIntRect SubjectRenderRect = FIntRect(0, 0, 0, 0);
+		ComposableCameraSystem::ShotSubjectGizmo::FSourceIdentity SubjectIdentity;
+		TWeakObjectPtr<AActor> ResolvedSubjectActor;
+		FVector AuthoredOffset = FVector::ZeroVector;
+		FVector AuthoredExtent = FVector::ZeroVector;
+	};
+
 	FComposableCameraShotEditorViewportClient(FPreviewScene* InPreviewScene,
 		const TSharedRef<class SEditorViewport>& InEditorViewportWidget);
 
@@ -173,6 +194,48 @@ public:
 	virtual void MouseMove(FViewport* InViewport, int32 X, int32 Y) override;
 	virtual EMouseCursor::Type GetCursor(FViewport* InViewport, int32 X, int32 Y) override;
 
+	FIntRect GetRenderRect() const;
+	bool ShowFollowHandle() const;
+	bool ShowLookAtHandle() const;
+	bool ShowOrbitControl() const;
+	bool BuildEffectiveShotForPreview(FComposableCameraShot& OutShot) const;
+	void RunSolverAndDriveCamera(float DeltaSeconds);
+	void NotifyInteractiveEdit();
+	bool HitTestHandles(int32 PixelX, int32 PixelY, FHandleScreenPosCache& OutHit) const;
+	void StartHandleDrag(const FHandleScreenPosCache& Hit, int32 PixelX, int32 PixelY);
+	void ApplyDragToShot(int32 PixelX, int32 PixelY);
+	void EndDrag();
+	void StartRollDrag();
+	void ApplyRollDrag(int32 PixelX);
+	void EndRollDrag();
+	bool TryAdjustDistanceFromMouseWheel(bool bScrollUp);
+	bool IsSubjectHandleValid(const FHandleScreenPosCache& Handle) const;
+	void DrawSubjectGuides(FPrimitiveDrawInterface* PDI);
+
+#if WITH_DEV_AUTOMATION_TESTS
+	bool IsUsingLevelWorldForTesting() const { return bUseLevelWorld; }
+	void SetUseLevelWorldForTesting(bool bInUse) { bUseLevelWorld = bInUse; }
+	UCineCameraComponent* GetOutputCameraForTesting() const { return OutputCamera.Get(); }
+	void SetOutputCameraForTesting(UCineCameraComponent* InCam);
+	UObject* GetActiveHostForTesting() const { return ActiveHost.Get(); }
+	void ResetActiveHostForTesting() { ActiveHost.Reset(); }
+	float GetCachedFocusDistanceForTesting() const { return CachedFocusDistance; }
+	float GetCachedApertureForTesting() const { return CachedAperture; }
+	bool HasCachedPriorPoseForTesting() const { return bHasCachedPriorPose; }
+	void ResetCachedPriorPoseForTesting() { bHasCachedPriorPose = false; }
+	bool IsEffectiveShotCacheValidForTesting() const { return bEffectiveShotCacheValid; }
+	void InvalidateEffectiveShotCacheForTesting() { bEffectiveShotCacheValid = false; }
+	TArray<FHandleScreenPosCache>& GetCachedHandlesForTesting() { return CachedHandles; }
+	const TArray<FHandleScreenPosCache>& GetCachedHandlesForTesting() const { return CachedHandles; }
+	EHandleType GetActiveDragHandleTypeForTesting() const { return ActiveDragHandleType; }
+	void SetActiveDragHandleTypeForTesting(EHandleType InType) { ActiveDragHandleType = InType; }
+	bool HasDragTransactionForTesting() const { return DragTransaction.IsValid(); }
+	void BeginDragTransactionForTesting(const FText& Label) { DragTransaction = MakeUnique<FScopedTransaction>(Label); }
+	void SetOrbitControlDpiScaleForTesting(float InScale) { OrbitControlDpiScale = InScale; }
+	int32 GetRollDragLastMouseXForTesting() const { return RollDragLastMouseX; }
+	void SetRollDragLastMouseXForTesting(int32 InX) { RollDragLastMouseX = InX; }
+#endif
+
 	// NOTE: We considered overriding `FEditorViewportClient::OverridePostProcessSettings(FSceneView&)`
 	// for DoF injection, but that virtual hook only fires when
 	// `bUseControllingActorViewInfo == false` (see
@@ -189,13 +252,8 @@ private:
 	TWeakPtr<FComposableCameraShotAuthoringSession> AuthoringSession;
 	TWeakObjectPtr<UCineCameraComponent> OutputCamera;
 	bool bUseLevelWorld = false;
-	FIntRect GetRenderRect() const;
 	float GetCameraAspectRatio() const;
-	bool ShowFollowHandle() const;
-	bool ShowLookAtHandle() const;
-	bool ShowOrbitControl() const;
 	FIntPoint GetRenderSize() const;
-	void NotifyInteractiveEdit();
 	void NotifyCommittedEdit();
 	void DrawDiagnosticHud(FCanvas& Canvas);
 	void DrawOrbitControl(FCanvas& Canvas);
@@ -209,11 +267,6 @@ private:
 
 	/** Per-frame transform copy from source actor->proxy. Skips null entries. */
 	void SyncProxyTransforms();
-
-	/** Run SolveShot and write the result onto the viewport's camera.
-	 * `DeltaSeconds` flows into the framing-zone damping term; pass 0
-	 * for instant-snap behavior (e.g. one-shot preview rebuilds). */
-	void RunSolverAndDriveCamera(float DeltaSeconds);
 
 	/** Spawn one proxy in the preview world for `SourceActor` or a template
 	 * preview mesh. Picks live SK / live SM / preview SK / capsule fallback. */
@@ -236,29 +289,6 @@ private:
 
 	/** Resolve editor-only preview proxy transform for a target. */
 	FTransform ResolvePreviewTransformForTargetIndex(int32 TargetIndex) const;
-
-	/** Build a value-copy of `*ActiveShot` with each `Targets[i].Target.Actor`
-	 * replaced by the override-resolved live actor (when an override exists
-	 * and resolves) - see `ResolveSourceActorForTargetIndex`. The result is
-	 * what the solver / read paths in this viewport consume so a Section's
-	 * TargetActorOverrides actually drive the preview camera, not just the
-	 * proxy spawn.
-	 *
-	 * Returns false (OutShot left unchanged) when ActiveShot is null.
-	 *
-	 * **Per-frame cache (Polish P.2)**: a single tick triggers 5+ calls
-	 * (HUD draw, 3D wire BBs, handles, solver run, hover tooltip, etc.).
-	 * Each call previously did a full `*ActiveShot` value copy AND ran
-	 * per-target Sequencer-binding override resolution
-	 * (`ResolveSourceActorForTargetIndex`, which queries open Sequencer
-	 * instances). The override resolution dominates the cost. Cached on
-	 * the viewport client and invalidated at the start of each `Tick`,
-	 * so within one frame all callers share a single resolution pass.
-	 * The struct copy still runs per-call (callers own `OutShot` and may
-	 * mutate it - the solver's bounds refresh does), but the
-	 * TArray<FComposableCameraShotTarget> heap allocation is the only
-	 * inherent per-call cost; the rest is memcpy-shape work. */
-	bool BuildEffectiveShotForPreview(FComposableCameraShot& OutShot) const;
 
 private:
 	/** The PreviewScene the SEditorViewport gave us. NOT owned - owner is the
@@ -330,78 +360,6 @@ private:
 	bool bShowCompositionGuides = true;
 
 	// D.4 Handle drag state
-
-	/** Screen anchors/zone edges, angular orbit, or subject offset/bounds controls. */
-	enum class EHandleType: uint8
-	{
-		None,
-		PlacementAnchor, // Shot.Placement.ScreenPosition
-		AimAnchor, // Shot.Aim.ScreenPosition
-		OrbitDirection, // Shot.Placement.LocalCameraDirection
-		SubjectOffsetAxis, // Targets[i].Target.Offset, in its authored coordinate frame
-		SubjectBoundsFace // Targets[i].ManualBoundsExtent, world-aligned half-extent
-	};
-
-	/** Cache populated each DrawCanvas frame for hit-testing in InputKey /
-	 * MouseMove. Pixel coords are in viewport-local space (origin top-left,
-	 * +Y down).
-	 *
-	 * Cached-entry kinds:
-	 * - Anchor - the LMB-grab disc for `Placement.ScreenPosition` /
-	 * `Aim.ScreenPosition`. `HitArea` is a small box around
-	 * `PixelPos`; `bIsZoneEdge` is false; zone-edge fields
-	 * are unused.
-	 * - ZoneEdge - one of the four edges of an enabled framing-zone
-	 * rectangle (dead OR soft x L/R/T/B). `HitArea` is a
-	 * thin rect aligned with the edge; `bIsZoneEdge` is
-	 * true; zone-edge fields identify which size to mutate.
-	 * - OrbitDirection - a circular local-basis orbit control. Its current
-	 * layout is checked again at input time, so resize cannot leave stale hits.
-	 * - Subject controls - physical axis projections plus authored identity/value
-	 * snapshots. Resizing or changing the subject invalidates the painted hit.
-	 */
-	struct FHandleScreenPosCache
-	{
-		/** Center point of the handle (anchor disc center, or midpoint of
-		 * the edge). Used for "follow cursor" rendering during an active
-		 * drag and for tooltip anchoring. */
-		FVector2D PixelPos;
-
-		/** Hit-test rectangle. Anchor: small square around PixelPos. Zone
-		 * edge: thin strip along the edge with `kZoneEdgeHitThickness`
-		 * perpendicular thickness. Hit test reduces to point-in-box. */
-		FBox2D HitArea { ForceInit };
-
-		/** Anchor this handle belongs to. For Anchor entries this is also
-		 * the dragged target; for ZoneEdge entries the edge mutates the
-		 * *zones* attached to this anchor (Placement -> `PlacementZones`,
-		 * Aim -> `AimZones`). */
-		EHandleType Type = EHandleType::None;
-
-		// Zone-edge specifics - only valid when bIsZoneEdge
-
-		bool bIsZoneEdge = false;
-
-		/** false = `DeadZoneSize` edge, true = `SoftZoneSize` edge. */
-		bool bIsSoftZone = false;
-
-		/** Which edge: 0=Left, 1=Right, 2=Top, 3=Bottom. Drives both the
-		 * drag math (which axis of the zone size to mutate, and on which
-		 * side of the anchor the cursor is expected) and the hit-area
-		 * orientation (vertical vs horizontal strip). */
-		int32 EdgeIndex = -1;
-
-		int32 SubjectIndex = INDEX_NONE;
-		int32 SubjectCount = 0;
-		int32 AxisIndex = INDEX_NONE;
-		float FaceSign = 1.f;
-		FVector2D PixelsPerUnit = FVector2D::ZeroVector;
-		FIntRect SubjectRenderRect = FIntRect(0, 0, 0, 0);
-		ComposableCameraSystem::ShotSubjectGizmo::FSourceIdentity SubjectIdentity;
-		TWeakObjectPtr<AActor> ResolvedSubjectActor;
-		FVector AuthoredOffset = FVector::ZeroVector;
-		FVector AuthoredExtent = FVector::ZeroVector;
-	};
 	TArray<FHandleScreenPosCache> CachedHandles;
 
 	/** Current drag state. ActiveDragHandleType == None when no drag in
@@ -458,14 +416,6 @@ private:
 	 * `PostEditChangeProperty(ValueSet)`. */
 	TUniquePtr<FScopedTransaction> RollTransaction;
 
-	/** Hit-test cached handles against pixel coords, returns first match
-	 * (handles drawn last are tested first->top-most hit wins). Returns
-	 * the full cache entry so callers can distinguish anchor-drag from
-	 * zone-edge-drag and route accordingly. */
-	bool HitTestHandles(int32 PixelX, int32 PixelY,
-		FHandleScreenPosCache& OutHit) const;
-	void StartHandleDrag(const FHandleScreenPosCache& Hit, int32 PixelX, int32 PixelY);
-
 	/** Convert normalized screen [-0.5, 0.5] (our solver convention,
 	 * +Y up) viewport pixel coords (top-left origin, +Y down). */
 	FVector2D NormalizedScreenToPixel(const FVector2D& ScreenPos, const FIntPoint& VPSize) const;
@@ -475,61 +425,8 @@ private:
 	 * subject/orbit handles are appended. Inspect handles are non-interactive. */
 	void DrawHandles(FViewport& InViewport, FCanvas& Canvas);
 	bool ShowSubjectGuides() const;
-	bool IsSubjectHandleValid(const FHandleScreenPosCache& Handle) const;
 	bool ProjectWorldToViewport(const FVector& World, FVector2D& Pixel) const;
-	void DrawSubjectGuides(FPrimitiveDrawInterface* PDI);
 	void DrawSubjectHandles(FCanvas& Canvas);
-
-
-	/** Write screen position, zones or local orbit angles; request preview only. */
-	void ApplyDragToShot(int32 PixelX, int32 PixelY);
-
-	/** Commit drag: PostEditChangeProperty(ValueSet), drop transaction,
-	 * clear drag state. */
-	void EndDrag();
-
-	/**
-	 * Begin an Alt+RMB Roll drag. Snapshots the host UObject for undo via
-	 * SaveToTransactionBuffer (no OnObjectModified broadcast - same flash
-	 * mitigation as the LMB handle drag), captures the current mouse X for
-	 * delta computation, and flips `bRollDragActive`. No-op when already
-	 * dragging or when there's no active Shot / viewport.
-	 */
-	void StartRollDrag();
-
-	/**
-	 * Apply a CapturedMouseMove sample to the in-flight Roll drag.
-	 * Computes `DeltaX = PixelX - RollDragLastMouseX`, accumulates
-	 * `0.5 deg * DeltaX` into `Shot.Roll`, wraps via `UnwindDegrees`, and
-	 * updates `RollDragLastMouseX`. No `PostEditChangeProperty(Interactive)`
-	 * mid-gesture - `EndRollDrag`'s ValueSet notification carries the
-	 * commit, matching the LMB handle drag's deferred-notify pattern.
-	 */
-	void ApplyRollDrag(int32 PixelX);
-
-	/**
-	 * Commit the Alt+RMB Roll drag. Fires `PostEditChangeProperty(ValueSet)`
-	 * on the host's `Shot` UPROPERTY (so Details panel + listeners react),
-	 * drops the transaction (closing the undo entry), clears the gesture
-	 * flag.
-	 */
-	void EndRollDrag();
-
-	/**
-	 * Drag-mode mouse-wheel handler: each scroll click multiplies
-	 * `Shot.Placement.Distance` by `1 / ZoomFactor` (scroll up->closer)
-	 * or `ZoomFactor` (scroll down->further). Scoped to placement modes
-	 * that actually read `Distance` - `AnchorOrbit` and `AnchorAtScreen`.
-	 * `FixedWorldPosition` ignores the scroll (returns false) so the
-	 * caller can fall through to the general "eat all mouse buttons"
-	 * guard in Drag-mode `InputKey`.
-	 *
-	 * Each scroll click commits as one undo entry via `FScopedTransaction`
-	 * + `Host->Modify` + `PostEditChangeProperty(ValueSet)`. Returns true
-	 * iff a write actually happened (mode supports Distance AND the
-	 * clamped new value differs from the old).
-	 */
-	bool TryAdjustDistanceFromMouseWheel(bool bScrollUp);
 
 	// No RMB context menu on anchor handles. Anchors do not carry bones; bone
 	// authoring lives on the per-target Details combo

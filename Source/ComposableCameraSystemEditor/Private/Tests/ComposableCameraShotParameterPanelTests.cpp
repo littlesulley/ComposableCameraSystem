@@ -583,9 +583,9 @@ bool FShotEditorViewportValueCommitsTest::RunTest(const FString&)
 	const uint32 AfterUndoRows = Follow->GetRebuildCountForTesting();
 	const FVector2D ScreenBefore = Asset->Shot.Aim.ScreenPosition;
 	// Seed the mouse-down state, then exercise the real drag-release callback.
-	Client->DragTransaction = MakeUnique<FScopedTransaction>(FText::FromString(TEXT("Aim preview drag")));
+	Client->BeginDragTransactionForTesting(FText::FromString(TEXT("Aim preview drag")));
 	SaveToTransactionBuffer(Asset.Get(), false);
-	Client->ActiveDragHandleType = FComposableCameraShotEditorViewportClient::EHandleType::AimAnchor;
+	Client->SetActiveDragHandleTypeForTesting(FComposableCameraShotEditorViewportClient::EHandleType::AimAnchor);
 	Asset->Shot.Aim.ScreenPosition = FVector2D(.12f, -.08f);
 	Client->NotifyInteractiveEdit();
 	Client->EndDrag();
@@ -644,12 +644,12 @@ bool FShotEditorFollowGuideSelectionTest::RunTest(const FString&)
 	for (bool bZone : { false, true })
 	{
 		Hit.bIsZoneEdge = bZone;
-		Client->CachedHandles.Reset(); Client->CachedHandles.Add(Hit);
+		Client->GetCachedHandlesForTesting().Reset(); Client->GetCachedHandlesForTesting().Add(Hit);
 		for (EPage Page : { EPage::Create, EPage::Edit, EPage::Sequence, EPage::Presets, EPage::Advanced })
 		{
 			for (ESection Section : { ESection::Follow, ESection::LookAt, ESection::Lens, ESection::Motion, ESection::Subjects })
 			{
-				Panel->ActivePage = Page; Panel->ActiveEditSection = Section; Panel->UpdateGuideSelection();
+				Panel->SelectPageAndSectionForTesting(Page, Section);
 				const bool bExpected = Page == EPage::Edit && Section == ESection::Follow;
 				TestEqual(TEXT("Follow drawing predicate follows task and edit selection"), Client->ShowFollowHandle(), bExpected);
 				TestEqual(TEXT("Cached point/zone follows selection before repaint"), Client->HitTestHandles(100, 100, OutHit), bExpected);
@@ -728,7 +728,7 @@ bool FShotEditorOrbitControlTest::RunTest(const FString&)
 		[&](UObject* Object) { if (Object == Asset.Get()) ++Modified; });
 	FComposableCameraShotEditorViewportClient::FHandleScreenPosCache Hit;
 	Hit.Type = FComposableCameraShotEditorViewportClient::EHandleType::OrbitDirection;
-	Client->OrbitControlDpiScale = 2.f;
+	Client->SetOrbitControlDpiScaleForTesting(2.f);
 	Client->StartHandleDrag(Hit, 100, 100);
 	TestTrue(TEXT("Mouse-down begins one production gesture"), Client->IsEditingGesture());
 	Client->ApplyDragToShot(120, 90);

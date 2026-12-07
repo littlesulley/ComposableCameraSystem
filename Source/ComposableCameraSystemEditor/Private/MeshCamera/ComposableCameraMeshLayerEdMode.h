@@ -28,10 +28,35 @@ enum class EComposableCameraMeshDrawTool : uint8;
 class FComposableCameraMeshLayerEdMode : public FEdMode, public FEditorUndoClient
 {
 public:
+	struct FShapeOverlay
+	{
+		FGuid ShapeId;
+		TArray<FVector> Outline;
+		TArray<FVector> Controls;
+	};
+
+	struct FStrokeStamp
+	{
+		FGuid LayerId;
+		FVector Center = FVector::ZeroVector, Normal = FVector::UpVector;
+		double Radius = 0.0, ProjectionDistance = 0.0, MinimumFloorNormalZ = 0.0;
+		int32 Segments = 12;
+		ECollisionChannel Channel = ECC_Visibility;
+		bool bErase = false;
+	};
+
+	struct FDeferredStroke
+	{
+		TArray<FStrokeStamp> Stamps;
+		FVector LastPosition = FVector::ZeroVector;
+		bool bHasLastPosition = false, bReleased = false;
+	};
+
 	static const FEditorModeID ModeId;
 	FComposableCameraMeshLayerEdMode();
 	virtual ~FComposableCameraMeshLayerEdMode() override;
 
+	// ---- FEdMode / FEditorUndoClient ----
 	virtual void Enter() override;
 	virtual void Exit() override;
 	virtual void Tick(FEditorViewportClient* ViewportClient, float DeltaTime) override;
@@ -47,6 +72,7 @@ public:
 	virtual void PostUndo(bool bSuccess) override;
 	virtual void PostRedo(bool bSuccess) override { PostUndo(bSuccess); }
 
+	// ---- Toolkit & selection ----
 	UComposableCameraMeshLayerToolSettings* GetSettings() const { return Settings; }
 	UComposableCameraMeshLayerSelection* GetSelectionEditor() const { return SelectionEditor; }
 	bool HasSelectedShape() const;
@@ -60,32 +86,16 @@ public:
 	FText GetDocumentInfoText() const;
 	static FText GetToolInstructions(EComposableCameraMeshDrawTool Tool);
 	void RequestCloseFromToolkit();
+	void CancelInteraction();
+	void ResetInteraction();
+	void RefreshSelectionEditor();
+	void BeforeSelectionEdit();
+	void ApplySelectedLayer();
+	void ApplySelectedShape(const FPropertyChangedEvent& Event);
+	void HandleToolSettingsChanged();
 
-private:
-	friend struct FComposableCameraMeshStrokeTask;
-	friend class FComposableCameraMeshLayerModeToolkit;
-	friend class FComposableCameraMeshShapeInteractionTest;
-	friend class FComposableCameraMeshShapeEditingTest;
-	friend class FComposableCameraMeshDocumentUndoTest;
-	friend class FComposableCameraMeshToolPanelsTest;
-	friend class FComposableCameraMeshStrokeRefreshTest;
-	friend class FComposableCameraMeshShapeCreationTest;
-	friend class FComposableCameraMeshDiscardTest;
-	friend class FComposableCameraMeshLayerTraceChannelTest;
-	friend class FComposableCameraMeshUnevenBrushTest;
-	friend class FComposableCameraMeshEditPreviewInvalidationTest;
-	friend class FComposableCameraMeshBudgetedStrokeTest;
-	friend class FComposableCameraMeshContinuousEraseTest;
-	friend class FComposableCameraMeshDocumentPreviewTest;
-	friend class FComposableCameraMeshRestorationDisplayTest;
-	friend class FComposableCameraMeshRestoredStrokeTest;
-	friend class FComposableCameraMeshRealtimeEditingTest;
-	friend class FComposableCameraMeshResidentLoadingTest;
-	friend class FComposableCameraMeshSavePreparationTest;
+	// ---- Document & preview pipeline ----
 	FComposableCameraMeshSurfaceEditorPreview PrepareSavePreview(bool& bOutReusedCoverage);
-	void QueuePaintAtHover(FEditorViewportClient* ViewportClient);
-	void AdvancePainting(int32 MaxOperations = MAX_int32, double TimeBudgetSeconds = 0.004, bool bUpdatePreview = true);
-	void AdvanceStrokeCoverage(bool bFlush);
 	void AdvanceDocumentPreview(const FVector2D& LocalFocus = FVector2D::ZeroVector, bool bWait = false);
 	void CancelDocumentBuild();
 	void AdvanceOpeningRegions();
@@ -95,8 +105,34 @@ private:
 	const UE::ComposableCamera::MeshEditor::FResolvedSurfaceVisualization& GetVisualization() const;
 	void RetireEditingCheckpoint();
 	bool UpdateCachedPreview(const FBox2D* DirtyBounds = nullptr);
-	void CancelInteraction();
-	void ResetInteraction();
+	void UpdateEditPreview();
+	void RefreshDocumentState();
+	bool InitializeWorkingDocument();
+	void CaptureSavedDocument();
+	void RefreshPendingSaveState();
+	void MarkLayerDataDirty();
+	AComposableCameraMeshSurfaceStorageActor* FindStorageActor() const;
+	AComposableCameraMeshSurfaceStorageActor* FindOrCreateStorageActor();
+
+	// ---- Brush & stroke pipeline ----
+	void QueuePaintAtHover(FEditorViewportClient* ViewportClient);
+	void AdvancePainting(int32 MaxOperations = MAX_int32, double TimeBudgetSeconds = 0.004, bool bUpdatePreview = true);
+	void AdvanceStrokeCoverage(bool bFlush);
+	void FinishStroke(bool bRevert = false, bool bKeepPreview = false);
+	void BeginStroke();
+	void StartDeferredStroke();
+	void CaptureStrokeSourceBeforeErase();
+	/** Resolve by owning Layer GUID, never by whichever row happens to be selected. */
+	bool TraceLayerSurface(const UWorld& World, const FGuid& LayerId, const FVector& Start, const FVector& End,
+		const FCollisionQueryParams& QueryParams, FHitResult& OutHit) const;
+	bool UpdateHoverHit(FEditorViewportClient* ViewportClient, bool bForceTrace = false);
+	void InvalidateHoverRayCache() { bHoverRayCacheValid = false; }
+	bool PaintAtHover(FEditorViewportClient* ViewportClient);
+	bool AddProjectedBrushStamp(const FHitResult& CenterHit, const FGuid& LayerId);
+	bool EraseBrushStamp(const FHitResult& CenterHit, const FGuid& LayerId, FBox2D* OutDirtyBounds = nullptr);
+	void RemoveOrphanedTriangles();
+
+	// ---- Authored shape pipeline ----
 	bool QueueShapeCreation(FComposableCameraMeshAuthoredShape Shape, UWorld* World);
 	void AdvanceShapeCreation();
 	void CancelPendingShapes();
@@ -114,34 +150,9 @@ private:
 	FVector GetShapePlanePosition(const FVector2D& Point) const;
 	bool CommitEditedShape(FComposableCameraMeshAuthoredShape Shape, bool bTransact = true);
 	void ApplyShapeGeometry(FComposableCameraMeshAuthoredShape Shape, FComposableCameraMeshSurfaceAuthoringData ShapeData, bool bTransact);
-	void RefreshSelectionEditor();
-	void BeforeSelectionEdit();
-	void ApplySelectedLayer();
-	void ApplySelectedShape(const FPropertyChangedEvent& Event);
-	void HandleToolSettingsChanged();
-	void UpdateEditPreview();
-	void FinishStroke(bool bRevert = false, bool bKeepPreview = false);
-	void BeginStroke();
-	void StartDeferredStroke();
-	void CaptureStrokeSourceBeforeErase();
-	void RefreshDocumentState();
 	void RebuildShapeOverlays();
-	bool InitializeWorkingDocument();
-	void CaptureSavedDocument();
-	void RefreshPendingSaveState();
-	AComposableCameraMeshSurfaceStorageActor* FindStorageActor() const;
-	AComposableCameraMeshSurfaceStorageActor* FindOrCreateStorageActor();
-	bool UpdateHoverHit(FEditorViewportClient* ViewportClient, bool bForceTrace = false);
-	void InvalidateHoverRayCache() { bHoverRayCacheValid = false; }
-	/** Resolve by owning Layer GUID, never by whichever row happens to be selected. */
-	bool TraceLayerSurface(const UWorld& World, const FGuid& LayerId, const FVector& Start, const FVector& End,
-		const FCollisionQueryParams& QueryParams, FHitResult& OutHit) const;
-	bool PaintAtHover(FEditorViewportClient* ViewportClient);
-	bool AddProjectedBrushStamp(const FHitResult& CenterHit, const FGuid& LayerId);
-	bool EraseBrushStamp(const FHitResult& CenterHit, const FGuid& LayerId, FBox2D* OutDirtyBounds = nullptr);
-	void RemoveOrphanedTriangles();
-	void MarkLayerDataDirty();
 
+protected:
 	TObjectPtr<UComposableCameraMeshLayerToolSettings> Settings;
 	/** Nontransactional checkpoint; reflected Layer asset references remain GC-visible. */
 	TObjectPtr<UComposableCameraMeshLayerToolSettings> SavedDocument;
@@ -166,12 +177,6 @@ private:
 	bool bLiveShapeRequested = false, bLiveShapeVisible = false;
 	FBox2D LivePublishedBounds = FBox2D(ForceInit);
 	uint64 LastLiveShapeTickFrame = MAX_uint64;
-	struct FShapeOverlay
-	{
-		FGuid ShapeId;
-		TArray<FVector> Outline;
-		TArray<FVector> Controls;
-	};
 	TArray<FShapeOverlay> ShapeOverlays;
 	TArray<TUniquePtr<FComposableCameraMeshShapeCreationTask>> PendingShapes;
 	uint64 LastShapeTickFrame = MAX_uint64;
@@ -180,22 +185,7 @@ private:
 	int32 StrokeStartVertices = 0, StrokeStartIndices = 0, StrokeStartShapeIds = 0;
 	bool bStrokeSourceSnapshot = false;
 	FGuid StrokeStartRevision;
-	struct FStrokeStamp
-	{
-		FGuid LayerId;
-		FVector Center = FVector::ZeroVector, Normal = FVector::UpVector;
-		double Radius = 0.0, ProjectionDistance = 0.0, MinimumFloorNormalZ = 0.0;
-		int32 Segments = 12;
-		ECollisionChannel Channel = ECC_Visibility;
-		bool bErase = false;
-	};
 	TArray<FStrokeStamp> QueuedStamps;
-	struct FDeferredStroke
-	{
-		TArray<FStrokeStamp> Stamps;
-		FVector LastPosition = FVector::ZeroVector;
-		bool bHasLastPosition = false, bReleased = false;
-	};
 	TArray<FDeferredStroke> DeferredStrokes;
 	int32 QueuedStampIndex = 0;
 	TUniquePtr<FComposableCameraMeshStrokeTask> StrokeTask;

@@ -22,7 +22,7 @@
 #include "Modules/ModuleManager.h"
 #include "PropertyEditorModule.h"
 #include "PropertyPath.h"
-#include "MeshCamera/ComposableCameraMeshLayerEdMode.h"
+#include "Tests/ComposableCameraMeshLayerTestHarness.h"
 #include "MeshCamera/ComposableCameraMeshLayerModeToolkit.h"
 #include "MeshCamera/ComposableCameraMeshLayerShapes.h"
 #include "MeshCamera/ComposableCameraMeshLayerAuthoringIndex.h"
@@ -683,7 +683,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshShapeCreationTest,
 bool FComposableCameraMeshShapeCreationTest::RunTest(const FString&)
 {
 	using namespace UE::ComposableCamera::MeshEditor;
-	FComposableCameraMeshLayerEdMode Mode;
+	FTestableMeshLayerEdMode Mode;
 	Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.Settings->Layers.AddDefaulted(); Mode.Settings->NormalizeLayers(); Mode.Settings->TouchDocument();
 	Mode.SavedRevision = Mode.Settings->DocumentRevision;
@@ -742,7 +742,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshShapeInteractionTest,
 
 bool FComposableCameraMeshShapeInteractionTest::RunTest(const FString&)
 {
-	FComposableCameraMeshLayerEdMode Mode;
+	FTestableMeshLayerEdMode Mode;
 	Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>();
 	Mode.Settings->AddLayer();
 	Mode.Settings->AddLayer();
@@ -807,7 +807,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshShapeEditingTest,
 bool FComposableCameraMeshShapeEditingTest::RunTest(const FString&)
 {
 	using namespace UE::ComposableCamera::MeshEditor;
-	FComposableCameraMeshLayerEdMode Mode;
+	FTestableMeshLayerEdMode Mode;
 	Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.Settings->Layers.AddDefaulted();
@@ -906,7 +906,7 @@ bool FComposableCameraMeshShapeEditingTest::RunTest(const FString&)
 		|| !TestFalse(TEXT("Shape drag fixture requires no active editor transaction"), GEditor->IsTransactionActive())
 		|| !TestTrue(TEXT("Slate exists for native viewport deprojection"), FSlateApplication::IsInitialized())) { return false; }
 	{
-		FComposableCameraMeshLayerEdMode OverlayMode;
+		FTestableMeshLayerEdMode OverlayMode;
 		OverlayMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		OverlayMode.Settings->Layers.AddDefaulted(); OverlayMode.Settings->NormalizeLayers();
 		FComposableCameraMeshAuthoredShape RetainedShape;
@@ -954,7 +954,7 @@ bool FComposableCameraMeshShapeEditingTest::RunTest(const FString&)
 		FShapeDragViewportClient Client(*Owner);
 		FShapeDragViewport Viewport(Client); Client.Viewport = &Viewport;
 		Client.SetViewLocation(FVector(0, 0, 1000)); Client.SetViewRotation(FRotator(-90, 0, 0));
-		FComposableCameraMeshLayerEdMode DragMode; DragMode.Owner = Owner.Get();
+		FTestableMeshLayerEdMode DragMode; DragMode.Owner = Owner.Get();
 		DragMode.TargetLevel = World->PersistentLevel;
 		DragMode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 		DragMode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>();
@@ -1195,7 +1195,7 @@ bool FComposableCameraMeshStrokeRefreshTest::RunTest(const FString&)
 {
 	if (!TestNotNull(TEXT("Editor transactions available"), GEditor)) { return false; }
 	using namespace UE::ComposableCamera::MeshEditor;
-	FComposableCameraMeshLayerEdMode Mode;
+	FTestableMeshLayerEdMode Mode;
 	Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.Settings->Layers.AddDefaulted(); Mode.Settings->NormalizeLayers(); Mode.Settings->TouchDocument();
 	Mode.SavedRevision = Mode.Settings->DocumentRevision;
@@ -1247,7 +1247,7 @@ bool FComposableCameraMeshDocumentUndoTest::RunTest(const FString&)
 {
 	if (!TestNotNull(TEXT("Editor transactions available"), GEditor)) { return false; }
 	using namespace UE::ComposableCamera::MeshEditor;
-	FComposableCameraMeshLayerEdMode Mode;
+	FTestableMeshLayerEdMode Mode;
 	Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.Settings->Layers.AddDefaulted(); Mode.Settings->NormalizeLayers(); Mode.Settings->TouchDocument();
@@ -1370,7 +1370,7 @@ bool FComposableCameraMeshDiscardTest::RunTest(const FString&)
 {
 	if (!TestNotNull(TEXT("Editor transactions available"), GEditor)) { return false; }
 	using namespace UE::ComposableCamera::MeshEditor;
-	FComposableCameraMeshLayerEdMode Mode;
+	FTestableMeshLayerEdMode Mode;
 	Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.Settings->Layers.AddDefaulted(); Mode.Settings->NormalizeLayers(); Mode.Settings->TouchDocument();
@@ -1513,7 +1513,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshToolPanelsTest,
 
 bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 {
-	FComposableCameraMeshLayerEdMode Mode;
+	FTestableMeshLayerEdMode Mode;
 	Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.SelectionEditor = NewObject<UComposableCameraMeshLayerSelection>(GetTransientPackage(), NAME_None, RF_Transactional);
 	Mode.Settings->Layers.AddDefaulted(); Mode.Settings->NormalizeLayers(); Mode.Settings->TouchDocument();
