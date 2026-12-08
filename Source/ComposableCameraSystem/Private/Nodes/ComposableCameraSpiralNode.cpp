@@ -34,6 +34,7 @@ void UComposableCameraSpiralNode::OnInitialize_Implementation()
 	CapturedInitialForward = FVector::ForwardVector;
 	CapturedInitialPivotActorForward = FVector::ForwardVector;
 	bHasCapturedInitialPivotActorForward = false;
+	bHasWarnedMissingPivotActor = false;
 }
 
 void UComposableCameraSpiralNode::OnTickNode_Implementation(
@@ -138,8 +139,12 @@ bool UComposableCameraSpiralNode::ResolvePivot(FVector& OutPivot) const
 				PivotActorSource, PivotActor.Get(), GetOwningPlayerCameraManager(), this);
 			if (!IsValid(EffectivePivotActor))
 			{
-				UE_LOG(LogComposableCameraSystem, Error,
-					TEXT("SpiralNode: PivotSourceType=FromActor but resolved PivotActor is null; node will not evaluate this frame."));
+				if (!bHasWarnedMissingPivotActor)
+				{
+					UE_LOG(LogComposableCameraSystem, Error,
+						TEXT("SpiralNode: PivotSourceType=FromActor but resolved PivotActor is null; node will not evaluate this frame."));
+					bHasWarnedMissingPivotActor = true;
+				}
 				return false;
 			}
 			OutPivot = EffectivePivotActor->GetActorLocation();
@@ -161,6 +166,7 @@ void UComposableCameraSpiralNode::ResolveSpiralBasis(
 	AActor* EffectivePivotActor = (PivotSourceType == EComposableCameraSpiralPivotSourceType::FromActor)
 		? ComposableCameraSystem::ResolveActorInput(PivotActorSource, PivotActor.Get(), GetOwningPlayerCameraManager(), this)
 		: nullptr;
+	bool bFallbackUsed = false;
 
 	// Axis
 	FVector Axis;
@@ -173,8 +179,12 @@ void UComposableCameraSpiralNode::ResolveSpiralBasis(
 		}
 		else
 		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("SpiralNode: RotationAxis=PivotActorUp but no valid PivotActor; falling back to WorldUp."));
+			bFallbackUsed = true;
+			if (!bHasWarnedMissingPivotActor)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("SpiralNode: RotationAxis=PivotActorUp but no valid PivotActor; falling back to WorldUp."));
+			}
 			Axis = FVector::UpVector;
 		}
 		break;
@@ -206,8 +216,12 @@ void UComposableCameraSpiralNode::ResolveSpiralBasis(
 		}
 		else
 		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("SpiralNode: ReferenceDirection=PivotActorForward but no valid PivotActor; falling back to WorldX."));
+			bFallbackUsed = true;
+			if (!bHasWarnedMissingPivotActor)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("SpiralNode: ReferenceDirection=PivotActorForward but no valid PivotActor; falling back to WorldX."));
+			}
 			ReferenceForward = FVector::ForwardVector;
 		}
 		break;
@@ -227,8 +241,12 @@ void UComposableCameraSpiralNode::ResolveSpiralBasis(
 			}
 			else
 			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("SpiralNode: ReferenceDirection=PivotActorInitialForward but no valid PivotActor; falling back to WorldX for this frame."));
+				bFallbackUsed = true;
+				if (!bHasWarnedMissingPivotActor)
+				{
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("SpiralNode: ReferenceDirection=PivotActorInitialForward but no valid PivotActor; falling back to WorldX for this frame."));
+				}
 				ReferenceForward = FVector::ForwardVector;
 				break;
 			}
@@ -245,6 +263,8 @@ void UComposableCameraSpiralNode::ResolveSpiralBasis(
 		ReferenceForward = FVector::ForwardVector;
 		break;
 	}
+
+	bHasWarnedMissingPivotActor = bFallbackUsed;
 
 	// Project onto the perpendicular plane and renormalize. Fall back through
 	// World X then World Y when the chosen direction is parallel to the axis.

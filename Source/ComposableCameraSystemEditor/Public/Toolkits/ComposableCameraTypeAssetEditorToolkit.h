@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "EditorUndoClient.h"
 #include "Tools/BaseAssetToolkit.h"
 #include "GraphEditor.h"
 #include "Containers/Ticker.h"
@@ -50,7 +51,9 @@ enum class ERuntimePreviewerStatus : uint8;
  * the Details panel show the type asset and surfaces every category the old
  * Parameters tab used to display.
  */
-class FComposableCameraTypeAssetEditorToolkit: public FBaseAssetToolkit
+class FComposableCameraTypeAssetEditorToolkit
+	: public FBaseAssetToolkit
+	, public FEditorUndoClient
 {
 public:
 	FComposableCameraTypeAssetEditorToolkit(UAssetEditor* InAssetEditor);
@@ -85,6 +88,10 @@ protected:
 	// directly, only the snapshot inside TypeAsset->NodeTemplatePositions is.
 	virtual void SaveAsset_Execute() override;
 	virtual void SaveAssetAs_Execute() override;
+
+	// FEditorUndoClient Interface
+	virtual void PostUndo(bool bSuccess) override;
+	virtual void PostRedo(bool bSuccess) override;
 
 private:
 	// Graph Management 
@@ -165,6 +172,8 @@ private:
 	// Toolbar Actions 
 
 	void OnBuild();
+	void RefreshBuildMessagesTab();
+	static void StaticOnBuildClicked(const FToolMenuContext& Context);
 	static void StaticOnLiveEditingClicked(const FToolMenuContext& Context);
 	static bool StaticCanLiveEdit(const FToolMenuContext& Context);
 

@@ -4,12 +4,14 @@
 #include "MeshCamera/ComposableCameraMeshLayerEdModeInternal.h"
 
 #include "ComposableCameraSystemEditorModule.h"
+#include "DataAssets/ComposableCameraMeshProfile.h"
 #include "Editor.h"
 #include "EditorModeManager.h"
 #include "EditorViewportClient.h"
 #include "Engine/Level.h"
 #include "Engine/LevelStreaming.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "FileHelpers.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/PlatformTime.h"
@@ -20,6 +22,7 @@
 #include "PrimitiveDrawingUtils.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Toolkits/ToolkitManager.h"
+#include "UObject/ObjectSaveContext.h"
 #include "UObject/UnrealType.h"
 #include "Utilities/ComposableCameraMeshLayerTool.h"
 
@@ -107,6 +110,53 @@ void FComposableCameraMeshLayerEdMode::Enter()
 		return;
 	}
 	if (GEditor) { GEditor->RegisterForUndo(this); }
+	PreSaveWorldHandle = FEditorDelegates::PreSaveWorldWithContext.AddLambda(
+		[this](UWorld* InWorld, FObjectPreSaveContext /*SaveContext*/)
+		{
+			if (!bExiting && IsDirty() && !IsCreatingShapes() && TargetLevel.IsValid() && TargetLevel->GetWorld() == InWorld)
+			{
+				ApplyWorkingDataToLevel();
+			}
+		});
+	PostSaveWorldHandle = FEditorDelegates::PostSaveWorldWithContext.AddLambda(
+		[this](UWorld* InWorld, FObjectPostSaveContext SaveContext)
+		{
+			if (!bExiting && SaveContext.SaveSucceeded() && TargetLevel.IsValid() && TargetLevel->GetWorld() == InWorld && !bPendingSaveCreatedActor)
+			{
+				if (AComposableCameraMeshSurfaceStorageActor* Actor = StorageActor.Get())
+				{
+					if (!Actor->GetOutermost()->IsDirty() && !TargetLevel->GetOutermost()->IsDirty())
+					{
+						bDirty = false;
+						CaptureSavedDocument();
+					}
+				}
+			}
+		});
+	PreBeginPIEHandle = FEditorDelegates::PreBeginPIE.AddLambda(
+		[this](const bool /*bIsSimulating*/)
+		{
+			if (!bExiting && IsDirty() && !IsCreatingShapes())
+			{
+				ApplyWorkingDataToLevel();
+			}
+		});
+	NewCurrentLevelHandle = FEditorDelegates::NewCurrentLevel.AddLambda(
+		[this]()
+		{
+			if (!bExiting)
+			{
+				HandleTargetLevelChanged();
+			}
+		});
+	LevelRemovedHandle = FWorldDelegates::LevelRemovedFromWorld.AddLambda(
+		[this](ULevel* RemovedLevel, UWorld* InWorld)
+		{
+			if (!bExiting && RemovedLevel && InWorld == GetWorld() && TargetLevel.Get() == RemovedLevel)
+			{
+				HandleTargetLevelChanged();
+			}
+		});
 	RefreshSelectionEditor();
 
 	if (!Toolkit.IsValid())
@@ -124,6 +174,31 @@ void FComposableCameraMeshLayerEdMode::Exit()
 	RetireEditingCheckpoint();
 	EditPreview->Reset();
 	AuthoringIndex->Reset();
+	if (PreSaveWorldHandle.IsValid())
+	{
+		FEditorDelegates::PreSaveWorldWithContext.Remove(PreSaveWorldHandle);
+		PreSaveWorldHandle.Reset();
+	}
+	if (PostSaveWorldHandle.IsValid())
+	{
+		FEditorDelegates::PostSaveWorldWithContext.Remove(PostSaveWorldHandle);
+		PostSaveWorldHandle.Reset();
+	}
+	if (PreBeginPIEHandle.IsValid())
+	{
+		FEditorDelegates::PreBeginPIE.Remove(PreBeginPIEHandle);
+		PreBeginPIEHandle.Reset();
+	}
+	if (NewCurrentLevelHandle.IsValid())
+	{
+		FEditorDelegates::NewCurrentLevel.Remove(NewCurrentLevelHandle);
+		NewCurrentLevelHandle.Reset();
+	}
+	if (LevelRemovedHandle.IsValid())
+	{
+		FWorldDelegates::LevelRemovedFromWorld.Remove(LevelRemovedHandle);
+		LevelRemovedHandle.Reset();
+	}
 	if (GEditor) { GEditor->UnregisterForUndo(this); }
 	if (IsDirty())
 	{
@@ -138,6 +213,7 @@ void FComposableCameraMeshLayerEdMode::Exit()
 
 	if (Toolkit.IsValid())
 	{
+		StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->ClearMode();
 		FToolkitManager::Get().CloseToolkit(Toolkit.ToSharedRef());
 		Toolkit.Reset();
 	}
@@ -204,6 +280,13 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 			if (!PendingShapes.IsEmpty())
 			{
 				RetirePendingShape(PendingShapes.Num() - 1);
+				if (PendingShapes.IsEmpty() && bEditPreviewDirty && !bVisualizationDirty && Settings && TargetLevel.IsValid())
+				{
+					if (EditPreview->QueueRestoreRevision(*TargetLevel.Get(), Settings->DocumentRevision))
+					{
+						bEditPreviewDirty = false;
+					}
+				}
 				if (GEditor) { GEditor->RedrawLevelEditingViewports(false); }
 				return true;
 			}
@@ -262,7 +345,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 		{
 			UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
 			UpdateEditPreview();
-			if (bHasHoverHit) { QueueShapeCreation(EditShape, GetWorld()); }
+			if (bHasHoverHit || bEditHasValidFloorMove) { QueueShapeCreation(EditShape, GetWorld()); }
 			ResetInteraction();
 			return true;
 		}
@@ -278,7 +361,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 			{
 				UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
 				UpdateShapePreview();
-				if (bHasHoverHit) { CommitShape(ShapePreview); }
+				if (bHasHoverHit || bShapeHasValidFloorEndpoint) { CommitShape(ShapePreview); }
 				else { ShapeFeedback = LOCTEXT("ShapeMissingEndpoint", "Release over a valid floor to create the shape."); }
 				ResetInteraction();
 			}
@@ -290,6 +373,10 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 		if (Event == IE_Pressed && Settings)
 		{
 			UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
+			if (Settings->Tool == EComposableCameraMeshDrawTool::Probe)
+			{
+				return true;
+			}
 			if (Settings->Tool == EComposableCameraMeshDrawTool::Select)
 			{
 				FGuid Picked;
@@ -322,6 +409,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 						const FVector LocalHit = AnchorTransform.InverseTransformPosition(HoverHit.ImpactPoint);
 						EditDragStart = FVector2D(LocalHit.X, LocalHit.Y);
 						bEditingShape = true;
+						bEditHasValidFloorMove = false;
 						UE::ComposableCamera::MeshEditor::BuildShapeOutline(EditShape, ShapePreview);
 					}
 				}
@@ -359,7 +447,9 @@ bool FComposableCameraMeshLayerEdMode::MouseMove(
 	const bool bNeedsHoverPreview = bEditingShape
 		|| bDrawingShape
 		|| (bPainting && (!bStrokeReleased || !DeferredStrokes.IsEmpty()))
-		|| (Settings && (Settings->Tool == EComposableCameraMeshDrawTool::Brush || Settings->Tool == EComposableCameraMeshDrawTool::Erase));
+		|| (Settings && (Settings->Tool == EComposableCameraMeshDrawTool::Brush
+			|| Settings->Tool == EComposableCameraMeshDrawTool::Erase
+			|| Settings->Tool == EComposableCameraMeshDrawTool::Probe));
 	if (bNeedsHoverPreview)
 	{
 		UpdateHoverHit(ViewportClient, /*bForceTrace=*/false);
@@ -403,8 +493,10 @@ bool FComposableCameraMeshLayerEdMode::TraceLayerSurface(const UWorld& World, co
 {
 	if (!Settings || !LayerId.IsValid()) { return false; }
 	const auto* Layer = Settings->Layers.FindByPredicate([&LayerId](const auto& Item) { return Item.LayerId == LayerId; });
-	return Layer && Layer->TraceChannel.GetValue() < ECC_OverlapAll_Deprecated
-		&& World.LineTraceSingleByChannel(OutHit, Start, End, Layer->TraceChannel.GetValue(), QueryParams);
+	if (!Layer || Layer->TraceChannel.GetValue() >= ECC_OverlapAll_Deprecated) { return false; }
+	FCollisionQueryParams EffectiveParams = QueryParams;
+	EffectiveParams.bTraceComplex = Layer->bTraceComplex;
+	return World.LineTraceSingleByChannel(OutHit, Start, End, Layer->TraceChannel.GetValue(), EffectiveParams);
 }
 
 bool FComposableCameraMeshLayerEdMode::UpdateHoverHit(FEditorViewportClient* ViewportClient, bool bForceTrace)
@@ -417,11 +509,17 @@ bool FComposableCameraMeshLayerEdMode::UpdateHoverHit(FEditorViewportClient* Vie
 		return false;
 	}
 
-	const FGuid ActiveLayerId = Settings->GetActiveLayerId();
-	const auto* ActiveLayer = ActiveLayerId.IsValid()
+	const bool bIsProbeTool = (Settings->Tool == EComposableCameraMeshDrawTool::Probe);
+	const FGuid ActiveLayerId = bIsProbeTool ? FGuid() : Settings->GetActiveLayerId();
+	const auto* ActiveLayer = (!bIsProbeTool && ActiveLayerId.IsValid())
 		? Settings->Layers.FindByPredicate([&ActiveLayerId](const auto& Item) { return Item.LayerId == ActiveLayerId; })
 		: nullptr;
-	const ECollisionChannel TraceChannel = ActiveLayer ? ActiveLayer->TraceChannel.GetValue() : ECC_MAX;
+	const ECollisionChannel TraceChannel = bIsProbeTool
+		? Settings->ProbeGroundChannel.GetValue()
+		: (ActiveLayer ? ActiveLayer->TraceChannel.GetValue() : ECC_MAX);
+	const bool bTraceComplex = bIsProbeTool
+		? Settings->bProbeTraceComplex
+		: (ActiveLayer ? ActiveLayer->bTraceComplex : true);
 	const FViewportCursorLocation Cursor = ViewportClient->GetCursorWorldLocationFromMousePos();
 
 	if (!bForceTrace
@@ -429,25 +527,52 @@ bool FComposableCameraMeshLayerEdMode::UpdateHoverHit(FEditorViewportClient* Vie
 		&& LastHoverWorld.Get() == World
 		&& LastHoverLayerId == ActiveLayerId
 		&& LastHoverTraceChannel == TraceChannel
+		&& bLastHoverTraceComplex == bTraceComplex
 		&& FMath::IsNearlyEqual(LastHoverMinNormalZ, Settings->MinimumFloorNormalZ)
 		&& Cursor.GetOrigin().Equals(LastHoverRayOrigin, 0.01)
 		&& Cursor.GetDirection().Equals(LastHoverRayDirection, 1e-6))
 	{
+		if (bIsProbeTool)
+		{
+			if (bHasHoverHit)
+			{
+				EvaluateProbeAtWorldHit(HoverHit, Settings->ProbeSurfaceTolerance, LastProbeResult);
+			}
+			else
+			{
+				LastProbeResult.Reset();
+			}
+		}
 		return bHasHoverHit;
 	}
 
 	bHasHoverHit = false;
-	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerBrush), true);
-	QueryParams.bTraceComplex = true;
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerBrush), bTraceComplex);
+	QueryParams.bTraceComplex = bTraceComplex;
 	if (AComposableCameraMeshSurfaceStorageActor* Actor = StorageActor.Get())
 	{
 		QueryParams.AddIgnoredActor(Actor);
 	}
 
-	bHasHoverHit = TraceLayerSurface(*World, ActiveLayerId,
-		Cursor.GetOrigin(),
-		Cursor.GetOrigin() + Cursor.GetDirection() * HALF_WORLD_MAX,
-		QueryParams, HoverHit);
+	if (bIsProbeTool)
+	{
+		if (TraceChannel < ECC_OverlapAll_Deprecated)
+		{
+			bHasHoverHit = World->LineTraceSingleByChannel(
+				HoverHit,
+				Cursor.GetOrigin(),
+				Cursor.GetOrigin() + Cursor.GetDirection() * HALF_WORLD_MAX,
+				TraceChannel,
+				QueryParams);
+		}
+	}
+	else
+	{
+		bHasHoverHit = TraceLayerSurface(*World, ActiveLayerId,
+			Cursor.GetOrigin(),
+			Cursor.GetOrigin() + Cursor.GetDirection() * HALF_WORLD_MAX,
+			QueryParams, HoverHit);
+	}
 	const FVector DocumentUp = AnchorTransform.TransformVectorNoScale(FVector::UpVector).GetSafeNormal();
 	if (bHasHoverHit
 		&& FVector::DotProduct(HoverHit.ImpactNormal, DocumentUp) < Settings->MinimumFloorNormalZ)
@@ -455,11 +580,24 @@ bool FComposableCameraMeshLayerEdMode::UpdateHoverHit(FEditorViewportClient* Vie
 		bHasHoverHit = false;
 	}
 
+	if (bIsProbeTool)
+	{
+		if (bHasHoverHit)
+		{
+			EvaluateProbeAtWorldHit(HoverHit, Settings->ProbeSurfaceTolerance, LastProbeResult);
+		}
+		else
+		{
+			LastProbeResult.Reset();
+		}
+	}
+
 	LastHoverWorld = World;
 	LastHoverRayOrigin = Cursor.GetOrigin();
 	LastHoverRayDirection = Cursor.GetDirection();
 	LastHoverLayerId = ActiveLayerId;
 	LastHoverTraceChannel = TraceChannel;
+	bLastHoverTraceComplex = bTraceComplex;
 	LastHoverMinNormalZ = Settings->MinimumFloorNormalZ;
 	bHoverRayCacheValid = true;
 
@@ -482,13 +620,15 @@ void FComposableCameraMeshLayerEdMode::ResetInteraction()
 	RememberPreview();
 	bEditingShape = false;
 	bDrawingShape = false;
+	bEditHasValidFloorMove = false;
+	bShapeHasValidFloorEndpoint = false;
 	bPainting = false;
 	bHasLastPaintPosition = false;
 	ShapeLayerId.Invalidate();
 	ShapePoints.Reset();
 	ShapePreview.Reset();
 	ShapeMeasurement = FText::GetEmpty();
-	if (GEditor) { GEditor->RedrawLevelEditingViewports(); }
+	if (GEditor) { GEditor->RedrawLevelEditingViewports(Settings && Settings->Tool == EComposableCameraMeshDrawTool::Select); }
 }
 
 
@@ -530,7 +670,11 @@ void FComposableCameraMeshLayerEdMode::ApplySelectedLayer()
 			// before another edit/deletion current again. Stale tasks must still rebase.
 			for (auto& Task : PendingShapes)
 			{ if (Task->BaseRevision == PreviousRevision) { Task->BaseRevision = Settings->DocumentRevision; } }
-			if (Previous.TraceChannel != Current.TraceChannel) { CancelPendingShapes(); }
+			if (Previous.TraceChannel != Current.TraceChannel || Previous.bTraceComplex != Current.bTraceComplex)
+			{
+				CancelPendingShapes();
+				InvalidateHoverRayCache();
+			}
 			if (!bVisualizationDirty && !bEditPreviewDirty && !StrokeCoverage->HasPending())
 			{ PreviewRevision = Settings->DocumentRevision; RememberPreview(); }
 			if (GEditor) { GEditor->RedrawLevelEditingViewports(false); }
@@ -583,7 +727,17 @@ void FComposableCameraMeshLayerEdMode::ApplySelectedShape(const FPropertyChanged
 			for (const auto& Point : Shape.ControlPoints) { PreviousPosition += Point; }
 			PreviousPosition /= Shape.ControlPoints.Num();
 		}
-		for (auto& Point : Shape.ControlPoints) { Point += SelectionEditor->Position - PreviousPosition; }
+		const FVector2D Delta = SelectionEditor->Position - PreviousPosition;
+		for (auto& Point : Shape.ControlPoints) { Point += Delta; }
+		const double DeltaZ = FMath::Abs(Shape.PlaneNormal.Z) > 1e-4
+			? -(Shape.PlaneNormal.X * Delta.X + Shape.PlaneNormal.Y * Delta.Y) / Shape.PlaneNormal.Z
+			: 0.0;
+		for (auto& Erasure : Shape.Erasures)
+		{
+			Erasure.Center.X += Delta.X;
+			Erasure.Center.Y += Delta.Y;
+			Erasure.Center.Z += DeltaZ;
+		}
 	}
 	else if (Shape.Type == EComposableCameraMeshShapeType::Rectangle)
 	{
@@ -699,6 +853,44 @@ void FComposableCameraMeshLayerEdMode::Render(
 			SDPG_Foreground,
 			1.5f);
 	}
+	else if (bHasHoverHit && Settings && Settings->Tool == EComposableCameraMeshDrawTool::Probe)
+	{
+		const FVector Normal = HoverHit.ImpactNormal.GetSafeNormal();
+		FVector TangentX = FVector::CrossProduct(FVector::UpVector, Normal).GetSafeNormal();
+		if (TangentX.IsNearlyZero()) { TangentX = FVector::ForwardVector; }
+		const FVector TangentY = FVector::CrossProduct(Normal, TangentX).GetSafeNormal();
+
+		const bool bMatched = !LastProbeResult.MatchedLayers.IsEmpty();
+		const bool bMatchedMissingProfile = bMatched && !IsValid(LastProbeResult.MatchedLayers[0].Profile);
+		const FLinearColor ProbeColor = !bMatched
+			? (LastProbeResult.NearestRejectedLayerId.IsValid() ? FLinearColor(1.0f, 0.45f, 0.1f) : FLinearColor(0.95f, 0.2f, 0.2f))
+			: (bMatchedMissingProfile ? FLinearColor(1.0f, 0.8f, 0.15f) : FLinearColor(0.15f, 0.95f, 0.35f));
+
+		const FVector GroundPos = HoverHit.ImpactPoint;
+		DrawCircle(PDI, GroundPos + Normal * 1.5, TangentX, TangentY, ProbeColor, 32.0f, 24, SDPG_Foreground, 2.0f);
+		DrawCircle(PDI, GroundPos + Normal * 1.5, TangentX, TangentY, ProbeColor, 8.0f, 16, SDPG_Foreground, 1.5f);
+
+		const double Tol = FMath::Max(0.0, Settings->ProbeSurfaceTolerance);
+		if (Tol > 0.0)
+		{
+			const FVector TopTol = GroundPos + FVector(0.0, 0.0, Tol);
+			const FVector BotTol = GroundPos - FVector(0.0, 0.0, Tol);
+			PDI->DrawLine(BotTol, TopTol, ProbeColor, SDPG_Foreground, 1.5f);
+			DrawCircle(PDI, TopTol, FVector::ForwardVector, FVector::RightVector, ProbeColor * 0.75f, 12.0f, 16, SDPG_Foreground, 1.0f);
+			DrawCircle(PDI, BotTol, FVector::ForwardVector, FVector::RightVector, ProbeColor * 0.75f, 12.0f, 16, SDPG_Foreground, 1.0f);
+		}
+
+		for (int32 Idx = 0; Idx < LastProbeResult.MatchedLayers.Num(); ++Idx)
+		{
+			const FVector& SurfPos = LastProbeResult.MatchedLayers[Idx].SurfacePosition;
+			PDI->DrawPoint(SurfPos, Idx == 0 ? FLinearColor::Green : FLinearColor::Yellow, Idx == 0 ? 12.0f : 8.0f, SDPG_Foreground);
+		}
+		if (!bMatched && LastProbeResult.NearestRejectedLayerId.IsValid())
+		{
+			PDI->DrawLine(GroundPos, LastProbeResult.NearestRejectedSurfacePosition, FLinearColor(1.0f, 0.35f, 0.1f), SDPG_Foreground, 2.5f);
+			PDI->DrawPoint(LastProbeResult.NearestRejectedSurfacePosition, FLinearColor::Red, 10.0f, SDPG_Foreground);
+		}
+	}
 }
 
 FText FComposableCameraMeshLayerEdMode::GetStatusText() const
@@ -712,6 +904,42 @@ FText FComposableCameraMeshLayerEdMode::GetStatusText() const
 		}
 	}
 	return Status;
+}
+
+FText FComposableCameraMeshLayerEdMode::GetTargetLevelDisplayText() const
+{
+	if (!TargetLevel.IsValid())
+	{
+		return LOCTEXT("NoTargetLevel", "Target Level: <None>");
+	}
+	return FText::Format(
+		LOCTEXT("TargetLevelFmt", "Target Level: {0}"),
+		FText::FromString(FPackageName::GetShortName(TargetLevel->GetOutermost()->GetName())));
+}
+
+void FComposableCameraMeshLayerEdMode::HandleTargetLevelChanged()
+{
+	UWorld* World = GetWorld();
+	if (!World || World->GetCurrentLevel() == TargetLevel.Get())
+	{
+		return;
+	}
+	CancelInteraction();
+	if (IsDirty() && TargetLevel.IsValid() && World->ContainsLevel(TargetLevel.Get()))
+	{
+		ApplyWorkingDataToLevel();
+	}
+	InitializeWorkingDocument();
+	RefreshSelectionEditor();
+	if (Toolkit.IsValid())
+	{
+		StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->RefreshDocument();
+		StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->RefreshSelectionDetails();
+	}
+	if (GEditor)
+	{
+		GEditor->RedrawLevelEditingViewports(false);
+	}
 }
 
 FText FComposableCameraMeshLayerEdMode::GetDocumentInfoText() const
@@ -745,8 +973,293 @@ FText FComposableCameraMeshLayerEdMode::GetToolInstructions(EComposableCameraMes
 		return LOCTEXT("SelectInstructions", "Click a Shape in the selected Layer. Drag its interior to move, or a yellow control to resize / edit vertices.\nDetails provides exact dimensions. Delete removes the Shape. Ctrl+Z / Ctrl+Y undo / redo.");
 	case EComposableCameraMeshDrawTool::Erase:
 		return LOCTEXT("EraseInstructions", "Drag to erase coverage in the selected Layer. Brush Radius controls the eraser.\nCtrl+Z restores the whole stroke; Ctrl+Y reapplies it.");
+	case EComposableCameraMeshDrawTool::Probe:
+		return LOCTEXT("ProbeInstructions", "Hover any floor in the viewport to simulate a runtime ground query against live working Layers.\nShows matched Layer priority order, vertical height delta, Profile action, or exact miss reason without entering PIE.");
 	}
 	return FText::GetEmpty();
+}
+
+void FComposableCameraMeshLayerEdMode::EvaluateProbeAtWorldHit(
+	const FHitResult& GroundHit,
+	double SurfaceTolerance,
+	FProbeDiagnosticResult& OutResult) const
+{
+	OutResult.Reset();
+	if (!Settings)
+	{
+		return;
+	}
+
+	OutResult.bHasGroundHit = true;
+	OutResult.GroundPoint = GroundHit.ImpactPoint;
+	OutResult.GroundNormal = GroundHit.ImpactNormal;
+
+	const double EffectiveTolerance = FMath::Max(0.0, SurfaceTolerance);
+	const double DiagnosticWindow = FMath::Max(EffectiveTolerance * 2.0, 200.0);
+
+	// Lazily rebuild disposable BVH for live working document when DocumentRevision changes.
+	if (ProbeCacheRevision != Settings->DocumentRevision)
+	{
+		ProbeCacheRevision = Settings->DocumentRevision;
+		ProbeRuntimeCache.Reset();
+		if (Settings->WorkingData.IsConsistent())
+		{
+			TMap<FGuid, int32> LayerMap;
+			for (int32 LayerIdx = 0; LayerIdx < Settings->Layers.Num(); ++LayerIdx)
+			{
+				if (Settings->Layers[LayerIdx].LayerId.IsValid())
+				{
+					LayerMap.Add(Settings->Layers[LayerIdx].LayerId, LayerIdx);
+				}
+			}
+
+			const int32 TriCount = Settings->WorkingData.Indices.Num() / 3;
+			ProbeRuntimeCache.Vertices = Settings->WorkingData.Vertices;
+			ProbeRuntimeCache.Indices.Reserve(Settings->WorkingData.Indices.Num());
+			ProbeRuntimeCache.TriangleLayerIndices.Reserve(TriCount);
+			for (int32 TriIdx = 0; TriIdx < TriCount; ++TriIdx)
+			{
+				const int32* MappedIdx = LayerMap.Find(Settings->WorkingData.TriangleLayerIds[TriIdx]);
+				if (!MappedIdx)
+				{
+					continue;
+				}
+				const int32 Base = TriIdx * 3;
+				const int32 I0 = Settings->WorkingData.Indices[Base];
+				const int32 I1 = Settings->WorkingData.Indices[Base + 1];
+				const int32 I2 = Settings->WorkingData.Indices[Base + 2];
+				if (!ProbeRuntimeCache.Vertices.IsValidIndex(I0)
+					|| !ProbeRuntimeCache.Vertices.IsValidIndex(I1)
+					|| !ProbeRuntimeCache.Vertices.IsValidIndex(I2))
+				{
+					continue;
+				}
+				ProbeRuntimeCache.Indices.Add(I0);
+				ProbeRuntimeCache.Indices.Add(I1);
+				ProbeRuntimeCache.Indices.Add(I2);
+				ProbeRuntimeCache.TriangleLayerIndices.Add(*MappedIdx);
+			}
+			ProbeRuntimeCache.RebuildSpatialIndex();
+		}
+	}
+
+	const FVector RayOriginWorld = GroundHit.ImpactPoint + FVector(0.0, 0.0, DiagnosticWindow);
+	const double MaxRayWorldDist = DiagnosticWindow * 2.0;
+
+	auto CollectFromSurface = [&](
+		const FComposableCameraMeshSurfaceRuntimeData& Surface,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers,
+		const FTransform& SurfaceTransform,
+		AComposableCameraMeshSurfaceStorageActor* OwningActor)
+	{
+		const FVector LocalOrigin = SurfaceTransform.InverseTransformPosition(RayOriginWorld);
+		const FVector LocalDir = SurfaceTransform.InverseTransformVector(FVector::DownVector).GetSafeNormal();
+		const double WorldPerLocal = SurfaceTransform.TransformVector(LocalDir).Length();
+		if (WorldPerLocal <= UE_DOUBLE_SMALL_NUMBER)
+		{
+			return;
+		}
+
+		TArray<int32, TInlineAllocator<16>> HitLayerIndices;
+		TArray<double, TInlineAllocator<16>> HitRayDists;
+		FVector UnusedLocalPos = FVector::ZeroVector;
+		double UnusedRayDist = 0.0;
+		if (Surface.QueryLocalRayLayers(
+			LocalOrigin,
+			LocalDir,
+			MaxRayWorldDist / WorldPerLocal,
+			MaxRayWorldDist / WorldPerLocal,
+			Layers,
+			HitLayerIndices,
+			UnusedLocalPos,
+			UnusedRayDist,
+			nullptr,
+			&HitRayDists))
+		{
+			for (int32 ResIdx = 0; ResIdx < HitLayerIndices.Num(); ++ResIdx)
+			{
+				const int32 LayerIdx = HitLayerIndices[ResIdx];
+				const FVector WorldSurfacePos = SurfaceTransform.TransformPosition(LocalOrigin + LocalDir * HitRayDists[ResIdx]);
+				const double VerticalDelta = FMath::Abs(WorldSurfacePos.Z - GroundHit.ImpactPoint.Z);
+				const FComposableCameraMeshLayerDefinition& Layer = Layers[LayerIdx];
+
+				if (VerticalDelta <= EffectiveTolerance)
+				{
+					FComposableCameraMeshLayerQueryResult& Match = OutResult.MatchedLayers.AddDefaulted_GetRef();
+					Match.LayerId = Layer.LayerId;
+					Match.LayerName = Layer.Name;
+					Match.LayerOrder = LayerIdx;
+					Match.Priority = Layer.Priority;
+					Match.Profile = Layer.Profile;
+					Match.SurfacePosition = WorldSurfacePos;
+					Match.VerticalDistance = VerticalDelta;
+					Match.StorageActor = OwningActor;
+				}
+				else if (!OutResult.NearestRejectedLayerId.IsValid() || VerticalDelta < OutResult.NearestRejectedDistance)
+				{
+					OutResult.NearestRejectedLayerId = Layer.LayerId;
+					OutResult.NearestRejectedLayerName = Layer.Name;
+					OutResult.NearestRejectedDistance = VerticalDelta;
+					OutResult.NearestRejectedSurfacePosition = WorldSurfacePos;
+				}
+			}
+		}
+		else
+		{
+			// Check whether a disabled Layer covers this XY within EffectiveTolerance.
+			TArray<FComposableCameraMeshLayerDefinition> TempEnabled;
+			TempEnabled.Reserve(Layers.Num());
+			bool bAnyDisabled = false;
+			for (const FComposableCameraMeshLayerDefinition& L : Layers)
+			{
+				bAnyDisabled |= !L.bEnabled;
+				FComposableCameraMeshLayerDefinition Copy = L;
+				Copy.bEnabled = true;
+				TempEnabled.Add(MoveTemp(Copy));
+			}
+			if (bAnyDisabled && Surface.QueryLocalRayLayers(
+				LocalOrigin,
+				LocalDir,
+				MaxRayWorldDist / WorldPerLocal,
+				MaxRayWorldDist / WorldPerLocal,
+				TempEnabled,
+				HitLayerIndices,
+				UnusedLocalPos,
+				UnusedRayDist,
+				nullptr,
+				&HitRayDists))
+			{
+				for (int32 ResIdx = 0; ResIdx < HitLayerIndices.Num(); ++ResIdx)
+				{
+					const int32 LayerIdx = HitLayerIndices[ResIdx];
+					if (Layers[LayerIdx].bEnabled)
+					{
+						continue;
+					}
+					const FVector WorldSurfacePos = SurfaceTransform.TransformPosition(LocalOrigin + LocalDir * HitRayDists[ResIdx]);
+					if (FMath::Abs(WorldSurfacePos.Z - GroundHit.ImpactPoint.Z) <= EffectiveTolerance)
+					{
+						OutResult.bHitDisabledLayerOnly = true;
+						OutResult.DisabledLayerName = Layers[LayerIdx].Name;
+						break;
+					}
+				}
+			}
+		}
+	};
+
+	CollectFromSurface(ProbeRuntimeCache, Settings->Layers, AnchorTransform, StorageActor.Get());
+
+	if (UWorld* World = Owner ? GetWorld() : nullptr)
+	{
+		for (TActorIterator<AComposableCameraMeshSurfaceStorageActor> It(World); It; ++It)
+		{
+			AComposableCameraMeshSurfaceStorageActor* OtherActor = *It;
+			if (!IsValid(OtherActor) || OtherActor == StorageActor.Get() || OtherActor->GetLevel() == TargetLevel.Get())
+			{
+				continue;
+			}
+			CollectFromSurface(OtherActor->GetRuntimeData(), OtherActor->GetLayers(), OtherActor->GetActorTransform(), OtherActor);
+		}
+	}
+
+	OutResult.MatchedLayers.Sort([](const FComposableCameraMeshLayerQueryResult& A, const FComposableCameraMeshLayerQueryResult& B)
+	{
+		if (A.Priority != B.Priority)
+		{
+			return A.Priority > B.Priority;
+		}
+		if (A.LayerOrder != B.LayerOrder)
+		{
+			return A.LayerOrder < B.LayerOrder;
+		}
+		const FName NameA = A.StorageActor ? A.StorageActor->GetFName() : NAME_None;
+		const FName NameB = B.StorageActor ? B.StorageActor->GetFName() : NAME_None;
+		return NameA.LexicalLess(NameB);
+	});
+
+	auto DescribeProfile = [](const UComposableCameraMeshProfile* Profile) -> FString
+	{
+		if (!IsValid(Profile))
+		{
+			return TEXT("WARN: Profile == None");
+		}
+		switch (Profile->Type)
+		{
+		case EComposableCameraMeshProfileType::CameraType:
+			return FString::Printf(TEXT("CameraType (%s)"),
+				Profile->Camera.CameraType.IsNull() ? TEXT("None") : *Profile->Camera.CameraType.GetAssetName());
+		case EComposableCameraMeshProfileType::Modifier:
+			return FString::Printf(TEXT("Modifier (%d assets)"), Profile->ModifierAssets.Num());
+		case EComposableCameraMeshProfileType::Action:
+			return FString::Printf(TEXT("Action (%s)"),
+				Profile->Action.ActionAsset.IsNull() ? TEXT("None") : *Profile->Action.ActionAsset.GetAssetName());
+		case EComposableCameraMeshProfileType::Patch:
+			return FString::Printf(TEXT("Patch (%s%s)"),
+				Profile->Patch.PatchAsset.IsNull() ? TEXT("None") : *Profile->Patch.PatchAsset.GetAssetName(),
+				Profile->Patch.bContextScoped ? TEXT(", Context") : TEXT(", Global"));
+		}
+		return Profile->GetName();
+	};
+
+	FString Report = FString::Printf(TEXT("Ground Hit: (%.1f, %.1f, %.1f)  Tol: %.1f cm\n"),
+		GroundHit.ImpactPoint.X, GroundHit.ImpactPoint.Y, GroundHit.ImpactPoint.Z, EffectiveTolerance);
+
+	if (!OutResult.MatchedLayers.IsEmpty())
+	{
+		Report += FString::Printf(TEXT("MATCH (%d Layer%s):\n"),
+			OutResult.MatchedLayers.Num(),
+			OutResult.MatchedLayers.Num() == 1 ? TEXT("") : TEXT("s"));
+		for (int32 Idx = 0; Idx < OutResult.MatchedLayers.Num(); ++Idx)
+		{
+			const FComposableCameraMeshLayerQueryResult& Hit = OutResult.MatchedLayers[Idx];
+			Report += FString::Printf(TEXT("  #%d %s '%s' (Prio %d, Row %d, dZ %.2f cm) -> %s"),
+				Idx + 1,
+				Idx == 0 ? TEXT("[TOP]") : TEXT("     "),
+				*Hit.LayerName.ToString(),
+				Hit.Priority,
+				Hit.LayerOrder,
+				Hit.VerticalDistance,
+				*DescribeProfile(Hit.Profile));
+			if (Idx + 1 < OutResult.MatchedLayers.Num())
+			{
+				Report += TEXT("\n");
+			}
+		}
+	}
+	else if (OutResult.NearestRejectedLayerId.IsValid())
+	{
+		Report += FString::Printf(
+			TEXT("MISS (Height Tolerance): Layer '%s' dZ = %.2f cm > SurfaceTolerance %.2f cm.\nTip: Disable Layer 'bTraceComplex' on stairs/grates or raise SurfaceTolerance."),
+			*OutResult.NearestRejectedLayerName.ToString(),
+			OutResult.NearestRejectedDistance,
+			EffectiveTolerance);
+	}
+	else if (OutResult.bHitDisabledLayerOnly)
+	{
+		Report += FString::Printf(
+			TEXT("MISS (Layer Disabled): Layer '%s' covers this point, but bEnabled is false."),
+			*OutResult.DisabledLayerName.ToString());
+	}
+	else
+	{
+		Report += TEXT("MISS: No enabled Mesh Layer covers this floor position.");
+	}
+
+	OutResult.SummaryText = FText::FromString(Report);
+}
+
+FText FComposableCameraMeshLayerEdMode::GetProbeDiagnosticText() const
+{
+	if (!Settings || Settings->Tool != EComposableCameraMeshDrawTool::Probe)
+	{
+		return FText::GetEmpty();
+	}
+	if (!bHasHoverHit || !LastProbeResult.bHasGroundHit)
+	{
+		return LOCTEXT("ProbeHoverPrompt", "Hover the viewport floor to inspect simulated Mesh Layer hits, priority order, height delta, and Profile activation.");
+	}
+	return LastProbeResult.SummaryText;
 }
 
 #undef LOCTEXT_NAMESPACE

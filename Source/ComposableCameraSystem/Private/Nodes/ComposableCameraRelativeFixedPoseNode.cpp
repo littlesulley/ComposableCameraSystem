@@ -28,6 +28,8 @@ void UComposableCameraRelativeFixedPoseNode::OnInitialize_Implementation()
 
 	SkeletalMeshComponentForRelativeActor.Reset();
 	LastResolvedRelativeActor.Reset();
+	LastValidRelativeTransform = FTransform::Identity;
+	bHasValidRelativeTransform = false;
 }
 
 namespace
@@ -68,13 +70,25 @@ void UComposableCameraRelativeFixedPoseNode::OnTickNode_Implementation(float Del
 		ResolveSkelMeshForRelativeActor(EffectiveRelativeActor, SkeletalMeshComponentForRelativeActor, LastResolvedRelativeActor);
 
 		USkeletalMeshComponent* Comp = SkeletalMeshComponentForRelativeActor.Get();
-		if (IsValid(Comp) && Comp->DoesSocketExist(RelativeSocket))
+		if (IsValid(Comp) && !RelativeSocket.IsNone() && Comp->DoesSocketExist(RelativeSocket))
 		{
 			CurrentRelativeTransform = Comp->GetSocketTransform(RelativeSocket);
+			LastValidRelativeTransform = CurrentRelativeTransform;
+			bHasValidRelativeTransform = true;
 		}
 		else if (IsValid(EffectiveRelativeActor))
 		{
 			CurrentRelativeTransform = EffectiveRelativeActor->GetActorTransform();
+			LastValidRelativeTransform = CurrentRelativeTransform;
+			bHasValidRelativeTransform = true;
+		}
+		else if (bHasValidRelativeTransform)
+		{
+			CurrentRelativeTransform = LastValidRelativeTransform;
+		}
+		else
+		{
+			return;
 		}
 	}
 	
@@ -156,6 +170,7 @@ void UComposableCameraRelativeFixedPoseNode::GetPinDeclarations_Implementation(T
 		PinDecl.PinType = EComposableCameraPinType::Transform;
 		PinDecl.bRequired = false;
 		PinDecl.bDefaultAsPin = false;
+		PinDecl.DefaultValueString = RelativeTransform.ToString();
 		PinDecl.Tooltip = NSLOCTEXT("UComposableCameraRelativeFixedPoseNode", "RelativeTransformTip", "The base transform when Method is RelativeToTransform.");
 		OutPins.Add(PinDecl);
 	}
@@ -208,6 +223,7 @@ void UComposableCameraRelativeFixedPoseNode::GetPinDeclarations_Implementation(T
 		PinDecl.Direction = EComposableCameraPinDirection::Input;
 		PinDecl.PinType = EComposableCameraPinType::Transform;
 		PinDecl.bRequired = false;
+		PinDecl.DefaultValueString = TargetTransform.ToString();
 		PinDecl.Tooltip = NSLOCTEXT("UComposableCameraRelativeFixedPoseNode", "TargetTransformTip", "The target transform applied in local space.");
 		OutPins.Add(PinDecl);
 	}

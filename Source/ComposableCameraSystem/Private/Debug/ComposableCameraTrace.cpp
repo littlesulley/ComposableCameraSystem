@@ -12,7 +12,12 @@ bool GComposableCameraDebugTrace = false;
 static FAutoConsoleVariableRef CVarComposableCameraDebugTrace(
 	TEXT("CCS.Debug.Trace"),
 	GComposableCameraDebugTrace,
-	TEXT("(Default: false. Enables background tracing of ComposableCameraSystem debug info."));
+	TEXT("(Default: false. Enables background tracing of ComposableCameraSystem debug info.)"),
+	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable*)
+	{
+		UE::Trace::ToggleChannel(TEXT("ComposableCameraSystemChannel"), GComposableCameraDebugTrace);
+	}),
+	ECVF_Default);
 
 // Channel name must match FComposableCameraTrace::ChannelName.
 UE_TRACE_CHANNEL(ComposableCameraSystemChannel)
@@ -54,6 +59,9 @@ UE_TRACE_EVENT_BEGIN(ComposableCameraSystem, CCSEvaluation)
 	UE_TRACE_EVENT_FIELD(uint8, ProjectionStatus)
 	UE_TRACE_EVENT_FIELD(UE::Trace::WideString, CameraTypeAssetName)
 	UE_TRACE_EVENT_FIELD(UE::Trace::WideString, ContextName)
+	UE_TRACE_EVENT_FIELD(int32, ContextStackDepth)
+	UE_TRACE_EVENT_FIELD(UE::Trace::WideString, TransitionName)
+	UE_TRACE_EVENT_FIELD(float, TransitionBlendWeight)
 	UE_TRACE_EVENT_FIELD(double, LocationX)
 	UE_TRACE_EVENT_FIELD(double, LocationY)
 	UE_TRACE_EVENT_FIELD(double, LocationZ)
@@ -79,6 +87,10 @@ void FComposableCameraTrace::TraceActiveCamera(UWorld* World, const FComposableC
 	if (!IsTraceEnabled())
 	{
 		return;
+	}
+	if (GComposableCameraDebugTrace && !UE_TRACE_CHANNELEXPR_IS_ENABLED(ComposableCameraSystemChannel))
+	{
+		UE::Trace::ToggleChannel(TEXT("ComposableCameraSystemChannel"), true);
 	}
 
 	const FComposableCameraTracePose& Pose = Frame.RenderedPose;
@@ -117,6 +129,10 @@ void FComposableCameraTrace::TraceEvaluation(UWorld* World, const FComposableCam
 	{
 		return;
 	}
+	if (GComposableCameraDebugTrace && !UE_TRACE_CHANNELEXPR_IS_ENABLED(ComposableCameraSystemChannel))
+	{
+		UE::Trace::ToggleChannel(TEXT("ComposableCameraSystemChannel"), true);
+	}
 
 	TArray<uint8> SerializedPrimitives;
 	if (!SerializeComposableCameraDebugPrimitives(Frame.Primitives, SerializedPrimitives))
@@ -126,8 +142,10 @@ void FComposableCameraTrace::TraceEvaluation(UWorld* World, const FComposableCam
 
 	TCHAR CameraTypeAssetName[FName::StringBufferSize];
 	TCHAR ContextName[FName::StringBufferSize];
+	TCHAR TransitionName[FName::StringBufferSize];
 	const uint32 CameraTypeAssetNameLength = Frame.CameraTypeAssetName.ToString(CameraTypeAssetName);
 	const uint32 ContextNameLength = Frame.ContextName.ToString(ContextName);
+	const uint32 TransitionNameLength = Frame.TransitionName.ToString(TransitionName);
 
 	const FComposableCameraTracePose& Pose = Frame.CCSPose;
 	const uint64 Cycle = Frame.FrameCycle != 0 ? Frame.FrameCycle : FPlatformTime::Cycles64();
@@ -147,6 +165,9 @@ void FComposableCameraTrace::TraceEvaluation(UWorld* World, const FComposableCam
 		<< CCSEvaluation.ProjectionStatus(static_cast<uint8>(Frame.ProjectionStatus))
 		<< CCSEvaluation.CameraTypeAssetName(CameraTypeAssetName, CameraTypeAssetNameLength)
 		<< CCSEvaluation.ContextName(ContextName, ContextNameLength)
+		<< CCSEvaluation.ContextStackDepth(Frame.ContextStackDepth)
+		<< CCSEvaluation.TransitionName(TransitionName, TransitionNameLength)
+		<< CCSEvaluation.TransitionBlendWeight(Frame.TransitionBlendWeight)
 		<< CCSEvaluation.LocationX(Pose.Location.X)
 		<< CCSEvaluation.LocationY(Pose.Location.Y)
 		<< CCSEvaluation.LocationZ(Pose.Location.Z)

@@ -259,6 +259,7 @@ void UComposableCameraFocusPullNode::GetPinDeclarations_Implementation(
 		Pin.PinType = EComposableCameraPinType::Name;
 		Pin.bRequired = false;
 		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = BoneName.ToString();
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "FocusPull_BoneName_Tip",
 			"Bone / socket name on PivotActor's skeletal mesh (used when bUseBoneForDetection is true).");
 		OutPins.Add(Pin);
@@ -334,6 +335,9 @@ void UComposableCameraFocusPullNode::GetPinDeclarations_Implementation(
 		Pin.StructType = TBaseStructure<FFloatInterval>::Get();
 		Pin.bRequired = false;
 		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = FString::Printf(TEXT("(Min=%s,Max=%s)"),
+			*FString::SanitizeFloat(FocusDistanceClamp.Min),
+			*FString::SanitizeFloat(FocusDistanceClamp.Max));
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "FocusPull_Range_Tip",
 			"Min/max clamp applied to focus distance when bClampFocusDistance is true.");
 		OutPins.Add(Pin);

@@ -39,12 +39,33 @@ UComposableCameraCompositionFramingNode::GetActiveInstances()
 	return GComposableCameraFramingActiveSet;
 }
 
-void UComposableCameraCompositionFramingNode::BeginDestroy()
+void UComposableCameraCompositionFramingNode::PruneStaleActiveInstances()
 {
-	GComposableCameraFramingActiveSet.Remove(this);
-	Super::BeginDestroy();
+	for (auto It = GComposableCameraFramingActiveSet.CreateIterator(); It; ++It)
+	{
+		if (!It->IsValid())
+		{
+			It.RemoveCurrent();
+		}
+	}
 }
 #endif
+
+void UComposableCameraCompositionFramingNode::OnEvaluationStopped()
+{
+#if !UE_BUILD_SHIPPING
+	GComposableCameraFramingActiveSet.Remove(this);
+#endif
+	Super::OnEvaluationStopped();
+}
+
+void UComposableCameraCompositionFramingNode::OnTeardown()
+{
+#if !UE_BUILD_SHIPPING
+	GComposableCameraFramingActiveSet.Remove(this);
+#endif
+	Super::OnTeardown();
+}
 
 void UComposableCameraCompositionFramingNode::OnInitialize_Implementation()
 {
@@ -197,6 +218,7 @@ void UComposableCameraCompositionFramingNode::OnTickNode_Implementation(
 	}
 
 	// --- 3. Primary solver pass --------------------------------------
+	Context.bLogWarnings = !bLastTickWasUnresolved || LastUnresolvedTargetCount != Shot.Targets.Num();
 	const FShotSolveResult PrimaryResult = SolveShot(Shot, Context, PrimaryPriorPtr, DeltaTime);
 
 	if (!PrimaryResult.bValid)
@@ -353,7 +375,9 @@ void UComposableCameraCompositionFramingNode::OnTickNode_Implementation(
 			SecondaryPriorPtr           = &SecondaryPrior;
 		}
 
-		const FShotSolveResult SecondaryResult = SolveShot(SecondaryShot, Context,
+		FShotSolveContext SecondaryContext = Context;
+		SecondaryContext.bLogWarnings = false;
+		const FShotSolveResult SecondaryResult = SolveShot(SecondaryShot, SecondaryContext,
 			SecondaryPriorPtr, DeltaTime);
 		if (SecondaryResult.bValid)
 		{

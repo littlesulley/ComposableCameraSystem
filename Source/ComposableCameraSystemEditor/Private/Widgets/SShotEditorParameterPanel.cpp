@@ -280,6 +280,7 @@ void SShotEditorParameterPanel::BuildMotion()
 	FollowResponse->AddSlot().AutoHeight().Padding(6.f, 4.f)[SNew(STextBlock).Text(LOCTEXT("FollowResponse", "Follow screen response")).Font(FAppStyle::GetFontStyle("BoldFont"))];
 	AddSpeeds(FindRoot(GET_MEMBER_NAME_CHECKED(FShotPlacement, PlacementZones)), TEXT("Placement.PlacementZones"), FollowResponse, true);
 	Zones->AddSlot().AutoHeight()[FollowResponse];
+	Zones->AddSlot().AutoHeight().Padding(6.f, 4.f)[SNew(STextBlock).Text(LOCTEXT("AimResponse", "Aim screen response")).Font(FAppStyle::GetFontStyle("BoldFont"))];
 	AddSpeeds(FindRoot(GET_MEMBER_NAME_CHECKED(FShotAim, AimZones)), TEXT("Aim.AimZones"), Zones, true);
 	Body->AddSlot().AutoHeight()
 	[SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(24.f, 16.f))

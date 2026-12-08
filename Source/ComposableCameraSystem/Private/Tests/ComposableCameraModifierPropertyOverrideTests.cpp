@@ -1,5 +1,7 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 #include "Modifiers/ComposableCameraModifierBase.h"
 #include "Modifiers/ComposableCameraModifierTransition.h"
 #include "Core/ComposableCameraInstance.h"
@@ -18,6 +20,7 @@
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "UObject/UnrealType.h"
 
 #define LOCTEXT_NAMESPACE "ComposableCameraModifierPropertyOverrideTests"
@@ -774,6 +777,11 @@ bool FComposableCameraInPlaceModifierTransitionsLivePinValuesTest::RunTest(
 	RuntimeData.WriteValue<FVector>(0, FVector(10.f, 0.f, 0.f));
 	Node->SetRuntimeDataBlock(&RuntimeData, 0);
 	Camera->Initialize(nullptr);
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraNodeModifierDataAsset* Asset =
 		NewObject<UComposableCameraNodeModifierDataAsset>(Camera);
@@ -822,8 +830,6 @@ bool FComposableCameraInPlaceModifierTransitionsLivePinValuesTest::RunTest(
 		Node->GetInputPinValue<FVector>(TEXT("CameraOffset")).Equals(
 			FVector(30.f, 0.f, 0.f), KINDA_SMALL_NUMBER));
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 	return true;
 }
 
@@ -851,6 +857,11 @@ bool FComposableCameraInPlaceModifierAppliesToEveryMatchingNodeTest::RunTest(
 	Camera->GetCameraNodes().Add(NodeA);
 	Camera->GetCameraNodes().Add(NodeB);
 	Camera->GetCameraNodes().Add(PivotNode);
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraNodeModifierDataAsset* Asset =
 		NewObject<UComposableCameraNodeModifierDataAsset>(Camera);
@@ -911,8 +922,6 @@ bool FComposableCameraInPlaceModifierAppliesToEveryMatchingNodeTest::RunTest(
 		InPlaceRemoveResult.bChanged
 			&& !InPlaceRemoveResult.bRequiresCameraReactivation);
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 	return true;
 }
 
@@ -1584,5 +1593,7 @@ bool FComposableCameraModifierBlendFunctionMatrixTest::RunTest(
 		FMath::IsNearlyEqual(Transition->EvaluateWeight(0.f), 1.f));
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

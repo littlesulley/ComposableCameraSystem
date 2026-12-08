@@ -71,4 +71,6 @@ private:
 	TWeakObjectPtr<USkeletalMeshComponent> SkeletalMeshComponentForPivotActor;
 	TWeakObjectPtr<AActor> LastResolvedPivotActor;
 	TWeakObjectPtr<AActor> LastEffectivePivotActor;
+	FVector LastValidPivotPosition { FVector::ZeroVector };
+	bool bHasValidPivotPosition { false };
 };

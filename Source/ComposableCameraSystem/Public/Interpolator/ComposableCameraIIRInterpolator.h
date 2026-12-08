@@ -62,8 +62,8 @@ public:
 	TIIRInterpolator(const UComposableCameraIIRInterpolator* Interpolator)
 		: TCameraInterpolator<TValueTypeWrapper<ValueType>>()
 		, IIRInterpolator(Interpolator)
-		, Speed(Interpolator->Speed)
-		, bUseFixedStep(Interpolator->bUseFixedStep)
+		, Speed(Interpolator ? Interpolator->Speed : 1.f)
+		, bUseFixedStep(Interpolator ? Interpolator->bUseFixedStep : false)
 	{}
 
 	TIIRInterpolator(const float InSpeed, const bool InUseFixedStep)
@@ -78,45 +78,70 @@ public:
 	
 	virtual ValueType Run(const float DeltaTime) override
 	{
-		if (IIRInterpolator)
+		if (const UComposableCameraIIRInterpolator* Interp = IIRInterpolator.Get())
 		{
-			Speed = IIRInterpolator->Speed;
-			bUseFixedStep = IIRInterpolator->bUseFixedStep;
+			Speed = Interp->Speed;
+			bUseFixedStep = Interp->bUseFixedStep;
+		}
+		if (!FMath::IsFinite(DeltaTime) || DeltaTime <= KINDA_SMALL_NUMBER)
+		{
+			LastTargetValue = this->TargetValue;
+			bHasLastTarget = true;
+			return (this->CurrentValue).Value;
 		}
 		
 		if (bUseFixedStep)
 		{
 			float RemainingTime = DeltaTime;
-			if (RemainingTime > KINDA_SMALL_NUMBER)
+			const float EffectiveStepLimit = FMath::Max(MaxSubstepTime, RemainingTime / static_cast<float>(MaxSubsteps));
+			const WrappedValueType StartTarget = bHasLastTarget ? LastTargetValue : this->TargetValue;
+			const WrappedValueType LastTargetToTargetValue = this->TargetValue - StartTarget;
+			const WrappedValueType EquilibriumStepRate = LastTargetToTargetValue * (1.f / RemainingTime);
+			WrappedValueType LerpedTargetValue = StartTarget;
+
+			int32 StepCount = 0;
+			while (RemainingTime > KINDA_SMALL_NUMBER && StepCount < MaxSubsteps)
 			{
-				WrappedValueType LastTargetToTargetValue = this->TargetValue - LastTargetValue;
-				const WrappedValueType EquilibriumStepRate = LastTargetToTargetValue * (1.f / RemainingTime);
-				WrappedValueType LerpedTargetValue = LastTargetValue;
+				++StepCount;
+				const float StepTime = (StepCount == MaxSubsteps)
+					? RemainingTime
+					: FMath::Min(EffectiveStepLimit, RemainingTime);
 
-				while (RemainingTime > KINDA_SMALL_NUMBER)
-				{
-					const float StepTime = FMath::Min(MaxSubstepTime, RemainingTime);
-
-					LerpedTargetValue = EquilibriumStepRate * StepTime + LerpedTargetValue;
-					RemainingTime -= StepTime;
-					this->CurrentValue = RunSubstep(LerpedTargetValue.Value, StepTime);
-				}
-
-				LastTargetValue = LerpedTargetValue;
+				LerpedTargetValue = EquilibriumStepRate * StepTime + LerpedTargetValue;
+				RemainingTime -= StepTime;
+				this->CurrentValue = RunSubstep(LerpedTargetValue.Value, StepTime);
 			}
+
+			LastTargetValue = this->TargetValue;
+			bHasLastTarget = true;
 		}
 		else
 		{
 			this->CurrentValue = RunSubstep((this->TargetValue).Value, DeltaTime);
+			LastTargetValue = this->TargetValue;
+			bHasLastTarget = true;
 		}
 
 		return (this->CurrentValue).Value;
 	}
+
+	virtual void ResetState() override
+	{
+		bHasLastTarget = false;
+	}
 	
 protected:
-	virtual void OnReset(ConstValueType OldCurrentValue,  ConstValueType OldTargetValue, ConstValueType NewCurrentValue, ConstValueType NewTargetValue) override
+	virtual void OnReset(ConstValueType OldCurrentValue, ConstValueType OldTargetValue, ConstValueType NewCurrentValue, ConstValueType NewTargetValue) override
 	{
-		LastTargetValue = this->TargetValue;
+		if (!bHasLastTarget)
+		{
+			LastTargetValue = NewTargetValue;
+			bHasLastTarget = true;
+		}
+		else
+		{
+			LastTargetValue = OldTargetValue;
+		}
 	}
 
 	ValueType RunSubstep(ValueType SubstepTargetValue, float DeltaTime)
@@ -126,10 +151,12 @@ protected:
 
 private:
 	static constexpr float MaxSubstepTime = 1.f / 120.f;
+	static constexpr int32 MaxSubsteps = 64;
 
-	const UComposableCameraIIRInterpolator* IIRInterpolator;
+	TWeakObjectPtr<const UComposableCameraIIRInterpolator> IIRInterpolator;
 	float Speed = 1.f;
 	bool bUseFixedStep = false;
+	bool bHasLastTarget = false;
 
 	WrappedValueType LastTargetValue {};
 };

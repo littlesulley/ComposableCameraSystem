@@ -109,7 +109,12 @@ void SShotEditorRoot::Construct(const FArguments& InArgs)
 			return Item.Property.GetFName() == GET_MEMBER_NAME_CHECKED(FComposableCameraTypeAssetReference, TypeAsset)
 				|| (Object && Object->PropertyClass->IsChildOf(AActor::StaticClass()));
 		}));
-		InstanceDetailsView->SetIsPropertyEditingEnabledDelegate(FIsPropertyEditingEnabled::CreateLambda([this]() { return AuthoringSession->CanEdit(); }));
+		TWeakPtr<FComposableCameraShotAuthoringSession> WeakSession = AuthoringSession;
+		InstanceDetailsView->SetIsPropertyEditingEnabledDelegate(FIsPropertyEditingEnabled::CreateLambda([WeakSession]()
+		{
+			const TSharedPtr<FComposableCameraShotAuthoringSession> SessionPtr = WeakSession.Pin();
+			return SessionPtr.IsValid() && SessionPtr->CanEdit();
+		}));
 	}
 
 	LoadPersistedLayoutState();

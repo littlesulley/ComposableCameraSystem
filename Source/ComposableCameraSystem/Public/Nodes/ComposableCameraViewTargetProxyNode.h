@@ -44,7 +44,11 @@ public:
 	void SetViewTargetActor(AActor* InActor);
 
 private:
-	/** Cached camera component. Resolved once in SetViewTargetActor. */
+	/** Target actor whose active UCameraComponent or CalcCamera drives the pose. */
+	UPROPERTY(Transient)
+	TWeakObjectPtr<AActor> ViewTargetActor;
+
+	/** Cached camera component fallback. */
 	UPROPERTY(Transient)
 	TWeakObjectPtr<UCameraComponent> CachedCameraComponent;
 };

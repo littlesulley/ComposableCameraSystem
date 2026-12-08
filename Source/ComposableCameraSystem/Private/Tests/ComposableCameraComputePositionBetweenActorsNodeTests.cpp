@@ -11,6 +11,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraComputePositionBetweenActorsNodeTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace
 {
 	void AddVectorOutputSlot(FComposableCameraRuntimeDataBlock& RuntimeData, int32 NodeIndex, FName PinName)
@@ -124,5 +126,7 @@ bool FComputePositionBetweenActorsClampsAlphaTest::RunTest(const FString& Parame
 
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

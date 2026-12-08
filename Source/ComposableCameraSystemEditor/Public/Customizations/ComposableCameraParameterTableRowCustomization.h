@@ -99,6 +99,7 @@ private:
 	TSharedPtr<IPropertyHandle> CameraTypeHandle;
 	TSharedPtr<IPropertyHandle> PatchAssetHandle;
 	TSharedPtr<IPropertyHandle> ActionAssetHandle;
+	TSharedPtr<IPropertyHandle> MeshProfileHandle;
 	TSharedPtr<IPropertyHandle> PropertyBagHandle;
 	TSharedPtr<IPropertyHandle> ValuesHandle;
 	TSharedPtr<IPropertyUtilities> PropertyUtilities;

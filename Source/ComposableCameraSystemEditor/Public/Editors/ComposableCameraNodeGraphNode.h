@@ -172,6 +172,12 @@ public:
 	/** Remove a pin's exposure (removes the exposed parameter from the type asset). */
 	void UnexposePinParameter(FName PinName);
 
+	/** Rename an already-exposed input pin's ParameterName on the owning type asset (deduplicated across ExposedParameters / ExposedVariables / InternalVariables). Returns the final assigned name, or NAME_None on failure. */
+	FName RenameExposedPinParameter(FName PinName, FName NewParameterName);
+
+	/** Return the current ParameterName for an exposed input pin, or NAME_None if not exposed. */
+	FName GetExposedPinParameterName(FName PinName) const;
+
 	// Pin Override Accessors 
 	//
 	// Overrides are stored sparsely: a declared pin without an entry in

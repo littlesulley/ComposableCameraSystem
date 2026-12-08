@@ -266,9 +266,108 @@ namespace UE::ComposableCamera::MeshEditor
 			[Cache = MoveTemp(Visualization), Base = MoveTemp(BaseCheckpoint), Inputs = MoveTemp(Inputs), Alive = Work->Alive,
 				Ready = Work->Ready, bPrepare = bPreparePreview]() mutable
 		{
+			const bool bBatchNeedsFull = Inputs.ContainsByPredicate([](const auto& Input)
+			{
+				return Input->bFull || !Input->ProjectedBounds.bIsValid || !Input->DirtyBounds.bIsValid;
+			});
+
+			// Fast regional first-publish: when starting from an immutable checkpoint on a large document,
+			// resolve and enqueue the few touched 32x32 tiles immediately (~1-2 ms) before cloning
+			// untouched background cells off-thread, eliminating the first-stamp Erase/Brush stall.
+			if (Base && !bBatchNeedsFull && bPrepare && Alive->load(std::memory_order_relaxed)
+				&& Base->Visualization.LocalBounds.bIsValid
+				&& Base->Visualization.CellSize > 0.0
+				&& FMath::IsNearlyEqual(Base->Visualization.CellSize, Inputs[0]->CellSize, 1.e-9))
+			{
+				const double CellSize = Base->Visualization.CellSize;
+				const double TileSize = CellSize * EditPreviewTileCells;
+				TSet<FIntPoint> TouchedTiles;
+				for (const auto& Input : Inputs)
+				{
+					const FIntPoint Min(FMath::FloorToInt(Input->DirtyBounds.Min.X / TileSize), FMath::FloorToInt(Input->DirtyBounds.Min.Y / TileSize));
+					const FIntPoint Max(FMath::FloorToInt(Input->DirtyBounds.Max.X / TileSize), FMath::FloorToInt(Input->DirtyBounds.Max.Y / TileSize));
+					for (int32 Y = Min.Y; Y <= Max.Y; ++Y)
+					{
+						for (int32 X = Min.X; X <= Max.X; ++X)
+						{
+							TouchedTiles.Add(FIntPoint(X, Y));
+						}
+					}
+				}
+
+				const int64 MaxRegionalCells = static_cast<int64>(TouchedTiles.Num()) * EditPreviewTileCells * EditPreviewTileCells;
+				if (!TouchedTiles.IsEmpty() && Base->Visualization.Cells.Num() > MaxRegionalCells * 2)
+				{
+					FResolvedSurfaceVisualization RegionalCache;
+					RegionalCache.CellSize = CellSize;
+					RegionalCache.LocalBounds = Base->Visualization.LocalBounds;
+					for (const FIntPoint& Tile : TouchedTiles)
+					{
+						for (int32 LocalCell = 0; LocalCell < EditPreviewTileCells * EditPreviewTileCells; ++LocalCell)
+						{
+							if (!Alive->load(std::memory_order_relaxed)) { return FStrokeCoverageResult{}; }
+							const FIntPoint Grid(
+								Tile.X * EditPreviewTileCells + LocalCell % EditPreviewTileCells,
+								Tile.Y * EditPreviewTileCells + LocalCell / EditPreviewTileCells);
+							if (const auto* CellIndices = Base->Visualization.CellsByGrid.Find(Grid))
+							{
+								auto& DestIndices = RegionalCache.CellsByGrid.FindOrAdd(Grid);
+								for (int32 SrcIdx : *CellIndices)
+								{
+									DestIndices.Add(RegionalCache.Cells.Add(Base->Visualization.Cells[SrcIdx]));
+								}
+							}
+						}
+					}
+
+					FStrokeCoverageResult RegionalResult = ResolveStrokeCoverage(
+						MoveTemp(RegionalCache), MoveTemp(Inputs), &Alive.Get(), &Ready.Get());
+					if (!Alive->load(std::memory_order_relaxed) || RegionalResult.bFull)
+					{
+						return RegionalResult;
+					}
+
+					TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_EditCheckpointCopy);
+					FResolvedSurfaceVisualization FullCache;
+					FullCache.CellSize = RegionalResult.Cache.CellSize;
+					FullCache.LocalBounds = RegionalResult.Cache.LocalBounds;
+					if (FullCache.LocalBounds.bIsValid && FullCache.CellSize > 0.0)
+					{
+						const int32 EstimatedTotal = Base->Visualization.Cells.Num() + RegionalResult.Cache.Cells.Num();
+						FullCache.Cells.Reserve(EstimatedTotal);
+						FullCache.CellsByGrid.Reserve(EstimatedTotal);
+						const double FullTileSize = FullCache.CellSize * EditPreviewTileCells;
+						for (const FResolvedSurfaceCell& SrcCell : Base->Visualization.Cells)
+						{
+							if (!Alive->load(std::memory_order_relaxed)) { return FStrokeCoverageResult{}; }
+							const FIntPoint CellTile(
+								FMath::FloorToInt(SrcCell.LocalPosition.X / FullTileSize),
+								FMath::FloorToInt(SrcCell.LocalPosition.Y / FullTileSize));
+							if (TouchedTiles.Contains(CellTile)) { continue; }
+							const FIntPoint Grid(
+								FMath::FloorToInt(SrcCell.LocalPosition.X / FullCache.CellSize),
+								FMath::FloorToInt(SrcCell.LocalPosition.Y / FullCache.CellSize));
+							const int32 NewIdx = FullCache.Cells.Add(SrcCell);
+							FullCache.CellsByGrid.FindOrAdd(Grid).Add(NewIdx);
+						}
+						for (FResolvedSurfaceCell& UpdatedCell : RegionalResult.Cache.Cells)
+						{
+							if (!Alive->load(std::memory_order_relaxed)) { return FStrokeCoverageResult{}; }
+							const FIntPoint Grid(
+								FMath::FloorToInt(UpdatedCell.LocalPosition.X / FullCache.CellSize),
+								FMath::FloorToInt(UpdatedCell.LocalPosition.Y / FullCache.CellSize));
+							const int32 NewIdx = FullCache.Cells.Add(MoveTemp(UpdatedCell));
+							FullCache.CellsByGrid.FindOrAdd(Grid).Add(NewIdx);
+						}
+					}
+					RegionalResult.Cache = MoveTemp(FullCache);
+					return RegionalResult;
+				}
+			}
+
 			// Copy plain resolved polygons once, never reclip the historical document.
 			// Later stamps continue from the returned mutable cache as before.
-			if (Base && !Inputs[0]->bFull && Alive->load(std::memory_order_relaxed))
+			if (Base && !bBatchNeedsFull && Alive->load(std::memory_order_relaxed))
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_EditCheckpointCopy);
 				Cache = Base->Visualization;

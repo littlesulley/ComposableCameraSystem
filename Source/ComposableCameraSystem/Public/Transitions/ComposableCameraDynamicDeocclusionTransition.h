@@ -101,9 +101,9 @@ public:
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Transition", meta = (ClampMin = "0", ClampMax = "1"))
 	float DeadPercentage { 0.8f };
 
-	// When the transition process exceeds this percentage, will resume to the base pose ignoring any occlusion.
-	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Transition", meta = (ClampMin = "0", ClampMax = "1"))
-	float ResumeSpeed { 0.8f };
+	// Interpolation speed when resuming back toward the unobstructed base transition pose.
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Transition", meta = (ClampMin = "0"))
+	float ResumeSpeed { 4.f };
 
 private:
 	FVector PreviousOffset { FVector::ZeroVector };

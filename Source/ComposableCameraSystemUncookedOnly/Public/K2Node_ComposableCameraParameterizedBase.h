@@ -41,8 +41,11 @@ public:
 	virtual FSlateIcon GetIconAndTint(FLinearColor& OutColor) const override;
 	virtual void PostPlacedNewNode() override;
 	virtual void GetNodeContextMenuActions(UToolMenu* Menu, UGraphNodeContextMenuContext* Context) const override;
+	virtual bool CanJumpToDefinition() const override;
+	virtual void JumpToDefinition() const override;
 
 	// UK2Node Interface
+	virtual void PreloadRequiredAssets() override;
 	virtual void ValidateNodeDuringCompilation(FCompilerResultsLog& MessageLog) const override;
 	virtual bool IsNodePure() const override { return false; }
 	virtual bool NodeCausesStructuralBlueprintChange() const override { return true; }
@@ -96,6 +99,12 @@ protected:
 	/** Populate UserOverrideNames with all non-required exposed parameters and exposed variables from GetParameterSourceAsset(). */
 	void PopulateAllOptionalOverridesFromAsset();
 
+	/** Force-serialize (Preload) and ConditionalPostLoad an object if it still carries RF_NeedLoad / RF_NeedPostLoad. */
+	static void EnsureObjectPreloaded(UObject* Object);
+
+	/** Force-serialize and postload a TypeAsset plus all of its node templates and struct/enum/delegate dependencies. */
+	static void EnsureSourceAssetPreloaded(UComposableCameraTypeAsset* SourceAsset);
+
 	/** Subscribe / unsubscribe global OnObjectPropertyChanged watcher for live asset edits. */
 	void SubscribeToAssetChangeDelegate();
 	void UnsubscribeFromAssetChangeDelegate();
@@ -134,7 +143,7 @@ protected:
 			{
 				if (TAsset* Direct = Cast<TAsset>(OldPin->DefaultObject))
 				{
-					Direct->ConditionalPostLoad();
+					EnsureObjectPreloaded(Direct);
 					return Direct;
 				}
 			}
@@ -148,7 +157,7 @@ protected:
 				}
 				if (TAsset* Recovered = Cast<TAsset>(Resolved))
 				{
-					Recovered->ConditionalPostLoad();
+					EnsureObjectPreloaded(Recovered);
 					return Recovered;
 				}
 			}

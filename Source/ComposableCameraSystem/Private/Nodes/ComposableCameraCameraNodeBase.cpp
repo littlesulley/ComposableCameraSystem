@@ -127,6 +127,10 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 	if (ShouldAutoResolveInputPins())
 	{
 		ResolveAllInputPins();
+		if (!CachedActiveSubobjectPinBindings.IsEmpty())
+		{
+			ResolveCachedSubobjectPins();
+		}
 	}
 
 #if WITH_EDITOR
@@ -155,6 +159,11 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 		}
 	}
 
+#if !UE_BUILD_SHIPPING
+	DebugPoseBeforeTick = SafeCurrentPose;
+	DebugPoseBeforeTick.ClearPostProcessSettings();
+#endif
+
 	if (bHasBlueprintTickOverride)
 	{
 		OnTickNode(DeltaTime, SafeCurrentPose, OutCameraPose);
@@ -164,12 +173,14 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 		OnTickNode_Implementation(DeltaTime, SafeCurrentPose, OutCameraPose);
 	}
 
-#if WITH_EDITOR
+#if !UE_BUILD_SHIPPING
 	DebugPoseAfterTick = OutCameraPose;
 	// Never retain PostProcessPayload on non-UPROPERTY debug snapshots: avoids both
 	// GC-untracked UTexture/UMaterialInterface retention and PIE COW refcount inflation.
 	DebugPoseAfterTick.ClearPostProcessSettings();
 	bDebugWasTickedThisFrame = true;
+#endif
+#if WITH_EDITOR
 	SwapLiveEditValues(); // Restore the current driven layer; never restore a stale trial baseline.
 #endif
 }

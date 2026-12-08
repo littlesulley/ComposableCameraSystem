@@ -48,6 +48,11 @@ public:
 	TSet<FName> OverrideProperties;
 
 public:
+	virtual void PostLoad() override;
+#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+#endif
+
 	/** Returns the exact node class targeted by this modifier. */
 	TSubclassOf<UComposableCameraCameraNodeBase> GetTargetNodeClass() const;
 

@@ -47,6 +47,7 @@ void UComposableCameraTwoPointMoveNode::GetPinDeclarations_Implementation(
 		Pin.PinType = EComposableCameraPinType::Transform;
 		Pin.bRequired = false;
 		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = SourceTransform.ToString();
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "TwoPointMove_SourceTransform_Tip",
 			"Transform used at normalized time 0.");
 		OutPins.Add(Pin);
@@ -60,6 +61,7 @@ void UComposableCameraTwoPointMoveNode::GetPinDeclarations_Implementation(
 		Pin.PinType = EComposableCameraPinType::Transform;
 		Pin.bRequired = false;
 		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = TargetTransform.ToString();
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "TwoPointMove_TargetTransform_Tip",
 			"Transform used at normalized time 1 and held after Duration.");
 		OutPins.Add(Pin);

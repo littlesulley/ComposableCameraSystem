@@ -11,6 +11,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraContextStackTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace ComposableCameraTest
 {
 	/**
@@ -333,5 +335,7 @@ bool FContextStackNestedTemporaryContextsRestoreInOrderTest::RunTest(
 		TestWorld.ContextStack->GetActiveContextName() == Setup.GameplayName);
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

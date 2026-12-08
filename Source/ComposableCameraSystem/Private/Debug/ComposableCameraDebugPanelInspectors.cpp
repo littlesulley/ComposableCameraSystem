@@ -135,7 +135,7 @@ namespace ComposableCameraDebugPanelPrivate
 	void BuildActionsLines(const FPanelCtx& Ctx, FRegionLines& Out)
 	{
 		Out.bIsActions = true;
-		const TSet<UComposableCameraActionBase*>& Actions = Ctx.PCM->CameraActions;
+		const TSet<TObjectPtr<UComposableCameraActionBase>>& Actions = Ctx.PCM->CameraActions;
 
 		for (const UComposableCameraActionBase* Action : Actions)
 		{
@@ -1085,19 +1085,25 @@ namespace ComposableCameraDebugPanelPrivate
 		{
 			Manager->BuildDebugSnapshot(Out.PatchSnapshots);
 		}
+		if (const UComposableCameraPatchManager* GlobalManager = Ctx.PCM->GetGlobalPatchManager())
+		{
+			GlobalManager->BuildDebugSnapshot(Out.PatchSnapshots);
+		}
 
-		// Source 2: Sequencer path: walk every UComposableCameraLevelSequenceComponent
-		// in the world and ask it for its registered overlays. Sequencer-driven
-		// patches don't go through PatchManager (they live on the LS Component's
-		// SequencerPatchOverlays map and apply directly to the bound CineCamera);
-		// merging here is what makes them visible in the debug panel.
-		// Iteration cost is cheap. Typical scene has 0-2 LS Actors active at
-		// once.
+		// Source 2: Sequencer path: query the per-class UObject hash bucket via
+		// GetObjectsOfClass (O(K) instead of TObjectIterator's O(N) full GUObjectArray scan).
 		if (UWorld* World = Ctx.PCM->GetWorld())
 		{
-			for (TObjectIterator<UComposableCameraLevelSequenceComponent> It; It; ++It)
+			TArray<UObject*> RawLSComponents;
+			GetObjectsOfClass(
+				UComposableCameraLevelSequenceComponent::StaticClass(),
+				RawLSComponents,
+				/*bIncludeDerivedClasses=*/true,
+				RF_ClassDefaultObject,
+				EInternalObjectFlags::Garbage);
+			for (UObject* Obj : RawLSComponents)
 			{
-				UComposableCameraLevelSequenceComponent* LSComp = *It;
+				UComposableCameraLevelSequenceComponent* LSComp = Cast<UComposableCameraLevelSequenceComponent>(Obj);
 				if (!LSComp || !IsValid(LSComp) || LSComp->GetWorld() != World)
 				{
 					continue;

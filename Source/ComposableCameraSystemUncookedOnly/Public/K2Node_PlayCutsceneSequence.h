@@ -48,4 +48,5 @@ public:
 	static const FName PN_PlaybackSettings;
 	static const FName PN_CutsceneAction;
 	static const FName PN_OnFinished;
+	static const FName PN_OnCancelled;
 };

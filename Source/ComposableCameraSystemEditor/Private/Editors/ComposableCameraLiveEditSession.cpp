@@ -614,9 +614,9 @@ bool FComposableCameraLiveEditSession::Reset()
 	for (FNodeState& State : Nodes)
 		for (FName Name : State.OverrideProperties.Array())
 		{
-			if (IsLive() && !WriteRuntimeProperty(State, Name, State.BaselineNode.Get(), true)) continue;
+			const bool bWroteRuntime = IsLive() && WriteRuntimeProperty(State, Name, State.BaselineNode.Get(), true);
 			FProperty* Property = FindFProperty<FProperty>(State.EditingNode->GetClass(), Name);
-			if (IsLive())
+			if (bWroteRuntime)
 			{
 				CopyValue(Property, State.RuntimeNode.Get(), State.EditingNode.Get());
 				FComposableCameraNodePinDeclaration Pin;
@@ -624,7 +624,10 @@ bool FComposableCameraLiveEditSession::Reset()
 					State.RuntimeNode->TryCopyUnderlyingInputPinToProperty(Pin, Property, State.EditingNode.Get());
 				RemapWorldReferences(State.EditingNode.Get(), false, false, nullptr, Property);
 			}
-			else CopyValue(Property, State.BaselineNode.Get(), State.EditingNode.Get());
+			else
+			{
+				CopyValue(Property, State.BaselineNode.Get(), State.EditingNode.Get());
+			}
 			CopyValue(Property, State.EditingNode.Get(), State.BaselineNode.Get());
 			CopyValue(Property, State.BaselineNode.Get(), State.AcceptedNode.Get());
 			State.AcceptedValues[Name] = Signature(Property, State.EditingNode.Get());

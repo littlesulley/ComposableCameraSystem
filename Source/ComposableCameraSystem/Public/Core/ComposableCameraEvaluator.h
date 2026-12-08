@@ -115,7 +115,7 @@ public:
 	void ForcePoses(const FTransform& Transform);
 
 	/** Allow a manual evaluator outside the EvaluationTree DAG to re-evaluate within the same GFrameCounter. */
-	void InvalidateTickCache() { LastTickedFrameCounter = 0; }
+	void InvalidateTickCache() { LastTickedFrameCounter = MAX_uint64; }
 
 	/** Release reversible world side-effects on nodes (e.g. OcclusionFade material swaps). */
 	void StopEvaluation();
@@ -190,6 +190,7 @@ public:
 
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> CameraNodes;
 	TArray<TObjectPtr<UComposableCameraComputeNodeBase>> ComputeNodes;
+	TArray<int32> ComputeNodeTemplateIndices;
 
 	/** Direct opt-in node arrays replacing per-camera multicast bindings for node PreTick/PostTick. */
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> PreTickNodes;
@@ -207,22 +208,25 @@ public:
 	TObjectPtr<UClass> SourceCameraClass = nullptr;
 	FComposableCameraParameterBlock SourceParameterBlock;
 	TObjectPtr<UComposableCameraModifierRuntimeState> ModifierRuntimeState = nullptr;
+	ComposableCameraModifier::T_EffectiveModifier AppliedEffectiveModifiers;
 	TObjectPtr<UComposableCameraTransitionBase> EnterTransition = nullptr;
 
 	FComposableCameraPose CameraPose;
 	FComposableCameraPose LastFrameCameraPose;
+	uint8 ValidPoseHistoryCount = 0;
+	bool bDefaultPreserveCameraPose = true;
 
 	bool bIsTransient = false;
 	float LifeTime = -1.f;
 	float RemainingLifeTime = -1.f;
 
-	uint64 LastTickedFrameCounter = 0;
+	uint64 LastTickedFrameCounter = MAX_uint64;
 	uint64 ResetGeneration = 1;
 	bool bLastTickFramingFailed = false;
 	bool bEvaluationActive = false;
 
 private:
-#if WITH_EDITOR
+#if !UE_BUILD_SHIPPING
 	void ClearNodeDebugFlags();
 #endif
 	FComposableCameraPose TickEvaluatorInternal(float DeltaTime, bool bPreserveInputPostProcess);

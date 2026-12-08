@@ -10,6 +10,7 @@
 class UComposableCameraInstance;
 class FReferenceCollector;
 class UComposableCameraPatchTypeAsset;
+class UComposableCameraPatchConditionBase;
 struct FComposableCameraEvaluator;
 
 /**
@@ -118,4 +119,8 @@ public:
 	 *  A never treats its own birth as a "change"). */
 	UPROPERTY()
 	TWeakObjectPtr<UComposableCameraInstance> RunningCameraAtAdd;
+
+	/** Per-instance duplicated condition subobject when SourcePatchAsset->RemainCondition is authored. */
+	UPROPERTY(Transient)
+	TObjectPtr<UComposableCameraPatchConditionBase> ConditionInstance;
 };

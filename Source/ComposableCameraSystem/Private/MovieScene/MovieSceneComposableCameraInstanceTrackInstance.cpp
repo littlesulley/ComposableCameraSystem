@@ -1,14 +1,25 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 #include "MovieScene/MovieSceneComposableCameraInstanceTrackInstance.h"
+#include "CineCameraComponent.h"
+#include "EntitySystem/BuiltInComponentTypes.h"
 #include "EntitySystem/MovieSceneEntitySystemLinker.h"
 #include "EntitySystem/MovieSceneInstanceRegistry.h"
 #include "EntitySystem/MovieSceneSequenceInstance.h"
+#include "EntitySystem/TrackInstance/MovieSceneTrackInstanceSystem.h"
 #include "GameFramework/Actor.h"
 #include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceSection.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
+#include "Systems/MovieSceneComponentTransformSystem.h"
+#include "Systems/MovieSceneDeferredComponentMovementSystem.h"
+#include "Systems/MovieSceneSkeletalAnimationSystem.h"
 #include "UObject/UnrealType.h"
 #include "MovieScene.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#include "LevelEditorViewport.h"
+#endif
 
 #if WITH_EDITOR
 void UMovieSceneComposableCameraInstanceTrackInstance::OnInitialize()
@@ -46,6 +57,13 @@ void UMovieSceneComposableCameraInstanceTrackInstance::OnInputAdded(const FMovie
 }
 
 void UMovieSceneComposableCameraInstanceTrackInstance::OnAnimate()
+{
+	// Deferred to ESystemPhase::Finalization via UMovieSceneComposableCameraInstanceFinalizationSystem
+	// so bound subject transforms, FScopedMovementUpdate flushes, skeletal bone poses, and Patch overlays
+	// have all completed for the current frame before camera evaluation reads them.
+}
+
+void UMovieSceneComposableCameraInstanceTrackInstance::EvaluateFinalized()
 {
 	const auto* Registry = GetLinker() ? GetLinker()->GetInstanceRegistry() : nullptr;
 	if (!Registry) return;
@@ -151,6 +169,28 @@ void UMovieSceneComposableCameraInstanceTrackInstance::OnAnimate()
 				Evaluation.bReset || Evaluation.Output.Get() != Output);
 			if (Sample.bChanged) Output->EvaluateCameraInstance(*Evaluation.Values, Sample.DeltaSeconds, Sample.bReset);
 		}
+#if WITH_EDITOR
+		if (GEditor && Output->HasCameraInstanceResult())
+		{
+			if (AActor* OutputActor = Output->GetOwner())
+			{
+				for (FLevelEditorViewportClient* LevelVC : GEditor->GetLevelViewportClients())
+				{
+					if (LevelVC && LevelVC->GetWorld() == OutputActor->GetWorld() && LevelVC->IsLockedToActor(OutputActor))
+					{
+						if (const UCineCameraComponent* CineCam = Output->OutputCineCameraComponent.Get())
+						{
+							LevelVC->SetViewLocation(CineCam->GetComponentLocation());
+							LevelVC->SetViewRotation(CineCam->GetComponentRotation());
+							LevelVC->ViewFOV = CineCam->FieldOfView;
+						}
+						LevelVC->UpdateViewForLockedActor();
+						LevelVC->Invalidate();
+					}
+				}
+			}
+		}
+#endif
 		Evaluation.LastTime = Context.GetTime();
 		Evaluation.Output = Output;
 		Evaluation.bReset = false;
@@ -177,4 +217,45 @@ void UMovieSceneComposableCameraInstanceTrackInstance::OnDestroyed()
 	for (auto& Evaluation : Evaluations)
 		if (auto* Output = Evaluation.Output.Get()) Output->ReleaseCameraInstance();
 	Evaluations.Reset();
+}
+
+UMovieSceneComposableCameraInstanceFinalizationSystem::UMovieSceneComposableCameraInstanceFinalizationSystem(const FObjectInitializer& ObjInit)
+	: Super(ObjInit)
+{
+	using namespace UE::MovieScene;
+	Phase = ESystemPhase::Finalization;
+	RelevantComponent = FBuiltInComponentTypes::Get()->TrackInstance;
+	if (HasAnyFlags(RF_ClassDefaultObject))
+	{
+		DefineImplicitPrerequisite(UMovieSceneComponentTransformSystem::StaticClass(), GetClass());
+		DefineImplicitPrerequisite(UMovieSceneDeferredComponentMovementSystem::StaticClass(), GetClass());
+		DefineImplicitPrerequisite(UMovieSceneSkeletalAnimationSystem::StaticClass(), GetClass());
+		DefineImplicitPrerequisite(UMovieSceneTrackInstanceSystem::StaticClass(), GetClass());
+	}
+}
+
+void UMovieSceneComposableCameraInstanceFinalizationSystem::OnLink()
+{
+	Instantiator = Linker->LinkSystem<UMovieSceneTrackInstanceInstantiator>();
+	Linker->SystemGraph.AddReference(this, Instantiator);
+}
+
+void UMovieSceneComposableCameraInstanceFinalizationSystem::OnUnlink()
+{
+	Instantiator = nullptr;
+}
+
+void UMovieSceneComposableCameraInstanceFinalizationSystem::OnRun(FSystemTaskPrerequisites& InPrerequisites, FSystemSubsequentTasks& Subsequents)
+{
+	if (!Instantiator)
+	{
+		return;
+	}
+	for (const FMovieSceneTrackInstanceEntry& Entry : Instantiator->GetTrackInstances())
+	{
+		if (auto* CameraTrackInstance = Cast<UMovieSceneComposableCameraInstanceTrackInstance>(Entry.TrackInstance.Get()))
+		{
+			CameraTrackInstance->EvaluateFinalized();
+		}
+	}
 }

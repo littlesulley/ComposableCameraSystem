@@ -311,14 +311,17 @@ namespace
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_PIEPreviewTick);
 		using namespace UE::ComposableCamera::MeshEditor;
 		PumpPreviewGeometryBuilds();
-		if (!bMeshLayerPreviewRequested || bMeshLayerEditModeEntered || !GEngine || IsEngineExitRequested())
+		if (!bMeshLayerPreviewRequested || !GEngine || IsEngineExitRequested())
 		{
 			return true;
 		}
-		if (auto* Preview = GLevelEditorModeTools().GetActiveModeTyped<FComposableCameraMeshLayerPreviewEdMode>(
-			FComposableCameraMeshLayerPreviewEdMode::ModeId))
+		if (!bMeshLayerEditModeEntered)
 		{
-			Preview->AdvancePreview();
+			if (auto* Preview = GLevelEditorModeTools().GetActiveModeTyped<FComposableCameraMeshLayerPreviewEdMode>(
+				FComposableCameraMeshLayerPreviewEdMode::ModeId))
+			{
+				Preview->AdvancePreview();
+			}
 		}
 		// PIE teardown must not suspend the independent editor-world loader.
 		if (bMeshLayerPIEIsEnding) { return true; }

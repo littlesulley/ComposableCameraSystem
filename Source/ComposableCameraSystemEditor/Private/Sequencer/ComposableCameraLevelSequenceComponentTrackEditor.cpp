@@ -17,6 +17,7 @@
 #include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "LevelSequence/ComposableCameraTypeAssetReference.h"
 #include "MovieSceneSequence.h"
+#include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "ScopedTransaction.h"
 #include "StructUtils/PropertyBag.h"
 #include "Widgets/Layout/SBox.h"
@@ -64,6 +65,17 @@ void FComposableCameraLevelSequenceComponentTrackEditor::ExtendObjectBindingTrac
 	if (!bIsComponentBinding && !bIsActorBinding)
 	{
 		return;
+	}
+
+	if (ObjectBindings.Num() == 1)
+	{
+		if (const UComposableCameraLevelSequenceComponent* Component = GetComponentForBinding(ObjectBindings[0]))
+		{
+			if (Component->bCameraInstanceDriven)
+			{
+				return;
+			}
+		}
 	}
 
 	Extender->AddMenuExtension(TEXT("Tracks"),
@@ -134,7 +146,8 @@ void FComposableCameraLevelSequenceComponentTrackEditor::BuildObjectBindingConte
 		return;
 	}
 
-	if (!GetComponentForBinding(ObjectBindings[0]))
+	const UComposableCameraLevelSequenceComponent* Component = GetComponentForBinding(ObjectBindings[0]);
+	if (!Component || Component->bCameraInstanceDriven)
 	{
 		return;
 	}
@@ -148,7 +161,7 @@ void FComposableCameraLevelSequenceComponentTrackEditor::BuildObjectBindingConte
 void FComposableCameraLevelSequenceComponentTrackEditor::BuildCameraTypeAssetSection(FMenuBuilder& MenuBuilder, TArray<FGuid> ObjectBindings)
 {
 	UComposableCameraLevelSequenceComponent* Component = GetComponentForBinding(ObjectBindings[0]);
-	if (!Component)
+	if (!Component || Component->bCameraInstanceDriven)
 	{
 		return;
 	}
@@ -181,7 +194,7 @@ void FComposableCameraLevelSequenceComponentTrackEditor::OnExtendObjectBindingTr
 
 	UObject* BoundObject = GetBoundObjectForBinding(ObjectBindings[0]);
 	UComposableCameraLevelSequenceComponent* Component = GetComponentForBinding(ObjectBindings[0]);
-	if (!BoundObject || !Component)
+	if (!BoundObject || !Component || Component->bCameraInstanceDriven)
 	{
 		return;
 	}
@@ -212,20 +225,110 @@ void FComposableCameraLevelSequenceComponentTrackEditor::OnExtendObjectBindingTr
 	{
 		MenuBuilder.BeginSection(TEXT("CameraParameters"),
 			LOCTEXT("CameraParameters", "Camera Parameters"));
-		for (const FParameterMenuEntry& Entry: ParameterEntries)
+
+		constexpr int32 GroupedSubmenuThreshold = 10;
+		const UComposableCameraTypeAsset* TypeAsset = Component->TypeAssetReference.TypeAsset;
+		if (ParameterEntries.Num() > GroupedSubmenuThreshold && TypeAsset)
 		{
-			FUIAction AddAction(FExecuteAction::CreateSP(this,
-					&FComposableCameraLevelSequenceComponentTrackEditor::AddParameterTrack,
-					Entry,
-					ObjectBindings[0]),
-				FCanExecuteAction::CreateSP(this,
-					&FComposableCameraLevelSequenceComponentTrackEditor::CanAddParameterTrack,
-					Entry,
-					ObjectBindings[0]));
-			MenuBuilder.AddMenuEntry(Entry.DisplayName.IsEmpty() ? FText::FromName(Entry.Name) : Entry.DisplayName,
-				FText::GetEmpty(),
-				FSlateIcon(),
-				AddAction);
+			TMap<FName, FString> ParamToCategory;
+			for (const FComposableCameraExposedParameter& Param : TypeAsset->GetExposedParameters())
+			{
+				FString GroupName = TEXT("General");
+				if (TypeAsset->NodeTemplates.IsValidIndex(Param.TargetNodeIndex)
+					&& TypeAsset->NodeTemplates[Param.TargetNodeIndex])
+				{
+					GroupName = FName::NameToDisplayString(
+						TypeAsset->NodeTemplates[Param.TargetNodeIndex]->GetClass()->GetName(), false);
+					GroupName.RemoveFromStart(TEXT("Composable Camera "));
+					GroupName.RemoveFromEnd(TEXT(" Node"));
+				}
+				ParamToCategory.Add(Param.ParameterName, MoveTemp(GroupName));
+			}
+
+			TMap<FString, TArray<FParameterMenuEntry>> GroupedEntries;
+			for (const FParameterMenuEntry& Entry : ParameterEntries)
+			{
+				const FString* FoundGroup = ParamToCategory.Find(Entry.Name);
+				GroupedEntries.FindOrAdd(FoundGroup ? *FoundGroup : FString(TEXT("General"))).Add(Entry);
+			}
+			GroupedEntries.KeySort(TLess<FString>());
+
+			if (GroupedEntries.Num() > 1)
+			{
+				const FGuid BindingGuid = ObjectBindings[0];
+				const TWeakPtr<FComposableCameraLevelSequenceComponentTrackEditor> WeakSelf =
+					StaticCastSharedRef<FComposableCameraLevelSequenceComponentTrackEditor>(AsShared());
+				for (const auto& GroupPair : GroupedEntries)
+				{
+					TArray<FParameterMenuEntry> SubEntries = GroupPair.Value;
+					MenuBuilder.AddSubMenu(
+						FText::Format(LOCTEXT("CameraParamGroupFmt", "{0} ({1})"),
+							FText::FromString(GroupPair.Key),
+							FText::AsNumber(SubEntries.Num())),
+						FText::GetEmpty(),
+						FNewMenuDelegate::CreateLambda([WeakSelf, SubEntries = MoveTemp(SubEntries), BindingGuid](FMenuBuilder& SubMenu)
+						{
+							const auto Self = WeakSelf.Pin();
+							if (!Self.IsValid())
+							{
+								return;
+							}
+							for (const FParameterMenuEntry& Entry : SubEntries)
+							{
+								FUIAction AddAction(
+									FExecuteAction::CreateSP(Self.ToSharedRef(),
+										&FComposableCameraLevelSequenceComponentTrackEditor::AddParameterTrack,
+										Entry,
+										BindingGuid),
+									FCanExecuteAction::CreateSP(Self.ToSharedRef(),
+										&FComposableCameraLevelSequenceComponentTrackEditor::CanAddParameterTrack,
+										Entry,
+										BindingGuid));
+								SubMenu.AddMenuEntry(
+									Entry.DisplayName.IsEmpty() ? FText::FromName(Entry.Name) : Entry.DisplayName,
+									FText::GetEmpty(),
+									FSlateIcon(),
+									AddAction);
+							}
+						}));
+				}
+			}
+			else
+			{
+				for (const FParameterMenuEntry& Entry : ParameterEntries)
+				{
+					FUIAction AddAction(FExecuteAction::CreateSP(this,
+							&FComposableCameraLevelSequenceComponentTrackEditor::AddParameterTrack,
+							Entry,
+							ObjectBindings[0]),
+						FCanExecuteAction::CreateSP(this,
+							&FComposableCameraLevelSequenceComponentTrackEditor::CanAddParameterTrack,
+							Entry,
+							ObjectBindings[0]));
+					MenuBuilder.AddMenuEntry(Entry.DisplayName.IsEmpty() ? FText::FromName(Entry.Name) : Entry.DisplayName,
+						FText::GetEmpty(),
+						FSlateIcon(),
+						AddAction);
+				}
+			}
+		}
+		else
+		{
+			for (const FParameterMenuEntry& Entry: ParameterEntries)
+			{
+				FUIAction AddAction(FExecuteAction::CreateSP(this,
+						&FComposableCameraLevelSequenceComponentTrackEditor::AddParameterTrack,
+						Entry,
+						ObjectBindings[0]),
+					FCanExecuteAction::CreateSP(this,
+						&FComposableCameraLevelSequenceComponentTrackEditor::CanAddParameterTrack,
+						Entry,
+						ObjectBindings[0]));
+				MenuBuilder.AddMenuEntry(Entry.DisplayName.IsEmpty() ? FText::FromName(Entry.Name) : Entry.DisplayName,
+					FText::GetEmpty(),
+					FSlateIcon(),
+					AddAction);
+			}
 		}
 		MenuBuilder.EndSection();
 	}
@@ -415,10 +518,10 @@ void FComposableCameraLevelSequenceComponentTrackEditor::AddCameraTypeAssetSubMe
 	// shape FCameraShakeTrackEditor uses.
 	FAssetPickerConfig AssetPickerConfig;
 	{
-		AssetPickerConfig.OnAssetSelected = FOnAssetSelected::CreateRaw(this,
+		AssetPickerConfig.OnAssetSelected = FOnAssetSelected::CreateSP(this,
 			&FComposableCameraLevelSequenceComponentTrackEditor::OnCameraTypeAssetSelected,
 			ObjectBindings);
-		AssetPickerConfig.OnAssetEnterPressed = FOnAssetEnterPressed::CreateRaw(this,
+		AssetPickerConfig.OnAssetEnterPressed = FOnAssetEnterPressed::CreateSP(this,
 			&FComposableCameraLevelSequenceComponentTrackEditor::OnCameraTypeAssetEnterPressed,
 			ObjectBindings);
 		AssetPickerConfig.bAllowNullSelection = false;
@@ -486,7 +589,7 @@ void FComposableCameraLevelSequenceComponentTrackEditor::OnCameraTypeAssetSelect
 	for (const FGuid& Binding: ObjectBindings)
 	{
 		UComposableCameraLevelSequenceComponent* Component = GetComponentForBinding(Binding);
-		if (!Component)
+		if (!Component || Component->bCameraInstanceDriven)
 		{
 			continue;
 		}

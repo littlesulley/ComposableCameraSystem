@@ -135,10 +135,9 @@ FComposableCameraMeshLayerEdMode::FindOrCreateStorageActor()
 	return NewActor;
 }
 
-bool FComposableCameraMeshLayerEdMode::SaveWorkingData()
+bool FComposableCameraMeshLayerEdMode::ApplyWorkingDataToLevel()
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_Save);
-	const double SaveStarted = FPlatformTime::Seconds();
+	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_Apply);
 	if (IsCreatingShapes()) { return false; }
 	if (!Settings || !TargetLevel.IsValid())
 	{
@@ -162,13 +161,12 @@ bool FComposableCameraMeshLayerEdMode::SaveWorkingData()
 	if (DocumentBuild->IsResident()) { AdvanceDocumentPreview(FVector2D::ZeroVector, true); }
 	AdvanceStrokeCoverage(true);
 	RemoveOrphanedTriangles();
-	const double FinalizeFinished = FPlatformTime::Seconds();
 	const bool bHadStorageActor = StorageActor.IsValid();
 	AComposableCameraMeshSurfaceStorageActor* Actor = FindOrCreateStorageActor();
 	if (!Actor)
 	{
 		UE_LOG(LogComposableCameraSystemEditor, Error,
-			TEXT("Mesh layer save failed: current Level is unavailable or locked."));
+			TEXT("Mesh layer apply failed: current Level is unavailable or locked."));
 		return false;
 	}
 
@@ -177,18 +175,36 @@ bool FComposableCameraMeshLayerEdMode::SaveWorkingData()
 	bPendingSaveNeedsDiscard = true;
 	Actor->Modify();
 	Actor->SetAuthoringData(Settings->Layers, Settings->WorkingData);
-	const double RuntimeFinished = FPlatformTime::Seconds();
 	const bool bKeptStoredPreview = !bVisualizationDirty && !StrokeCoverage->HasPending() && !DocumentBuild->HasPending()
 		&& UE::ComposableCamera::MeshEditor::MatchesEditorPreview(Actor->GetEditorPreview(), GetVisualization(), Settings->Layers);
 	bool bReusedCoverage = bKeptStoredPreview;
 	if (!bKeptStoredPreview) { Actor->SetEditorPreview(PrepareSavePreview(bReusedCoverage)); }
-	const double PreviewFinished = FPlatformTime::Seconds();
 	Actor->MarkPackageDirty();
 	TargetLevel->MarkPackageDirty();
 	ULevel::LevelDirtiedEvent.Broadcast();
+	return true;
+}
+
+bool FComposableCameraMeshLayerEdMode::SaveWorkingData()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_Save);
+	const double SaveStarted = FPlatformTime::Seconds();
+	if (!ApplyWorkingDataToLevel())
+	{
+		return false;
+	}
+	AComposableCameraMeshSurfaceStorageActor* Actor = StorageActor.Get();
+	if (!Actor || !TargetLevel.IsValid())
+	{
+		return false;
+	}
+	const double PreviewFinished = FPlatformTime::Seconds();
 
 	TArray<UPackage*> PackagesToSave;
-	PackagesToSave.AddUnique(TargetLevel->GetPackage());
+	if (!Actor->IsPackageExternal())
+	{
+		PackagesToSave.AddUnique(TargetLevel->GetPackage());
+	}
 	PackagesToSave.AddUnique(Actor->GetPackage());
 	const FEditorFileUtils::EPromptReturnCode Result =
 		FEditorFileUtils::PromptForCheckoutAndSave(
@@ -207,14 +223,16 @@ bool FComposableCameraMeshLayerEdMode::SaveWorkingData()
 	CaptureSavedDocument();
 	const double SaveFinished = FPlatformTime::Seconds();
 	UE_LOG(LogComposableCameraSystemEditor, Log,
-		TEXT("Saved %d mesh layers and %d authored triangles to Level '%s'. Save ms: finalize=%.2f runtime=%.2f preview=%.2f packages=%.2f checkpoint=%.2f total=%.2f; reusedCoverage=%d keptStoredPreview=%d vertices=%d/%d."),
+		TEXT("Saved %d mesh layers and %d authored triangles to Level '%s'. Save ms: apply=%.2f packages=%.2f checkpoint=%.2f total=%.2f; vertices=%d/%d."),
 		Settings->Layers.Num(),
 		Settings->WorkingData.Indices.Num() / 3,
-		*TargetLevel->GetOutermost()->GetName(), (FinalizeFinished - SaveStarted) * 1000,
-		(RuntimeFinished - FinalizeFinished) * 1000, (PreviewFinished - RuntimeFinished) * 1000,
-		(PackagesFinished - PreviewFinished) * 1000, (SaveFinished - PackagesFinished) * 1000,
-		(SaveFinished - SaveStarted) * 1000, bReusedCoverage, bKeptStoredPreview,
-		Settings->WorkingData.Vertices.Num(), Actor->GetRuntimeData().Vertices.Num());
+		*TargetLevel->GetOutermost()->GetName(),
+		(PreviewFinished - SaveStarted) * 1000,
+		(PackagesFinished - PreviewFinished) * 1000,
+		(SaveFinished - PackagesFinished) * 1000,
+		(SaveFinished - SaveStarted) * 1000,
+		Settings->WorkingData.Vertices.Num(),
+		Actor->GetRuntimeData().Vertices.Num());
 	return true;
 }
 
@@ -483,12 +501,6 @@ void FComposableCameraMeshLayerEdMode::RememberPreview()
 			Checkpoint->Index = *AuthoringIndex;
 			Checkpoint->AllocatedBytes = sizeof(FEditPreviewCheckpoint) + Checkpoint->Index.GetAllocatedSize()
 				+ Checkpoint->Visualization.Cells.GetAllocatedSize() + Checkpoint->Visualization.CellsByGrid.GetAllocatedSize();
-			for (const auto& Cell : Checkpoint->Visualization.Cells)
-			{
-				Checkpoint->AllocatedBytes += Cell.Patches.GetAllocatedSize();
-				for (const auto& Patch : Cell.Patches) { Checkpoint->AllocatedBytes += Patch.LocalVertices.GetAllocatedSize(); }
-			}
-			for (const auto& Pair : Checkpoint->Visualization.CellsByGrid) { Checkpoint->AllocatedBytes += Pair.Value.GetAllocatedSize(); }
 			RetireEditingCheckpoint(); EditingCheckpoint = MoveTemp(Checkpoint);
 		}
 		EditPreview->RememberRevision(PreviewRevision, SavedRevision, EditingCheckpoint);
@@ -582,14 +594,36 @@ void FComposableCameraMeshLayerEdMode::UpdateEditPreview()
 	{
 		const FVector2D Delta = Position - EditShape.ControlPoints[EditControlIndex];
 		EditShape.ControlPoints[EditControlIndex] = Position;
-		if (EditShape.Type == EComposableCameraMeshShapeType::Circle && EditControlIndex == 0) { EditShape.ControlPoints[1] += Delta; }
+		if (EditShape.Type == EComposableCameraMeshShapeType::Circle && EditControlIndex == 0)
+		{
+			EditShape.ControlPoints[1] += Delta;
+			const double DeltaZ = FMath::Abs(EditShape.PlaneNormal.Z) > 1e-4
+				? -(EditShape.PlaneNormal.X * Delta.X + EditShape.PlaneNormal.Y * Delta.Y) / EditShape.PlaneNormal.Z
+				: 0.0;
+			for (auto& Erasure : EditShape.Erasures)
+			{
+				Erasure.Center.X += Delta.X;
+				Erasure.Center.Y += Delta.Y;
+				Erasure.Center.Z += DeltaZ;
+			}
+		}
 	}
 	else
 	{
 		const FVector2D Delta = UE::ComposableCamera::MeshEditor::SnapShapePoint(Position - EditDragStart, Settings->ShapeGridSize);
 		for (auto& Point : EditShape.ControlPoints) { Point += Delta; }
+		const double DeltaZ = FMath::Abs(EditShape.PlaneNormal.Z) > 1e-4
+			? -(EditShape.PlaneNormal.X * Delta.X + EditShape.PlaneNormal.Y * Delta.Y) / EditShape.PlaneNormal.Z
+			: 0.0;
+		for (auto& Erasure : EditShape.Erasures)
+		{
+			Erasure.Center.X += Delta.X;
+			Erasure.Center.Y += Delta.Y;
+			Erasure.Center.Z += DeltaZ;
+		}
 	}
 	UE::ComposableCamera::MeshEditor::BuildShapeOutline(EditShape, ShapePreview);
+	bEditHasValidFloorMove = true;
 	RequestLiveShapePreview(EditShape);
 }
 

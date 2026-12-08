@@ -37,7 +37,7 @@ void FComposableCameraMeshLayerEdMode::QueuePaintAtHover(FEditorViewportClient* 
 	// attempt, including Shift mode and options at that point; never overwrite the path.
 	auto& Stamp = Deferred ? Deferred->Stamps.AddDefaulted_GetRef() : QueuedStamps.AddDefaulted_GetRef();
 	const auto& Layer = Settings->Layers[Settings->ActiveLayerIndex];
-	Stamp.LayerId = Layer.LayerId; Stamp.Channel = Layer.TraceChannel.GetValue();
+	Stamp.LayerId = Layer.LayerId; Stamp.Channel = Layer.TraceChannel.GetValue(); Stamp.bTraceComplex = Layer.bTraceComplex;
 	Stamp.Center = HoverHit.ImpactPoint; Stamp.Normal = HoverHit.ImpactNormal.GetSafeNormal();
 	Stamp.Radius = Settings->BrushRadius; Stamp.ProjectionDistance = Settings->ProjectionDistance;
 	Stamp.MinimumFloorNormalZ = Settings->MinimumFloorNormalZ; Stamp.Segments = FMath::Clamp(Settings->BrushSegments, 6, 32);
@@ -136,8 +136,8 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 				FinishStroke(true); return;
 			}
 			const FVector Up = AnchorTransform.TransformVectorNoScale(FVector::UpVector).GetSafeNormal();
-			FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerProjection), true);
-			QueryParams.bTraceComplex = true;
+			FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerProjection), Stamp.bTraceComplex);
+			QueryParams.bTraceComplex = Stamp.bTraceComplex;
 			if (auto* Actor = StorageActor.Get()) { QueryParams.AddIgnoredActor(Actor); }
 			if (!Task.Projection.AdvanceWithNormals([&](const FVector2D& Point, FVector& Position, FVector& Normal)
 			{
@@ -187,14 +187,23 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 			if (bOpening) { QueueOpeningRegion(Task.DirtyBounds); }
 		}
 		StrokeTask.Reset();
-		// Captured only after index refresh, the snapshot is complete and owned.
-		// Source processing no longer waits for this derived coverage work.
-		if (bUpdatePreview) { AdvanceStrokeCoverage(TimeBudgetSeconds <= 0.0); }
-		AdvanceOpeningRegions();
 	}
-	if (bUpdatePreview && !Expired() && EditPreview->HasQueuedUpdates())
+	// Launch coalesced coverage once after processing this slice's stamps so the first stamp
+	// does not start a solo worker while subsequent same-frame stamps are already queued,
+	// and always grant ready GPU tiles a dedicated publication slice.
+	if (bUpdatePreview)
 	{
-		EditPreview->AdvanceQueuedUpdates(*TargetLevel.Get(), AnchorTransform, Settings->Layers, Remaining());
+		AdvanceStrokeCoverage(TimeBudgetSeconds <= 0.0);
+		AdvanceOpeningRegions();
+		if (EditPreview->HasQueuedUpdates())
+		{
+			EditPreview->AdvanceQueuedUpdates(*TargetLevel.Get(), AnchorTransform, Settings->Layers,
+				TimeBudgetSeconds > 0.0 ? FMath::Max(Remaining(), 0.004) : 0.0);
+		}
+	}
+	else
+	{
+		AdvanceOpeningRegions();
 	}
 	if (StrokeTask || QueuedStampIndex < QueuedStamps.Num()) { return; }
 	QueuedStamps.Reset(); QueuedStampIndex = 0;
@@ -572,7 +581,14 @@ void FComposableCameraMeshLayerEdMode::FinishStroke(bool bRevert, bool bKeepPrev
 		}
 		if (!Settings || bRevert || Settings->DocumentRevision == StrokeStartRevision) { StrokeTransaction->Cancel(); }
 		StrokeTransaction.Reset();
-		StrokeStartData.Reset();
+		if (!StrokeStartData.Vertices.IsEmpty() || !StrokeStartData.Shapes.IsEmpty())
+		{
+			UE::ComposableCamera::MeshEditor::AsyncMeshLayerEdit([Retired = MoveTemp(StrokeStartData)]() mutable { Retired.Reset(); });
+		}
+		else
+		{
+			StrokeStartData.Reset();
+		}
 	}
 	bPainting = false;
 	bHasLastPaintPosition = false;
@@ -589,7 +605,7 @@ void FComposableCameraMeshLayerEdMode::FinishStroke(bool bRevert, bool bKeepPrev
 		// retaining this transaction or stalling the next press.
 		RebuildShapeOverlays();
 		bDirty = Settings->DocumentRevision != SavedRevision;
-		if (GEditor) { GEditor->RedrawLevelEditingViewports(); }
+		if (GEditor) { GEditor->RedrawLevelEditingViewports(false); }
 	}
 	if (!bRevert && bKeepPreview) { StartDeferredStroke(); }
 	else if (!bRevert)

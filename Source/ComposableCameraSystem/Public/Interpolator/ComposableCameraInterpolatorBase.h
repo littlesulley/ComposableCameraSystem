@@ -127,6 +127,9 @@ public:
 	
 	virtual ValueType Run(const float DeltaTime) = 0;
 
+	/** Clear any persistent internal velocity / target-history state on discontinuous teleports. */
+	virtual void ResetState() {}
+
 protected:
 	virtual void OnReset(ConstValueType OldCurrentValue, ConstValueType OldTargetValue, ConstValueType NewCurrentValue, ConstValueType NewTargetValue) = 0;
 

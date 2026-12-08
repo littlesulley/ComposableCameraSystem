@@ -15,7 +15,8 @@ enum class EComposableCameraMeshDrawTool : uint8
 	Circle,
 	Polygon,
 	Select,
-	Erase
+	Erase,
+	Probe
 };
 
 /** Toolkit modes group the existing viewport tools without changing document data. */
@@ -23,7 +24,8 @@ enum class EComposableCameraMeshToolMode : uint8
 {
 	Draw,
 	Select,
-	Erase
+	Erase,
+	Probe
 };
 
 UCLASS(Transient)
@@ -57,7 +59,7 @@ public:
 	int32 BrushSegments = 12;
 
 	/** Snap shape points to the document's XY grid. Zero disables snapping. */
-	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing", meta = (EditCondition = "Tool != EComposableCameraMeshDrawTool::Brush && Tool != EComposableCameraMeshDrawTool::Erase", EditConditionHides, ClampMin = "0.0", UIMax = "100.0", Units = "cm"))
+	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing", meta = (EditCondition = "Tool != EComposableCameraMeshDrawTool::Brush && Tool != EComposableCameraMeshDrawTool::Erase && Tool != EComposableCameraMeshDrawTool::Probe", EditConditionHides, ClampMin = "0.0", UIMax = "100.0", Units = "cm"))
 	double ShapeGridSize = 0.0;
 
 	/** Maximum projected triangle edge length in document space. Does not coarsen the outline. */
@@ -72,6 +74,18 @@ public:
 
 	UPROPERTY(EditAnywhere, NonTransactional, AdvancedDisplay, Category = "Drawing", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	double MinimumFloorNormalZ = 0.25;
+
+	/** Simulated ground query world-Z tolerance in cm when hovering floors in Probe mode. */
+	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing", meta = (EditCondition = "Tool == EComposableCameraMeshDrawTool::Probe", EditConditionHides, ClampMin = "0.0", ClampMax = "500.0", UIMax = "50.0", Units = "cm", DisplayName = "Surface Tolerance"))
+	double ProbeSurfaceTolerance = 5.0;
+
+	/** Channel used to simulate runtime ground hits in Probe mode. */
+	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing", meta = (EditCondition = "Tool == EComposableCameraMeshDrawTool::Probe", EditConditionHides, DisplayName = "Ground Channel"))
+	TEnumAsByte<ECollisionChannel> ProbeGroundChannel = ECC_Visibility;
+
+	/** Disable (default) to simulate CharacterMovement simple collision ramps against authored layers (catches stair/grate height mismatches). */
+	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing", meta = (EditCondition = "Tool == EComposableCameraMeshDrawTool::Probe", EditConditionHides, DisplayName = "Trace Complex Ground"))
+	bool bProbeTraceComplex = false;
 
 	/** Finish queued authoring work before options/Layer arrays or their transaction change. */
 	FSimpleDelegate OnBeforeEdit;

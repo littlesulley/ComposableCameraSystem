@@ -42,6 +42,7 @@ public:
 		double Radius = 0.0, ProjectionDistance = 0.0, MinimumFloorNormalZ = 0.0;
 		int32 Segments = 12;
 		ECollisionChannel Channel = ECC_Visibility;
+		bool bTraceComplex = true;
 		bool bErase = false;
 	};
 
@@ -50,6 +51,36 @@ public:
 		TArray<FStrokeStamp> Stamps;
 		FVector LastPosition = FVector::ZeroVector;
 		bool bHasLastPosition = false, bReleased = false;
+	};
+
+	struct FProbeDiagnosticResult
+	{
+		bool bHasGroundHit = false;
+		FVector GroundPoint = FVector::ZeroVector;
+		FVector GroundNormal = FVector::UpVector;
+		TArray<FComposableCameraMeshLayerQueryResult> MatchedLayers;
+		FGuid NearestRejectedLayerId;
+		FName NearestRejectedLayerName = NAME_None;
+		double NearestRejectedDistance = 0.0;
+		FVector NearestRejectedSurfacePosition = FVector::ZeroVector;
+		bool bHitDisabledLayerOnly = false;
+		FName DisabledLayerName = NAME_None;
+		FText SummaryText;
+
+		void Reset()
+		{
+			bHasGroundHit = false;
+			GroundPoint = FVector::ZeroVector;
+			GroundNormal = FVector::UpVector;
+			MatchedLayers.Reset();
+			NearestRejectedLayerId.Invalidate();
+			NearestRejectedLayerName = NAME_None;
+			NearestRejectedDistance = 0.0;
+			NearestRejectedSurfacePosition = FVector::ZeroVector;
+			bHitDisabledLayerOnly = false;
+			DisabledLayerName = NAME_None;
+			SummaryText = FText::GetEmpty();
+		}
 	};
 
 	static const FEditorModeID ModeId;
@@ -76,7 +107,12 @@ public:
 	UComposableCameraMeshLayerToolSettings* GetSettings() const { return Settings; }
 	UComposableCameraMeshLayerSelection* GetSelectionEditor() const { return SelectionEditor; }
 	bool HasSelectedShape() const;
+	bool HasSelectedShapeErasures() const;
+	void ClearSelectedShapeErasures();
 	void DeleteSelectedShape();
+	FText GetTargetLevelDisplayText() const;
+	void HandleTargetLevelChanged();
+	bool ApplyWorkingDataToLevel();
 	bool SaveWorkingData();
 	bool CanDiscardWorkingData() const;
 	bool DiscardWorkingData();
@@ -84,6 +120,9 @@ public:
 	bool IsCreatingShapes() const { return !PendingShapes.IsEmpty(); }
 	FText GetStatusText() const;
 	FText GetDocumentInfoText() const;
+	FText GetProbeDiagnosticText() const;
+	const FProbeDiagnosticResult& GetLastProbeResult() const { return LastProbeResult; }
+	void EvaluateProbeAtWorldHit(const FHitResult& GroundHit, double SurfaceTolerance, FProbeDiagnosticResult& OutResult) const;
 	static FText GetToolInstructions(EComposableCameraMeshDrawTool Tool);
 	void RequestCloseFromToolkit();
 	void CancelInteraction();
@@ -213,6 +252,7 @@ protected:
 	FVector LastHoverRayDirection = FVector::ZeroVector;
 	FGuid LastHoverLayerId;
 	ECollisionChannel LastHoverTraceChannel = ECC_MAX;
+	bool bLastHoverTraceComplex = true;
 	double LastHoverMinNormalZ = -2.0;
 	bool bHoverRayCacheValid = false;
 	FHitResult ShapeStartHit;
@@ -224,6 +264,8 @@ protected:
 	FText ShapeFeedback;
 	FText ShapeMeasurement;
 	bool bDrawingShape = false;
+	bool bEditHasValidFloorMove = false;
+	bool bShapeHasValidFloorEndpoint = false;
 	FVector LastPaintWorldPosition = FVector::ZeroVector;
 	bool bHasHoverHit = false;
 	bool bHasLastPaintPosition = false;
@@ -232,4 +274,12 @@ protected:
 	bool bVisualizationDirty = true;
 	bool bEditPreviewDirty = true;
 	bool bExiting = false;
+	FDelegateHandle PreSaveWorldHandle;
+	FDelegateHandle PostSaveWorldHandle;
+	FDelegateHandle PreBeginPIEHandle;
+	FDelegateHandle NewCurrentLevelHandle;
+	FDelegateHandle LevelRemovedHandle;
+	mutable FComposableCameraMeshSurfaceRuntimeData ProbeRuntimeCache;
+	mutable FGuid ProbeCacheRevision;
+	FProbeDiagnosticResult LastProbeResult;
 };

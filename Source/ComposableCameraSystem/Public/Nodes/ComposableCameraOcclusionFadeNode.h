@@ -37,6 +37,12 @@ struct FComposableCameraOcclusionMaterialOverride
 	 *  lifetime of the override. */
 	UPROPERTY()
 	TArray<TObjectPtr<UMaterialInterface>> OverrideMaterials;
+
+	/** Current scalar fade alpha [0..1] driven onto OverrideMaterials when FadeParameterName is set. */
+	float CurrentFadeAlpha { 1.f };
+
+	/** True while smoothly fading back to 0 after leaving the occluded/proximate set. */
+	bool bFadingOut { false };
 };
 
 /**
@@ -67,7 +73,8 @@ struct FComposableCameraOcclusionMaterialOverride
  *  - OnInitialize seeds state and restores any stale overrides.
  *  - OnTickNode runs both detection paths and applies the delta.
  *  - OnEvaluationStopped releases overrides when the camera stops evaluating
- *    or ends play; BeginDestroy is an idempotent fallback.
+ *    or ends play; FComposableCameraFadeMaterialOwnership also sweeps dead
+ *    owners on PostGarbageCollect so GC'd nodes never strand transparent meshes.
  *  - Shared slots retain every owner. Releasing an owner preserves the next
  *    owner's override; final release restores the original material only if
  *    no external system has replaced the installed material.
@@ -94,7 +101,6 @@ public:
 	virtual void OnEvaluationStopped() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
-	virtual void BeginDestroy() override;
 
 #if !UE_BUILD_SHIPPING
 	virtual void DrawNodeDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override;
@@ -140,6 +146,18 @@ public:
 	 *  or the node no-ops. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)
 	TObjectPtr<UMaterialInterface> OcclusionMaterial { nullptr };
+
+	/** Optional scalar parameter name on OcclusionMaterial MIDs (e.g. "FadeAlpha") driven smoothly 0 -> 1 on fade-in and 1 -> 0 before restoring original materials. Leave None for instant material swap. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)
+	FName FadeParameterName;
+
+	/** Scalar fade-in rate (alpha units per second) when FadeParameterName is set. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.01", EditCondition = "!FadeParameterName.IsNone()"))
+	float FadeInSpeed { 8.f };
+
+	/** Scalar fade-out rate (alpha units per second) before restoring original material when FadeParameterName is set. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.01", EditCondition = "!FadeParameterName.IsNone()"))
+	float FadeOutSpeed { 6.f };
 
 	/** Whether static mesh components are eligible for fade. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)

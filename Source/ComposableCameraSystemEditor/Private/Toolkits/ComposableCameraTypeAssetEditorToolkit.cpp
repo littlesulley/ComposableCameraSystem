@@ -36,6 +36,8 @@
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SSeparator.h"
+#include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SComboButton.h"
 #include "Widgets/Images/SImage.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
@@ -111,6 +113,10 @@ FComposableCameraTypeAssetEditorToolkit::FComposableCameraTypeAssetEditorToolkit
 
 FComposableCameraTypeAssetEditorToolkit::~FComposableCameraTypeAssetEditorToolkit()
 {
+	if (GEditor)
+	{
+		GEditor->UnregisterForUndo(this);
+	}
 	// Cancel any deferred details-panel update so the ticker doesn't fire into
 	// a destroyed toolkit (FTickerDelegate::CreateRaw holds a raw `this`).
 	if (PendingSelectionTickerHandle.IsValid())
@@ -151,7 +157,6 @@ FComposableCameraTypeAssetEditorToolkit::~FComposableCameraTypeAssetEditorToolki
 		{
 			NodeGraph->RemoveOnGraphChangedHandler(GraphChangedDelegateHandle);
 		}
-		NodeGraph->RemoveFromRoot();
 	}
 
 	// Unbind the AddRaw(this) hook on NodeDetailsView's property-changed
@@ -371,6 +376,17 @@ void FComposableCameraTypeAssetEditorToolkit::RegisterToolbar()
 
 	FToolMenuSection& Section = ToolbarMenu->FindOrAddSection("CameraTypeAsset");
 
+	FToolUIAction BuildAction;
+	BuildAction.ExecuteAction = FToolMenuExecuteAction::CreateStatic(
+		&FComposableCameraTypeAssetEditorToolkit::StaticOnBuildClicked);
+	Section.AddEntry(FToolMenuEntry::InitToolBarButton(
+		"BuildCameraTypeAsset",
+		BuildAction,
+		LOCTEXT("BuildToolbarLabel", "Build"),
+		LOCTEXT("BuildToolbarTooltip", "Validate the node graph, compile the runtime execution layout, and refresh Build Messages."),
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Status.Good")
+	));
+
 	// Debug instance picker - shown as a combo button in the toolbar.
 	//
 	// IMPORTANT: We use InitWidget + MakeWidget instead of InitComboButton so
@@ -425,6 +441,17 @@ void FComposableCameraTypeAssetEditorToolkit::RegisterToolbar()
 	));
 }
 
+void FComposableCameraTypeAssetEditorToolkit::StaticOnBuildClicked(const FToolMenuContext& Context)
+{
+	if (const auto* MenuContext = Context.FindContext<UComposableCameraTypeAssetEditorMenuContext>())
+	{
+		if (const auto Toolkit = MenuContext->Toolkit.Pin())
+		{
+			Toolkit->OnBuild();
+		}
+	}
+}
+
 void FComposableCameraTypeAssetEditorToolkit::StaticOnLiveEditingClicked(const FToolMenuContext& Context)
 {
 	if (const auto* MenuContext = Context.FindContext<UComposableCameraTypeAssetEditorMenuContext>())
@@ -460,6 +487,10 @@ void FComposableCameraTypeAssetEditorToolkit::InitToolMenuContext(FToolMenuConte
 
 void FComposableCameraTypeAssetEditorToolkit::PostInitAssetEditor()
 {
+	if (GEditor)
+	{
+		GEditor->RegisterForUndo(this);
+	}
 	EnsureEditorGraph();
 	if (NodeGraph && !RuntimeDebugRequestHandle.IsValid())
 	{
@@ -499,6 +530,37 @@ void FComposableCameraTypeAssetEditorToolkit::SaveAssetAs_Execute()
 	OnBuild();
 
 	FBaseAssetToolkit::SaveAssetAs_Execute();
+}
+
+void FComposableCameraTypeAssetEditorToolkit::PostUndo(bool bSuccess)
+{
+	if (!bSuccess || !NodeGraph || !TypeAsset)
+	{
+		return;
+	}
+
+	if (!NodeGraph->HydrateFromTypeAsset())
+	{
+		NodeGraph->SyncToTypeAsset(/*bLogBuildResult=*/false);
+	}
+	NodeGraph->NotifyGraphChanged();
+
+	if (TabManager.IsValid())
+	{
+		if (TSharedPtr<SDockTab> BuildTab = TabManager->FindExistingLiveTab(BuildMessagesTabId))
+		{
+			BuildTab->SetContent(BuildBuildMessagesWidget());
+		}
+	}
+	if (NodeDetailsView.IsValid())
+	{
+		NodeDetailsView->ForceRefresh();
+	}
+}
+
+void FComposableCameraTypeAssetEditorToolkit::PostRedo(bool bSuccess)
+{
+	PostUndo(bSuccess);
 }
 
 // IToolkit Interface 
@@ -560,7 +622,8 @@ void FComposableCameraTypeAssetEditorToolkit::EnsureEditorGraph()
 	NodeGraph = Cast<UComposableCameraNodeGraph>(TypeAsset->EditorGraph);
 	if (NodeGraph)
 	{
-		NodeGraph->AddToRoot(); // Keep alive while editor is open.
+		// TypeAsset->EditorGraph is a UPROPERTY on TypeAsset (kept alive by the asset editor's
+		// EditingObjects), so AddToRoot() is unnecessary and avoided to prevent GC leaks on crash/reload.
 		NodeGraph->OwningTypeAsset = TypeAsset;
 
 		if (bNeedsRebuild || !NodeGraph->HydrateFromTypeAsset())
@@ -747,6 +810,7 @@ void FComposableCameraTypeAssetEditorToolkit::OnGraphChanged(const FEdGraphEditA
 	}
 
 	NodeGraph->SyncToTypeAsset();
+	RefreshBuildMessagesTab();
 }
 
 void FComposableCameraTypeAssetEditorToolkit::OnTypeAssetPropertyChanged(const FPropertyChangedEvent& PropertyChangedEvent)
@@ -800,6 +864,17 @@ void FComposableCameraTypeAssetEditorToolkit::OnTypeAssetPropertyChanged(const F
 // Graph Editor Commands 
 
 
+void FComposableCameraTypeAssetEditorToolkit::RefreshBuildMessagesTab()
+{
+	if (TabManager.IsValid())
+	{
+		if (TSharedPtr<SDockTab> BuildTab = TabManager->FindExistingLiveTab(BuildMessagesTabId))
+		{
+			BuildTab->SetContent(BuildBuildMessagesWidget());
+		}
+	}
+}
+
 void FComposableCameraTypeAssetEditorToolkit::OnBuild()
 {
 #if WITH_EDITOR
@@ -814,14 +889,7 @@ void FComposableCameraTypeAssetEditorToolkit::OnBuild()
 			TypeAsset->Build(/*bLogResult=*/true);
 		}
 
-		if (TabManager.IsValid())
-		{
-			TSharedPtr<SDockTab> BuildTab = TabManager->FindExistingLiveTab(BuildMessagesTabId);
-			if (BuildTab.IsValid())
-			{
-				BuildTab->SetContent(BuildBuildMessagesWidget());
-			}
-		}
+		RefreshBuildMessagesTab();
 	}
 #endif
 }
@@ -943,10 +1011,7 @@ TSharedRef<SWidget> FComposableCameraTypeAssetEditorToolkit::BuildBuildMessagesW
 				break;
 			}
 
-			VBox->AddSlot()
-			.AutoHeight()
-			.Padding(10.0f, 2.0f)
-			[SNew(SHorizontalBox)
+			TSharedRef<SWidget> RowContent = SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
 				.VAlign(VAlign_Top)
@@ -962,7 +1027,46 @@ TSharedRef<SWidget> FComposableCameraTypeAssetEditorToolkit::BuildBuildMessagesW
 					.Text(Msg.Message)
 					.Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
 					.ColorAndOpacity(MsgColor)
-					.AutoWrapText(true)]];
+					.AutoWrapText(true)];
+
+			if (Msg.NodeIndex != INDEX_NONE)
+			{
+				const int32 TargetNodeIndex = Msg.NodeIndex;
+				const bool bTargetIsCompute = Msg.bIsComputeChain;
+				TWeakPtr<FComposableCameraTypeAssetEditorToolkit> WeakToolkit = SharedThis(this);
+				RowContent = SNew(SButton)
+					.ButtonStyle(FAppStyle::Get(), "SimpleButton")
+					.ContentPadding(FMargin(0.0f))
+					.ToolTipText(LOCTEXT("JumpToBuildMessageNodeTooltip", "Click to focus the offending node in the Node Graph."))
+					.OnClicked_Lambda([WeakToolkit, TargetNodeIndex, bTargetIsCompute]() -> FReply
+					{
+						if (TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Toolkit = WeakToolkit.Pin())
+						{
+							if (Toolkit->NodeGraph && Toolkit->GraphEditorWidget.IsValid())
+							{
+								for (UEdGraphNode* GraphNode : Toolkit->NodeGraph->Nodes)
+								{
+									if (UComposableCameraNodeGraphNode* CameraGraphNode = Cast<UComposableCameraNodeGraphNode>(GraphNode))
+									{
+										const bool bIsCompute = CameraGraphNode->NodeTemplate && CameraGraphNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>();
+										if (CameraGraphNode->NodeIndex == TargetNodeIndex && bIsCompute == bTargetIsCompute)
+										{
+											Toolkit->GraphEditorWidget->JumpToNode(CameraGraphNode, /*bRequestRename=*/false, /*bSelectNode=*/true);
+											break;
+										}
+									}
+								}
+							}
+						}
+						return FReply::Handled();
+					})
+					[RowContent];
+			}
+
+			VBox->AddSlot()
+			.AutoHeight()
+			.Padding(10.0f, 2.0f)
+			[RowContent];
 		}
 	}
 #endif

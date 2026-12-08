@@ -84,6 +84,10 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraMeshPatchConfig
 	UPROPERTY(EditAnywhere, Category = "Patch")
 	FComposableCameraPatchActivateParams ActivationParams;
 
+	/** When false (default), attaches to PCM's GlobalPatchManager so overlapping temporary CameraType layers do not suspend or destroy this Patch. When true, attaches to the active context's Director PatchManager at entry time. */
+	UPROPERTY(EditAnywhere, Category = "Patch")
+	bool bContextScoped = false;
+
 	UPROPERTY(EditAnywhere, Category = "Patch", meta = (DisplayName = "Exposed Parameters"))
 	FComposableCameraExposedParameterValues Parameters;
 

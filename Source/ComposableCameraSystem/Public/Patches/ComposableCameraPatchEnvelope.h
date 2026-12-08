@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "Misc/FrameNumber.h"
 #include "Misc/FrameRate.h"
+#include "Misc/FrameTime.h"
 #include "Patches/ComposableCameraPatchTypes.h"
 
 namespace UE::ComposableCameras::PatchEnvelope
@@ -57,6 +58,15 @@ namespace UE::ComposableCameras::PatchEnvelope
 	 *                              to convert enter/exit seconds ->tick counts
 	 *                              for the in-tick-space comparison.
 	 */
+	COMPOSABLECAMERASYSTEM_API float ComputeStatelessAlpha(
+		FFrameTime CurrentTime,
+		FFrameNumber SectionStart,
+		FFrameNumber SectionEnd,
+		float EnterDurationSeconds,
+		float ExitDurationSeconds,
+		EComposableCameraPatchEase Ease,
+		FFrameRate TickRate);
+
 	COMPOSABLECAMERASYSTEM_API float ComputeStatelessAlpha(
 		FFrameNumber CurrentFrame,
 		FFrameNumber SectionStart,

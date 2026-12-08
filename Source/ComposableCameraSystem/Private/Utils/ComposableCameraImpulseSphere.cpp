@@ -17,22 +17,24 @@ AComposableCameraImpulseSphere::AComposableCameraImpulseSphere()
 
 FVector AComposableCameraImpulseSphere::GetForce(const FVector& CameraPosition)
 {
-	FVector Origin = GetOrigin();
+	const FVector Origin = GetOrigin();
 	FVector Direction = CameraPosition - Origin;
-	float Distance = Direction.Length();
-	Direction.Normalize();
+	const float Distance = static_cast<float>(Direction.Length());
+	if (!Direction.Normalize())
+	{
+		Direction = GetActorForwardVector().GetSafeNormal();
+		if (Direction.IsNearlyZero())
+		{
+			Direction = FVector::ForwardVector;
+		}
+	}
 
 	float ForceMag = 0.f;
-	
-	if (FRichCurve* InternalCurve = ForceCurve.GetRichCurve())
+	if (const FRichCurve* Curve = ForceCurve.GetRichCurveConst())
 	{
-		ForceMag = InternalCurve->Eval(Distance);
+		ForceMag = Curve->Eval(Distance);
 	}
-	else if (UCurveFloat* ExternalCurve = ForceCurve.ExternalCurve)
-	{
-		ForceMag = ExternalCurve->GetFloatValue(Distance);
-	}
-	
+
 	return Direction * ForceMag;
 }
 

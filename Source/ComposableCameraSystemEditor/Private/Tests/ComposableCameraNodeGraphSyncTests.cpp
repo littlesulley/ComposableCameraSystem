@@ -26,6 +26,7 @@
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Editors/ComposableCameraBeginPlayStartGraphNode.h"
 #include "Editors/ComposableCameraGraphNodeBase.h"
+#include "Editors/ComposableCameraGraphNodeFactory.h"
 #include "Editors/ComposableCameraNodeGraph.h"
 #include "Editors/ComposableCameraNodeGraphNode.h"
 #include "Editors/ComposableCameraNodeGraphSchema.h"
@@ -36,6 +37,7 @@
 #include "Editors/ComposableCameraVariableGraphNode.h"
 #include "EdGraph/EdGraphPin.h"
 #include "Misc/AutomationTest.h"
+#include "SGraphNode.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraCameraOffsetNode.h"
 #include "Nodes/ComposableCameraComputeDistanceToActorNode.h"
@@ -1032,6 +1034,77 @@ bool FComposableCameraEditorGraphRerouteChainTest::RunTest(const FString& /*Para
 	KnotB->CreateNewGuid(); KnotB->AllocateDefaultPins(); Fixture.Graph->AddNode(KnotB, false, false);
 	TestTrue(TEXT("KnotA -> KnotB allowed"), Schema->TryCreateConnection(KnotA->GetOutputPin(), KnotB->GetInputPin()));
 	TestFalse(TEXT("KnotB -> KnotA cycle rejected"), Schema->TryCreateConnection(KnotB->GetOutputPin(), KnotA->GetInputPin()));
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraEditorGraphRerouteKnotWidgetTest,
+	"ComposableCameraSystem.Editor.NodeGraphSync.RerouteKnotWidgetAndSafeDelete",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraEditorGraphRerouteKnotWidgetTest::RunTest(const FString& /*Parameters*/)
+{
+	using namespace ComposableCameraNodeGraphSyncTest;
+
+	FFixture Fixture;
+	Fixture.Build(/*Count=*/2);
+	const UComposableCameraNodeGraphSchema* Schema =
+		CastChecked<UComposableCameraNodeGraphSchema>(Fixture.Graph->GetSchema());
+	for (UComposableCameraNodeGraphNode* Node : Fixture.GraphNodes)
+	{
+		Node->AllocateDefaultPins();
+	}
+
+	UEdGraphPin* Node0Out = Fixture.GraphNodes[0]->FindPin(UComposableCameraNodeGraphNode::PN_ExecOut, EGPD_Output);
+	UEdGraphPin* Node1In = Fixture.GraphNodes[1]->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input);
+	if (!TestTrue(TEXT("Wire Node0 -> Node1"), Schema->TryCreateConnection(Node0Out, Node1In)))
+	{
+		return false;
+	}
+
+	Schema->OnPinConnectionDoubleCicked(Node0Out, Node1In, FVector2f(250.f, 50.f));
+
+	UComposableCameraRerouteGraphNode* InsertedKnot = nullptr;
+	for (UEdGraphNode* N : Fixture.Graph->Nodes)
+	{
+		if (auto* R = Cast<UComposableCameraRerouteGraphNode>(N))
+		{
+			InsertedKnot = R;
+			break;
+		}
+	}
+	if (!TestNotNull(TEXT("Reroute knot inserted"), InsertedKnot))
+	{
+		return false;
+	}
+
+	TestEqual(TEXT("Knot X centered on double-click position (-21)"), InsertedKnot->NodePosX, 229);
+	TestEqual(TEXT("Knot Y centered on double-click position (-12)"), InsertedKnot->NodePosY, 38);
+
+	int32 InputIdx = INDEX_NONE;
+	int32 OutputIdx = INDEX_NONE;
+	TestTrue(TEXT("ShouldDrawNodeAsControlPointOnly returns true"),
+		InsertedKnot->ShouldDrawNodeAsControlPointOnly(InputIdx, OutputIdx));
+	TestEqual(TEXT("Control point input pin index == 0"), InputIdx, 0);
+	TestEqual(TEXT("Control point output pin index == 1"), OutputIdx, 1);
+
+	FComposableCameraGraphNodeFactory Factory;
+	const TSharedPtr<SGraphNode> KnotWidget = Factory.CreateNode(InsertedKnot);
+	if (!TestTrue(TEXT("GraphNodeFactory creates native knot widget"), KnotWidget.IsValid()))
+	{
+		return false;
+	}
+	TestEqual(TEXT("Widget type is SGraphNodeKnot"), KnotWidget->GetType(), FName(TEXT("SGraphNodeKnot")));
+
+	TestTrue(TEXT("Reroute knot supports comment rename"), InsertedKnot->bCanRenameNode);
+	InsertedKnot->OnRenameNode(TEXT("PivotRoute"));
+	TestEqual(TEXT("OnRenameNode stores NodeComment"), InsertedKnot->NodeComment, FString(TEXT("PivotRoute")));
+	TestEqual(TEXT("EditableTitle returns NodeComment"),
+		InsertedKnot->GetNodeTitle(ENodeTitleType::EditableTitle).ToString(), FString(TEXT("PivotRoute")));
+
+	Schema->SafeDeleteNodeFromGraph(Fixture.Graph, InsertedKnot);
+	TestFalse(TEXT("SafeDeleteNodeFromGraph removes reroute knot (Alt+Click)"),
+		Fixture.Graph->Nodes.Contains(InsertedKnot));
 
 	return true;
 }

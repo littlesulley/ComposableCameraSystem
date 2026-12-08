@@ -175,7 +175,18 @@ void FComposableCameraDebugPrimitive::Serialize(FArchive& Ar, uint8 StreamVersio
 		{
 			FString LabelString;
 			Ar << LabelString;
-			Label = LabelString.IsEmpty() ? NAME_None : FName(*LabelString);
+			if (Ar.IsError() || LabelString.IsEmpty())
+			{
+				Label = NAME_None;
+			}
+			else
+			{
+				if (LabelString.Len() >= NAME_SIZE)
+				{
+					LabelString.LeftInline(NAME_SIZE - 1, EAllowShrinking::No);
+				}
+				Label = FName(*LabelString);
+			}
 		}
 	}
 

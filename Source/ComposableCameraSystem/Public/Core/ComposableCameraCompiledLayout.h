@@ -295,6 +295,16 @@ struct FComposableCameraCompiledExecStep
 	int32 MathPayloadIndex = INDEX_NONE;
 };
 
+/** Pre-compiled per-frame reset operation for FComposableCameraInternalVariable with bResetEveryFrame == true. */
+struct FComposableCameraCompiledResetOp
+{
+	FName VariableName;
+	int32 Offset = INDEX_NONE;
+	int32 ByteSize = 0;
+	EComposableCameraPinType PinType = EComposableCameraPinType::Float;
+	bool bIsExposedVariable = false;
+};
+
 /**
  * Immutable compiled runtime artifact owned by UComposableCameraTypeAsset and shared
  * via TSharedPtr<const FComposableCameraCompiledLayout> with active camera instances.
@@ -332,6 +342,7 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraCompiledLayout
 	TArray<FComposableCameraCompiledMathPayload> MathPayloads;
 	TArray<FComposableCameraCompiledExecStep> CameraExecSteps;
 	TArray<FComposableCameraCompiledExecStep> ComputeExecSteps;
+	TArray<FComposableCameraCompiledResetOp> PerFrameVariableResetOps;
 	bool bHasCompiledComputeChain = false;
 
 	TConstArrayView<FComposableCameraCompiledPinCopyOp> GetPinCopyOpsForNode(int32 RuntimeNodeIndex) const

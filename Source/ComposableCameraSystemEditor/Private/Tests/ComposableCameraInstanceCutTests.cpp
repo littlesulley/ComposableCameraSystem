@@ -1,5 +1,11 @@
 // Copyright 2026 Sulley. All Rights Reserved.
+#include "DataAssets/ComposableCameraShot.h"
+#include "DataAssets/ComposableCameraShotAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
+#include "Channels/MovieSceneChannelProxy.h"
+#include "Channels/MovieSceneDoubleChannel.h"
+#include "Core/ComposableCameraEvaluator.h"
+#include "Engine/StaticMeshActor.h"
 #include "Editors/ComposableCameraInstanceEditorSession.h"
 #include "Editors/ComposableCameraShotAuthoringSession.h"
 #include "Editor.h"
@@ -27,10 +33,12 @@
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "Nodes/ComposableCameraLensNode.h"
 #include "ScopedTransaction.h"
+#include "Sections/MovieScene3DTransformSection.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Sequencer/ComposableCameraInstanceDragDropOp.h"
 #include "Sequencer/ComposableCameraInstanceTrackEditor.h"
 #include "Sequencer/ComposableCameraInstanceOutput.h"
+#include "Tracks/MovieScene3DTransformTrack.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
 #include "Tests/ComposableCameraTestSequencerSpawnRegister.h"
 #include "UObject/StrongObjectPtr.h"
@@ -618,6 +626,123 @@ bool FInstanceRepairMissingTemplateTest::RunTest(const FString&)
 	TestNull(TEXT("Undo restores missing template without removing binding"), Scene->FindSpawnable(Binding.GetGuid())->GetObjectTemplate());
 	TestTrue(TEXT("Redo restores repaired template"), GEditor->RedoTransaction());
 	TestTrue(TEXT("Redo retains original Cut identity"), Owner->ManagedCut == Cut && Scene->FindSpawnable(Binding.GetGuid())->GetObjectTemplate() == Template);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInstanceConsolidatedCutMigrationRepairTest,
+	"ComposableCameraSystem.CameraInstance.ConsolidatedCutMigrationRepair", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FInstanceConsolidatedCutMigrationRepairTest::RunTest(const FString&)
+{
+	using namespace ComposableCameraSystem;
+	if (!GEditor || !GEngine || GEditor->IsTransactionActive() || !FSlateApplication::IsInitialized()) return false;
+	FInstanceCutFixture F; if (!F.Sequencer) return false;
+	FString Error;
+	auto* Track0 = CameraInstanceAuthoring::Create(F.Sequencer.ToSharedRef(), F.Type.Get(), 0, Error, 2.);
+	auto* Track1 = CameraInstanceAuthoring::Create(F.Sequencer.ToSharedRef(), F.Type.Get(), 60, Error, 2.);
+	auto* Track2 = CameraInstanceAuthoring::Create(F.Sequencer.ToSharedRef(), F.Type.Get(), 120, Error, 2.);
+	if (!TestNotNull(TEXT("Track0"), Track0) || !TestNotNull(TEXT("Track1"), Track1) || !TestNotNull(TEXT("Track2"), Track2)) return false;
+
+	UMovieScene* Scene = F.Sequence->GetMovieScene();
+	auto* Cuts = CastChecked<UMovieSceneCameraCutTrack>(Scene->GetCameraCutTrack());
+
+	// Simulate legacy consolidated migration state (single [0, 180) cut targeting Track0, all ManagedCut == nullptr).
+	Cuts->RemoveAllAnimationData();
+	Track0->ManagedCut = nullptr;
+	Track1->ManagedCut = nullptr;
+	Track2->ManagedCut = nullptr;
+	auto* Consolidated = CastChecked<UMovieSceneCameraCutSection>(Cuts->CreateNewSection());
+	Consolidated->SetRange(TRange<FFrameNumber>(0, 180));
+	Consolidated->SetCameraBindingID(Track0->OutputBinding);
+	Cuts->AddSection(*Consolidated);
+
+	TestTrue(TEXT("Repairs consolidated migrated CameraCutSection across sibling InstanceTracks"),
+		UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraCuts(*Scene));
+	if (!TestEqual(TEXT("Split into 3 chronological CameraCutSections"), Cuts->GetAllSections().Num(), 3)) return false;
+
+	TestTrue(TEXT("Track0 ManagedCut restored to [0, 60)"),
+		Track0->ManagedCut && Track0->ManagedCut->GetRange() == TRange<FFrameNumber>(0, 60)
+		&& Track0->ManagedCut->GetCameraBindingID() == Track0->OutputBinding);
+	TestTrue(TEXT("Track1 ManagedCut restored to [60, 120)"),
+		Track1->ManagedCut && Track1->ManagedCut->GetRange() == TRange<FFrameNumber>(60, 120)
+		&& Track1->ManagedCut->GetCameraBindingID() == Track1->OutputBinding);
+	TestTrue(TEXT("Track2 ManagedCut restored to [120, 180)"),
+		Track2->ManagedCut && Track2->ManagedCut->GetRange() == TRange<FFrameNumber>(120, 180)
+		&& Track2->ManagedCut->GetCameraBindingID() == Track2->OutputBinding);
+
+	TestFalse(TEXT("Second call is a no-op once ManagedCuts are restored"),
+		UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraCuts(*Scene));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FInstanceFinalizationSubjectOrderTest,
+	"ComposableCameraSystem.CameraInstance.FinalizationEvaluatesAfterSubjectTransforms", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FInstanceFinalizationSubjectOrderTest::RunTest(const FString&)
+{
+	using namespace ComposableCameraSystem;
+	if (!GEditor || !GEngine || GEditor->IsTransactionActive() || !FSlateApplication::IsInitialized()) return false;
+	FInstanceCutFixture F; if (!F.Sequencer) return false;
+
+	// Spawn both subjects at identical world origin (0, 0, 0); Sequencer moves SubjectB to X=300 at Frame 0.
+	AStaticMeshActor* SubjectA = F.World->SpawnActor<AStaticMeshActor>(FVector::ZeroVector, FRotator::ZeroRotator);
+	AStaticMeshActor* SubjectB = F.World->SpawnActor<AStaticMeshActor>(FVector::ZeroVector, FRotator::ZeroRotator);
+	if (!TestNotNull(TEXT("SubjectA spawned"), SubjectA) || !TestNotNull(TEXT("SubjectB spawned"), SubjectB)) return false;
+
+	UMovieScene* Scene = F.Sequence->GetMovieScene();
+	const FGuid GuidA = Scene->AddPossessable(TEXT("SubjectA"), SubjectA->GetClass());
+	const FGuid GuidB = Scene->AddPossessable(TEXT("SubjectB"), SubjectB->GetClass());
+	F.Sequence->BindPossessableObject(GuidA, *SubjectA, F.World.Get());
+	F.Sequence->BindPossessableObject(GuidB, *SubjectB, F.World.Get());
+
+	auto* TransformTrackB = Scene->AddTrack<UMovieScene3DTransformTrack>(GuidB);
+	auto* TransformSectionB = CastChecked<UMovieScene3DTransformSection>(TransformTrackB->CreateNewSection());
+	TransformSectionB->SetRange(TRange<FFrameNumber>(0, 300));
+	const TArrayView<FMovieSceneDoubleChannel*> Channels = TransformSectionB->GetChannelProxy().GetChannels<FMovieSceneDoubleChannel>();
+	if (!TestTrue(TEXT("3DTransform double channels available"), Channels.Num() >= 3)) return false;
+	Channels[0]->SetDefault(300.0);
+	Channels[1]->SetDefault(0.0);
+	Channels[2]->SetDefault(0.0);
+	TransformTrackB->AddSection(*TransformSectionB);
+
+	TStrongObjectPtr<UComposableCameraShotAsset> Preset(NewObject<UComposableCameraShotAsset>(GetTransientPackage()));
+	Preset->Shot.Targets.SetNum(2);
+	Preset->Shot.Placement.Mode = EShotPlacementMode::AnchorAtScreen;
+	Preset->Shot.Placement.PlacementAnchor.Mode = EShotAnchorMode::SingleTarget;
+	Preset->Shot.Placement.PlacementAnchor.TargetIndex = 0;
+	Preset->Shot.Placement.Distance = 200.f;
+	Preset->Shot.Placement.ScreenPosition = FVector2D(-0.2f, 0.f);
+	Preset->Shot.Aim.Mode = EShotAimMode::LookAtAnchor;
+	Preset->Shot.Aim.AimAnchor.Mode = EShotAnchorMode::SingleTarget;
+	Preset->Shot.Aim.AimAnchor.TargetIndex = 1;
+
+	FString Error;
+	auto* Track = CameraInstanceAuthoring::Create(F.Sequencer.ToSharedRef(), Preset.Get(), 0, Error, 5.);
+	if (!TestNotNull(TEXT("Composition InstanceTrack created"), Track)) return false;
+	Track->Instance->RefreshSubjectSlots();
+	if (!TestEqual(TEXT("Two subject binding slots"), Track->Instance->Subjects.Num(), 2)) return false;
+	Track->Instance->Subjects[0].Binding = UE::MovieScene::FRelativeObjectBindingID(GuidA);
+	Track->Instance->Subjects[1].Binding = UE::MovieScene::FRelativeObjectBindingID(GuidB);
+	Scene->MarkAsChanged();
+
+	F.Sequencer->NotifyMovieSceneDataChanged(EMovieSceneDataChangeType::MovieSceneStructureItemsChanged);
+	F.Sequencer->SetLocalTimeDirectly(FFrameTime(0));
+	F.Sequencer->ForceEvaluate();
+
+	TestTrue(TEXT("SubjectB moved to X=300 on Frame 0"), FMath::IsNearlyEqual(SubjectB->GetActorLocation().X, 300.0, 0.1));
+
+	UComposableCameraLevelSequenceComponent* OutputComp = nullptr;
+	for (TWeakObjectPtr<> Bound : F.Sequencer->FindBoundObjects(Track->OutputBinding.GetGuid(), F.Sequencer->GetFocusedTemplateID()))
+	{
+		if (AActor* CamActor = Cast<AActor>(Bound.Get()))
+		{
+			OutputComp = CamActor->FindComponentByClass<UComposableCameraLevelSequenceComponent>();
+			if (OutputComp) break;
+		}
+	}
+	if (!TestNotNull(TEXT("Resolved camera output component"), OutputComp)) return false;
+	TestTrue(TEXT("Finalization camera evaluation succeeded on Frame 0 after SubjectB transform"),
+		OutputComp->HasCameraInstanceResult()
+		&& OutputComp->GetInternalEvaluator()
+		&& !OutputComp->GetInternalEvaluator()->bLastTickFramingFailed);
 	return true;
 }
 #endif

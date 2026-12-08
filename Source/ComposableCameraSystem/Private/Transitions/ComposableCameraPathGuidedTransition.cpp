@@ -100,6 +100,7 @@ void UComposableCameraPathGuidedTransition::ResetEvaluatorState()
 		ReleasedEvaluator->TeardownNodes();
 	}
 	bHasInternalSpline = false;
+	bExitTransitionArmed = false;
 	InternalSplineCurves = FSplineCurves{};
 }
 
@@ -122,8 +123,15 @@ void UComposableCameraPathGuidedTransition::OnBeginPlay_Implementation(float Del
 {
 	if (DrivingTransition)
 	{
+		float EffectiveTransitionTime = TransitionTime;
+		if (EffectiveTransitionTime <= 0.f && DrivingTransition->GetTransitionTime() > 0.f)
+		{
+			EffectiveTransitionTime = DrivingTransition->GetTransitionTime();
+			SetTransitionTime(EffectiveTransitionTime);
+			RemainingTime = EffectiveTransitionTime;
+		}
 		DrivingTransition->TransitionEnabled(InitParams);
-		DrivingTransition->SetTransitionTime(TransitionTime);
+		DrivingTransition->SetTransitionTime(EffectiveTransitionTime);
 		DrivingTransition->ResetTransitionState();
 	}
 
@@ -181,10 +189,15 @@ void UComposableCameraPathGuidedTransition::OnBeginPlay_Implementation(float Del
 				ResetEvaluatorState();
 				break;
 			}
+			const float GuideStart = FMath::Clamp(static_cast<float>(FMath::Min(GuideRange.X, GuideRange.Y)), 0.f, 1.f);
 			FComposableCameraTransitionInitParams EnterInitParams = InitParams;
 			EnterTransition->TransitionEnabled(EnterInitParams);
-			EnterTransition->SetTransitionTime(GuideRange.X * TransitionTime);
+			EnterTransition->SetTransitionTime(GuideStart * TransitionTime);
 			EnterTransition->ResetTransitionState();
+
+			// Pre-allocate ExitTransition outside OnEvaluate hot path; arm parameters when crossing GuideRange.Y.
+			ExitTransition = NewObject<UComposableCameraInertializedTransition>(this, UComposableCameraInertializedTransition::StaticClass());
+			bExitTransitionArmed = false;
 
 			break;
 		}
@@ -234,13 +247,17 @@ FComposableCameraPose UComposableCameraPathGuidedTransition::OnEvaluate_Implemen
 			{
 				return CurrentTargetPose;
 			}
+			const float GuideStart = FMath::Clamp(static_cast<float>(FMath::Min(GuideRange.X, GuideRange.Y)), 0.f, 1.f);
+			const float GuideEnd = FMath::Clamp(static_cast<float>(FMath::Max(GuideRange.X, GuideRange.Y)), GuideStart, 1.f);
 			FComposableCameraPose SplinePose = IntermediateEvaluator->TickEvaluator(DeltaTime);
-			if (DurationPct < GuideRange.X)
+			if (DurationPct < GuideStart)
 			{
-				FComposableCameraPose EnterPose = EnterTransition->Evaluate(DeltaTime, CurrentSourcePose, SplinePose);
+				FComposableCameraPose EnterPose = EnterTransition
+					? EnterTransition->Evaluate(DeltaTime, CurrentSourcePose, SplinePose)
+					: SplinePose;
 				ResultPose.Position = EnterPose.Position;
 			}
-			else if (DurationPct <= GuideRange.Y)
+			else if (DurationPct <= GuideEnd)
 			{
 				ResultPose.Position = SplinePose.Position;
 			}
@@ -248,21 +265,22 @@ FComposableCameraPose UComposableCameraPathGuidedTransition::OnEvaluate_Implemen
 			{
 				if (!ExitTransition)
 				{
-					ExitTransition = NewObject<UComposableCameraInertializedTransition>(this, UComposableCameraInertializedTransition::StaticClass());
-					if (!ExitTransition)
-					{
-						UE_LOG(LogComposableCameraSystem, Warning,
-							TEXT("PathGuidedTransition (Inertialized): NewObject<UComposableCameraInertializedTransition> returned null in OnEvaluate. Falling back to hard cut."));
-						ResetEvaluatorState();
-						return CurrentTargetPose;
-					}
+					ResultPose.Position = FMath::Lerp(
+						SplinePose.Position,
+						CurrentTargetPose.Position,
+						(1.f - GuideEnd > UE_KINDA_SMALL_NUMBER) ? FMath::Clamp((DurationPct - GuideEnd) / (1.f - GuideEnd), 0.f, 1.f) : 1.f);
+					break;
+				}
+				if (!bExitTransitionArmed)
+				{
 					FComposableCameraTransitionInitParams ExitInitParams;
 					ExitInitParams.CurrentSourcePose = IntermediateEvaluator->CameraPose;
 					ExitInitParams.PreviousSourcePose = IntermediateEvaluator->LastFrameCameraPose;
 					ExitInitParams.DeltaTime = DeltaTime;
 					ExitTransition->TransitionEnabled(ExitInitParams);
-					ExitTransition->SetTransitionTime(GetTransitionTime() * (1.f - GuideRange.Y));
+					ExitTransition->SetTransitionTime(GetTransitionTime() * FMath::Max(0.f, 1.f - GuideEnd));
 					ExitTransition->ResetTransitionState();
+					bExitTransitionArmed = true;
 				}
 
 				FComposableCameraPose ExitPose = ExitTransition->Evaluate(DeltaTime, SplinePose, CurrentTargetPose);
@@ -333,8 +351,8 @@ bool UComposableCameraPathGuidedTransition::BuildInternalSpline(const FComposabl
 	P0 = Points[NumWithStart - 1].Position;
 	D0 = Points[NumWithStart - 1].ArriveTangent.GetSafeNormal();
 	P1 = UKismetMathLibrary::InverseTransformLocation(InternalSplineTransform, CurrentTargetPose.Position);
-	D1 = (P0 - P1).GetSafeNormal();
-	L = (P0 - P1).Size();
+	D1 = (P1 - P0).GetSafeNormal();
+	L = (P1 - P0).Size();
 	C = L * FMath::Sqrt(FMath::Max(0.f, (1.f + D1.Dot(D0)) / 2.f)) / 3.f;
 
 	FSplinePoint LastPoint;

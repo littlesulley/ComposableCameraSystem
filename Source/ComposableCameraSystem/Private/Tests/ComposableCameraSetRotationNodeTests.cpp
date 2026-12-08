@@ -12,6 +12,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraSetRotationNodeTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace
 {
 	AActor* SpawnSetRotationTestActor(UWorld* World, const FVector& Location)
@@ -213,5 +215,7 @@ bool FBeginPlaySetRotationFromTwoActorsWithOffsetTest::RunTest(const FString& Pa
 
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

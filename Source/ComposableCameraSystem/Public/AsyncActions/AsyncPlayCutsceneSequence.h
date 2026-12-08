@@ -71,9 +71,13 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|LevelSequence")
 	void StopCutsceneSequence(UComposableCameraTransitionDataAsset* ExitTransition = nullptr);
 
-	/** Fires when the level sequence finishes playing (not fired on infinite loop or manual stop). */
+	/** Fires when the level sequence finishes playing naturally (not fired on infinite loop, manual stop, or setup failure). */
 	UPROPERTY(BlueprintAssignable, Category = "Async Action")
 	FOnCutsceneSequenceFinished OnFinished;
+
+	/** Fires when playback is stopped early (StopCutsceneSequence / SequencePlayer->Stop / world teardown) or cancelled due to invalid setup. */
+	UPROPERTY(BlueprintAssignable, Category = "Async Action")
+	FOnCutsceneSequenceFinished OnCancelled;
 
 	// UBlueprintAsyncActionBase interface.
 	virtual void Activate() override;
@@ -84,6 +88,12 @@ private:
 	/** Called when the LS player reports playback finished. */
 	UFUNCTION()
 	void OnSequenceFinished();
+
+	/** Called when the LS player stops externally (e.g. direct SequencePlayer->Stop()). */
+	UFUNCTION()
+	void OnSequenceStopped();
+
+	void HandleWorldCleanup(UWorld* InWorld, bool bSessionEnded, bool bCleanupResources);
 
 	UFUNCTION()
 	void CaptureContextOwner(class UComposableCameraInstance* Camera);
@@ -118,5 +128,6 @@ private:
 
 	FName CutsceneContextName;
 	FMovieSceneSequencePlaybackSettings CachedPlaybackSettings;
+	FDelegateHandle WorldCleanupHandle;
 	bool bIsActive { false };
 };

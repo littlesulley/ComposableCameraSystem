@@ -24,7 +24,8 @@ Implementation idioms and gotchas live in `TechDoc.md`; editor architecture live
 ```text
 AComposableCameraPlayerCameraManager (replaces APlayerCameraManager)
  ├─ UComposableCameraModifierManager          (TagQuery + property-local overrides)
- ├─ CameraActions (TSet<UComposableCameraActionBase*>)
+ ├─ GlobalPatchManager (TObjectPtr<UComposableCameraPatchManager>)
+ ├─ CameraActions (TSet<TObjectPtr<UComposableCameraActionBase>>)
  └─ UComposableCameraContextStack             (Tier 1: named macro mode stack)
       └─ UComposableCameraDirector            (one per context)
            ├─ UComposableCameraEvaluationTree (Tier 2: Leaf / InnerTransition / ReferenceLeaf DAG)
@@ -43,26 +44,27 @@ AComposableCameraPlayerCameraManager (replaces APlayerCameraManager)
 Inside `AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)`:
 
 1. Reconcile active evaluators and update active `CameraActions` (`PreCameraTick` / `PostCameraTick` hooks; `PreNodeTick` / `PostNodeTick` run per node).
-2. `ContextStack->Evaluate(DeltaTime, OutPose)` evaluates only the top-of-stack context's `Director` (which walks its `EvaluationTree`, including any live `ReferenceLeaf` snapshot from a lower/previous context).
+2. `ContextStack->EvaluateInto(DeltaTime, OutPose)` evaluates only the top-of-stack context's `Director` into a persistent `FComposableCameraPose&` buffer (zero intermediate pose copies; walks its `EvaluationTree`, including any Copy-On-Write `ReferenceLeaf` snapshot from a lower/previous context). If no camera is active on Frame 0, `DoUpdateCamera` preserves UE's default ViewTarget camera cache instead of overwriting with origin `(0,0,0)` (`bHasLastDesiredView`).
 3. `Director` applies context-local `PatchManager` overlays after tree evaluation.
-4. `PCM` applies global `PatchManager` overlays.
-5. `PCM` writes the resulting `FComposableCameraPose` into `FMinimalViewInfo` (`PopulateCameraViewFromCameraPose` -> `FillCameraCache`), skipping redundant `Super::DoUpdateCamera` work while CCS is active.
+4. `PCM` applies global `PatchManager` overlays and optionally syncs `ControlRotation` (`bSyncControlRotationOnlyInBaseContext`, `bStripRollWhenSyncingControlRotation = true`).
+5. `PCM` writes the resulting `FComposableCameraPose` into `FMinimalViewInfo` (`PopulateCameraViewFromCameraPose` -> `FillCameraCache`, gating `FPostProcessSettings` copies on `bLastDesiredViewHadPostProcess`), skipping redundant `Super::DoUpdateCamera` work while CCS is active.
 6. In non-Shipping builds, captures pose history and optional trace / debug snapshots.
 
 ### `FComposableCameraPose`
 - Compact POD-like core transform/projection/DoF/filmback payload passed strictly by `const&` / `&` (never by value).
 - Post-process overrides live in a Copy-on-Write `TSharedPtr<FPostProcessSettings>` (`EnsureMutablePostProcessSettings` / `SetPostProcessSettings` / `GetPostProcessSettings`), so cameras without post-process nodes pay zero post-process copy/blend cost.
-- `FOV` may be authored as `FieldOfView` or `FocalLength`; consumers always read effective FOV through pose helpers. Focus distance uses sentinel semantics so invalid focus distance is never blended as a valid distance.
+- `FOV` may be authored as `FieldOfView` or `FocalLength` (computing horizontal FOV via desqueezed sensor width `SensorWidth * SqueezeFactor` matching `UCineCameraComponent`); consumers always read effective FOV through pose helpers. Focus distance uses sentinel semantics so invalid focus distance is never blended as a valid distance.
 
 ---
 
 ## 4. Tier 1: Context Stack (`UComposableCameraContextStack`)
 
-- Holds ordered `FComposableCameraContextEntry` items (`ContextName`, `Director`, temporary/auto-pop metadata).
-- The base context (index 0) is **never popped**.
+- Holds ordered `FComposableCameraContextEntry` items (`ContextName`, `Director`, `bIsBase`, temporary/auto-pop metadata).
+- The initial base context (`bIsBase == true`) is **never popped or demoted**, even when stack depth > 1 or after `EnsureContext` reorders it to stack top.
 - **`EnsureContext(Name)`** guarantees the context both **exists and is at the top of the stack** (reordering an existing lower entry to top if needed).
-- **Push / Switch**: Captures the previous top director's evaluation tree root as a `SnapshotRoot` and wraps it in a `ReferenceLeaf` inside the new top director's tree so inter-context transitions blend live without director-to-director recursion.
-- **Pop / Auto-Pop**: Restores the lower context to top (optionally blending from the popped context's captured tree snapshot) and syncs `RunningCamera`. Temporary contexts (e.g., Mesh Layers, Cutscenes) auto-pop cleanly when finished.
+- **`PushTemporaryContext(..., InsertBelowContextName)`** pushes a temporary context to stack top by default, or inserts it directly underneath an active higher-priority temporary context when `InsertBelowContextName` is supplied (used by overlapping Mesh Camera Layers).
+- **Push / Switch**: Captures the previous top director's evaluation tree root as a `SnapshotRoot` (along with its `PatchManager`) and wraps it in a `ReferenceLeaf` inside the new top director's tree so inter-context transitions blend live without director-to-director recursion (`PCM::PushTemporaryCameraContext` exposes temporary context allocation to C++/Async tasks such as `UAsyncPlayCutsceneSequence`, which auto-allocates a `"Cutscene"` temporary context when `ContextName == NAME_None` and fires `OnCancelled` vs `OnFinished` deterministically). If the source director had no active camera (`bSourceRefLeafEmpty`), evaluation short-circuits directly to `TargetPose` so new contexts never blend from world origin `(0,0,0)`.
+- **Pop / Auto-Pop**: Restores the lower context to top (optionally blending from the popped context's captured tree snapshot via `PopContext` or `PopContextWithTransitionInstance`, honoring `ActivationParams.bFreezeSourceCamera`, `bPreserveCameraPose`, and `bUseInitialTransformRotation`, while deferring `DestroyAllPatches()` until `RetiredRoot` expires), syncs `RunningCamera`, and reconciles per-evaluator `AppliedEffectiveModifiers`. Temporary contexts (Mesh Layers, Cutscenes, and scoped `ImplicitViewTargetContextName` pushed by external `PCM::SetViewTarget(CameraActor)`) auto-pop cleanly when finished or when `SetViewTarget` returns to a non-camera actor.
 
 ---
 
@@ -71,7 +73,7 @@ Inside `AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)`:
 Binary DAG with three `TVariant` node types:
 - **`Leaf`**: Owns a `UComposableCameraInstance` (`FComposableCameraEvaluator`) and a shared `TSharedPtr<FComposableCameraEvaluationCameraLifetime>` token.
 - **`InnerTransition`**: Owns a `UComposableCameraTransitionBase` + `FComposableCameraEvaluationTransitionLifetime` token, blending `SourceNode` and `TargetNode`. Memoized per `GFrameCounter` so shared DAG nodes evaluate at most once per frame. Short-circuits cleanly to `TargetPose` if `SourceNode` retires externally mid-blend.
-- **`ReferenceLeaf`**: Holds a captured `SnapshotRoot` sub-tree from a previous context's evaluation tree.
+- **`ReferenceLeaf`**: Holds a Copy-On-Write captured `SnapshotRoot` sub-tree (`CloneFrozenSubtree` / root COW on subsequent source mutations so external captures remain immutable) and `SourcePatchManager` from a previous context's director; while unfrozen, evaluates both the snapshot sub-tree and its live `SourcePatchManager` so active context patches blend out smoothly across context switches instead of snapping off on Frame 0.
 
 ### Lifetime & Collapse
 - `CollapseFinishedTransitions` prunes completed `InnerTransition` subtrees; `ReferenceLeaf` left children are dropped without destroying cameras still owned elsewhere.
@@ -88,8 +90,8 @@ Binary DAG with three `TVariant` node types:
   - `FComposableCameraExposedParameterValues` (used by `FComposableCameraParameterTableRow` and `FComposableCameraMeshProfile`) stores overrides in `PropertyBag` with lossless fallback to legacy `Values` string maps.
 - **Pre-Compiled Layout (`FComposableCameraCompiledLayout`)**:
   - Built once (cached on the asset, invalidated via `EvaluationRevision` / authoring fingerprint).
-  - Pre-bakes `SeedStorageWithVariables`, `SeedStructSlotsWithVariables`, and `SeedObjectRefsWithVariables` so runtime activation instantiates a `FComposableCameraRuntimeDataBlock` via buffer copy instead of per-activation string parsing.
-  - Compiles per-node `PinCopyOps` (`SrcOffset -> BackingProperty`, exact `FComposableCameraSlotShape` validated), unified `CameraExecSteps` / `ComputeExecSteps`, and fast-path inline math steps (`ScalarMath`, `VectorMath`, `FloatToDouble`, `DoubleToFloat`) that execute directly on `DataBlock` bytes without `UObject` tick overhead.
+  - Pre-bakes `SeedStorageWithVariables`, `SeedStructSlotsWithVariables`, and `SeedObjectRefsWithVariables` (including authored node/override defaults for all `ExposedParameterOffsets` slots via `GetExposedParameterDefaultValue`) so runtime activation instantiates a `FComposableCameraRuntimeDataBlock` via buffer copy instead of per-activation string parsing, and unsupplied optional `ExposedParameter`s preserve their authored defaults.
+  - Compiles per-node `PinCopyOps` (`SrcOffset -> BackingProperty`, exact `FComposableCameraSlotShape` validated), per-frame `PerFrameVariableResetOps` (`FComposableCameraInternalVariable::bResetEveryFrame`), unified `CameraExecSteps` / `ComputeExecSteps`, and fast-path inline math steps (`ScalarMath`, `VectorMath`, `FloatToDouble`, `DoubleToFloat`) that execute directly on `DataBlock` bytes without `UObject` tick overhead. `bDefaultPreserveCameraPose` on `UComposableCameraTypeAsset` / `AComposableCameraCameraBase` provides per-asset pose-handoff defaults.
 
 ---
 
@@ -109,7 +111,7 @@ Binary DAG with three `TVariant` node types:
 
 - Pure pose operators: `(DeltaTime, SourcePose, TargetPose) -> OutPose`, with native C++ vtable fast-path (`OnBeginPlay_Implementation` / `OnEvaluate_Implementation`).
 - `UComposableCameraPathGuidedTransition` evaluates its guide camera via an internal `FComposableCameraEvaluator` (zero Actor spawns).
-- `UComposableCameraTransitionTableDataAsset` maps `(SourceTag, TargetTag)` pairs to transition assets via `PCM::ResolveTransition`.
+- `UComposableCameraTransitionTableDataAsset` maps `(SourceCameraType, TargetCameraType)` pairs (with `SourceTagQuery` / `TargetTagQuery` `FGameplayTagQuery` tag wildcards, `bMatchAnySource` / `bMatchAnyTarget` wildcards, `bBidirectional` matching, `TransitionPreset` asset reuse, and `Exact > Exact+Tag > Tag+Tag / Single Wildcard > Tag+Wildcard > Full Wildcard` specificity precedence) to transition instances via `PCM::ResolveTransition`. Transitions default to `0.5s` blend duration.
 
 ---
 
@@ -129,8 +131,8 @@ Binary DAG with three `TVariant` node types:
 
 ## 10. Camera Patches (`UComposableCameraPatchManager`)
 
-- Layered post-tree pose overlays (`UComposableCameraPatchTypeAsset`), owned per `Director` (context-scoped) and globally on `PCM`.
-- Each `UComposableCameraPatchInstance` owns an internal `FComposableCameraEvaluator` (zero Actor spawns) plus blend-in / sustain / blend-out envelope (`FComposableCameraPatchEnvelope`) and expiration rules.
+- Layered post-tree pose overlays (`UComposableCameraPatchTypeAsset`), owned per `Director` (context-scoped) and globally on `PCM` (`GetGlobalPatchManager()`).
+- Each `UComposableCameraPatchInstance` owns an internal `FComposableCameraEvaluator` (zero Actor spawns, bound to `OwningPCM` with `BeginPlayEvaluator()` executed on activation), optional duplicated `UComposableCameraPatchConditionBase` (`RemainCondition` instanced subobject with valid `GetWorld()`), plus blend-in / sustain / blend-out envelope (`FComposableCameraPatchEnvelope`) and expiration rules.
 - Bulk cleanup and expiration are callback-safe: Blueprint expiration callbacks are dispatched against snapshotted weak references so synchronous re-entrancy cannot invalidate iteration or indices.
 
 ---
@@ -138,9 +140,9 @@ Binary DAG with three `TVariant` node types:
 ## 11. Level Sequence Integration
 
 - Single unified Sequencer pipeline (legacy `ShotTrack` / `ShotSection` / `ShotActor` are retired):
-  - **`UMovieSceneComposableCameraInstanceTrack` / `Section` / `TrackInstance`**: Drives a `UComposableCameraInstanceData` (generic `TypeAsset` or Shot-composition mode) on an `AComposableCameraLevelSequenceActor` (`UComposableCameraLevelSequenceComponent` hosting `FComposableCameraEvaluator`).
+  - **`UMovieSceneComposableCameraInstanceTrack` / `Section` / `TrackInstance` + `UMovieSceneComposableCameraInstanceFinalizationSystem`**: Drives a `UComposableCameraInstanceData` (generic `TypeAsset` or Shot-composition mode) on an `AComposableCameraLevelSequenceActor` (`UComposableCameraLevelSequenceComponent` hosting `FComposableCameraEvaluator`). Camera evaluation runs in `UE::MovieScene::ESystemPhase::Finalization` with explicit prerequisites on `UMovieSceneComponentTransformSystem`, `UMovieSceneDeferredComponentMovementSystem`, `UMovieSceneSkeletalAnimationSystem`, and `UMovieSceneTrackInstanceSystem` (ensuring `PatchTrackInstance` overlays always update prior to camera projection), eliminating Frame-0 origin reads and 1-frame scrub lag. Explicit `Camera.TypeAsset` asset swaps in Details migrate matching overrides and seed new defaults via `ExposedBag::SetBagValueFromString` without triggering false `TypeInterfaceError`s, while in-place interface removals on the same `TypeAsset` remain protected. `UMovieSceneComposableCameraInstanceTrack::PostLoad()` also repairs legacy consolidated multi-shot migrated `CameraCutSection`s into per-track `ManagedCut`s.
   - **`UMovieSceneComposableCameraInstanceParameterTrack`**: Keyframes exposed `FInstancedPropertyBag` parameters over time.
-  - **`UMovieSceneComposableCameraPatchTrack` / `Section` / `TrackInstance`**: Drives Sequencer-scoped `UComposableCameraPatchTypeAsset` overlays.
+  - **`UMovieSceneComposableCameraPatchTrack` / `Section` / `TrackInstance`**: Drives Sequencer-scoped `UComposableCameraPatchTypeAsset` overlays in `Scheduling` prior to camera finalization. `FComposableCameraSequencerPatchOverlay` tracks `(BuiltPatchAsset, BuiltRevision)` to rebuild its evaluator whenever `PatchAsset` swaps or recompiles, and `PatchTrackInstance` tracks `(Section, InstanceHandle) -> LastComponent` so binding retargeting removes stale overlays cleanly.
 - Scrubbing resets evaluator state (`Evaluator.ResetState()`) and re-seeds `SeedStorage` with zero Actor destruction/respawn.
 
 ---
@@ -155,20 +157,21 @@ Binary DAG with three `TVariant` node types:
 
 ## 13. Mesh Camera Layers (`UComposableCameraMeshWorldSubsystem`)
 
-- Spatial camera trigger volumes authored as local-space surface meshes on `AComposableCameraMeshSurfaceStorageActor` (authoring data is durable source; simplified BVH/query acceleration is disposable and never built inside a query).
-- **Caller-driven membership**: `Query` is pure read-only (never activates effects); explicit `Update` handles entry/exit and async `UComposableCameraMeshProfile` load revalidation.
-- Valid business-supplied `GroundHit` anchors coverage at `ImpactPoint` XY within `GroundZ +/- SurfaceTolerance`; missing ground returns empty (never traces or searches lower painted floors).
-- Active Layer identity is `(StorageActor, LayerGuid)` (safe across Level Instance copies). One `UComposableCameraMeshProfile` dispatches exactly one effect family (Camera Context, Patch, Modifier, or Action). Each active Mesh Layer owns its own temporary Context so exiting one layer leaves lower Mesh and Gameplay contexts intact.
+- Spatial camera trigger volumes authored as local-space surface meshes on `AComposableCameraMeshSurfaceStorageActor` (authoring data is durable source; `RebuildRuntimeData()` prunes degenerate zero-area and duplicate same-layer triangles; single-pass stackless BVH raycast prunes subtrees dynamically via `Min(MaxDistance, BestDistance + SameSurfaceTolerance)`).
+- **Caller-driven or zero-code component membership**: `Query` is pure read-only (never activates effects); explicit `Update` (or attaching `UComposableCameraMeshLayerComponent` to a Pawn/Character for automatic `CharacterMovement->CurrentFloor` / ground-trace driving) handles entry/exit and async `UComposableCameraMeshProfile` load revalidation. Per-layer `ParameterOverrides` (`FComposableCameraExposedParameterValues`) override shared DataTable row defaults, and `FComposableCameraParameterTableRow::ExitTransitionOverride` customizes zone-exit blends.
+- Valid business-supplied `GroundHit` anchors coverage at `ImpactPoint` XY within `GroundZ +/- SurfaceTolerance` (with optional `ExitSurfaceTolerance` Z hysteresis and `XYHysteresisMargin` XY polygon-border retention via `QueryMeshLayersWithHysteresis` to prevent step/edge flicker on already-active layers, plus per-layer `bTraceComplex` parity between authoring and runtime); missing ground returns empty (never traces or searches lower painted floors).
+- Active Layer identity is `(StorageActor, LayerGuid)` (safe across Level Instance copies). Overlapping Layers sort deterministically by `(Priority desc, LayerOrder asc, Outermost Package FName, Actor FName, LayerId)` — never by raw pointer address.
+- One `UComposableCameraMeshProfile` dispatches exactly one effect family (Camera Context, Patch, Modifier, or Action). Overlapping `CameraType` Layers maintain their owned temporary Contexts in strict priority order (`InsertBelowContextName`) so the highest-priority active Layer always remains at stack top while lower-priority overlapping Layers insert underneath and take over seamlessly when the higher Layer exits. Mesh `Patch` profiles attach to `PCM->GetGlobalPatchManager()` by default (`bContextScoped = false` opt-in) so temporary `CameraType` Layer transitions do not prematurely expire overlapping Mesh patches.
 
 ---
 
 ## 14. Debugging (Non-Shipping Only)
 
-All runtime debug HUD/overlay TUs (`ComposableCameraDebugPanel.cpp`, `ComposableCameraDebugPanelStackAndPose.cpp`, `ComposableCameraDebugPanelInspectors.cpp`, `ComposableCameraShotZoneOverlay.cpp`, `ComposableCameraDebugDumpCommands.cpp`) and `UDebugDrawService` registrations are strictly wrapped in `#if !UE_BUILD_SHIPPING`.
-- `CCS.Debug.Panel 1` / `CCS.Debug.Panel.PoseHistory 1`: Structured in-viewport ContextStack/EvaluationTree/Pose/RunningCamera/Actions/Modifiers/Patches/Warnings/Legend HUD + pose sparklines.
-- `CCS.Debug.Viewport.*`: 3D gizmos and transition path overlays.
-- `CCS.Dump.*`: Structured text dumps of PCM/stack/tree/camera/modifiers/patches.
-- `UE_COMPOSABLE_CAMERA_TRACE`: Unreal Insights / Rewind Debugger trace channel.
+All runtime debug HUD/overlay TUs (`ComposableCameraDebugPanel.cpp`, `ComposableCameraDebugPanelStackAndPose.cpp`, `ComposableCameraDebugPanelInspectors.cpp`, `ComposableCameraShotZoneOverlay.cpp`, `ComposableCameraDebugDumpCommands.cpp`), `BuildDebugSnapshot` implementations, and `UDebugDrawService` registrations are strictly wrapped in `#if !UE_BUILD_SHIPPING`.
+- `CCS.Debug.Panel 1` / `CCS.Debug.Panel.PoseHistory 1`: Structured in-viewport ContextStack/EvaluationTree/Pose/RunningCamera (node execution chain + output pin values)/Actions/Modifiers/Patches/Warnings/Legend HUD + pose sparklines.
+- `CCS.Debug.Viewport.*`: 3D gizmos, transition path overlays, and 120-frame 3D camera trajectory trail (`CCS.Debug.Viewport.Trail 1`).
+- `CCS.Dump.*`: Structured log + clipboard text dumps (`CCS.Dump.Stack`, `CCS.Dump.Tree`, `CCS.Dump.Camera` [including wired/exposed/override `[in]` pins, `[out]` pins, and per-node `dPose`], `CCS.Dump.Patches`, and one-shot full-system `CCS.Dump.All`).
+- `UE_COMPOSABLE_CAMERA_TRACE`: Unreal Insights / Rewind Debugger trace channel with color-coded Context/CameraType timeline bars, ContextStack depth badges, overlaid Transition blend-weight curves, and scrubbed frame state details.
 
 ---
 

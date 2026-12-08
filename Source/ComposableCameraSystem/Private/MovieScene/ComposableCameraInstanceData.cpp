@@ -4,6 +4,7 @@
 #include "DataAssets/ComposableCameraShotAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "GameFramework/Actor.h"
+#include "LevelSequence/ComposableCameraExposedBagUtils.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
 #include "UObject/UnrealType.h"
@@ -78,9 +79,13 @@ void UComposableCameraInstanceData::InitializeFromType(UComposableCameraTypeAsse
 	Camera.RebuildBagsFromTypeAsset();
 	if (!Type) { RefreshTypeInterface(); return; }
 	for (const FComposableCameraExposedParameter& Parameter : Type->ExposedParameters)
-		Camera.Parameters.SetValueSerializedString(Parameter.ParameterName, Type->GetExposedParameterDefaultValue(Parameter));
+		if (!Parameter.ParameterName.IsNone())
+			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+				Camera.Parameters, Parameter.ParameterName, Parameter.PinType, Parameter.StructType, Parameter.EnumType, Type->GetExposedParameterDefaultValue(Parameter));
 	for (const FComposableCameraInternalVariable& Variable : Type->ExposedVariables)
-		Camera.Variables.SetValueSerializedString(Variable.VariableName, Variable.GetInitialValueAsString());
+		if (!Variable.VariableName.IsNone())
+			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+				Camera.Variables, Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType, Variable.GetInitialValueAsString());
 	RefreshTypeInterface();
 	RefreshSubjectSlots();
 }
@@ -203,8 +208,46 @@ void UComposableCameraInstanceData::PostEditChangeProperty(FPropertyChangedEvent
 {
 	Super::PostEditChangeProperty(Event);
 	EnsureSubjectIdentities();
-	if (Event.GetPropertyName() == GET_MEMBER_NAME_CHECKED(FComposableCameraTypeAssetReference, TypeAsset))
+	const FName PropertyName = Event.GetPropertyName();
+	const FName MemberName = Event.MemberProperty ? Event.MemberProperty->GetFName() : NAME_None;
+	const bool bIsTypeAssetEdit = PropertyName == GET_MEMBER_NAME_CHECKED(FComposableCameraTypeAssetReference, TypeAsset)
+		|| (MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraInstanceData, Camera) && Camera.TypeAsset != ValidatedType);
+	if (bIsTypeAssetEdit)
+	{
+		// Explicit asset swap to a different UComposableCameraTypeAsset: migrate matching
+		// name+type overrides and seed new inputs instead of failing compatibility against
+		// removed inputs from the previous asset.
+		if (Camera.TypeAsset && Camera.TypeAsset != ValidatedType)
+		{
+			FComposableCameraTypeAssetReference Candidate;
+			Candidate.TypeAsset = Camera.TypeAsset;
+			Candidate.RebuildBagsFromTypeAsset();
+			const auto CopyMatchingValues = [](const FInstancedPropertyBag& Old, FInstancedPropertyBag& Next)
+			{
+				if (const UPropertyBag* Layout = Old.GetPropertyBagStruct())
+				{
+					for (const FPropertyBagPropertyDesc& Desc : Layout->GetPropertyDescs())
+					{
+						const FPropertyBagPropertyDesc* NewDesc = Next.FindPropertyDescByName(Desc.Name);
+						if (NewDesc && Desc.CachedProperty && NewDesc->CachedProperty
+							&& NewDesc->ValueType == Desc.ValueType
+							&& NewDesc->ValueTypeObject == Desc.ValueTypeObject
+							&& NewDesc->ContainerTypes == Desc.ContainerTypes)
+						{
+							NewDesc->CachedProperty->CopyCompleteValue(
+								NewDesc->CachedProperty->ContainerPtrToValuePtr<void>(Next.GetMutableValue().GetMemory()),
+								Desc.CachedProperty->ContainerPtrToValuePtr<void>(Old.GetValue().GetMemory()));
+						}
+					}
+				}
+			};
+			CopyMatchingValues(Camera.Parameters, Candidate.Parameters);
+			CopyMatchingValues(Camera.Variables, Candidate.Variables);
+			Camera.Parameters = MoveTemp(Candidate.Parameters);
+			Camera.Variables = MoveTemp(Candidate.Variables);
+		}
 		RefreshTypeInterface();
+	}
 	RefreshSubjectSlots();
 	if (UMovieSceneComposableCameraInstanceTrack* Track = GetTypedOuter<UMovieSceneComposableCameraInstanceTrack>()) Track->MarkAsChanged();
 }
@@ -275,11 +318,13 @@ bool UComposableCameraInstanceData::RefreshTypeInterface()
 	CopyValues(Camera.Parameters, Candidate.Parameters);
 	CopyValues(Camera.Variables, Candidate.Variables);
 	for (const auto& Parameter : Camera.TypeAsset->ExposedParameters)
-		if (!Camera.Parameters.FindPropertyDescByName(Parameter.ParameterName))
-			Candidate.Parameters.SetValueSerializedString(Parameter.ParameterName, Camera.TypeAsset->GetExposedParameterDefaultValue(Parameter));
+		if (!Parameter.ParameterName.IsNone() && !Camera.Parameters.FindPropertyDescByName(Parameter.ParameterName))
+			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+				Candidate.Parameters, Parameter.ParameterName, Parameter.PinType, Parameter.StructType, Parameter.EnumType, Camera.TypeAsset->GetExposedParameterDefaultValue(Parameter));
 	for (const auto& Variable : Camera.TypeAsset->ExposedVariables)
-		if (!Camera.Variables.FindPropertyDescByName(Variable.VariableName))
-			Candidate.Variables.SetValueSerializedString(Variable.VariableName, Variable.GetInitialValueAsString());
+		if (!Variable.VariableName.IsNone() && !Camera.Variables.FindPropertyDescByName(Variable.VariableName))
+			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+				Candidate.Variables, Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType, Variable.GetInitialValueAsString());
 	Camera.Parameters = MoveTemp(Candidate.Parameters);
 	Camera.Variables = MoveTemp(Candidate.Variables);
 	// Sequence Actor identity always comes from Subjects, including newly added inputs.

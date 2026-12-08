@@ -74,6 +74,26 @@ public:
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Instanced, Category = InputParameters)
 	TObjectPtr<UComposableCameraInterpolatorBase> BackwardInterpolator;
 
+	/** Enable dual-state airborne vs grounded Z damping (filters jump bobbing while catching up smoothly on landing). */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters)
+	bool bUseAirborneZDamping { false };
+
+	/** Grounded state input (true = character on floor/stairs, false = jumping/falling). Can be exposed as an input pin. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bUseAirborneZDamping == true"))
+	bool bGrounded { true };
+
+	/** Exponential Z damping time (seconds) while airborne (!bGrounded). Larger values suppress jump Z bobbing. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bUseAirborneZDamping == true", ClampMin = "0.0"))
+	float AirborneZDampingTime { 0.45f };
+
+	/** Exponential Z damping time (seconds) immediately after landing (bGrounded false -> true) to smoothly settle onto the new floor height. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bUseAirborneZDamping == true", ClampMin = "0.0"))
+	float LandingCatchupDampingTime { 0.12f };
+
+	/** Duration (seconds) after landing during which LandingCatchupDampingTime remains active before returning to Upward/Downward interpolators. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bUseAirborneZDamping == true", ClampMin = "0.0"))
+	float LandingCatchupDuration { 0.25f };
+
 private:
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<double>>> UpwardInterpolator_T;
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<double>>> DownwardInterpolator_T;
@@ -83,4 +103,6 @@ private:
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<double>>> BackwardInterpolator_T;
 
 	FVector LastPivotPosition;
+	float RemainingLandingCatchupTime { 0.f };
+	bool bWasGroundedLastTick { true };
 };

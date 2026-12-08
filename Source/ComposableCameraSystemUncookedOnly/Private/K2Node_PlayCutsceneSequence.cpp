@@ -29,6 +29,7 @@ const FName UK2Node_PlayCutsceneSequence::PN_EnterTransition(TEXT("EnterTransiti
 const FName UK2Node_PlayCutsceneSequence::PN_PlaybackSettings(TEXT("PlaybackSettings"));
 const FName UK2Node_PlayCutsceneSequence::PN_CutsceneAction(TEXT("CutsceneAction"));
 const FName UK2Node_PlayCutsceneSequence::PN_OnFinished(TEXT("OnFinished"));
+const FName UK2Node_PlayCutsceneSequence::PN_OnCancelled(TEXT("OnCancelled"));
 
 // Pin Allocation 
 
@@ -40,6 +41,9 @@ void UK2Node_PlayCutsceneSequence::AllocateDefaultPins()
 
 	// On Finished exec output - fires when the LS ends naturally.
 	CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, PN_OnFinished);
+
+	// On Cancelled exec output - fires when stopped early or cancelled on invalid setup.
+	CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, PN_OnCancelled);
 
 	// Input data pins 
 
@@ -231,6 +235,40 @@ void UK2Node_PlayCutsceneSequence::ExpandNode(FKismetCompilerContext& CompilerCo
 		EventDelegatePin->MakeLinkTo(AddDelegateDelegatePin);
 	}
 
+	UEdGraphPin* LastDelegateThenPin = AddDelegateNode->FindPinChecked(UEdGraphSchema_K2::PN_Then);
+
+	// Step 4b: Bind OnCancelled delegate if pin exists (null-safe for un-reconstructed legacy nodes).
+	if (UEdGraphPin* OnCancelledPin = FindPin(PN_OnCancelled))
+	{
+		UK2Node_CustomEvent* OnCancelledEvent =
+			CompilerContext.SpawnIntermediateNode<UK2Node_CustomEvent>(this, SourceGraph);
+		OnCancelledEvent->CustomFunctionName =
+			FName(*FString::Printf(TEXT("OnCutsceneCancelled_%s"), *NodeGuid.ToString()));
+		OnCancelledEvent->AllocateDefaultPins();
+
+		CompilerContext.MovePinLinksToIntermediate(
+			*OnCancelledPin,
+			*OnCancelledEvent->FindPinChecked(UEdGraphSchema_K2::PN_Then));
+
+		UK2Node_AddDelegate* AddCancelledNode =
+			CompilerContext.SpawnIntermediateNode<UK2Node_AddDelegate>(this, SourceGraph);
+		AddCancelledNode->DelegateReference.SetExternalMember(FName(TEXT("OnCancelled")), UAsyncPlayCutsceneSequence::StaticClass());
+		AddCancelledNode->AllocateDefaultPins();
+
+		if (UEdGraphPin* AddCancelledSelf = Schema->FindSelfPin(*AddCancelledNode, EGPD_Input))
+		{
+			ProxyVarPin->MakeLinkTo(AddCancelledSelf);
+		}
+		if (UEdGraphPin* AddCancelledDelegatePin = AddCancelledNode->GetDelegatePin())
+		{
+			UEdGraphPin* CancelledEventPin = OnCancelledEvent->FindPinChecked(UK2Node_CustomEvent::DelegateOutputName);
+			CancelledEventPin->MakeLinkTo(AddCancelledDelegatePin);
+		}
+
+		LastDelegateThenPin->MakeLinkTo(AddCancelledNode->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+		LastDelegateThenPin = AddCancelledNode->FindPinChecked(UEdGraphSchema_K2::PN_Then);
+	}
+
 	// Step 5: Call Activate() on the proxy 
 
 	UK2Node_CallFunction* CallActivate =
@@ -250,12 +288,12 @@ void UK2Node_PlayCutsceneSequence::ExpandNode(FKismetCompilerContext& CompilerCo
 
 	// Step 7: Wire the execution chain 
 	//
-	// ExecIn->CallFactory ->AssignProxy->AddDelegate ->CallActivate -> ThenOut
+	// ExecIn -> CallFactory -> AssignProxy -> AddDelegate(s) -> CallActivate -> ThenOut
 
 	CompilerContext.MovePinLinksToIntermediate(*ExecPin, *CallFactory->GetExecPin());
 	CallFactory->GetThenPin()->MakeLinkTo(AssignProxy->GetExecPin());
 	AssignProxy->GetThenPin()->MakeLinkTo(AddDelegateNode->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
-	AddDelegateNode->FindPinChecked(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(CallActivate->GetExecPin());
+	LastDelegateThenPin->MakeLinkTo(CallActivate->GetExecPin());
 	CompilerContext.MovePinLinksToIntermediate(*ThenPin, *CallActivate->GetThenPin());
 
 	// Clean up this node from the graph.

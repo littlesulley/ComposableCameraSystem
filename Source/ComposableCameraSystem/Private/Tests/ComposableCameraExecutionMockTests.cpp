@@ -13,6 +13,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraExecutionMockTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace ComposableCameraTest
 {
 	// Reuse FTestWorld from EvaluationTreeTests (same translation unit linkage).
@@ -618,5 +620,7 @@ bool FExecMockEmptyTreeTest::RunTest(const FString& Parameters)
 
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

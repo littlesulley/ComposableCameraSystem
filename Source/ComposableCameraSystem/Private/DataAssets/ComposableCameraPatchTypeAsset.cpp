@@ -4,6 +4,15 @@
 
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 
+UWorld* UComposableCameraPatchConditionBase::GetWorld() const
+{
+	if (HasAllFlags(RF_ClassDefaultObject))
+	{
+		return nullptr;
+	}
+	return GetOuter() ? GetOuter()->GetWorld() : nullptr;
+}
+
 #if WITH_EDITOR
 void UComposableCameraPatchTypeAsset::ValidateAdditional(
 	TArray<FComposableCameraBuildMessage>& OutMessages) const

@@ -36,6 +36,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraNodeModifierDataAsset
 public:
 #if WITH_EDITOR
 	virtual EDataValidationResult IsDataValid(FDataValidationContext& Context) const override;
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 #endif
 
 	/**

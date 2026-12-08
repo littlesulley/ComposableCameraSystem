@@ -30,6 +30,7 @@ public:
 	UComposableCameraSetRotationNode() { PaletteCategory = TEXT("Rotation"); }
 
 public:
+	virtual void OnInitialize_Implementation() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -74,6 +75,10 @@ public:
 	// pitch and roll are local-space.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)
 	FRotator RotationOffset { FRotator::ZeroRotator };
+
+private:
+	// Throttles invalid-source warnings to once per unresolved episode.
+	bool bHasWarnedInvalidSource { false };
 };
 
 UCLASS(NotBlueprintable, ClassGroup = ComposableCameraSystem, meta = (DisplayName = "Begin Play: Set Rotation", ToolTip = "Sets the initial camera rotation from an actor, vector, rotator, or two-actor direction during BeginPlay."))
@@ -129,4 +134,8 @@ public:
 	// pitch and roll are local-space.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)
 	FRotator RotationOffset { FRotator::ZeroRotator };
+
+private:
+	// Throttles invalid-source warnings to once per unresolved episode.
+	bool bHasWarnedInvalidSource { false };
 };

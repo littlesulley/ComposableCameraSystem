@@ -3,6 +3,7 @@
 #include "Actions/ComposableCameraRotateToAction.h"
 
 #include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 
 UComposableCameraRotateToAction::UComposableCameraRotateToAction(const FObjectInitializer& ObjectInitializer)
 {
@@ -21,15 +22,35 @@ bool UComposableCameraRotateToAction::CanExecute_Implementation(float DeltaTime,
 void UComposableCameraRotateToAction::OnExecute_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	if (!Interp_T && Interpolator)
+	TCameraInterpolator<TValueTypeWrapper<FRotator>>* ActiveInterp = nullptr;
+	if (Interpolator)
 	{
-		Interp_T = Interpolator->BuildRotatorInterpolator();
+		UComposableCameraInstance* ExecCam = GetCurrentExecutingCamera();
+		for (int32 i = CameraInterps.Num() - 1; i >= 0; --i)
+		{
+			if (CameraInterps[i].Camera.Get() == ExecCam)
+			{
+				ActiveInterp = CameraInterps[i].Interp.Get();
+				break;
+			}
+			if (!CameraInterps[i].Camera.IsValid() && CameraInterps[i].Camera.IsStale())
+			{
+				CameraInterps.RemoveAtSwap(i, EAllowShrinking::No);
+			}
+		}
+		if (!ActiveInterp)
+		{
+			FPerCameraInterpState& NewEntry = CameraInterps.AddDefaulted_GetRef();
+			NewEntry.Camera = ExecCam;
+			NewEntry.Interp = Interpolator->BuildRotatorInterpolator();
+			ActiveInterp = NewEntry.Interp.Get();
+		}
 	}
-	
-	if (Interp_T)
+
+	if (ActiveInterp)
 	{
-		Interp_T->Reset(CurrentCameraPose.Rotation, TargetRotation);
-		OutCameraPose.Rotation = Interp_T->Run(DeltaTime);
+		ActiveInterp->Reset(CurrentCameraPose.Rotation, TargetRotation);
+		OutCameraPose.Rotation = ActiveInterp->Run(DeltaTime);
 	}
 	else
 	{

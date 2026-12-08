@@ -296,10 +296,17 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 		}
 	}
 	// A render frame can contain several MovieScene subframe samples.
+#if UE_COMPOSABLE_CAMERA_TRACE
+	const uint64 RewindTraceFrameCycle = FPlatformTime::Cycles64();
+#endif
 	InternalEvaluator->InvalidateTickCache();
 	FComposableCameraPose Pose = InternalEvaluator->TickEvaluator(DeltaTime);
-	if (!SequencerPatchOverlays.IsEmpty()) ApplySequencerPatchOverlays(Pose, DeltaTime);
-	bHasCameraInstanceResult = ProjectPoseToCineCamera(Pose) == EComposableCameraTraceProjectionStatus::ProjectedToCineCamera;
+	const bool bOverlayApplied = !SequencerPatchOverlays.IsEmpty() && ApplySequencerPatchOverlays(Pose, DeltaTime);
+	const EComposableCameraTraceProjectionStatus ProjectionStatus = ProjectPoseToCineCamera(Pose, bOverlayApplied);
+	bHasCameraInstanceResult = (ProjectionStatus == EComposableCameraTraceProjectionStatus::ProjectedToCineCamera);
+#if UE_COMPOSABLE_CAMERA_TRACE
+	TraceLevelSequenceEvaluationFrame(Pose, ProjectionStatus, RewindTraceFrameCycle);
+#endif
 }
 
 void UComposableCameraLevelSequenceComponent::ReleaseCameraInstance()
@@ -353,12 +360,13 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 	//
 	// Spawn Tracks own LS Actor lifetime, so Sequencer patches are visible
 	// only while their host LS Actor exists and ticks.
+	bool bOverlayApplied = false;
 	if (SequencerPatchOverlays.Num() > 0)
 	{
-		ApplySequencerPatchOverlays(Pose, DeltaTime);
+		bOverlayApplied = ApplySequencerPatchOverlays(Pose, DeltaTime);
 	}
 
-	const EComposableCameraTraceProjectionStatus ProjectionStatus = ProjectPoseToCineCamera(Pose);
+	const EComposableCameraTraceProjectionStatus ProjectionStatus = ProjectPoseToCineCamera(Pose, bOverlayApplied);
 #if UE_COMPOSABLE_CAMERA_TRACE
 	TraceLevelSequenceEvaluationFrame(Pose, ProjectionStatus, RewindTraceFrameCycle);
 #endif
@@ -532,53 +540,28 @@ void UComposableCameraLevelSequenceComponent::AddReferencedObjects(UObject* InTh
 	Super::AddReferencedObjects(InThis, Collector);
 }
 
-EComposableCameraTraceProjectionStatus UComposableCameraLevelSequenceComponent::ProjectPoseToCineCamera(const FComposableCameraPose& Pose)
+EComposableCameraTraceProjectionStatus UComposableCameraLevelSequenceComponent::ProjectPoseToCineCamera(
+	const FComposableCameraPose& Pose, bool bForceProjectOptics)
 {
 	if (!OutputCineCameraComponent)
 	{
 		return EComposableCameraTraceProjectionStatus::SkippedMissingOutputComponent;
 	}
 
-	// Framing solver failed this tick. Hold the CineCamera's current
-	// transform instead of writing the upstream-default pose (which is
-	// `(0, 0, 0)` for a freshly-spawned InternalCamera and would render
-	// the camera at world origin). Hits the early-evaluation edge case:
-	// evaluation may run before the Shot TrackInstance pushes its first
-	// override, so the framing node
-	// solves against its default empty Shot and fails. Without this
-	// guard, the failure would burn an origin pose onto the CineCam
-	// before the second `EvaluateOnce` (triggered by `SetSequencerShotOverride`'s
-	// first-entry re-eval) can write the correct one, and the PCM POV
-	// captured between the two writes (CameraCut TrackInstance fires in
-	// evaluation phase too. Order vs. ours is undefined) would render
-	// the actor at world origin for a frame.
-	//
-	// Cameras without a `CompositionFramingNode` never set this flag
-	// (default `false`), so the projection runs unconditionally for them
-	//. Preserves the original behavior for non-Shot-driven LS Actors.
 	if (InternalEvaluator.IsValid() && InternalEvaluator->bLastTickFramingFailed)
 	{
 		return EComposableCameraTraceProjectionStatus::SkippedFramingFailed;
 	}
 
-	// Position + Rotation always. The unconditional baseline that the
-	// camera-track / cut path relies on regardless of whether a Shot
-	// Section is driving the LS Component this frame.
 	OutputCineCameraComponent->SetWorldLocationAndRotation(Pose.Position, Pose.Rotation);
 
 	// Managed instance outputs own their optics; free-standing LS actors leave
-	// designer-authored CineCamera optics untouched unless driven by CameraInstance.
+	// designer-authored CineCamera optics untouched unless an active Patch overlay forces FOV.
 	if (bCameraInstanceDriven)
 	{
-		// FOV: dual-mode resolution per invariant #15. `FocalLength < 0`
-		// is the sentinel `CompositionFramingNode::ApplySolverResultToPose`
-		// writes after a successful solve, signalling "use FieldOfView,
-		// not FocalLength". `SetFieldOfView` updates `CurrentFocalLength`
-		// to match the FOV given the current Filmback (non-destructive
-		// to authored Filmback / sensor settings).
-		if (Pose.FieldOfView > 0.f && Pose.FocalLength < 0.f)
+		if ((Pose.FieldOfView > 0.f && Pose.FocalLength < 0.f) || bForceProjectOptics)
 		{
-			OutputCineCameraComponent->SetFieldOfView(Pose.FieldOfView);
+			OutputCineCameraComponent->SetFieldOfView(static_cast<float>(Pose.GetEffectiveFieldOfView()));
 		}
 		else if (Pose.FocalLength > 0.f)
 		{
@@ -592,17 +575,12 @@ EComposableCameraTraceProjectionStatus UComposableCameraLevelSequenceComponent::
 
 		if (Pose.FocusDistance > 0.f)
 		{
-			// Update only the manual focus distance. Leave `FocusMethod`
-			// alone so a CineCam authored in `Tracking` mode keeps its
-			// tracking-target authoring. When CineCam is in `Manual`
-			// mode the value flows through directly; in `Tracking` mode
-			// the CineCam ignores `ManualFocusDistance` and our write is
-			// inert (Tracking math wins, designer's choice). In `Disable`
-			// mode our write also silently no-ops at render time, which
-			// is the intended outcome: designer turned focus off, Shot's
-			// computed FocusDistance is irrelevant.
 			OutputCineCameraComponent->FocusSettings.ManualFocusDistance = Pose.FocusDistance;
 		}
+	}
+	else if (bForceProjectOptics)
+	{
+		OutputCineCameraComponent->SetFieldOfView(static_cast<float>(Pose.GetEffectiveFieldOfView()));
 	}
 
 	return EComposableCameraTraceProjectionStatus::ProjectedToCineCamera;
@@ -651,10 +629,23 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 
 	FComposableCameraSequencerPatchOverlay& Overlay = SequencerPatchOverlays.FindOrAdd(Section);
 
-	// Lazy-spawn the evaluator on first use. PCM-independent construction
-	// (Initialize(nullptr)). Same path PatchManager uses for runtime patch
-	// evaluators, same path the LS Component uses for its own InternalCamera.
-	// Reuse across frames; destroyed on RemoveSequencerPatchOverlay.
+	const uint32 CurrentAssetRevision = Section->PatchAsset->GetEvaluationRevision();
+	if (Overlay.Evaluator.IsValid()
+		&& (Overlay.BuiltPatchAsset.Get() != Section->PatchAsset || Overlay.BuiltRevision != CurrentAssetRevision))
+	{
+		if (TSharedPtr<FComposableCameraEvaluator> OldEvaluator = MoveTemp(Overlay.Evaluator))
+		{
+			if (!IsGarbageCollecting())
+			{
+				OldEvaluator->StopEvaluation();
+				OldEvaluator->TeardownNodes();
+			}
+		}
+		Overlay.BuiltPatchAsset.Reset();
+		Overlay.BuiltRevision = 0;
+	}
+
+	// Lazy-spawn the evaluator on first use or after PatchAsset / graph revision change.
 	if (!Overlay.Evaluator.IsValid())
 	{
 		UWorld* World = GetWorld();
@@ -668,11 +659,23 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 		NewEvaluator->ForcePoses(GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity);
 		NewEvaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/this);
 		NewEvaluator->BuildFromTypeAsset(Section->PatchAsset, Parameters);
+		NewEvaluator->BeginPlayEvaluator();
 		Overlay.Evaluator = NewEvaluator;
+		Overlay.BuiltPatchAsset = Section->PatchAsset;
+		Overlay.BuiltRevision = CurrentAssetRevision;
 	}
 
 	Overlay.LatestParameters = Parameters;
 	Overlay.Alpha = FMath::Clamp(EnvelopeAlpha, 0.f, 1.f);
+
+	// Re-layer onto the cached base pose immediately when a paused/same-frame curve edit
+	// updates a managed CameraInstance overlay without advancing the InstanceTrack clock.
+	if (bCameraInstanceDriven && bHasCameraInstanceResult && InternalEvaluator.IsValid())
+	{
+		FComposableCameraPose PatchedPose = InternalEvaluator->CameraPose;
+		const bool bOverlayApplied = ApplySequencerPatchOverlays(PatchedPose, 0.f);
+		ProjectPoseToCineCamera(PatchedPose, bOverlayApplied);
+	}
 }
 
 void UComposableCameraLevelSequenceComponent::RemoveSequencerPatchOverlay(
@@ -698,9 +701,16 @@ void UComposableCameraLevelSequenceComponent::RemoveSequencerPatchOverlay(
 		}
 	}
 	SequencerPatchOverlays.Remove(Section);
+
+	if (bCameraInstanceDriven && bHasCameraInstanceResult && InternalEvaluator.IsValid())
+	{
+		FComposableCameraPose PatchedPose = InternalEvaluator->CameraPose;
+		const bool bOverlayApplied = !SequencerPatchOverlays.IsEmpty() && ApplySequencerPatchOverlays(PatchedPose, 0.f);
+		ProjectPoseToCineCamera(PatchedPose, bOverlayApplied);
+	}
 }
 
-void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
+bool UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 	FComposableCameraPose& InOutPose, float DeltaTime)
 {
 	// Stable iteration order: snapshot the WEAK keys (NOT raw pointers. A
@@ -754,7 +764,9 @@ void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 		FComposableCameraSequencerPatchOverlay* Overlay = SequencerPatchOverlays.Find(WeakKey);
 		if (!Overlay) { continue; }
 		UMovieSceneComposableCameraPatchSection* Key = WeakKey.Get();
-		if (!Key || !IsValid(Key) || !Overlay->Evaluator.IsValid())
+		if (!Key || !IsValid(Key) || !Key->PatchAsset || !Overlay->Evaluator.IsValid()
+			|| Overlay->BuiltPatchAsset.Get() != Key->PatchAsset
+			|| Overlay->BuiltRevision != Key->PatchAsset->GetEvaluationRevision())
 		{
 			ToPrune.Add(WeakKey);
 			continue;
@@ -790,6 +802,8 @@ void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 		// Tick patch evaluator with the running pose as upstream->blended
 		// pose lerps toward evaluator's output by alpha. Same shape as
 		// runtime PatchManager::Apply but stateless on the envelope side.
+		// A render frame can contain several MovieScene subframe samples.
+		Overlay->Evaluator->InvalidateTickCache();
 		const FComposableCameraPose Evaluated = Overlay->Evaluator->TickWithInputPose(DeltaTime, InOutPose);
 		InOutPose.BlendBy(Evaluated, Overlay->Alpha);
 		bAnyOverlayApplied = true;
@@ -811,25 +825,16 @@ void UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 		SequencerPatchOverlays.Remove(WeakKey);
 	}
 
-	// Patch-driven FOV writes need to land on the CineCamera too. The normal
-	// ProjectPoseToCineCamera intentionally skips optics so designer / Sequencer
-	// keys own them, but for overlay scenarios (DollyZoom etc.) we DO want the
-	// patched FOV visible. Write FOV here (in addition to ProjectPoseToCineCamera's
-	// later position+rotation write) so the CineCamera shows the patched optic.
-	// `GetEffectiveFieldOfView` resolves dual-mode (FieldOfView vs FocalLength)
-	// per invariant #15 in DesignDoc. Gives degrees regardless of which mode
-	// the pose is in.
-	if (bAnyOverlayApplied && OutputCineCameraComponent)
+	if (bAnyOverlayApplied)
 	{
-		const float TargetFOV = InOutPose.GetEffectiveFieldOfView();
-		OutputCineCameraComponent->SetFieldOfView(TargetFOV);
 		UE_LOG(LogComposableCameraSystem, Verbose,
-			TEXT("LS '%s' applied %d patch overlay(s); wrote pos=%s, FOV=%.2f to CineCamera."),
+			TEXT("LS '%s' applied %d patch overlay(s); pos=%s, FOV=%.2f."),
 			GetOwner() ? *GetOwner()->GetName() : TEXT("<no owner>"),
 			SortedKeys.Num(),
 			*InOutPose.Position.ToCompactString(),
-			TargetFOV);
+			InOutPose.GetEffectiveFieldOfView());
 	}
+	return bAnyOverlayApplied;
 }
 
 void UComposableCameraLevelSequenceComponent::BuildSequencerPatchSnapshot(

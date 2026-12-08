@@ -18,6 +18,8 @@ namespace ComposableCameraSystem::ShotSolver
 	{
 		float ViewportAspectRatio = 16.f / 9.f;
 		float PreviousFrameFOV = 79.f;
+		/** Suppresses per-frame solver UE_LOG warnings when caller throttles or renders UI diagnostics. */
+		bool bLogWarnings = true;
 	};
 
 	struct FShotSolveResult
@@ -69,7 +71,7 @@ namespace ComposableCameraSystem::ShotSolver
 		return FRotator::NormalizeAxis(LastDeg + Delta * Step);
 	}
 
-	COMPOSABLECAMERASYSTEM_API FQuat ResolvePlacementBasis(const FComposableCameraShot& Shot);
+	COMPOSABLECAMERASYSTEM_API FQuat ResolvePlacementBasis(const FComposableCameraShot& Shot, bool bLogWarnings = true);
 
 	COMPOSABLECAMERASYSTEM_API FVector SolveAnchorOrbitPosition(
 		const FVector& AnchorPos,
@@ -103,7 +105,8 @@ namespace ComposableCameraSystem::ShotSolver
 		float TanHalfHOR,
 		float AspectRatio,
 		const FRotator& AssumedRot,
-		FVector& OutCamPos);
+		FVector& OutCamPos,
+		bool bLogWarnings = true);
 
 	COMPOSABLECAMERASYSTEM_API FRotator SolveLookAtAnchorRotation(
 		const FVector& CamPos,
@@ -124,14 +127,16 @@ namespace ComposableCameraSystem::ShotSolver
 		float AspectRatio,
 		const FRotator& InitialAssumedRot,
 		FVector& OutCamPos,
-		FRotator& OutCamRot);
+		FRotator& OutCamRot,
+		bool bLogWarnings = true);
 
 	COMPOSABLECAMERASYSTEM_API bool SolvePlacement(
 		const FComposableCameraShot& Shot,
 		float EffectiveDistance,
 		float TanHalfHOR,
 		float AspectRatio,
-		FVector& OutCamPos);
+		FVector& OutCamPos,
+		bool bLogWarnings = true);
 
 	COMPOSABLECAMERASYSTEM_API bool SolveAim(
 		const FComposableCameraShot& Shot,
@@ -140,7 +145,8 @@ namespace ComposableCameraSystem::ShotSolver
 		float EffectiveRollDeg,
 		float TanHalfHOR,
 		float AspectRatio,
-		FRotator& OutRot);
+		FRotator& OutRot,
+		bool bLogWarnings = true);
 
 	COMPOSABLECAMERASYSTEM_API float SolvePerceptualUnionBoxFOV(
 		const FVector& CameraPos,

@@ -69,8 +69,8 @@ public:
 	TSpringDamperInterpolator(const UComposableCameraSpringDamperInterpolator* Interpolator)
 		: TCameraInterpolator<TValueTypeWrapper<ValueType>>()
 		, SpringDamperInterpolator(Interpolator)
-		, Frequency(Interpolator->Frequency)
-		, DampRatio(Interpolator->DampRatio)
+		, Frequency(Interpolator ? Interpolator->Frequency : 3.1415926f)
+		, DampRatio(Interpolator ? Interpolator->DampRatio : 1.0f)
 	{}
 
 	using ConstValueType = typename TCameraInterpolator<TValueTypeWrapper<ValueType>>::ConstValueType;
@@ -80,37 +80,26 @@ public:
 	
 	virtual ValueType Run(const float DeltaTime) override
 	{
-		if (SpringDamperInterpolator)
+		if (const UComposableCameraSpringDamperInterpolator* Interp = SpringDamperInterpolator.Get())
 		{
-			Frequency = SpringDamperInterpolator->Frequency;
-			DampRatio = SpringDamperInterpolator->DampRatio;
+			Frequency = Interp->Frequency;
+			DampRatio = Interp->DampRatio;
 		}
+		if (!FMath::IsFinite(DeltaTime) || DeltaTime <= UE_KINDA_SMALL_NUMBER
+			|| !FMath::IsFinite(Frequency) || Frequency <= UE_KINDA_SMALL_NUMBER)
+		{
+			return this->CurrentValue.Value;
+		}
+		const float ClampedDampRatio = FMath::IsFinite(DampRatio) ? FMath::Max(0.f, DampRatio) : 1.f;
 
 		WrappedValueType StartValue = this->TargetValue - this->CurrentValue;
 		WrappedIntermediateValueType Value = TSpringDamperInterpolatorTraits<ValueType>::ConvertTo(StartValue);
 		WrappedIntermediateValueType Output;
 		
-		// Underdamped
-		if (DampRatio < 1 && DampRatio > 0)
+		// Critically damped (includes near-critical band to guarantee velocity continuity without 1e-5f bias)
+		if (FMath::Abs(ClampedDampRatio - 1.0f) <= 1e-3f)
 		{
-			float SqrtOfOneMinusSquare = FMath::Sqrt(1.0 - DampRatio * DampRatio);
-			float OmegaDotSqrt = Frequency * SqrtOfOneMinusSquare;
-			float Inner = OmegaDotSqrt * DeltaTime;
-			float OmegaDotZeta = Frequency * DampRatio;
-			float Cosine = FMath::Cos(Inner);
-			float Sine = FMath::Sin(Inner);
-
-			float Decay = FMath::Exp(-OmegaDotZeta * DeltaTime);
-			WrappedIntermediateValueType C1 = Value;
-			WrappedIntermediateValueType C2 = (Velocity + OmegaDotZeta * Value) / (OmegaDotSqrt + 1e-5f);
-			WrappedIntermediateValueType X = C1 * Decay * Cosine + C2 * Decay * Sine;
-			Velocity = -OmegaDotZeta * X + (Velocity + OmegaDotZeta * Value) * Decay * Cosine - Value * OmegaDotSqrt * Decay * Sine;
-			Output = Value.Value - X.Value;
-		}
-		// Critically damped
-		else if (DampRatio == 1)
-		{
-			float Exp = FMath::Exp(-Frequency * DeltaTime);
+			const float Exp = FMath::Exp(-Frequency * DeltaTime);
 			WrappedIntermediateValueType Inner = Velocity + Frequency * Value;
 			WrappedIntermediateValueType XCoefficient = Value + Inner * DeltaTime;
 			WrappedIntermediateValueType X = XCoefficient * Exp;
@@ -118,16 +107,33 @@ public:
 			Velocity = VCoefficient * Exp;
 			Output = Value.Value - X.Value;
 		}
-		// Overdamped
-		else if (DampRatio > 1)
+		// Underdamped
+		else if (ClampedDampRatio < 1.0f && ClampedDampRatio > 1e-4f)
 		{
-			float SqrtOfSquareMinusOne = FMath::Sqrt(DampRatio * DampRatio - 1.0);
-			float ZetaPlusSqrt = DampRatio + SqrtOfSquareMinusOne;
-			float ZetaMinusSqrt = DampRatio - SqrtOfSquareMinusOne;
-			float NegOmegaDotPlus = -Frequency * ZetaPlusSqrt;
-			float NegOmegaDotMinus = -Frequency * ZetaMinusSqrt;
+			const float SqrtOfOneMinusSquare = FMath::Sqrt(1.0f - ClampedDampRatio * ClampedDampRatio);
+			const float OmegaDotSqrt = Frequency * SqrtOfOneMinusSquare;
+			const float Inner = OmegaDotSqrt * DeltaTime;
+			const float OmegaDotZeta = Frequency * ClampedDampRatio;
+			const float Cosine = FMath::Cos(Inner);
+			const float Sine = FMath::Sin(Inner);
 
-			WrappedIntermediateValueType C1 = (-Velocity / Frequency - ZetaMinusSqrt * Value) / (2.0 * SqrtOfSquareMinusOne + 1e-5f);
+			const float Decay = FMath::Exp(-OmegaDotZeta * DeltaTime);
+			WrappedIntermediateValueType C1 = Value;
+			WrappedIntermediateValueType C2 = (Velocity + OmegaDotZeta * Value) / OmegaDotSqrt;
+			WrappedIntermediateValueType X = C1 * Decay * Cosine + C2 * Decay * Sine;
+			Velocity = -OmegaDotZeta * X + (Velocity + OmegaDotZeta * Value) * Decay * Cosine - Value * OmegaDotSqrt * Decay * Sine;
+			Output = Value.Value - X.Value;
+		}
+		// Overdamped
+		else if (ClampedDampRatio > 1.0f)
+		{
+			const float SqrtOfSquareMinusOne = FMath::Sqrt(ClampedDampRatio * ClampedDampRatio - 1.0f);
+			const float ZetaPlusSqrt = ClampedDampRatio + SqrtOfSquareMinusOne;
+			const float ZetaMinusSqrt = ClampedDampRatio - SqrtOfSquareMinusOne;
+			const float NegOmegaDotPlus = -Frequency * ZetaPlusSqrt;
+			const float NegOmegaDotMinus = -Frequency * ZetaMinusSqrt;
+
+			WrappedIntermediateValueType C1 = (Velocity * (-1.0 / Frequency) - ZetaMinusSqrt * Value) / (2.0 * SqrtOfSquareMinusOne);
 			WrappedIntermediateValueType C2 = Value - C1;
 			WrappedIntermediateValueType T1 = C1 * FMath::Exp(DeltaTime * NegOmegaDotPlus);
 			WrappedIntermediateValueType T2 = C2 * FMath::Exp(DeltaTime * NegOmegaDotMinus);
@@ -138,9 +144,9 @@ public:
 		// Undamped
 		else
 		{
-			float Cosine = FMath::Cos(Frequency * DeltaTime);
-			float Sine = FMath::Sin(Frequency * DeltaTime);
-			WrappedIntermediateValueType X = Velocity / Frequency * Sine + Value * Cosine;
+			const float Cosine = FMath::Cos(Frequency * DeltaTime);
+			const float Sine = FMath::Sin(Frequency * DeltaTime);
+			WrappedIntermediateValueType X = (Velocity / Frequency) * Sine + Value * Cosine;
 			Velocity = Velocity * Cosine - Frequency * Value * Sine;
 			Output = Value.Value - X.Value;
 		}
@@ -148,12 +154,22 @@ public:
 		return TSpringDamperInterpolatorTraits<ValueType>::ConvertFrom(Output).Value + this->CurrentValue.Value;
 	}
 
+	void ResetVelocity()
+	{
+		Velocity = WrappedIntermediateValueType{};
+	}
+
+	virtual void ResetState() override
+	{
+		ResetVelocity();
+	}
+
 protected:
-	virtual void OnReset(ConstValueType OldCurrentValue,  ConstValueType OldTargetValue, ConstValueType NewCurrentValue, ConstValueType NewTargetValue) override
+	virtual void OnReset(ConstValueType OldCurrentValue, ConstValueType OldTargetValue, ConstValueType NewCurrentValue, ConstValueType NewTargetValue) override
 	{}
 	
 private:
-	const UComposableCameraSpringDamperInterpolator* SpringDamperInterpolator;
+	TWeakObjectPtr<const UComposableCameraSpringDamperInterpolator> SpringDamperInterpolator;
 	float Frequency;
 	float DampRatio;
 

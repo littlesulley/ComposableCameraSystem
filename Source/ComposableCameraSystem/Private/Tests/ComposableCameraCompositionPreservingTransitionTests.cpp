@@ -15,6 +15,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraCompositionPreservingTransitionTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace
 {
 	struct FCompositionPreservingTransitionTestWorld
@@ -327,5 +329,7 @@ bool FCompositionPreservingTransitionUsesDrivingTransitionTimeWhenWrapperTimeUns
 
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

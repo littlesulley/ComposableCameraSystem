@@ -512,13 +512,42 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 			}
 			else
 			{
+				const TWeakObjectPtr<UComposableCameraNodeGraphNode> WeakNode = WeakGraphNode;
 				const TWeakPtr<IPropertyUtilities> WeakUtils = DetailBuilder.GetPropertyUtilities().ToWeakPtr();
+				const FName MatchedPinName = PropNameToPinName.FindRef(PropName);
 				Handle->SetOnPropertyValueChangedWithData(TDelegate<void(const FPropertyChangedEvent&)>::CreateLambda(
-					[WeakUtils](const FPropertyChangedEvent& ChangeEvent)
+					[WeakNode, WeakUtils, PropName, MatchedPinName](const FPropertyChangedEvent& ChangeEvent)
 					{
 						if (ChangeEvent.ChangeType == EPropertyChangeType::Interactive)
 						{
 							return;
+						}
+						UComposableCameraNodeGraphNode* GN = WeakNode.Get();
+						UComposableCameraNodeGraph* OwningGraph = GN
+							? Cast<UComposableCameraNodeGraph>(GN->GetGraph())
+							: nullptr;
+						FComposableCameraDetailsRebuildScope Scope(OwningGraph);
+
+						if (GN && GN->NodeTemplate && !MatchedPinName.IsNone())
+						{
+							if (const FProperty* EditedProp = FindFProperty<FProperty>(GN->NodeTemplate->GetClass(), PropName))
+							{
+								FString ExportedValue;
+								EditedProp->ExportText_InContainer(0, ExportedValue, GN->NodeTemplate, GN->NodeTemplate, GN->NodeTemplate, PPF_None);
+								if (const FComposableCameraPinOverride* ExistingOverride = GN->FindPinOverride(MatchedPinName);
+									ExistingOverride && ExistingOverride->bHasDefaultOverride)
+								{
+									GN->SetPinDefaultOverride(MatchedPinName, ExportedValue);
+								}
+								else if (UEdGraphPin* VisualPin = GN->FindPin(MatchedPinName, EGPD_Input))
+								{
+									VisualPin->DefaultValue = ExportedValue;
+								}
+							}
+						}
+						if (OwningGraph)
+						{
+							OwningGraph->NotifyGraphChanged();
 						}
 						if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
 						{
@@ -761,19 +790,23 @@ void FComposableCameraNodeGraphNodeDetails::OnAsPinCheckChanged(ECheckBoxState N
 
 	UComposableCameraNodeGraph* OwningGraph =
 		Cast<UComposableCameraNodeGraph>(GraphNode->GetGraph());
-	FComposableCameraDetailsRebuildScope Scope(OwningGraph);
 
+	// FScopedTransaction MUST outlive FComposableCameraDetailsRebuildScope so the
+	// coalesced SyncToTypeAsset() in ~Scope runs INSIDE the transaction.
+	FScopedTransaction Transaction(LOCTEXT("ToggleAsPin", "Toggle Pin Visibility"));
+	FComposableCameraDetailsRebuildScope Scope(OwningGraph);
+	if (OwningGraph)
 	{
-		FScopedTransaction Transaction(LOCTEXT("ToggleAsPin", "Toggle Pin Visibility"));
-		GraphNode->SetPinAsPin(PinName, bNewAsPin);
-		GraphNode->ReconstructPins();
+		OwningGraph->Modify();
 	}
+	GraphNode->SetPinAsPin(PinName, bNewAsPin);
+	GraphNode->ReconstructPins();
 
 	if (OwningGraph)
 	{
 		OwningGraph->NotifyGraphChanged();
 	}
-	// ~Scope runs the coalesced SyncToTypeAsset here.
+	// ~Scope runs SyncToTypeAsset before ~Transaction closes.
 }
 
 EVisibility FComposableCameraNodeGraphNodeDetails::GetExposedChipVisibility(FName PinName) const
@@ -818,18 +851,22 @@ void FComposableCameraNodeGraphNodeDetails::OnPinDefaultValueCommitted(const FTe
 
 	UComposableCameraNodeGraph* OwningGraph =
 		Cast<UComposableCameraNodeGraph>(GraphNode->GetGraph());
-	FComposableCameraDetailsRebuildScope Scope(OwningGraph);
 
+	// FScopedTransaction MUST outlive FComposableCameraDetailsRebuildScope so the
+	// coalesced SyncToTypeAsset() in ~Scope runs INSIDE the transaction.
+	FScopedTransaction Transaction(LOCTEXT("EditPinDefault", "Edit Pin Default Value"));
+	FComposableCameraDetailsRebuildScope Scope(OwningGraph);
+	if (OwningGraph)
 	{
-		FScopedTransaction Transaction(LOCTEXT("EditPinDefault", "Edit Pin Default Value"));
-		GraphNode->SetPinDefaultOverride(PinName, NewText.ToString());
+		OwningGraph->Modify();
 	}
+	GraphNode->SetPinDefaultOverride(PinName, NewText.ToString());
 
 	if (OwningGraph)
 	{
 		OwningGraph->NotifyGraphChanged();
 	}
-	// ~Scope runs the coalesced SyncToTypeAsset here.
+	// ~Scope runs SyncToTypeAsset before ~Transaction closes.
 }
 
 #undef LOCTEXT_NAMESPACE

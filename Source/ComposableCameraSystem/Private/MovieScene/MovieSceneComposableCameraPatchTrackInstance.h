@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Core/ComposableCameraParameterBlock.h"
 #include "EntitySystem/TrackInstance/MovieSceneTrackInstance.h"
 #include "UObject/ObjectMacros.h"
 
@@ -33,13 +34,37 @@
  * Modeled on UMovieSceneCVarTrackInstance. Same dispatch shape, same
  * UMovieSceneTrackInstanceSystem driver.
  */
+class UComposableCameraLevelSequenceComponent;
+class UMovieSceneComposableCameraPatchSection;
+
 UCLASS()
 class UMovieSceneComposableCameraPatchTrackInstance : public UMovieSceneTrackInstance
 {
 	GENERATED_BODY()
 
 private:
+	struct FOverlayInputKey
+	{
+		TWeakObjectPtr<UMovieSceneComposableCameraPatchSection> Section;
+		UE::MovieScene::FInstanceHandle InstanceHandle;
+
+		friend bool operator==(const FOverlayInputKey& A, const FOverlayInputKey& B)
+		{
+			return A.Section == B.Section && A.InstanceHandle == B.InstanceHandle;
+		}
+		friend uint32 GetTypeHash(const FOverlayInputKey& Key)
+		{
+			return HashCombine(GetTypeHash(Key.Section), GetTypeHash(Key.InstanceHandle));
+		}
+	};
+
 	virtual void OnAnimate() override;
 	virtual void OnInputRemoved(const FMovieSceneTrackInstanceInput& InInput) override;
 	virtual void OnDestroyed() override;
+
+	/** Last LS Component each (Section, InstanceHandle) pushed an overlay onto, ignoring bInputHasBeenProcessed. */
+	TMap<FOverlayInputKey, TWeakObjectPtr<UComposableCameraLevelSequenceComponent>> ActiveOverlayTargets;
+
+	/** Persistent scratch parameter block reused across OnAnimate ticks to avoid per-frame TMap heap churn. */
+	FComposableCameraParameterBlock ScratchParameters;
 };

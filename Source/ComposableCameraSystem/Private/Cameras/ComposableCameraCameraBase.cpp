@@ -186,19 +186,14 @@ double FComposableCameraPose::GetEffectiveFieldOfView() const
 
 	if (EffectiveFocalLength > 0.f && !bValidFieldOfView)
 	{
-		double CroppedSensorWidth = static_cast<double>(SensorWidth) * static_cast<double>(SqueezeFactor);
-		const double AspectRatio = (SensorHeight > 0.f) ? (static_cast<double>(SensorWidth) / static_cast<double>(SensorHeight)) : 0.0;
-		if (AspectRatio > 0.0)
-		{
-			const double DesqueezeAspectRatio = AspectRatio * static_cast<double>(SqueezeFactor);
-			if (AspectRatio < DesqueezeAspectRatio)
-			{
-				CroppedSensorWidth *= AspectRatio / DesqueezeAspectRatio;
-			}
-		}
-
-		const double EffectiveOverscan = 1.0 + static_cast<double>(Overscan);
-		return FMath::RadiansToDegrees(2.0 * FMath::Atan(CroppedSensorWidth * EffectiveOverscan / (2.0 * static_cast<double>(EffectiveFocalLength))));
+		const double SafeSensorW = FMath::Max(0.1, static_cast<double>(SensorWidth));
+		const double SafeSqueeze = FMath::Max(0.01, static_cast<double>(SqueezeFactor));
+		const double DesqueezedSensorWidth = SafeSensorW * SafeSqueeze;
+		const double EffectiveOverscan = FMath::Max(0.01, 1.0 + static_cast<double>(Overscan));
+		return FMath::Clamp(
+			FMath::RadiansToDegrees(2.0 * FMath::Atan(DesqueezedSensorWidth * EffectiveOverscan / (2.0 * static_cast<double>(EffectiveFocalLength)))),
+			1.0,
+			179.0);
 	}
 
 	return FieldOfView;
@@ -302,7 +297,7 @@ void FComposableCameraPose::BlendBy(const FComposableCameraPose& Other, float Ot
 	OrthoNearClipPlane = FMath::Lerp(OrthoNearClipPlane, Other.OrthoNearClipPlane, OtherWeight);
 	OrthoFarClipPlane  = FMath::Lerp(OrthoFarClipPlane,  Other.OrthoFarClipPlane,  OtherWeight);
 
-	if (OtherWeight > 0.f)
+	if (OtherWeight >= 0.5f)
 	{
 		ProjectionMode                     = Other.ProjectionMode;
 		ConstrainAspectRatio               = Other.ConstrainAspectRatio;
@@ -315,21 +310,69 @@ void FComposableCameraPose::BlendBy(const FComposableCameraPose& Other, float Ot
 		return;
 	}
 
-	const FPostProcessSettings& OtherPP = Other.PostProcessPayload.IsValid()
-		? *Other.PostProcessPayload
-		: ComposableCameraPosePrivate::GetPostProcessPayloadPool().DefaultSettings;
+	if (!Other.PostProcessPayload.IsValid())
+	{
+		if (OtherWeight >= 1.f - UE_KINDA_SMALL_NUMBER)
+		{
+			ClearPostProcessSettings();
+			return;
+		}
+		// Symmetric post-process fade-out: FPostProcessUtils::BlendPostProcessSettings only blends
+		// fields where Src.bOverride_* is true, so blend from DefaultSettings toward SourcePP by (1 - OtherWeight).
+		const FPostProcessSettings SourcePP = *PostProcessPayload;
+		FPostProcessSettings& MutableThisPP = EnsureMutablePostProcessSettings();
+		MutableThisPP = ComposableCameraPosePrivate::GetPostProcessPayloadPool().DefaultSettings;
+		FPostProcessUtils::BlendPostProcessSettings(MutableThisPP, SourcePP, 1.f - OtherWeight);
 
+		MutableThisPP.bOverride_DepthOfFieldFocalDistance |= SourcePP.bOverride_DepthOfFieldFocalDistance;
+		MutableThisPP.bOverride_DepthOfFieldMatteBoxFlags |= SourcePP.bOverride_DepthOfFieldMatteBoxFlags;
+		MutableThisPP.bOverride_LensFlareTints            |= SourcePP.bOverride_LensFlareTints;
+		if (SourcePP.bOverride_MobileHQGaussian && OtherWeight < 0.5f)
+		{
+			MutableThisPP.bOverride_MobileHQGaussian = true;
+			MutableThisPP.bMobileHQGaussian          = SourcePP.bMobileHQGaussian;
+		}
+		return;
+	}
+
+	const FPostProcessSettings& OtherPP = *Other.PostProcessPayload;
+	if (!PostProcessPayload.IsValid())
+	{
+		FPostProcessSettings& MutableThisPP = EnsureMutablePostProcessSettings();
+		MutableThisPP = ComposableCameraPosePrivate::GetPostProcessPayloadPool().DefaultSettings;
+		FPostProcessUtils::BlendPostProcessSettings(MutableThisPP, OtherPP, OtherWeight);
+		MutableThisPP.bOverride_DepthOfFieldFocalDistance |= OtherPP.bOverride_DepthOfFieldFocalDistance;
+		MutableThisPP.bOverride_DepthOfFieldMatteBoxFlags |= OtherPP.bOverride_DepthOfFieldMatteBoxFlags;
+		MutableThisPP.bOverride_LensFlareTints            |= OtherPP.bOverride_LensFlareTints;
+		if (OtherPP.bOverride_MobileHQGaussian)
+		{
+			MutableThisPP.bOverride_MobileHQGaussian = true;
+			MutableThisPP.bMobileHQGaussian          = OtherPP.bMobileHQGaussian;
+		}
+		return;
+	}
+
+	// Both poses carry post-process payloads: fade source-only overrides toward DefaultSettings
+	// while blending Other-overridden settings from SourcePP (when overridden on both) or DefaultSettings.
+	const FPostProcessSettings SourcePP = *PostProcessPayload;
 	FPostProcessSettings& MutableThisPP = EnsureMutablePostProcessSettings();
+	MutableThisPP = ComposableCameraPosePrivate::GetPostProcessPayloadPool().DefaultSettings;
+	FPostProcessUtils::BlendPostProcessSettings(MutableThisPP, SourcePP, 1.f - OtherWeight);
 	FPostProcessUtils::BlendPostProcessSettings(MutableThisPP, OtherPP, OtherWeight);
 
-	MutableThisPP.bOverride_DepthOfFieldFocalDistance |= OtherPP.bOverride_DepthOfFieldFocalDistance;
-	MutableThisPP.bOverride_DepthOfFieldMatteBoxFlags |= OtherPP.bOverride_DepthOfFieldMatteBoxFlags;
-	MutableThisPP.bOverride_LensFlareTints            |= OtherPP.bOverride_LensFlareTints;
+	MutableThisPP.bOverride_DepthOfFieldFocalDistance |= (SourcePP.bOverride_DepthOfFieldFocalDistance | OtherPP.bOverride_DepthOfFieldFocalDistance);
+	MutableThisPP.bOverride_DepthOfFieldMatteBoxFlags |= (SourcePP.bOverride_DepthOfFieldMatteBoxFlags | OtherPP.bOverride_DepthOfFieldMatteBoxFlags);
+	MutableThisPP.bOverride_LensFlareTints            |= (SourcePP.bOverride_LensFlareTints | OtherPP.bOverride_LensFlareTints);
 
 	if (OtherPP.bOverride_MobileHQGaussian)
 	{
 		MutableThisPP.bOverride_MobileHQGaussian = true;
 		MutableThisPP.bMobileHQGaussian          = OtherPP.bMobileHQGaussian;
+	}
+	else if (SourcePP.bOverride_MobileHQGaussian && OtherWeight < 0.5f)
+	{
+		MutableThisPP.bOverride_MobileHQGaussian = true;
+		MutableThisPP.bMobileHQGaussian          = SourcePP.bMobileHQGaussian;
 	}
 }
 

@@ -736,9 +736,80 @@ bool FComposableCameraShotAuthoringSession::SetTargetActor(int32 Index, AActor* 
 bool FComposableCameraShotAuthoringSession::MoveTarget(int32 From, int32 To)
 {
 	FComposableCameraShot* Shot = GetShot();
-	if (!CanEdit() || !Shot || !Shot->Targets.IsValidIndex(From) || !Shot->Targets.IsValidIndex(To) || From == To) return false;
+	if (!CanEdit() || IsEditing() || (GEditor && GEditor->IsTransactionActive())
+		|| !Shot || !Shot->Targets.IsValidIndex(From) || !Shot->Targets.IsValidIndex(To) || From == To)
+	{
+		return false;
+	}
 	BeginEdit(LOCTEXT("Move", "Reorder Shot Subjects"));
 	ComposableCameraSystem::ShotAuthoring::MoveTarget(*Shot, From, To);
+	Changed(true);
+	EndEdit();
+	return true;
+}
+
+bool FComposableCameraShotAuthoringSession::CanApplyQuickFraming(EComposableShotTemplate Template) const
+{
+	const FComposableCameraShot* Shot = GetShot();
+	return !IsGenericInstance()
+		&& CanEdit()
+		&& !IsEditing()
+		&& (!GEditor || !GEditor->IsTransactionActive())
+		&& Shot != nullptr
+		&& ComposableCameraSystem::ShotAuthoring::CanUseTemplate(Template, Shot->Targets.Num());
+}
+
+bool FComposableCameraShotAuthoringSession::ApplyQuickFraming(EComposableShotTemplate Template, FString& Reason)
+{
+	Reason.Reset();
+	FComposableCameraShot* Shot = GetShot();
+	if (!Shot || !CanEdit() || IsGenericInstance())
+	{
+		Reason = TEXT("The current source is locked or has no editable composition shot.");
+		return false;
+	}
+	if (IsEditing() || (GEditor && GEditor->IsTransactionActive()))
+	{
+		Reason = TEXT("Finish the current edit gesture before applying quick framing.");
+		return false;
+	}
+	if (!ComposableCameraSystem::ShotAuthoring::CanUseTemplate(Template, Shot->Targets.Num()))
+	{
+		Reason = TEXT("Single framing requires 1 Subject; Pair framing requires 2 Subjects; Group requires 2+ Subjects.");
+		return false;
+	}
+
+	TArray<FComposableCameraShotTarget> WorkingTargets = Shot->Targets;
+	for (int32 Index = 0; Index < WorkingTargets.Num(); ++Index)
+	{
+		if (!WorkingTargets[Index].Target.Actor.IsValid())
+		{
+			WorkingTargets[Index].Target.Actor = ResolveTarget(Index);
+		}
+	}
+
+	FComposableCameraShot Generated;
+	if (!ComposableCameraSystem::ShotAuthoring::BuildTemplate(Template, WorkingTargets, Generated))
+	{
+		Reason = TEXT("Unable to build quick framing for the current Subjects.");
+		return false;
+	}
+
+	BeginEdit(LOCTEXT("QuickFrame", "Apply Quick Framing"));
+	const TArray<FComposableCameraShotTarget> ExistingTargets = Shot->Targets;
+	*Shot = MoveTemp(Generated);
+	for (int32 Index = 0; Index < FMath::Min(ExistingTargets.Num(), Shot->Targets.Num()); ++Index)
+	{
+		Shot->Targets[Index].SubjectId = ExistingTargets[Index].SubjectId;
+		if (GetInstanceValues())
+		{
+			Shot->Targets[Index].Target.Actor.Reset();
+		}
+		else
+		{
+			Shot->Targets[Index].Target.Actor = ExistingTargets[Index].Target.Actor;
+		}
+	}
 	Changed(true);
 	EndEdit();
 	return true;

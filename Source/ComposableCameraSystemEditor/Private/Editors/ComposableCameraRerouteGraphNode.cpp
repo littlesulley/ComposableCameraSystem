@@ -10,6 +10,11 @@
 const FName UComposableCameraRerouteGraphNode::PN_Input(TEXT("InputPin"));
 const FName UComposableCameraRerouteGraphNode::PN_Output(TEXT("OutputPin"));
 
+UComposableCameraRerouteGraphNode::UComposableCameraRerouteGraphNode()
+{
+	bCanRenameNode = true;
+}
+
 void UComposableCameraRerouteGraphNode::AllocateDefaultPins()
 {
 	UEdGraphPin* InputPin = CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Wildcard, PN_Input);
@@ -20,12 +25,25 @@ void UComposableCameraRerouteGraphNode::AllocateDefaultPins()
 
 FText UComposableCameraRerouteGraphNode::GetTooltipText() const
 {
-	return LOCTEXT("RerouteTooltip", "Reroute node for organizing wires.");
+	return LOCTEXT("RerouteTooltip", "Reroute Node (reroutes wires)");
 }
 
-FText UComposableCameraRerouteGraphNode::GetNodeTitle(ENodeTitleType::Type /*TitleType*/) const
+FText UComposableCameraRerouteGraphNode::GetNodeTitle(ENodeTitleType::Type TitleType) const
 {
-	return LOCTEXT("RerouteTitle", "Reroute");
+	if (TitleType == ENodeTitleType::EditableTitle)
+	{
+		return FText::FromString(NodeComment);
+	}
+	if (TitleType == ENodeTitleType::MenuTitle)
+	{
+		return LOCTEXT("RerouteMenuTitle", "Add Reroute Node...");
+	}
+	return LOCTEXT("RerouteTitle", "Reroute Node");
+}
+
+void UComposableCameraRerouteGraphNode::OnRenameNode(const FString& NewName)
+{
+	NodeComment = NewName;
 }
 
 UEdGraphPin* UComposableCameraRerouteGraphNode::GetPassThroughPin(const UEdGraphPin* FromPin) const
@@ -109,15 +127,30 @@ void UComposableCameraRerouteGraphNode::PropagatePinTypeInternal(TSet<UComposabl
 		}
 	}
 
+	const bool bIsExecType = (ResolvedType.PinCategory == UEdGraphSchema_K2::PC_Exec);
 	for (UComposableCameraRerouteGraphNode* Knot : Component)
 	{
 		if (UEdGraphPin* InPin = Knot->GetInputPin())
 		{
 			InPin->PinType = ResolvedType;
+			if (bIsExecType)
+			{
+				while (InPin->LinkedTo.Num() > 1)
+				{
+					InPin->BreakLinkTo(InPin->LinkedTo.Last());
+				}
+			}
 		}
 		if (UEdGraphPin* OutPin = Knot->GetOutputPin())
 		{
 			OutPin->PinType = ResolvedType;
+			if (bIsExecType)
+			{
+				while (OutPin->LinkedTo.Num() > 1)
+				{
+					OutPin->BreakLinkTo(OutPin->LinkedTo.Last());
+				}
+			}
 		}
 	}
 }

@@ -31,10 +31,30 @@ namespace
 }
 #endif
 
+void UComposableCameraScreenSpaceConstraintsNode::OnInitialize_Implementation()
+{
+	Super::OnInitialize_Implementation();
+	LastValidPivotPosition = FVector::ZeroVector;
+	bHasValidPivotPosition = false;
+}
+
 void UComposableCameraScreenSpaceConstraintsNode::OnTickNode_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	FVector Pivot = GetCurrentPivot();
+	FVector Pivot = FVector::ZeroVector;
+	if (TryResolveCurrentPivot(Pivot))
+	{
+		LastValidPivotPosition = Pivot;
+		bHasValidPivotPosition = true;
+	}
+	else if (bHasValidPivotPosition)
+	{
+		Pivot = LastValidPivotPosition;
+	}
+	else
+	{
+		return;
+	}
 
 	// Get aspect ratio and tangent of half horizontal FOV.
 	auto [DegTanHalfHOR, AspectRatio] =
@@ -105,26 +125,31 @@ void UComposableCameraScreenSpaceConstraintsNode::GetPinDeclarations_Implementat
 	PinDecl.PinType = EComposableCameraPinType::Vector2D;
 	PinDecl.bRequired = false;
 	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = SafeZoneCenter.ToString();
 	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraScreenSpaceConstraintsNode", "SafeZoneCenterTip", "Screen space safe zone center.");
 	OutPins.Add(PinDecl);
 
 	// Input: SafeZoneWidth
+	PinDecl = {};
 	PinDecl.PinName = TEXT("SafeZoneWidth");
 	PinDecl.DisplayName = NSLOCTEXT("UComposableCameraScreenSpaceConstraintsNode", "SafeZoneWidth", "Safe Zone Width");
 	PinDecl.Direction = EComposableCameraPinDirection::Input;
 	PinDecl.PinType = EComposableCameraPinType::Vector2D;
 	PinDecl.bRequired = false;
 	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = SafeZoneWidth.ToString();
 	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraScreenSpaceConstraintsNode", "SafeZoneWidthTip", "Safe zone width bounds.");
 	OutPins.Add(PinDecl);
 
 	// Input: SafeZoneHeight
+	PinDecl = {};
 	PinDecl.PinName = TEXT("SafeZoneHeight");
 	PinDecl.DisplayName = NSLOCTEXT("UComposableCameraScreenSpaceConstraintsNode", "SafeZoneHeight", "Safe Zone Height");
 	PinDecl.Direction = EComposableCameraPinDirection::Input;
 	PinDecl.PinType = EComposableCameraPinType::Vector2D;
 	PinDecl.bRequired = false;
 	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = SafeZoneHeight.ToString();
 	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraScreenSpaceConstraintsNode", "SafeZoneHeightTip", "Safe zone height bounds.");
 	OutPins.Add(PinDecl);
 }
@@ -133,16 +158,33 @@ void UComposableCameraScreenSpaceConstraintsNode::GetPinDeclarations_Implementat
 FVector UComposableCameraScreenSpaceConstraintsNode::EnsureWithinBoundsTranslation(const FVector& Pivot,
                                                                                    const FComposableCameraPose& CurrentPose, const float& AspectRatio, const float& TanHalfHOR)
 {
+	if (AspectRatio <= UE_KINDA_SMALL_NUMBER || TanHalfHOR <= UE_KINDA_SMALL_NUMBER)
+	{
+		return FVector::ZeroVector;
+	}
+
 	FVector CameraSpacePivotPosition = UKismetMathLibrary::LessLess_VectorRotator(Pivot - CurrentPose.Position, CurrentPose.Rotation);
 
-	float Width = TanHalfHOR * CameraSpacePivotPosition.X * 2.0f;
+	constexpr float MinSafeDepth = 1.0f;
+	FVector MoveAmount { FVector::ZeroVector };
+	float EffectiveDepth = CameraSpacePivotPosition.X;
+	if (EffectiveDepth < MinSafeDepth)
+	{
+		// Pivot is at or behind the camera plane: translate the camera backward
+		// so the pivot sits at MinSafeDepth in front of the camera, preventing
+		// negative Width from inverting LeftBound/RightBound.
+		MoveAmount.X = CameraSpacePivotPosition.X - MinSafeDepth;
+		EffectiveDepth = MinSafeDepth;
+	}
+
+	const float Width = TanHalfHOR * EffectiveDepth * 2.0f;
 	float LeftBound = (SafeZoneCenter.X + SafeZoneWidth.X) * Width;
 	float RightBound = (SafeZoneCenter.X + SafeZoneWidth.Y) * Width;
+	if (LeftBound > RightBound) { Swap(LeftBound, RightBound); }
 	float BottomBound = (SafeZoneCenter.Y + SafeZoneHeight.X) * Width / AspectRatio;
 	float TopBound = (SafeZoneCenter.Y + SafeZoneHeight.Y) * Width / AspectRatio;
+	if (BottomBound > TopBound) { Swap(BottomBound, TopBound); }
 
-	FVector MoveAmount { FVector::ZeroVector };
-	
 	if (CameraSpacePivotPosition.Y < LeftBound)   MoveAmount.Y = CameraSpacePivotPosition.Y - LeftBound;
 	if (CameraSpacePivotPosition.Y > RightBound)  MoveAmount.Y = CameraSpacePivotPosition.Y - RightBound;
 	if (CameraSpacePivotPosition.Z < BottomBound) MoveAmount.Z = CameraSpacePivotPosition.Z - BottomBound;
@@ -154,21 +196,49 @@ FVector UComposableCameraScreenSpaceConstraintsNode::EnsureWithinBoundsTranslati
 FRotator UComposableCameraScreenSpaceConstraintsNode::EnsureWithinBoundsRotation(const FVector& Pivot,
 	const FComposableCameraPose& CurrentPose, float AspectRatio, float DegTanHalfHor)
 {
+	if (AspectRatio <= UE_KINDA_SMALL_NUMBER || DegTanHalfHor <= UE_KINDA_SMALL_NUMBER)
+	{
+		return FRotator::ZeroRotator;
+	}
+
+	const FVector Direction = Pivot - CurrentPose.Position;
+	if (Direction.IsNearlyZero())
+	{
+		return FRotator::ZeroRotator;
+	}
+
 	FRotator DesiredRotation = CurrentPose.Rotation;
-	FVector Direction = Pivot - CurrentPose.Position;
-	
-	FVector CameraSpaceDirection = DesiredRotation.UnrotateVector(Direction);
-	float ScreenPositionX = CameraSpaceDirection.Y / (2.0f * DegTanHalfHor * CameraSpaceDirection.X);
-	float ScreenPositionY = CameraSpaceDirection.Z / (2.0f * DegTanHalfHor / AspectRatio * CameraSpaceDirection.X);
-	ScreenPositionX = FMath::Clamp(ScreenPositionX, SafeZoneCenter.X + SafeZoneWidth.X, SafeZoneCenter.X + SafeZoneWidth.Y);
-	ScreenPositionY = FMath::Clamp(ScreenPositionY, SafeZoneCenter.Y + SafeZoneHeight.X, SafeZoneCenter.Y + SafeZoneHeight.Y);
+	const FVector CameraSpaceDirection = DesiredRotation.UnrotateVector(Direction);
+
+	float MinX = SafeZoneCenter.X + SafeZoneWidth.X;
+	float MaxX = SafeZoneCenter.X + SafeZoneWidth.Y;
+	if (MinX > MaxX) { Swap(MinX, MaxX); }
+	float MinY = SafeZoneCenter.Y + SafeZoneHeight.X;
+	float MaxY = SafeZoneCenter.Y + SafeZoneHeight.Y;
+	if (MinY > MaxY) { Swap(MinY, MaxY); }
+
+	float ScreenPositionX = SafeZoneCenter.X;
+	float ScreenPositionY = SafeZoneCenter.Y;
+	if (CameraSpaceDirection.X > UE_KINDA_SMALL_NUMBER)
+	{
+		ScreenPositionX = FMath::Clamp(CameraSpaceDirection.Y / (2.0f * DegTanHalfHor * static_cast<float>(CameraSpaceDirection.X)), MinX, MaxX);
+		ScreenPositionY = FMath::Clamp(CameraSpaceDirection.Z / (2.0f * DegTanHalfHor / AspectRatio * static_cast<float>(CameraSpaceDirection.X)), MinY, MaxY);
+	}
+	else
+	{
+		// Pivot is on or behind the camera plane: avoid division by <= 0 (NaN / mirrored sign)
+		// and steer toward the nearest safe-zone edge matching the pivot's lateral/vertical side.
+		ScreenPositionX = (CameraSpaceDirection.Y >= 0.0) ? MaxX : MinX;
+		ScreenPositionY = (CameraSpaceDirection.Z >= 0.0) ? MaxY : MinY;
+	}
 
 	auto [Pitch, Yaw] = ComposableCameraSystem::SolveCameraRotationForScreenTarget(
 		DegTanHalfHor,
 		AspectRatio,
 		Direction,
 		ScreenPositionX,
-		ScreenPositionY);
+		ScreenPositionY,
+		static_cast<float>(CurrentPose.Rotation.Yaw));
 
 	DesiredRotation.Yaw = Yaw;
 	DesiredRotation.Pitch = Pitch;
@@ -234,17 +304,16 @@ std::pair<float, float> UComposableCameraScreenSpaceConstraintsNode::GetTanHalfH
 	return { DegTanHalfHOR, AspectRatio };
 }
 
-FVector UComposableCameraScreenSpaceConstraintsNode::GetCurrentPivot() const
+bool UComposableCameraScreenSpaceConstraintsNode::TryResolveCurrentPivot(FVector& OutPivot) const
 {
-	// PivotActor is a pin-matched UPROPERTY - resolved by the base TickNode prologue.
-	// Read from the current frame's resolved value.
 	AActor* InPivotActor = ComposableCameraSystem::ResolveActorInput(
 		PivotActorSource, PivotActor.Get(), GetOwningPlayerCameraManager(), this);
 	if (IsValid(InPivotActor))
 	{
-		return InPivotActor->GetActorLocation();
+		OutPivot = InPivotActor->GetActorLocation();
+		return true;
 	}
-	return FVector::ZeroVector;
+	return false;
 }
 
 #if !UE_BUILD_SHIPPING
@@ -253,11 +322,16 @@ void UComposableCameraScreenSpaceConstraintsNode::DrawNodeDebug(FComposableCamer
 	if (CVarShowScreenSpaceConstraintsGizmo.GetValueOnGameThread() == 0
 		&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
 		&& !Draw.ShouldForceDrawAllNodeGizmos()) { return; }
-	// Sphere at the constrained actor's location (same resolution the tick
-	// path uses via `GetCurrentPivot()`). Pink keeps it distinct from every
-	// other gizmo hue in the palette.
 	constexpr uint8 KForeground = 1;
-	const FVector Pivot = GetCurrentPivot();
+	FVector Pivot = FVector::ZeroVector;
+	if (!TryResolveCurrentPivot(Pivot))
+	{
+		if (!bHasValidPivotPosition)
+		{
+			return;
+		}
+		Pivot = LastValidPivotPosition;
+	}
 	Draw.DrawSphere(Pivot, /*Radius=*/8.f, FComposableCameraViewportDebugColors::ScreenSpaceConstraints(),
 		/*Alpha=*/100, KForeground, /*bSolid=*/true,
 		/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Screen Constraints"));
@@ -295,7 +369,12 @@ void UComposableCameraScreenSpaceConstraintsNode::DrawNodeDebug2D(UCanvas* Canva
 	const int32 ScreenWidth  = Canvas->SizeX;
 	const int32 ScreenHeight = Canvas->SizeY;
 
-	const FVector Pivot = GetCurrentPivot();
+	FVector Pivot = FVector::ZeroVector;
+	const bool bHasPivot = TryResolveCurrentPivot(Pivot) || bHasValidPivotPosition;
+	if (!TryResolveCurrentPivot(Pivot) && bHasValidPivotPosition)
+	{
+		Pivot = LastValidPivotPosition;
+	}
 
 	if (!LensConfig.bConstrainAspectRatio)
 	{
@@ -310,7 +389,7 @@ void UComposableCameraScreenSpaceConstraintsNode::DrawNodeDebug2D(UCanvas* Canva
 		DrawScreenSpaceConstraintsCanvasRect(Canvas, CenterX - Radius, CenterY - Radius, 2.f * Radius, 2.f * Radius, CenterColor);
 
 		FVector2D ScreenPosition;
-		if (PC && UGameplayStatics::ProjectWorldToScreen(PC, Pivot, ScreenPosition))
+		if (bHasPivot && PC && UGameplayStatics::ProjectWorldToScreen(PC, Pivot, ScreenPosition))
 		{
 			DrawScreenSpaceConstraintsCanvasRect(Canvas,
 				ScreenPosition.X - Radius, ScreenPosition.Y - Radius,
@@ -356,7 +435,7 @@ void UComposableCameraScreenSpaceConstraintsNode::DrawNodeDebug2D(UCanvas* Canva
 		DrawScreenSpaceConstraintsCanvasRect(Canvas, CenterX - Radius, CenterY - Radius, 2.f * Radius, 2.f * Radius, CenterColor);
 
 		FVector2D ScreenPosition;
-		if (PC && UGameplayStatics::ProjectWorldToScreen(PC, Pivot, ScreenPosition, /*bPlayerViewportRelative=*/true))
+		if (bHasPivot && PC && UGameplayStatics::ProjectWorldToScreen(PC, Pivot, ScreenPosition, /*bPlayerViewportRelative=*/true))
 		{
 			DrawScreenSpaceConstraintsCanvasRect(Canvas,
 				ScreenPosition.X - Radius, ScreenPosition.Y - Radius,

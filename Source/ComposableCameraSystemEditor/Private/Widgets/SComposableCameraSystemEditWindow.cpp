@@ -97,6 +97,7 @@ TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildPageButton(const FTe
 void SComposableCameraSystemEditWindow::SwitchPage(int32 PageIndex)
 {
 	if (PageIndex == 1 && ActivePageIndex != 1) RefreshControls();
+	if (PageIndex == 2 && LiveEditingPanel.IsValid()) LiveEditingPanel->TryAutoBindCamera();
 	ActivePageIndex = PageIndex;
 }
 

@@ -198,9 +198,32 @@ namespace UE::ComposableCamera::MeshEditor
 
 	void RemoveShapeGeometry(FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& ShapeId)
 	{
+		if (!ShapeId.IsValid() || Data.TriangleShapeIds.IsEmpty())
+		{
+			return;
+		}
+		int32 OwnedTriangleCount = 0;
+		const int32 TotalTriangles = Data.TriangleLayerIds.Num();
+		for (int32 Triangle = 0; Triangle < TotalTriangles; ++Triangle)
+		{
+			if (Data.TriangleShapeIds.IsValidIndex(Triangle) && Data.TriangleShapeIds[Triangle] == ShapeId)
+			{
+				++OwnedTriangleCount;
+			}
+		}
+		if (OwnedTriangleCount == 0)
+		{
+			return;
+		}
+
+		const int32 RemainingTriangles = FMath::Max(0, TotalTriangles - OwnedTriangleCount);
 		FComposableCameraMeshSurfaceAuthoringData Remaining;
 		Remaining.Shapes = Data.Shapes;
-		for (int32 Triangle = 0; Triangle < Data.TriangleLayerIds.Num(); ++Triangle)
+		Remaining.Vertices.Reserve(RemainingTriangles * 3);
+		Remaining.Indices.Reserve(RemainingTriangles * 3);
+		Remaining.TriangleLayerIds.Reserve(RemainingTriangles);
+		Remaining.TriangleShapeIds.Reserve(RemainingTriangles);
+		for (int32 Triangle = 0; Triangle < TotalTriangles; ++Triangle)
 		{
 			if (!HasValidTriangle(Data, Triangle)) { continue; }
 			const FGuid Owner = Data.TriangleShapeIds.IsValidIndex(Triangle) ? Data.TriangleShapeIds[Triangle] : FGuid();
@@ -273,16 +296,34 @@ namespace UE::ComposableCamera::MeshEditor
 			Planes.Add({Stamp.AxisX * FMath::Cos(Angle) + Stamp.AxisY * FMath::Sin(Angle), Stamp.Radius * FMath::Cos(UE_DOUBLE_PI / 32)});
 		}
 		bHasShapeIds = !Data.TriangleShapeIds.IsEmpty();
-		if (bRememberForShapes)
+		if (bRememberForShapes && bHasShapeIds && !Data.Shapes.IsEmpty())
 		{
-			for (const auto& Shape : Data.Shapes)
+			TSet<FGuid> CandidateOwners;
+			if (bIndexed)
 			{
-				if (Shape.Erasures.ContainsByPredicate([&Stamp](const auto& Old)
+				for (int32 CandidateTri : Candidates)
 				{
-					return Old.Center.Equals(Stamp.Center, 1.e-6) && Old.AxisX.Equals(Stamp.AxisX, 1.e-6)
-						&& Old.AxisY.Equals(Stamp.AxisY, 1.e-6) && Old.AxisZ.Equals(Stamp.AxisZ, 1.e-6)
-						&& FMath::IsNearlyEqual(Old.Radius, Stamp.Radius, 1.e-6) && FMath::IsNearlyEqual(Old.Depth, Stamp.Depth, 1.e-6);
-				})) { AlreadyErasedShapes.Add(Shape.ShapeId); }
+					if (Data.TriangleShapeIds.IsValidIndex(CandidateTri) && Data.TriangleShapeIds[CandidateTri].IsValid())
+					{
+						CandidateOwners.Add(Data.TriangleShapeIds[CandidateTri]);
+					}
+				}
+			}
+			if (!bIndexed || !CandidateOwners.IsEmpty())
+			{
+				for (const auto& Shape : Data.Shapes)
+				{
+					if (bIndexed && !CandidateOwners.Contains(Shape.ShapeId))
+					{
+						continue;
+					}
+					if (Shape.Erasures.ContainsByPredicate([&Stamp](const auto& Old)
+					{
+						return Old.Center.Equals(Stamp.Center, 1.e-6) && Old.AxisX.Equals(Stamp.AxisX, 1.e-6)
+							&& Old.AxisY.Equals(Stamp.AxisY, 1.e-6) && Old.AxisZ.Equals(Stamp.AxisZ, 1.e-6)
+							&& FMath::IsNearlyEqual(Old.Radius, Stamp.Radius, 1.e-6) && FMath::IsNearlyEqual(Old.Depth, Stamp.Depth, 1.e-6);
+					})) { AlreadyErasedShapes.Add(Shape.ShapeId); }
+				}
 			}
 		}
 		bFinished = false;
@@ -463,6 +504,76 @@ namespace UE::ComposableCamera::MeshEditor
 		if (OutStats) { *OutStats = Build.GetStats(); }
 		if (OutChangedBounds) { *OutChangedBounds = Build.GetChangedBounds(); }
 		return Build.HasChanged();
+	}
+
+	namespace
+	{
+		bool IsEraseStampStrictlyContainedBy(
+			const FComposableCameraMeshEraseStamp& Inner,
+			const FComposableCameraMeshEraseStamp& Outer)
+		{
+			if (Inner.Radius <= 0.0 || Inner.Depth <= 0.0 || Outer.Radius <= 0.0 || Outer.Depth <= 0.0)
+			{
+				return false;
+			}
+			if (!Inner.AxisZ.Equals(Outer.AxisZ, 1.e-4))
+			{
+				return false;
+			}
+			const FVector Delta = Inner.Center - Outer.Center;
+			const double DeltaZ = FMath::Abs(FVector::DotProduct(Delta, Outer.AxisZ));
+			const double DeltaXY = FVector2D(
+				FVector::DotProduct(Delta, Outer.AxisX),
+				FVector::DotProduct(Delta, Outer.AxisY)).Size();
+			const double OuterApothem = Outer.Radius * FMath::Cos(UE_DOUBLE_PI / 32.0);
+			return (DeltaXY + Inner.Radius <= OuterApothem - 1.e-3)
+				&& (DeltaZ + Inner.Depth <= Outer.Depth - 1.e-3);
+		}
+	}
+
+	bool ReplayAndPruneShapeErasures(
+		FComposableCameraMeshAuthoredShape& InOutShape,
+		FComposableCameraMeshSurfaceAuthoringData& InOutGeometry,
+		const std::atomic<bool>* AliveFlag)
+	{
+		if (InOutShape.Erasures.IsEmpty())
+		{
+			return true;
+		}
+
+		TArray<FComposableCameraMeshEraseStamp> Retained;
+		Retained.Reserve(InOutShape.Erasures.Num());
+
+		for (int32 Index = 0; Index < InOutShape.Erasures.Num(); ++Index)
+		{
+			if (AliveFlag && !AliveFlag->load(std::memory_order_relaxed))
+			{
+				return false;
+			}
+
+			const FComposableCameraMeshEraseStamp& Candidate = InOutShape.Erasures[Index];
+			bool bSupersededByLaterStamp = false;
+			for (int32 LaterIndex = Index + 1; LaterIndex < InOutShape.Erasures.Num(); ++LaterIndex)
+			{
+				if (IsEraseStampStrictlyContainedBy(Candidate, InOutShape.Erasures[LaterIndex]))
+				{
+					bSupersededByLaterStamp = true;
+					break;
+				}
+			}
+			if (bSupersededByLaterStamp)
+			{
+				continue;
+			}
+
+			if (EraseShapeGeometry(InOutGeometry, InOutShape.LayerId, Candidate, false))
+			{
+				Retained.Add(Candidate);
+			}
+		}
+
+		InOutShape.Erasures = MoveTemp(Retained);
+		return true;
 	}
 
 	FVector2D SnapShapePoint(const FVector2D& Point, double GridSize)

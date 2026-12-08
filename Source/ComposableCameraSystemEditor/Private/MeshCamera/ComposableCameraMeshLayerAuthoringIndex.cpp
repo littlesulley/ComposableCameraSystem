@@ -20,7 +20,7 @@ namespace UE::ComposableCamera::MeshEditor
 
 	void FMeshLayerAuthoringIndex::Reset()
 	{
-		Blocks.Reset(); Tree.Reset(); TreeLeaves = 0; ChangedBlocks.Reset(); IndexedTriangles = IndexedVertices = INDEX_NONE; LastRefreshedTriangleCount = 0;
+		Blocks.Reset(); Tree.Reset(); TreeLeaves = 0; ChangedBlocks.Reset(); IndexedTriangles = IndexedVertices = INDEX_NONE; IndexedRevision.Invalidate(); LastRefreshedTriangleCount = 0;
 	}
 	uint64 FMeshLayerAuthoringIndex::GetAllocatedSize() const
 	{
@@ -61,9 +61,10 @@ namespace UE::ComposableCamera::MeshEditor
 	{
 		IndexedTriangles = Data.TriangleLayerIds.Num(); IndexedVertices = Data.Vertices.Num();
 	}
-	bool FMeshLayerAuthoringIndex::IsCurrent(const FComposableCameraMeshSurfaceAuthoringData& Data) const
+	bool FMeshLayerAuthoringIndex::IsCurrent(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& InRevision) const
 	{
 		return IndexedTriangles == Data.TriangleLayerIds.Num() && IndexedVertices == Data.Vertices.Num()
+			&& (!InRevision.IsValid() || !IndexedRevision.IsValid() || IndexedRevision == InRevision)
 			&& ChangedBlocks.IsEmpty() && Data.IsConsistent();
 	}
 	void FMeshLayerAuthoringIndex::RefreshBlock(const FComposableCameraMeshSurfaceAuthoringData& Data, int32 Block)
@@ -88,7 +89,7 @@ namespace UE::ComposableCamera::MeshEditor
 			}
 		}
 	}
-	void FMeshLayerAuthoringIndex::Build(const FComposableCameraMeshSurfaceAuthoringData& Data)
+	void FMeshLayerAuthoringIndex::Build(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& InRevision)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_AuthoringIndexBuild);
 		Reset();
@@ -97,6 +98,7 @@ namespace UE::ComposableCamera::MeshEditor
 		for (int32 Block = 0; Block < Blocks.Num(); ++Block) { RefreshBlock(Data, Block); }
 		RebuildTree();
 		CaptureCounts(Data);
+		IndexedRevision = InRevision;
 	}
 	void FMeshLayerAuthoringIndex::Append(const FComposableCameraMeshSurfaceAuthoringData& Data, int32 FirstTriangle)
 	{

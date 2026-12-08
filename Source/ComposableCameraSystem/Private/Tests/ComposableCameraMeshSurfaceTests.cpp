@@ -22,8 +22,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FComposableCameraMeshSurfaceLayerSetTest::RunTest(const FString& /*Parameters*/)
 {
-	TestNull(
-		TEXT("Layer schema no longer exposes a numeric Priority"),
+	TestNotNull(
+		TEXT("Layer schema exposes explicit numeric Priority"),
 		FindFProperty<FProperty>(
 			FComposableCameraMeshLayerDefinition::StaticStruct(),
 			TEXT("Priority")));

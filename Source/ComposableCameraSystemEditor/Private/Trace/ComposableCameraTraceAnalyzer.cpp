@@ -88,6 +88,9 @@ bool FComposableCameraTraceAnalyzer::OnEvent(uint16 RouteId, EStyle Style, const
 		Frame.ProjectionStatus = static_cast<EComposableCameraTraceProjectionStatus>(Context.EventData.GetValue<uint8>("ProjectionStatus"));
 		Frame.CameraTypeAssetName = ReadTraceName(Context.EventData, "CameraTypeAssetName");
 		Frame.ContextName = ReadTraceName(Context.EventData, "ContextName");
+		Frame.ContextStackDepth = Context.EventData.GetValue<int32>("ContextStackDepth", 0);
+		Frame.TransitionName = ReadTraceName(Context.EventData, "TransitionName");
+		Frame.TransitionBlendWeight = Context.EventData.GetValue<float>("TransitionBlendWeight", -1.0f);
 		Frame.CCSPose.Location.X = Context.EventData.GetValue<double>("LocationX");
 		Frame.CCSPose.Location.Y = Context.EventData.GetValue<double>("LocationY");
 		Frame.CCSPose.Location.Z = Context.EventData.GetValue<double>("LocationZ");

@@ -28,7 +28,8 @@ namespace
 		const FVector& RotationVector,
 		const FRotator& Rotation,
 		const FRotator& RotationOffset,
-		FRotator& OutRotation)
+		FRotator& OutRotation,
+		bool bShouldLogWarning = true)
 	{
 		switch (RotationSource)
 		{
@@ -45,8 +46,11 @@ namespace
 					break;
 				}
 
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("SetRotation: RotationSource=FromActor but resolved actor is null; preserving upstream rotation."));
+				if (bShouldLogWarning)
+				{
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("SetRotation: RotationSource=FromActor but resolved actor is null; preserving upstream rotation."));
+				}
 				return false;
 			}
 
@@ -64,8 +68,11 @@ namespace
 					Node);
 				if (!IsValid(EffectiveFirstActor) || !IsValid(EffectiveSecondActor))
 				{
-					UE_LOG(LogComposableCameraSystem, Warning,
-						TEXT("SetRotation: RotationSource=FromTwoActors but one or both actors are null; preserving upstream rotation."));
+					if (bShouldLogWarning)
+					{
+						UE_LOG(LogComposableCameraSystem, Warning,
+							TEXT("SetRotation: RotationSource=FromTwoActors but one or both actors are null; preserving upstream rotation."));
+					}
 					return false;
 				}
 
@@ -76,8 +83,11 @@ namespace
 					break;
 				}
 
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("SetRotation: RotationSource=FromTwoActors but actor positions are identical; preserving upstream rotation."));
+				if (bShouldLogWarning)
+				{
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("SetRotation: RotationSource=FromTwoActors but actor positions are identical; preserving upstream rotation."));
+				}
 				return false;
 			}
 
@@ -88,8 +98,11 @@ namespace
 				break;
 			}
 
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("SetRotation: RotationSource=FromVector but RotationVector is zero; preserving upstream rotation."));
+			if (bShouldLogWarning)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("SetRotation: RotationSource=FromVector but RotationVector is zero; preserving upstream rotation."));
+			}
 			return false;
 
 		case EComposableCameraSetRotationSource::FromRotator:
@@ -247,6 +260,12 @@ namespace
 	}
 }
 
+void UComposableCameraSetRotationNode::OnInitialize_Implementation()
+{
+	Super::OnInitialize_Implementation();
+	bHasWarnedInvalidSource = false;
+}
+
 void UComposableCameraSetRotationNode::OnTickNode_Implementation(
 	float /*DeltaTime*/, const FComposableCameraPose& /*CurrentCameraPose*/, FComposableCameraPose& OutCameraPose)
 {
@@ -263,9 +282,15 @@ void UComposableCameraSetRotationNode::OnTickNode_Implementation(
 		RotationVector,
 		Rotation,
 		RotationOffset,
-		TargetRotation))
+		TargetRotation,
+		!bHasWarnedInvalidSource))
 	{
+		bHasWarnedInvalidSource = false;
 		OutCameraPose.Rotation = TargetRotation;
+	}
+	else
+	{
+		bHasWarnedInvalidSource = true;
 	}
 }
 

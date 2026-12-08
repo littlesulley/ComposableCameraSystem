@@ -34,6 +34,13 @@ public:
 		FConnectionParams& Params) override;
 
 private:
+	bool FindPinCenter(UEdGraphPin* Pin, FVector2f& OutCenter) const;
+	bool GetAverageConnectedPosition(const class UComposableCameraRerouteGraphNode* Knot, EEdGraphPinDirection Direction, FVector2f& OutPos) const;
+	bool ShouldChangeTangentForKnot(const class UComposableCameraRerouteGraphNode* Knot);
+
+	/** True only during an active PIE session when the graph has live runtime debug activity. */
+	bool HasActiveDebugSession(const UEdGraph* Graph) const;
+
 	/** Check if a graph node is debug-active (its runtime counterpart was ticked).
 	 * Nodes without debug state (sentinels) return true so the highlight chain
 	 * doesn't break at entry/exit points. */
@@ -41,4 +48,7 @@ private:
 
 	/** Check if a pin is an exec pin (ExecIn / ExecOut category). */
 	static bool IsExecPin(const UEdGraphPin* Pin);
+
+	TMap<const class UComposableCameraRerouteGraphNode*, bool> KnotToReversedDirectionMap;
+	mutable int8 CachedGraphHasActiveDebugState = -1;
 };

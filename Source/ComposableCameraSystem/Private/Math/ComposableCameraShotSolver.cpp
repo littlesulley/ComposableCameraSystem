@@ -8,7 +8,7 @@
 
 namespace ComposableCameraSystem::ShotSolver
 {
-	FQuat ResolvePlacementBasis(const FComposableCameraShot& Shot)
+	FQuat ResolvePlacementBasis(const FComposableCameraShot& Shot, bool bLogWarnings)
 	{
 		const FShotPlacement& P = Shot.Placement;
 		if (P.BasisFrame == EShotPlacementBasisFrame::World)
@@ -34,9 +34,12 @@ namespace ComposableCameraSystem::ShotSolver
 		const int32 Idx = P.BasisActorIndex;
 		if (Idx < 0 || Idx >= Shot.Targets.Num())
 		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("ShotSolver: Placement.BasisActorIndex=%d out of range [0,%d); falling back to World basis."),
-				Idx, Shot.Targets.Num());
+			if (bLogWarnings)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("ShotSolver: Placement.BasisActorIndex=%d out of range [0,%d); falling back to World basis."),
+					Idx, Shot.Targets.Num());
+			}
 			return FQuat::Identity;
 		}
 
@@ -46,6 +49,7 @@ namespace ComposableCameraSystem::ShotSolver
 			return OutBasis;
 		}
 
+		if (bLogWarnings)
 		{
 			static TSet<FSoftObjectPath> WarnedPaths;
 			const FSoftObjectPath Path = Shot.Targets[Idx].Target.Actor.ToSoftObjectPath();
@@ -185,17 +189,21 @@ namespace ComposableCameraSystem::ShotSolver
 		float TanHalfHOR,
 		float AspectRatio,
 		const FRotator& AssumedRot,
-		FVector& OutCamPos)
+		FVector& OutCamPos,
+		bool bLogWarnings)
 	{
 		if (Distance < 1.f)
 		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("ShotSolver: AnchorAtScreen Distance=%.4f below 1cm floor; skipping pose update."),
-				Distance);
+			if (bLogWarnings)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("ShotSolver: AnchorAtScreen Distance=%.4f below 1cm floor; skipping pose update."),
+					Distance);
+			}
 			return false;
 		}
 
-		if (ClampAuthoredScreenPosition(ScreenPos))
+		if (ClampAuthoredScreenPosition(ScreenPos) && bLogWarnings)
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("ShotSolver: AnchorAtScreen ScreenPosition clamped to %.2f; authored value was outside the frustum-safe envelope."),
@@ -243,18 +251,22 @@ namespace ComposableCameraSystem::ShotSolver
 		float AspectRatio,
 		const FRotator& InitialAssumedRot,
 		FVector& OutCamPos,
-		FRotator& OutCamRot)
+		FRotator& OutCamRot,
+		bool bLogWarnings)
 	{
 		if ((PlacementAnchorPos - AimAnchorPos).IsNearlyZero())
 		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("ShotSolver: AnchorAtScreen with PlacementAnchor == AimAnchor "
-				     "is degenerate on the first-frame seed; skipping pose update. "
-				     "Switch to AnchorOrbit for single-anchor framing."));
+			if (bLogWarnings)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("ShotSolver: AnchorAtScreen with PlacementAnchor == AimAnchor "
+					     "is degenerate on the first-frame seed; skipping pose update. "
+					     "Switch to AnchorOrbit for single-anchor framing."));
+			}
 			return false;
 		}
 
-		if (ClampAuthoredScreenPosition(PlacementScreenPos))
+		if (ClampAuthoredScreenPosition(PlacementScreenPos) && bLogWarnings)
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("ShotSolver: AnchorAtScreen ScreenPosition clamped to %.2f; authored value was outside the frustum-safe envelope."),
@@ -275,7 +287,7 @@ namespace ComposableCameraSystem::ShotSolver
 			if (!SolveAnchorAtScreenPos(
 					PlacementAnchorPos, PlacementScreenPos,
 					Distance, TanHalfHOR, AspectRatio,
-					AssumedRot, CandidatePos))
+					AssumedRot, CandidatePos, bLogWarnings))
 			{
 				return false;
 			}
@@ -323,7 +335,8 @@ namespace ComposableCameraSystem::ShotSolver
 		float EffectiveDistance,
 		float TanHalfHOR,
 		float AspectRatio,
-		FVector& OutCamPos)
+		FVector& OutCamPos,
+		bool bLogWarnings)
 	{
 		const FShotPlacement& P = Shot.Placement;
 		switch (P.Mode)
@@ -333,11 +346,14 @@ namespace ComposableCameraSystem::ShotSolver
 				FVector AnchorPos;
 				if (!P.PlacementAnchor.ResolveWorldPosition(Shot.Targets, AnchorPos))
 				{
-					UE_LOG(LogComposableCameraSystem, Warning,
-						TEXT("ShotSolver: Placement.PlacementAnchor unresolvable; skipping pose update."));
+					if (bLogWarnings)
+					{
+						UE_LOG(LogComposableCameraSystem, Warning,
+							TEXT("ShotSolver: Placement.PlacementAnchor unresolvable; skipping pose update."));
+					}
 					return false;
 				}
-				const FQuat BasisQuat = ResolvePlacementBasis(Shot);
+				const FQuat BasisQuat = ResolvePlacementBasis(Shot, bLogWarnings);
 				const float SafeDistance = FMath::Max(EffectiveDistance, 1.f);
 				OutCamPos = SolveAnchorOrbitPosition(
 					AnchorPos, BasisQuat, SafeDistance,
@@ -367,7 +383,8 @@ namespace ComposableCameraSystem::ShotSolver
 		float EffectiveRollDeg,
 		float TanHalfHOR,
 		float AspectRatio,
-		FRotator& OutRot)
+		FRotator& OutRot,
+		bool bLogWarnings)
 	{
 		const FShotAim& A = Shot.Aim;
 
@@ -380,8 +397,11 @@ namespace ComposableCameraSystem::ShotSolver
 		FVector AimAnchorPos;
 		if (!A.AimAnchor.ResolveWorldPosition(Shot.Targets, AimAnchorPos))
 		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("ShotSolver: Aim.AimAnchor unresolvable; skipping pose update."));
+			if (bLogWarnings)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("ShotSolver: Aim.AimAnchor unresolvable; skipping pose update."));
+			}
 			return false;
 		}
 
@@ -632,8 +652,11 @@ namespace ComposableCameraSystem::ShotSolver
 			FVector PlacementAnchorPos;
 			if (!Shot.Placement.PlacementAnchor.ResolveWorldPosition(Shot.Targets, PlacementAnchorPos))
 			{
-				UE_LOG(LogComposableCameraSystem, Warning,
-					TEXT("ShotSolver: Placement.PlacementAnchor unresolvable; skipping pose update."));
+				if (Context.bLogWarnings)
+				{
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("ShotSolver: Placement.PlacementAnchor unresolvable; skipping pose update."));
+				}
 				return R;
 			}
 			const float SafeDistance = EffectiveDistance;
@@ -655,17 +678,23 @@ namespace ComposableCameraSystem::ShotSolver
 					FVector AimAnchorPosForSeed;
 					if (!Shot.Aim.AimAnchor.ResolveWorldPosition(Shot.Targets, AimAnchorPosForSeed))
 					{
-						UE_LOG(LogComposableCameraSystem, Warning,
-							TEXT("ShotSolver: Aim.AimAnchor unresolvable; skipping pose update."));
+						if (Context.bLogWarnings)
+						{
+							UE_LOG(LogComposableCameraSystem, Warning,
+								TEXT("ShotSolver: Aim.AimAnchor unresolvable; skipping pose update."));
+						}
 						return R;
 					}
 					const FVector A2P = PlacementAnchorPos - AimAnchorPosForSeed;
 					if (A2P.IsNearlyZero())
 					{
-						UE_LOG(LogComposableCameraSystem, Warning,
-							TEXT("ShotSolver: AnchorAtScreen with PlacementAnchor == AimAnchor "
-							     "is degenerate on the first-frame seed; skipping pose update. "
-							     "Switch to AnchorOrbit for single-anchor framing."));
+						if (Context.bLogWarnings)
+						{
+							UE_LOG(LogComposableCameraSystem, Warning,
+								TEXT("ShotSolver: AnchorAtScreen with PlacementAnchor == AimAnchor "
+								     "is degenerate on the first-frame seed; skipping pose update. "
+								     "Switch to AnchorOrbit for single-anchor framing."));
+						}
 						return R;
 					}
 					const FVector InitForward = (-A2P).GetSafeNormal();
@@ -678,7 +707,8 @@ namespace ComposableCameraSystem::ShotSolver
 							SafeDistance, EffectiveRoll,
 							TanHalfHOR, Context.ViewportAspectRatio,
 							AssumedRot,
-							R.CameraPosition, R.CameraRotation))
+							R.CameraPosition, R.CameraRotation,
+							Context.bLogWarnings))
 					{
 						return R;
 					}
@@ -692,7 +722,8 @@ namespace ComposableCameraSystem::ShotSolver
 						PlacementAnchorPos, EffectivePlacementScreen,
 						SafeDistance, TanHalfHOR, Context.ViewportAspectRatio,
 						AssumedRot,
-						R.CameraPosition))
+						R.CameraPosition,
+						Context.bLogWarnings))
 				{
 					return R;
 				}
@@ -705,7 +736,7 @@ namespace ComposableCameraSystem::ShotSolver
 				{
 					if (!SolveAim(Shot, R.CameraPosition, EffectiveAimScreen,
 							EffectiveRoll, TanHalfHOR, Context.ViewportAspectRatio,
-							R.CameraRotation))
+							R.CameraRotation, Context.bLogWarnings))
 					{
 						return R;
 					}
@@ -715,13 +746,14 @@ namespace ComposableCameraSystem::ShotSolver
 		else
 		{
 			if (!SolvePlacement(Shot, EffectiveDistance,
-					TanHalfHOR, Context.ViewportAspectRatio, R.CameraPosition))
+					TanHalfHOR, Context.ViewportAspectRatio, R.CameraPosition,
+					Context.bLogWarnings))
 			{
 				return R;
 			}
 			if (!SolveAim(Shot, R.CameraPosition, EffectiveAimScreen,
 					EffectiveRoll, TanHalfHOR, Context.ViewportAspectRatio,
-					R.CameraRotation))
+					R.CameraRotation, Context.bLogWarnings))
 			{
 				return R;
 			}

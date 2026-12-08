@@ -180,26 +180,49 @@ void UComposableCameraCameraNodeBase::AutoDeclareSubobjectPins(
 		{
 			continue;
 		}
-		if (!Property->HasAnyPropertyFlags(CPF_InstancedReference))
+
+		if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property))
 		{
+			if (!Property->HasAnyPropertyFlags(CPF_InstancedReference))
+			{
+				continue;
+			}
+			const UObject* Subobject = ObjProp->GetObjectPropertyValue(
+				ObjProp->ContainerPtrToValuePtr<void>(this));
+			DeclareSubobjectPins(Property->GetFName(), Subobject, OutPins);
 			continue;
 		}
 
-		const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property);
-		if (!ObjProp)
+		if (const FStructProperty* StructProp = CastField<FStructProperty>(Property))
 		{
-			continue;
+			if (!Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference) || !StructProp->Struct)
+			{
+				continue;
+			}
+			const void* StructMemory = StructProp->ContainerPtrToValuePtr<void>(this);
+			const FString StructPrefix = Property->GetName() + TEXT(".");
+			for (TFieldIterator<FProperty> InnerIt(StructProp->Struct); InnerIt; ++InnerIt)
+			{
+				const FProperty* InnerProp = *InnerIt;
+				if (!InnerProp || !InnerProp->HasAnyPropertyFlags(CPF_Edit)
+					|| !InnerProp->HasAnyPropertyFlags(CPF_InstancedReference))
+				{
+					continue;
+				}
+				if (const FObjectPropertyBase* InnerObjProp = CastField<FObjectPropertyBase>(InnerProp))
+				{
+					const UObject* Subobject = InnerObjProp->GetObjectPropertyValue(
+						InnerObjProp->ContainerPtrToValuePtr<void>(StructMemory));
+					DeclareSubobjectPins(FName(*(StructPrefix + InnerProp->GetName())), Subobject, OutPins);
+				}
+			}
 		}
-
-		const UObject* Subobject = ObjProp->GetObjectPropertyValue(
-			ObjProp->ContainerPtrToValuePtr<void>(this));
-
-		DeclareSubobjectPins(Property->GetFName(), Subobject, OutPins);
 	}
 }
 
 void UComposableCameraCameraNodeBase::AutoApplySubobjectPinValues()
 {
+	CachedActiveSubobjectPinBindings.Reset();
 	if (!RuntimeDataBlock)
 	{
 		return;
@@ -212,32 +235,56 @@ void UComposableCameraCameraNodeBase::AutoApplySubobjectPinValues()
 		{
 			continue;
 		}
-		if (!Property->HasAnyPropertyFlags(CPF_InstancedReference))
-		{
-			continue;
-		}
 #if WITH_EDITOR
 		// The whole trial subobject owns its edited children during cache refresh.
 		if (bLiveEditValuesApplied && HasLiveEditProperty(Property->GetFName())) continue;
 #endif
-		if (ModifierOverrideFieldOffsets.Contains(Property->GetOffset_ForInternal()))
-		{
-			// Whole-subobject modifier overrides own their authored values. Do not
-			// apply subobject pin defaults / wires before OnInitialize builds its
-			// typed runtime helper from this object.
-			continue;
-		}
-
-		FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property);
-		if (!ObjProp)
+		const int32 TopOffset = Property->GetOffset_ForInternal();
+		if (ModifierOverrideFieldOffsets.Contains(TopOffset))
 		{
 			continue;
 		}
 
-		UObject* Subobject = ObjProp->GetObjectPropertyValue(
-			ObjProp->ContainerPtrToValuePtr<void>(this));
+		if (FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property))
+		{
+			if (!Property->HasAnyPropertyFlags(CPF_InstancedReference))
+			{
+				continue;
+			}
+			UObject* Subobject = ObjProp->GetObjectPropertyValue(
+				ObjProp->ContainerPtrToValuePtr<void>(this));
+			ApplySubobjectPinValuesAndCache(Property->GetFName(), Property->GetFName(), TopOffset, Subobject);
+			continue;
+		}
 
-		ApplySubobjectPinValues(Property->GetFName(), Subobject);
+		if (FStructProperty* StructProp = CastField<FStructProperty>(Property))
+		{
+			if (!Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference) || !StructProp->Struct)
+			{
+				continue;
+			}
+			void* StructMemory = StructProp->ContainerPtrToValuePtr<void>(this);
+			const FString StructPrefix = Property->GetName() + TEXT(".");
+			for (TFieldIterator<FProperty> InnerIt(StructProp->Struct); InnerIt; ++InnerIt)
+			{
+				FProperty* InnerProp = *InnerIt;
+				if (!InnerProp || !InnerProp->HasAnyPropertyFlags(CPF_Edit)
+					|| !InnerProp->HasAnyPropertyFlags(CPF_InstancedReference))
+				{
+					continue;
+				}
+				if (FObjectPropertyBase* InnerObjProp = CastField<FObjectPropertyBase>(InnerProp))
+				{
+					UObject* Subobject = InnerObjProp->GetObjectPropertyValue(
+						InnerObjProp->ContainerPtrToValuePtr<void>(StructMemory));
+					ApplySubobjectPinValuesAndCache(
+						FName(*(StructPrefix + InnerProp->GetName())),
+						Property->GetFName(),
+						TopOffset,
+						Subobject);
+				}
+			}
+		}
 	}
 }
 
@@ -1041,6 +1088,15 @@ void UComposableCameraCameraNodeBase::ApplySubobjectPinValues(
 	FName SubobjectPropertyName,
 	UObject* Subobject)
 {
+	ApplySubobjectPinValuesAndCache(SubobjectPropertyName, SubobjectPropertyName, INDEX_NONE, Subobject);
+}
+
+void UComposableCameraCameraNodeBase::ApplySubobjectPinValuesAndCache(
+	FName SubobjectPropertyName,
+	FName TopLevelPropertyName,
+	int32 TopLevelPropertyOffset,
+	UObject* Subobject)
+{
 	if (!Subobject || !RuntimeDataBlock)
 	{
 		return;
@@ -1072,13 +1128,76 @@ void UComposableCameraCameraNodeBase::ApplySubobjectPinValues(
 		}
 
 		const FName CompoundPinName(*(SubobjectPrefix + Property->GetName()));
+		int32 ResolvedOffset = INDEX_NONE;
+		if (!RuntimeDataBlock->ResolveInputPinOffset(RuntimeNodeIndex, CompoundPinName, ResolvedOffset))
+		{
+			continue;
+		}
+
+		FCachedSubobjectPinBinding& Cached = CachedActiveSubobjectPinBindings.AddDefaulted_GetRef();
+		Cached.Subobject = Subobject;
+		Cached.Property = Property;
+		Cached.TopLevelPropertyOffset = TopLevelPropertyOffset;
+		Cached.TopLevelPropertyName = TopLevelPropertyName;
+		Cached.PinName = CompoundPinName;
+		Cached.PinType = PinType;
+		Cached.StructType = StructType;
+	}
+
+	if (!CachedActiveSubobjectPinBindings.IsEmpty())
+	{
+		ResolveCachedSubobjectPins();
+	}
+}
+
+void UComposableCameraCameraNodeBase::ResolveCachedSubobjectPins()
+{
+	if (!RuntimeDataBlock || CachedActiveSubobjectPinBindings.IsEmpty())
+	{
+		return;
+	}
+
+	for (const FCachedSubobjectPinBinding& Binding : CachedActiveSubobjectPinBindings)
+	{
+		UObject* Subobject = Binding.Subobject.Get();
+		FProperty* Property = Binding.Property;
+		if (!IsValid(Subobject) || !Property)
+		{
+			continue;
+		}
+#if WITH_EDITOR
+		if (bLiveEditValuesApplied && !Binding.TopLevelPropertyName.IsNone()
+			&& HasLiveEditProperty(Binding.TopLevelPropertyName))
+		{
+			continue;
+		}
+#endif
+		if (Binding.TopLevelPropertyOffset != INDEX_NONE
+			&& ModifierOverrideFieldOffsets.Contains(Binding.TopLevelPropertyOffset))
+		{
+			continue;
+		}
+
+		const FName CompoundPinName = Binding.PinName;
 		void* ValuePtr = Property->ContainerPtrToValuePtr<void>(Subobject);
 
-		// Type-dispatch: read from the data block and write into the subobject property.
-		switch (PinType)
+		switch (Binding.PinType)
 		{
 		case EComposableCameraPinType::Bool:
-			{ bool V; if (RuntimeDataBlock->TryResolveInputPin<bool>(RuntimeNodeIndex, CompoundPinName, V)) { *static_cast<bool*>(ValuePtr) = V; } }
+			{
+				bool V = false;
+				if (RuntimeDataBlock->TryResolveInputPin<bool>(RuntimeNodeIndex, CompoundPinName, V))
+				{
+					if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Property); BoolProp && !BoolProp->IsNativeBool())
+					{
+						BoolProp->SetPropertyValue(ValuePtr, V);
+					}
+					else
+					{
+						*static_cast<bool*>(ValuePtr) = V;
+					}
+				}
+			}
 			break;
 		case EComposableCameraPinType::Int32:
 			{ int32 V; if (RuntimeDataBlock->TryResolveInputPin<int32>(RuntimeNodeIndex, CompoundPinName, V)) { *static_cast<int32*>(ValuePtr) = V; } }

@@ -30,17 +30,22 @@ public:
 	float Pitch { 0.f };
 
 	// Rotate action to read user input from.
-	UPROPERTY(EditAnywhere, Category = "Action")
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Action")
 	TObjectPtr<UInputAction> RotateAction { nullptr };
 
 	// Interpolator for pitch rotation. If not specified, will use InterpTo.
-	UPROPERTY(EditAnywhere, Instanced, Category = "Action")
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Instanced, Category = "Action")
 	TObjectPtr<UComposableCameraInterpolatorBase> Interpolator { nullptr };
 
 	// The speed of InterpTo when not specifying Interpolator. 
-	UPROPERTY(EditAnywhere, Category = "Action", meta = (EditCondition = "Interpolator == nullptr", EditConditionHides))
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Action", meta = (EditCondition = "Interpolator == nullptr", EditConditionHides))
 	float InterpSpeed { 1.f };
 
 private:
-	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<double>>> Interp_T;
+	struct FPerCameraInterpState
+	{
+		TWeakObjectPtr<UComposableCameraInstance> Camera;
+		TUniquePtr<TCameraInterpolator<TValueTypeWrapper<double>>> Interp;
+	};
+	TArray<FPerCameraInterpState, TInlineAllocator<2>> CameraInterps;
 };

@@ -49,6 +49,7 @@ public:
 	virtual void BuildObjectBindingContextMenu(FMenuBuilder& Menu, const TArray<FGuid>& Bindings, const UClass* Class) override;
 	virtual TSharedPtr<SWidget> BuildOutlinerEditWidget(const FGuid& Binding, UMovieSceneTrack* Track, const FBuildEditWidgetParams& Params) override;
 	virtual void Tick(float DeltaTime) override;
+	virtual void OnRelease() override;
 private:
 	struct FManagedCutState
 	{
@@ -57,9 +58,11 @@ private:
 		TRange<FFrameNumber> ActivationRange;
 		TRange<FFrameNumber> CutRange;
 	};
+	void UnbindSequencerDelegates();
 	void CacheManagedCuts();
 	void InitializeBindingNames();
 	void OnDataChanged(EMovieSceneDataChangeType Change);
+	void OnSequenceActivated(FMovieSceneSequenceIDRef SequenceID);
 	FDelegateHandle DataChangedHandle;
 	FDelegateHandle SequenceActivatedHandle;
 	bool bSynchronizing = false;

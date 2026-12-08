@@ -10,6 +10,7 @@
 
 class AActor;
 class UCurveFloat;
+class USkeletalMeshComponent;
 
 /**
  * Which authored quantity the node drives. The other is solved from the
@@ -230,6 +231,12 @@ private:
 	/** Cleared in OnInitialize; set true once the initial state has been
 	 *  captured. Re-activation resets via OnInitialize. */
 	bool bHasCapturedInitialState { false };
+	bool bHasWarnedMissingPivot { false };
+	bool bHasWarnedNearTarget { false };
+
+	mutable TWeakObjectPtr<USkeletalMeshComponent> CachedSkeletalMesh;
+	mutable TWeakObjectPtr<AActor> CachedPivotActor;
+	mutable FName CachedBoneName;
 
 	/** Resolve the target world location from the selected actor source +
 	 *  BoneName / PivotZOffset. Returns false when no actor resolves. */

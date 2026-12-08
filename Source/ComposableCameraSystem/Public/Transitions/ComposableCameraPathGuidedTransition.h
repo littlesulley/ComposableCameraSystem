@@ -90,6 +90,8 @@ private:
 	UPROPERTY()
 	TObjectPtr<UComposableCameraInertializedTransition> ExitTransition { nullptr };
 
+	bool bExitTransitionArmed = false;
+
 	/** Pure non-Actor spline curves + world transform used in Auto mode (zero SpawnActor / USplineComponent). */
 	FSplineCurves InternalSplineCurves;
 	FTransform InternalSplineTransform = FTransform::Identity;

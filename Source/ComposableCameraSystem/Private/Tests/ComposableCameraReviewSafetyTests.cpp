@@ -1,5 +1,7 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 #include "AsyncActions/AsyncPlayCutsceneSequence.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
@@ -11,11 +13,11 @@
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "Tests/ComposableCameraTestObjects.h"
 #include "UObject/UnrealType.h"
 #include "Utils/ComposableCameraProjectSettings.h"
 
-#if WITH_DEV_AUTOMATION_TESTS
 namespace ComposableCameraReviewSafetyTests
 {
 struct FWorldScope
@@ -168,6 +170,13 @@ bool FComposableCameraCutsceneOwnershipTest::RunTest(const FString& Parameters)
 	auto* PC = Scope.World->SpawnActor<APlayerController>();
 	auto* PCM = Scope.World->SpawnActor<AComposableCameraPlayerCameraManager>();
 	PC->PlayerCameraManager = PCM;
+	ON_SCOPE_EXIT
+	{
+		if (PC)
+		{
+			PC->PlayerCameraManager = nullptr;
+		}
+	};
 	PCM->InitializeFor(PC);
 	auto* Stack = PCM->GetContextStack();
 	UTEST_NOT_NULL("PCM stack exists", Stack);

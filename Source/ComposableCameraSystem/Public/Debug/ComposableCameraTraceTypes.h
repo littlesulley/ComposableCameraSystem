@@ -139,6 +139,9 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationTraceFrame
 	EComposableCameraTraceProjectionStatus ProjectionStatus = EComposableCameraTraceProjectionStatus::None;
 	FName CameraTypeAssetName = NAME_None;
 	FName ContextName = NAME_None;
+	int32 ContextStackDepth = 0;
+	FName TransitionName = NAME_None;
+	float TransitionBlendWeight = -1.0f;
 	FComposableCameraTracePose CCSPose;
 	TArray<FComposableCameraDebugPrimitive> Primitives;
 };

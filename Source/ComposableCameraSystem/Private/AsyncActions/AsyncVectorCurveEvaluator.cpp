@@ -2,25 +2,39 @@
 
 #include "AsyncActions/AsyncVectorCurveEvaluator.h"
 
+#include "Engine/Engine.h"
+#include "Engine/World.h"
+
 void UAsyncVectorCurveEvaluator::Tick(float DeltaTime)
 {
-	if (!Curve)
+	if (bHadWorldContext && (!CachedWorld.IsValid() || CachedWorld->bIsTearingDown))
 	{
+		bShouldTick = false;
+		SetReadyToDestroy();
+		return;
+	}
+	if (!Curve || !FMath::IsFinite(Duration) || Duration <= 0.f)
+	{
+		if (Curve && FMath::IsFinite(Duration) && Duration == 0.f)
+		{
+			OnTick.Broadcast(Curve->GetVectorValue(0.f));
+		}
+		bShouldTick = false;
 		OnComplete.Broadcast();
 		SetReadyToDestroy();
-		bShouldTick = false;
 		return;
 	}
 	
-	ElapsedTime = FMath::Clamp(ElapsedTime + DeltaTime, 0.f, Duration);
-	FVector Value = Curve->GetVectorValue(ElapsedTime);
+	const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(DeltaTime, 0.f) : 0.f;
+	ElapsedTime = FMath::Clamp(ElapsedTime + SafeDeltaTime, 0.f, Duration);
+	const FVector Value = Curve->GetVectorValue(ElapsedTime);
 	OnTick.Broadcast(Value);
 
 	if (ElapsedTime >= Duration)
 	{
+		bShouldTick = false;
 		OnComplete.Broadcast();
 		SetReadyToDestroy();
-		bShouldTick = false;
 	}
 }
 
@@ -31,16 +45,11 @@ TStatId UAsyncVectorCurveEvaluator::GetStatId() const
 
 bool UAsyncVectorCurveEvaluator::IsTickable() const
 {
-	// FTickableGameObject ticks every registered object including the CDO and
-	// archetype templates. Without these guards the CDO would enter Tick with
-	// Curve == nullptr, fire OnComplete on whatever delegates the CDO has and
-	// call SetReadyToDestroy on a class default. Undefined behaviour.
-	// bShouldTick is also gated false until the factory has finished assigning
-	// Curve / Duration so a partially-initialised instance is never ticked.
 	return bShouldTick
 		&& !IsTemplate()
 		&& !HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed)
-		&& !IsUnreachable();
+		&& !IsUnreachable()
+		&& (!bHadWorldContext || (CachedWorld.IsValid() && !CachedWorld->IsPaused() && !CachedWorld->bIsTearingDown));
 }
 
 UAsyncVectorCurveEvaluator* UAsyncVectorCurveEvaluator::AsyncVectorCurveEvaluator(UObject* WorldContextObject,
@@ -48,6 +57,8 @@ UAsyncVectorCurveEvaluator* UAsyncVectorCurveEvaluator::AsyncVectorCurveEvaluato
 {
 	UAsyncVectorCurveEvaluator* Action = NewObject<UAsyncVectorCurveEvaluator>();
 
+	Action->CachedWorld = GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr;
+	Action->bHadWorldContext = Action->CachedWorld.IsValid();
 	Action->RegisterWithGameInstance(WorldContextObject);
 	Action->Curve = Curve;
 	Action->Duration = Duration;

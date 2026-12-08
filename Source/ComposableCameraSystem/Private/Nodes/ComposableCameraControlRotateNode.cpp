@@ -70,39 +70,83 @@ void UComposableCameraControlRotateNode::OnTickNode_Implementation(
 		RotationInputActorSource, RotationInputActor.Get(), GetOwningPlayerCameraManager(), this);
 	EnsureInputBinding(EffectiveRotationInputActor);
 
-	FVector2D CameraRotationInputForThisFrame {};
+	FVector2D RawInput {};
 
 	if (UEnhancedInputComponent* EIC = CachedInputComponent.Get();
 		EIC && IsValid(RotateAction))
 	{
-		CameraRotationInputForThisFrame = EIC->GetBoundActionValue(RotateAction).Get<FVector2D>();
+		RawInput = EIC->GetBoundActionValue(RotateAction).Get<FVector2D>();
+	}
 
-		if (bInvertPitch)
+	ApplyRotationInput(DeltaTime, RawInput, CurrentCameraPose, OutCameraPose);
+}
+
+void UComposableCameraControlRotateNode::ApplyRotationInput(
+	float DeltaTime,
+	FVector2D RawInput,
+	const FComposableCameraPose& CurrentCameraPose,
+	FComposableCameraPose& OutCameraPose)
+{
+	OutCameraPose = CurrentCameraPose;
+	FVector2D CameraRotationInputForThisFrame = RawInput;
+
+	const double SafeDeadZone = FMath::Clamp(static_cast<double>(FMath::IsFinite(InputDeadZone) ? InputDeadZone : 0.f), 0.0, 0.95);
+	if (SafeDeadZone > 0.0)
+	{
+		const double Mag = CameraRotationInputForThisFrame.Length();
+		if (Mag <= SafeDeadZone)
 		{
-			CameraRotationInputForThisFrame.Y = -CameraRotationInputForThisFrame.Y;
+			CameraRotationInputForThisFrame = FVector2D::ZeroVector;
+		}
+		else
+		{
+			const double RescaledMag = (Mag - SafeDeadZone) / (1.0 - SafeDeadZone);
+			CameraRotationInputForThisFrame = (CameraRotationInputForThisFrame / Mag) * RescaledMag;
 		}
 	}
 
-	// Apply speed.
-	CameraRotationInputForThisFrame.X = CameraRotationInputForThisFrame.X * HorizontalSpeed;
-	CameraRotationInputForThisFrame.Y = CameraRotationInputForThisFrame.Y * VerticalSpeed;
+	const double SafeExponent = FMath::Clamp(static_cast<double>(FMath::IsFinite(ResponseExponent) ? ResponseExponent : 1.f), 0.1, 5.0);
+	if (!FMath::IsNearlyEqual(SafeExponent, 1.0))
+	{
+		const double Mag = CameraRotationInputForThisFrame.Length();
+		if (Mag > UE_DOUBLE_SMALL_NUMBER)
+		{
+			CameraRotationInputForThisFrame = (CameraRotationInputForThisFrame / Mag) * FMath::Pow(Mag, SafeExponent);
+		}
+	}
 
-	// Apply acceleration and deceleration.
+	if (bInvertPitch)
+	{
+		CameraRotationInputForThisFrame.Y = -CameraRotationInputForThisFrame.Y;
+	}
+
+	const double SafeAimScale = FMath::Clamp(static_cast<double>(FMath::IsFinite(AimAssistSlowdown) ? AimAssistSlowdown : 1.f), 0.0, 2.0);
+	// Apply speed (normalized rate: 1.0 = 60 deg/s when bScaleByDeltaTime is true) and aim-assist slowdown.
+	CameraRotationInputForThisFrame.X = CameraRotationInputForThisFrame.X * HorizontalSpeed * SafeAimScale;
+	CameraRotationInputForThisFrame.Y = CameraRotationInputForThisFrame.Y * VerticalSpeed * SafeAimScale;
+
+	// Apply acceleration and deceleration in frame-rate-independent rate space.
 	ApplyAcceleration(DeltaTime, HorizontalDamping, CameraRotationInputForThisFrame.X, LastFrameCameraRotationInput.X);
 	ApplyAcceleration(DeltaTime, VerticalDamping, CameraRotationInputForThisFrame.Y, LastFrameCameraRotationInput.Y);
-
-	// Write into OutCameraPose
-	FQuat CurrentCameraRotation = CurrentCameraPose.Rotation.Quaternion();
-	FQuat LocalRotationPitch = FRotator(CameraRotationInputForThisFrame.Y, 0, 0).Quaternion();
-	FQuat WorldRotationYaw = FRotator(0,  CameraRotationInputForThisFrame.X, 0).Quaternion();
-	
-	FQuat NewCameraRotation = WorldRotationYaw * CurrentCameraRotation * LocalRotationPitch;
-	OutCameraPose.Rotation = NewCameraRotation.GetNormalized().Rotator();
-	
-	// Write rotation input to output pin for downstream nodes.
-	SetOutputPinValue<FVector2D>("CameraRotationInput", CameraRotationInputForThisFrame);
-	
 	LastFrameCameraRotationInput = CameraRotationInputForThisFrame;
+
+	const double FrameScale = bScaleByDeltaTime ? (static_cast<double>(FMath::Max(0.f, DeltaTime)) * 60.0) : 1.0;
+	const double DeltaYaw = CameraRotationInputForThisFrame.X * FrameScale;
+	const double DeltaPitch = CameraRotationInputForThisFrame.Y * FrameScale;
+
+	// Horizon-stabilized Euler integration: accumulate world Yaw and local Pitch
+	// with [-89.9, 89.9] pole clamping so looking past zenith/nadir never flips
+	// Yaw and Roll by 180 degrees.
+	const double NewPitch = FMath::Clamp(
+		FRotator::NormalizeAxis(CurrentCameraPose.Rotation.Pitch) + DeltaPitch,
+		-89.9,
+		89.9);
+	const double NewYaw = FRotator::NormalizeAxis(CurrentCameraPose.Rotation.Yaw + DeltaYaw);
+	const double PreservedRoll = FRotator::NormalizeAxis(CurrentCameraPose.Rotation.Roll);
+	OutCameraPose.Rotation = FRotator(NewPitch, NewYaw, PreservedRoll);
+
+	// Write per-frame rotation delta to output pin for downstream nodes.
+	SetOutputPinValue<FVector2D>("CameraRotationInput", FVector2D(DeltaYaw, DeltaPitch));
 }
 
 void UComposableCameraControlRotateNode::GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const
@@ -202,6 +246,71 @@ void UComposableCameraControlRotateNode::GetPinDeclarations_Implementation(TArra
 
 	{
 		FComposableCameraNodePinDeclaration PinDecl;
+		PinDecl.PinName = TEXT("bScaleByDeltaTime");
+		PinDecl.DisplayName = NSLOCTEXT("UComposableCameraControlRotateNode", "bScaleByDeltaTime", "Scale By Delta Time");
+		PinDecl.Direction = EComposableCameraPinDirection::Input;
+		PinDecl.PinType = EComposableCameraPinType::Bool;
+		PinDecl.bRequired = false;
+		PinDecl.bDefaultAsPin = false;
+		PinDecl.DefaultValueString = bScaleByDeltaTime ? TEXT("true") : TEXT("false");
+		PinDecl.Tooltip = NSLOCTEXT("UComposableCameraControlRotateNode", "bScaleByDeltaTimeTip", "Scale rotation rate by DeltaTime * 60 (1.0 = 60 deg/s) for frame-rate-independent gamepad/rate input.");
+		OutPins.Add(PinDecl);
+	}
+
+	{
+		FComposableCameraNodePinDeclaration PinDecl;
+		PinDecl.PinName = TEXT("InputDeadZone");
+		PinDecl.DisplayName = NSLOCTEXT("UComposableCameraControlRotateNode", "InputDeadZone", "Input Dead Zone");
+		PinDecl.Direction = EComposableCameraPinDirection::Input;
+		PinDecl.PinType = EComposableCameraPinType::Float;
+		PinDecl.bRequired = false;
+		PinDecl.bDefaultAsPin = false;
+		PinDecl.DefaultValueString = FString::SanitizeFloat(InputDeadZone);
+		PinDecl.Tooltip = NSLOCTEXT("UComposableCameraControlRotateNode", "InputDeadZoneTip", "Radial dead zone [0..0.95] with smooth rescaling.");
+		OutPins.Add(PinDecl);
+	}
+
+	{
+		FComposableCameraNodePinDeclaration PinDecl;
+		PinDecl.PinName = TEXT("ResponseExponent");
+		PinDecl.DisplayName = NSLOCTEXT("UComposableCameraControlRotateNode", "ResponseExponent", "Response Exponent");
+		PinDecl.Direction = EComposableCameraPinDirection::Input;
+		PinDecl.PinType = EComposableCameraPinType::Float;
+		PinDecl.bRequired = false;
+		PinDecl.bDefaultAsPin = false;
+		PinDecl.DefaultValueString = FString::SanitizeFloat(ResponseExponent);
+		PinDecl.Tooltip = NSLOCTEXT("UComposableCameraControlRotateNode", "ResponseExponentTip", "Power curve exponent applied to normalized stick magnitude (1.0 = linear).");
+		OutPins.Add(PinDecl);
+	}
+
+	{
+		FComposableCameraNodePinDeclaration PinDecl;
+		PinDecl.PinName = TEXT("TurnAroundDampingMultiplier");
+		PinDecl.DisplayName = NSLOCTEXT("UComposableCameraControlRotateNode", "TurnAroundDampingMultiplier", "Turn Around Damping Multiplier");
+		PinDecl.Direction = EComposableCameraPinDirection::Input;
+		PinDecl.PinType = EComposableCameraPinType::Float;
+		PinDecl.bRequired = false;
+		PinDecl.bDefaultAsPin = false;
+		PinDecl.DefaultValueString = FString::SanitizeFloat(TurnAroundDampingMultiplier);
+		PinDecl.Tooltip = NSLOCTEXT("UComposableCameraControlRotateNode", "TurnAroundDampingMultiplierTip", "Damping time multiplier when input reverses sign (< 1.0 gives snappier turn-around).");
+		OutPins.Add(PinDecl);
+	}
+
+	{
+		FComposableCameraNodePinDeclaration PinDecl;
+		PinDecl.PinName = TEXT("AimAssistSlowdown");
+		PinDecl.DisplayName = NSLOCTEXT("UComposableCameraControlRotateNode", "AimAssistSlowdown", "Aim Assist Slowdown");
+		PinDecl.Direction = EComposableCameraPinDirection::Input;
+		PinDecl.PinType = EComposableCameraPinType::Float;
+		PinDecl.bRequired = false;
+		PinDecl.bDefaultAsPin = false;
+		PinDecl.DefaultValueString = FString::SanitizeFloat(AimAssistSlowdown);
+		PinDecl.Tooltip = NSLOCTEXT("UComposableCameraControlRotateNode", "AimAssistSlowdownTip", "Dynamic rotation rate multiplier (1.0 = normal speed, < 1.0 = target friction slowdown).");
+		OutPins.Add(PinDecl);
+	}
+
+	{
+		FComposableCameraNodePinDeclaration PinDecl;
 		PinDecl.PinName = TEXT("CameraRotationInput");
 		PinDecl.DisplayName = NSLOCTEXT("UComposableCameraControlRotateNode", "CameraRotationInput", "Camera Rotation Input");
 		PinDecl.Direction = EComposableCameraPinDirection::Output;
@@ -216,9 +325,18 @@ void UComposableCameraControlRotateNode::GetPinDeclarations_Implementation(TArra
 void UComposableCameraControlRotateNode::ApplyAcceleration(float DeltaTime, const FVector2D& Damping, double& ThisFrameRotationInput,
                                                            const double& LastFrameRotationInput)
 {
-	const double DampTime = FMath::Abs(ThisFrameRotationInput) > FMath::Abs(LastFrameRotationInput)
+	double DampTime = FMath::Abs(ThisFrameRotationInput) > FMath::Abs(LastFrameRotationInput)
 			? Damping.X
 			: Damping.Y;
+
+	if (ThisFrameRotationInput * LastFrameRotationInput < -UE_DOUBLE_SMALL_NUMBER)
+	{
+		const double SafeTurnMult = FMath::Clamp(
+			static_cast<double>(FMath::IsFinite(TurnAroundDampingMultiplier) ? TurnAroundDampingMultiplier : 1.f),
+			0.05,
+			1.0);
+		DampTime *= SafeTurnMult;
+	}
 
 	double Increment = ComposableCameraSystem::SimpleExpDamp(DeltaTime, static_cast<float>(DampTime), ThisFrameRotationInput - LastFrameRotationInput);
 	ThisFrameRotationInput = LastFrameRotationInput + Increment;

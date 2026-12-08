@@ -110,6 +110,7 @@ private:
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<FRotator>>> Interpolator_T;
 
 	bool bInAutoRotate { false };
+	bool bHasWarnedZeroDirection { false };
 	float BeyondValidRangeCooldownRemaining { 0.f };
 	float InputInterruptCooldownRemaining { 0.f };
 

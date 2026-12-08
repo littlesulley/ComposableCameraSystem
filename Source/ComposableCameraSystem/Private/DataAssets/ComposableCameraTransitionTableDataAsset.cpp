@@ -1,6 +1,7 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "DataAssets/ComposableCameraTransitionTableDataAsset.h"
+#include "DataAssets/ComposableCameraTransitionDataAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Misc/PackageName.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
@@ -12,38 +13,119 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraTransitionTableDataAsset"
 
+namespace
+{
+	bool MatchesTypeAssetSlot(
+		const TSoftObjectPtr<UComposableCameraTypeAsset>& Slot,
+		const UComposableCameraTypeAsset* Candidate)
+	{
+		if (!Candidate || Slot.IsNull())
+		{
+			return false;
+		}
+		if (Slot.Get() == Candidate)
+		{
+			return true;
+		}
+		return Slot.ToSoftObjectPath() == FSoftObjectPath(Candidate);
+	}
+	int32 ScoreEndpointMatch(
+		bool bMatchAny,
+		const TSoftObjectPtr<UComposableCameraTypeAsset>& TypeSlot,
+		const FGameplayTagQuery& TagQuery,
+		const UComposableCameraTypeAsset* Candidate)
+	{
+		if (bMatchAny)
+		{
+			return 1;
+		}
+		if (!TypeSlot.IsNull())
+		{
+			if (!MatchesTypeAssetSlot(TypeSlot, Candidate))
+			{
+				return 0;
+			}
+			if (!TagQuery.IsEmpty() && !TagQuery.Matches(Candidate->CameraTags))
+			{
+				return 0;
+			}
+			return 3;
+		}
+		if (!TagQuery.IsEmpty())
+		{
+			return (Candidate && TagQuery.Matches(Candidate->CameraTags)) ? 2 : 0;
+		}
+		return 0;
+	}
+
+	FString FormatEndpointLabel(
+		bool bMatchAny,
+		const TSoftObjectPtr<UComposableCameraTypeAsset>& TypeSlot,
+		const FGameplayTagQuery& TagQuery)
+	{
+		if (bMatchAny)
+		{
+			return TEXT("*");
+		}
+		if (!TypeSlot.IsNull())
+		{
+			const FString AssetShort = FPackageName::GetShortName(TypeSlot.GetAssetName());
+			return TagQuery.IsEmpty() ? AssetShort : FString::Printf(TEXT("%s[+Tags]"), *AssetShort);
+		}
+		if (!TagQuery.IsEmpty())
+		{
+			const FString Desc = TagQuery.GetDescription();
+			return Desc.IsEmpty() ? TEXT("[TagQuery]") : FString::Printf(TEXT("[Tags: %s]"), *Desc);
+		}
+		return TEXT("(None)");
+	}
+}
+
 // ------------------------------------------------------------
 // FComposableCameraTransitionTableEntry
 // ------------------------------------------------------------
 
+UComposableCameraTransitionBase* FComposableCameraTransitionTableEntry::ResolveEntryTransition() const
+{
+	if (Transition)
+	{
+		return Transition.Get();
+	}
+	if (!TransitionPreset.IsNull())
+	{
+		if (UComposableCameraTransitionDataAsset* Preset = TransitionPreset.LoadSynchronous())
+		{
+			return Preset->Transition.Get();
+		}
+	}
+	return nullptr;
+}
+
 void FComposableCameraTransitionTableEntry::UpdateDisplayTitle()
 {
-	const bool bMissingSource = SourceTypeAsset.IsNull();
-	const bool bMissingTarget = TargetTypeAsset.IsNull();
+	const bool bMissingSource = !bMatchAnySource && SourceTypeAsset.IsNull() && SourceTagQuery.IsEmpty();
+	const bool bMissingTarget = !bMatchAnyTarget && TargetTypeAsset.IsNull() && TargetTagQuery.IsEmpty();
 
-	const FString SourceName = bMissingSource
-		? TEXT("(None)")
-		: FPackageName::GetShortName(SourceTypeAsset.GetAssetName());
+	const FString SourceName = FormatEndpointLabel(bMatchAnySource, SourceTypeAsset, SourceTagQuery);
+	const FString TargetName = FormatEndpointLabel(bMatchAnyTarget, TargetTypeAsset, TargetTagQuery);
 
-	const FString TargetName = bMissingTarget
-		? TEXT("(None)")
-		: FPackageName::GetShortName(TargetTypeAsset.GetAssetName());
+	const TCHAR* Arrow = bBidirectional ? TEXT("<->") : TEXT("->");
 
 	if (bMissingSource && bMissingTarget)
 	{
-		DisplayTitle = FString::Printf(TEXT("%s -> %s  [Source and Target are both required]"), *SourceName, *TargetName);
+		DisplayTitle = FString::Printf(TEXT("%s %s %s  [Source and Target are both required]"), *SourceName, Arrow, *TargetName);
 	}
 	else if (bMissingSource)
 	{
-		DisplayTitle = FString::Printf(TEXT("%s -> %s  [Missing Source. Entry will be ignored]"), *SourceName, *TargetName);
+		DisplayTitle = FString::Printf(TEXT("%s %s %s  [Missing Source. Entry will be ignored]"), *SourceName, Arrow, *TargetName);
 	}
 	else if (bMissingTarget)
 	{
-		DisplayTitle = FString::Printf(TEXT("%s -> %s  [Missing Target. Entry will be ignored]"), *SourceName, *TargetName);
+		DisplayTitle = FString::Printf(TEXT("%s %s %s  [Missing Target. Entry will be ignored]"), *SourceName, Arrow, *TargetName);
 	}
 	else
 	{
-		DisplayTitle = FString::Printf(TEXT("%s -> %s"), *SourceName, *TargetName);
+		DisplayTitle = FString::Printf(TEXT("%s %s %s"), *SourceName, Arrow, *TargetName);
 	}
 }
 
@@ -65,28 +147,62 @@ UComposableCameraTransitionBase* UComposableCameraTransitionTableDataAsset::Find
 	const UComposableCameraTypeAsset* Source,
 	const UComposableCameraTypeAsset* Target) const
 {
-	// Exact-match only. Both Source and Target must be non-null and match
-	// the entry's assets. First matching entry in declaration order wins.
-
-	if (!Source || !Target)
+	if (!Source && !Target)
 	{
 		return nullptr;
 	}
 
+	UComposableCameraTransitionBase* BestTransition = nullptr;
+	int32 BestScore = 0;
+
 	for (const FComposableCameraTransitionTableEntry& Entry : Entries)
 	{
-		if (!Entry.Transition)
+		if (!Entry.Transition && Entry.TransitionPreset.IsNull())
 		{
 			continue;
 		}
 
-		if (Entry.SourceTypeAsset.Get() == Source && Entry.TargetTypeAsset.Get() == Target)
+		int32 EntryScore = 0;
 		{
-			return Entry.Transition;
+			const int32 FwdSrc = ScoreEndpointMatch(Entry.bMatchAnySource, Entry.SourceTypeAsset, Entry.SourceTagQuery, Source);
+			const int32 FwdDst = ScoreEndpointMatch(Entry.bMatchAnyTarget, Entry.TargetTypeAsset, Entry.TargetTagQuery, Target);
+			if (FwdSrc > 0 && FwdDst > 0)
+			{
+				EntryScore = FwdSrc + FwdDst;
+			}
 		}
+		if (Entry.bBidirectional)
+		{
+			const int32 RevSrc = ScoreEndpointMatch(Entry.bMatchAnyTarget, Entry.TargetTypeAsset, Entry.TargetTagQuery, Source);
+			const int32 RevDst = ScoreEndpointMatch(Entry.bMatchAnySource, Entry.SourceTypeAsset, Entry.SourceTagQuery, Target);
+			if (RevSrc > 0 && RevDst > 0)
+			{
+				EntryScore = FMath::Max(EntryScore, RevSrc + RevDst);
+			}
+		}
+
+		if (EntryScore <= BestScore)
+		{
+			continue;
+		}
+
+		UComposableCameraTransitionBase* Resolved = Entry.ResolveEntryTransition();
+		if (!Resolved)
+		{
+			continue;
+		}
+
+		// Exact pair match (Score == 6) is maximal and returns immediately.
+		if (EntryScore >= 6)
+		{
+			return Resolved;
+		}
+
+		BestScore = EntryScore;
+		BestTransition = Resolved;
 	}
 
-	return nullptr;
+	return BestTransition;
 }
 
 #if WITH_EDITOR
@@ -113,39 +229,44 @@ EDataValidationResult UComposableCameraTransitionTableDataAsset::IsDataValid(FDa
 	{
 		const FComposableCameraTransitionTableEntry& Entry = Entries[Index];
 
-		if (Entry.SourceTypeAsset.IsNull())
+		if (!Entry.bMatchAnySource && Entry.SourceTypeAsset.IsNull() && Entry.SourceTagQuery.IsEmpty())
 		{
 			Context.AddError(FText::Format(
 				LOCTEXT("MissingSource",
-					"Entry [{0}] has no Source Type Asset. Both Source and Target are required."),
+					"Entry [{0}] has no Source Type Asset or SourceTagQuery. Set a Source Type Asset, author SourceTagQuery, or enable bMatchAnySource."),
 				FText::AsNumber(Index)));
 			Result = EDataValidationResult::Invalid;
 		}
 
-		if (Entry.TargetTypeAsset.IsNull())
+		if (!Entry.bMatchAnyTarget && Entry.TargetTypeAsset.IsNull() && Entry.TargetTagQuery.IsEmpty())
 		{
 			Context.AddError(FText::Format(
 				LOCTEXT("MissingTarget",
-					"Entry [{0}] has no Target Type Asset. Both Source and Target are required."),
+					"Entry [{0}] has no Target Type Asset or TargetTagQuery. Set a Target Type Asset, author TargetTagQuery, or enable bMatchAnyTarget."),
 				FText::AsNumber(Index)));
 			Result = EDataValidationResult::Invalid;
 		}
-		if (!Entry.SourceTypeAsset.IsNull())
+		if (!Entry.bMatchAnySource && !Entry.SourceTypeAsset.IsNull())
 		{
 			ComposableCameraAssetValidation::ValidateSoftAsset(Entry.SourceTypeAsset.ToSoftObjectPath(),
 				UComposableCameraTypeAsset::StaticClass(), Context, FString::Printf(TEXT("Entries[%d].SourceTypeAsset"), Index));
 		}
-		if (!Entry.TargetTypeAsset.IsNull())
+		if (!Entry.bMatchAnyTarget && !Entry.TargetTypeAsset.IsNull())
 		{
 			ComposableCameraAssetValidation::ValidateSoftAsset(Entry.TargetTypeAsset.ToSoftObjectPath(),
 				UComposableCameraTypeAsset::StaticClass(), Context, FString::Printf(TEXT("Entries[%d].TargetTypeAsset"), Index));
 		}
+		if (!Entry.TransitionPreset.IsNull())
+		{
+			ComposableCameraAssetValidation::ValidateSoftAsset(Entry.TransitionPreset.ToSoftObjectPath(),
+				UComposableCameraTransitionDataAsset::StaticClass(), Context, FString::Printf(TEXT("Entries[%d].TransitionPreset"), Index));
+		}
 
-		if (!Entry.Transition)
+		if (!Entry.Transition && Entry.TransitionPreset.IsNull())
 		{
 			Context.AddWarning(FText::Format(
 				LOCTEXT("MissingTransition",
-					"Entry [{0}] has no Transition. This entry will be skipped at runtime."),
+					"Entry [{0}] has neither inline Transition nor TransitionPreset. This entry will be skipped at runtime."),
 				FText::AsNumber(Index)));
 		}
 	}

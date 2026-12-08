@@ -185,7 +185,14 @@ namespace
 		if (!bShouldExit
 			&& (ExType & static_cast<uint8>(EComposableCameraPatchExpirationType::Condition)) != 0)
 		{
-			if (UComposableCameraPatchTypeAsset* Asset = Instance->SourcePatchAsset.Get())
+			if (IsValid(Instance->ConditionInstance))
+			{
+				if (!Instance->ConditionInstance->CanRemain(DeltaTime, UpstreamPose))
+				{
+					bShouldExit = true;
+				}
+			}
+			else if (UComposableCameraPatchTypeAsset* Asset = Instance->SourcePatchAsset.Get())
 			{
 				if (!Asset->CanRemain(DeltaTime, UpstreamPose))
 				{
@@ -280,13 +287,19 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 
 	// Build the runtime instance and pure non-Actor FComposableCameraEvaluator (zero SpawnActor).
 	UComposableCameraPatchInstance* Instance = NewObject<UComposableCameraPatchInstance>(this);
+	if (IsValid(PatchAsset->RemainCondition))
+	{
+		Instance->ConditionInstance = DuplicateObject<UComposableCameraPatchConditionBase>(
+			PatchAsset->RemainCondition, Instance);
+	}
+	AComposableCameraPlayerCameraManager* OwningPCM = GetTypedOuter<AComposableCameraPlayerCameraManager>();
 	TSharedRef<FComposableCameraEvaluator> Evaluator = MakeShared<FComposableCameraEvaluator>();
-	Evaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/Instance);
+	Evaluator->BindContext(/*InManager=*/OwningPCM, /*InContextOwner=*/Instance);
 	Evaluator->BuildFromTypeAsset(PatchAsset, ParameterBlock);
+	Evaluator->BeginPlayEvaluator();
 
-	// Keep node/action initialization PCM-independent, but release world effects
-	// when the owning context stops evaluating this Patch (for example, on suspend).
-	if (AComposableCameraPlayerCameraManager* OwningPCM = GetTypedOuter<AComposableCameraPlayerCameraManager>())
+	// Release world effects when the owning context stops evaluating this Patch (for example, on suspend).
+	if (OwningPCM)
 	{
 		OwningPCM->RegisterEvaluatorForEvaluation(Evaluator);
 	}
@@ -321,6 +334,10 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 	if (UComposableCameraDirector* OwningDirector = GetTypedOuter<UComposableCameraDirector>())
 	{
 		Instance->RunningCameraAtAdd = OwningDirector->GetRunningCamera();
+	}
+	else if (OwningPCM)
+	{
+		Instance->RunningCameraAtAdd = OwningPCM->GetRunningCamera();
 	}
 
 	// Sorted insert by (LayerIndex ascending, PushSequence ascending). Linear scan
@@ -383,7 +400,9 @@ void UComposableCameraPatchManager::ExpirePatch(
 }
 
 FComposableCameraPose UComposableCameraPatchManager::Apply(
-	float DeltaTime, const FComposableCameraPose& InputPose)
+	float DeltaTime,
+	const FComposableCameraPose& InputPose,
+	bool bDeduplicateWithinFrame)
 {
 	SCOPE_CYCLE_COUNTER(STAT_CCS_PatchManager_Apply);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_PatchManager_Apply);
@@ -401,8 +420,23 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 	// paths) yields a null camera, which matches correctly against any Patch's
 	// RunningCameraAtAdd snapshot (null ->null is "no change").
 	UComposableCameraDirector* OwningDirector = GetTypedOuter<UComposableCameraDirector>();
-	UComposableCameraInstance* CurrentRunningCamera =
-		OwningDirector ? OwningDirector->GetRunningCamera() : nullptr;
+	AComposableCameraPlayerCameraManager* OwningPCM = GetTypedOuter<AComposableCameraPlayerCameraManager>();
+	UComposableCameraInstance* CurrentRunningCamera = OwningDirector
+		? OwningDirector->GetRunningCamera()
+		: (OwningPCM ? OwningPCM->GetRunningCamera() : nullptr);
+
+	// Guard against advancing patch envelopes twice in a single render frame
+	// when a source PatchManager is traversed through both a pop-while-push
+	// RefLeaf and the resumed Director's own Apply pass.
+	// Note: manual unit tests calling Apply multiple times within the same
+	// GFrameCounter (when OwningDirector && OwningPCM are not driving a frame
+	// evaluation, or when DeltaTime == 0) still run normally; only non-zero
+	// duplicate steps on the same frame clamp EnvelopeDeltaTime to 0.
+	const uint64 CurrentFrame = GFrameCounter;
+	const float EnvelopeDeltaTime = (bDeduplicateWithinFrame && LastEnvelopeStepFrame == CurrentFrame)
+		? 0.f
+		: DeltaTime;
+	LastEnvelopeStepFrame = CurrentFrame;
 
 	// Iterate sorted ActivePatches (LayerIndex asc, PushSequence asc. See AddPatch).
 	// For each patch:
@@ -427,8 +461,8 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 			continue;
 		}
 
-		AdvancePatchEnvelope(Instance, DeltaTime);
-		CheckPatchScheduleExpiration(Instance, DeltaTime, Result, CurrentRunningCamera);
+		AdvancePatchEnvelope(Instance, EnvelopeDeltaTime);
+		CheckPatchScheduleExpiration(Instance, EnvelopeDeltaTime, Result, CurrentRunningCamera);
 
 		if (Instance->Phase == EComposableCameraPatchPhase::Expired)
 		{
@@ -438,6 +472,10 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 		if (!Evaluator.IsValid())
 		{
 			continue;
+		}
+		if (EnvelopeDeltaTime <= 0.f)
+		{
+			Evaluator->InvalidateTickCache();
 		}
 
 		FComposableCameraPose Evaluated;
@@ -548,6 +586,7 @@ void UComposableCameraPatchManager::DestroyAll()
 void UComposableCameraPatchManager::BuildDebugSnapshot(
 	TArray<FComposableCameraPatchSnapshot>& OutPatches) const
 {
+#if !UE_BUILD_SHIPPING
 	OutPatches.Reset(ActivePatches.Num());
 	for (const UComposableCameraPatchInstance* Instance : ActivePatches)
 	{
@@ -575,4 +614,7 @@ void UComposableCameraPatchManager::BuildDebugSnapshot(
 		Snap.ExpirationType        = Instance->ExpirationType;
 		Snap.bExpireOnCameraChange = Instance->bExpireOnCameraChange;
 	}
+#else
+	(void)OutPatches;
+#endif
 }

@@ -24,6 +24,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraShotSolverTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace ComposableCameraShotSolverTest
 {
 	/** Minimal test world for spawning bare AActor instances at known
@@ -1509,5 +1511,7 @@ bool FShotSolveRollDampingTest::RunTest(const FString&)
 	}
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

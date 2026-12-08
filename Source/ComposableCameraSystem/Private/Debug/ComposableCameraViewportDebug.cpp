@@ -10,13 +10,17 @@
 #include "Core/ComposableCameraEvaluationTree.h"
 #include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
+#include "Debug/ComposableCameraPoseHistoryData.h"
 #include "Debug/DebugDrawService.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
+#include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
+#include "SceneInterface.h"
+#include "SceneView.h"
 
 #if WITH_EDITOR
 #include "Editor.h"   // GEditor, UEditorEngine::bIsSimulatingInEditor
@@ -96,6 +100,7 @@ TConstArrayView<FComposableCameraViewportDebugLegendEntry> FComposableCameraView
 // ---------------------------------------------------------------------
 namespace
 {
+#if !UE_BUILD_SHIPPING
 	// ---- Console variables ---------------------------------------------
 	static TAutoConsoleVariable<int32> CVarViewportDebugEnabled(
 		TEXT("CCS.Debug.Viewport"),
@@ -141,6 +146,13 @@ namespace
 		TEXT("`CCS.Debug.Viewport 1`. OR-ed with each per-transition CVar."),
 		ECVF_Default);
 
+	static TAutoConsoleVariable<int32> CVarViewportDebugTrail(
+		TEXT("CCS.Debug.Viewport.Trail"),
+		0,
+		TEXT("Draw the PCM's 120-frame 3D camera trajectory trail (breadcrumbs + forward orientation ticks + context-switch markers).\n")
+		TEXT("Requires `CCS.Debug.Viewport 1`."),
+		ECVF_Default);
+
 
 	// ---- Module state --------------------------------------------------
 	static FTSTicker::FDelegateHandle GTickerHandle;
@@ -167,8 +179,6 @@ namespace
 	// just isn't honored that frame. Identical to the CVar being 0).
 	static bool GAllNodeGizmosThisFrame = false;
 	static bool GAllTransitionGizmosThisFrame = false;
-
-#if !UE_BUILD_SHIPPING
 
 	/** Decide whether the frustum pyramid should be drawn this frame.
 	 *
@@ -223,43 +233,67 @@ namespace
 			UWorld* World = Ctx.World();
 			if (!World) { continue; }
 
-			APlayerController* PC = World->GetFirstPlayerController();
-			if (!PC) { continue; }
-
-			auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
-			if (!PCM) { continue; }
-
-			UComposableCameraInstance* RunningCamera = PCM->GetRunningCamera();
-			if (!IsValid(RunningCamera)) { continue; }
-
-			if (!bLoggedFirstDraw)
+			for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
 			{
-				bLoggedFirstDraw = true;
-				UE_LOG(LogComposableCameraSystem, Log,
-					TEXT("CCS.Debug.Viewport: ticker active (World=%s, Camera=%s, bDrawFrustum=%d)"),
-					*World->GetName(), *RunningCamera->GetName(), bDrawFrustum ? 1 : 0);
-			}
+				APlayerController* PC = It->Get();
+				if (!PC || !PC->IsLocalController()) { continue; }
 
-			RunningCamera->DrawCameraDebug(World, bDrawFrustum);
+				auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
+				if (!PCM) { continue; }
 
-			// Per-transition gizmos. Walk the active director's evaluation
-			// tree (recursing into reference leaves for inter-context blends)
-			// and give each Inner's transition a chance to draw its gizmo.
-			// Each transition's DrawTransitionDebug override self-gates on
-			// its own `CCS.Debug.Viewport.Transitions.<Name>` CVar, so this
-			// loop is near-free when no per-transition CVars are enabled.
-			//
-			// We pass `bDrawFrustum` through as `bViewerIsOutsideCamera` for
-			// the exact same reason the per-camera draw does: it is the
-			// "player is NOT viewing through the blended camera" signal,
-			// and transition frustum pieces use it to gate themselves.
-			if (const UComposableCameraContextStack* Stack = PCM->GetContextStack())
-			{
-				if (UComposableCameraDirector* ActiveDir = Stack->GetActiveDirector())
+				UComposableCameraInstance* RunningCamera = PCM->GetRunningCamera();
+				if (!IsValid(RunningCamera)) { continue; }
+
+				if (!bLoggedFirstDraw)
 				{
-					if (UComposableCameraEvaluationTree* Tree = ActiveDir->GetEvaluationTree())
+					bLoggedFirstDraw = true;
+					UE_LOG(LogComposableCameraSystem, Log,
+						TEXT("CCS.Debug.Viewport: ticker active (World=%s, Camera=%s, bDrawFrustum=%d)"),
+						*World->GetName(), *RunningCamera->GetName(), bDrawFrustum ? 1 : 0);
+				}
+
+				RunningCamera->DrawCameraDebug(World, bDrawFrustum);
+
+				if (const UComposableCameraContextStack* Stack = PCM->GetContextStack())
+				{
+					if (UComposableCameraDirector* ActiveDir = Stack->GetActiveDirector())
 					{
-						Tree->DrawTransitionsDebug(World, /*bViewerIsOutsideCamera=*/bDrawFrustum);
+						if (UComposableCameraEvaluationTree* Tree = ActiveDir->GetEvaluationTree())
+						{
+							Tree->DrawTransitionsDebug(World, /*bViewerIsOutsideCamera=*/bDrawFrustum);
+						}
+					}
+				}
+
+				if (CVarViewportDebugTrail.GetValueOnGameThread() != 0)
+				{
+					static TArray<FComposableCameraPoseHistoryEntry> TrailScratch;
+					TrailScratch.Reset();
+					PCM->GetPoseHistory(TrailScratch);
+					const int32 Count = TrailScratch.Num();
+					for (int32 Idx = 0; Idx < Count; ++Idx)
+					{
+						const float Alpha = Count > 1 ? static_cast<float>(Idx) / static_cast<float>(Count - 1) : 1.f;
+						const FColor SegmentColor = FLinearColor::LerpUsingHSV(
+							FLinearColor(0.08f, 0.35f, 0.55f, 1.f),
+							FLinearColor(0.20f, 0.95f, 1.00f, 1.f),
+							Alpha).ToFColor(true);
+
+						const FComposableCameraPoseHistoryEntry& Curr = TrailScratch[Idx];
+						if (Idx > 0)
+						{
+							const FComposableCameraPoseHistoryEntry& Prev = TrailScratch[Idx - 1];
+							DrawDebugLine(World, Prev.Position, Curr.Position, SegmentColor, /*bPersistentLines=*/false, /*LifeTime=*/-1.f, SDPG_World, 1.5f);
+							if (Prev.ContextName != Curr.ContextName)
+							{
+								DrawDebugSphere(World, Curr.Position, 7.f, 8, FColor(255, 190, 40), /*bPersistentLines=*/false, /*LifeTime=*/-1.f, SDPG_World, 1.4f);
+							}
+						}
+						if ((Idx % 6) == 0 || Idx == Count - 1)
+						{
+							const FVector Fwd = Curr.Rotation.Vector();
+							DrawDebugLine(World, Curr.Position, Curr.Position + Fwd * 18.f, FColor(255, 230, 110), /*bPersistentLines=*/false, /*LifeTime=*/-1.f, SDPG_World, 1.0f);
+						}
 					}
 				}
 			}
@@ -284,13 +318,46 @@ namespace
 		GAllNodeGizmosThisFrame       = CVarViewportDebugNodesAll.GetValueOnGameThread() != 0;
 		GAllTransitionGizmosThisFrame = CVarViewportDebugTransitionsAll.GetValueOnGameThread() != 0;
 
-		// First try the PC the delegate handed us.
+		// First try the PC the delegate handed us, then resolve from Canvas->SceneView
+		// (multi-client PIE / split-screen), then fall back to world-context iteration.
 		AComposableCameraPlayerCameraManager* PCM = nullptr;
 		if (PC)
 		{
 			PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
 		}
-		// Fallback: scan PIE/Game worlds for the first local PC with a CCS PCM.
+		if (!PCM && Canvas->SceneView)
+		{
+			const FSceneView* SV = Canvas->SceneView;
+			UWorld* ViewWorld = (SV->Family && SV->Family->Scene) ? SV->Family->Scene->GetWorld() : nullptr;
+			if (ViewWorld && (ViewWorld->WorldType == EWorldType::PIE || ViewWorld->WorldType == EWorldType::Game))
+			{
+				if (SV->PlayerIndex != INDEX_NONE)
+				{
+					if (ULocalPlayer* LP = GEngine->GetLocalPlayerFromControllerId(ViewWorld, SV->PlayerIndex))
+					{
+						if (LP->PlayerController)
+						{
+							PCM = Cast<AComposableCameraPlayerCameraManager>(LP->PlayerController->PlayerCameraManager);
+							if (PCM && !PC)
+							{
+								PC = LP->PlayerController;
+							}
+						}
+					}
+				}
+				if (!PCM)
+				{
+					if (APlayerController* ViewPC = ViewWorld->GetFirstPlayerController())
+					{
+						PCM = Cast<AComposableCameraPlayerCameraManager>(ViewPC->PlayerCameraManager);
+						if (PCM && !PC)
+						{
+							PC = ViewPC;
+						}
+					}
+				}
+			}
+		}
 		if (!PCM)
 		{
 			for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
@@ -303,7 +370,7 @@ namespace
 				if (auto* CCSPCM = Cast<AComposableCameraPlayerCameraManager>(LocalPC->PlayerCameraManager))
 				{
 					PCM = CCSPCM;
-					if (!PC) { PC = LocalPC; } // use this PC for ProjectWorldToScreen downstream
+					if (!PC) { PC = LocalPC; }
 					break;
 				}
 			}

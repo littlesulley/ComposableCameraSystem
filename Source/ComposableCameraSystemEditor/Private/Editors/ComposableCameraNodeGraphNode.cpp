@@ -245,47 +245,43 @@ void UComposableCameraNodeGraphNode::PostEditUndo()
 {
 	Super::PostEditUndo();
 
-	// Re-hydrate Transient NodeTemplate / RuntimePinOverrides from OwningTypeAsset
-	// when undo restores a deleted graph node.
-	if (!NodeTemplate)
+	// Always re-hydrate Transient NodeTemplate AND RuntimePinOverrides from
+	// OwningTypeAsset on undo/redo (even when NodeTemplate is already non-null,
+	// because RuntimePinOverrides is Transient and not directly transacted).
+	if (UComposableCameraNodeGraph* Graph = Cast<UComposableCameraNodeGraph>(GetGraph()))
 	{
-		if (UComposableCameraNodeGraph* Graph = Cast<UComposableCameraNodeGraph>(GetGraph()))
+		if (UComposableCameraTypeAsset* TypeAsset = Graph->OwningTypeAsset)
 		{
-			if (UComposableCameraTypeAsset* TypeAsset = Graph->OwningTypeAsset)
+			if (bIsComputeNode)
 			{
-				if (bIsComputeNode)
+				int32 Idx = TemplateGuid.IsValid() ? TypeAsset->ComputeNodeTemplateGuids.IndexOfByKey(TemplateGuid) : INDEX_NONE;
+				if (Idx == INDEX_NONE && TypeAsset->ComputeNodeTemplates.IsValidIndex(NodeIndex))
 				{
-					int32 Idx = TemplateGuid.IsValid() ? TypeAsset->ComputeNodeTemplateGuids.IndexOfByKey(TemplateGuid) : INDEX_NONE;
-					if (Idx == INDEX_NONE && TypeAsset->ComputeNodeTemplates.IsValidIndex(NodeIndex))
-					{
-						Idx = NodeIndex;
-					}
-					if (TypeAsset->ComputeNodeTemplates.IsValidIndex(Idx))
-					{
-						NodeTemplate = TypeAsset->ComputeNodeTemplates[Idx];
-						NodeIndex = Idx;
-						if (TypeAsset->ComputeNodePinOverrides.IsValidIndex(Idx))
-						{
-							RuntimePinOverrides = TypeAsset->ComputeNodePinOverrides[Idx].Overrides;
-						}
-					}
+					Idx = NodeIndex;
 				}
-				else
+				if (TypeAsset->ComputeNodeTemplates.IsValidIndex(Idx))
 				{
-					int32 Idx = TemplateGuid.IsValid() ? TypeAsset->NodeTemplateGuids.IndexOfByKey(TemplateGuid) : INDEX_NONE;
-					if (Idx == INDEX_NONE && TypeAsset->NodeTemplates.IsValidIndex(NodeIndex))
-					{
-						Idx = NodeIndex;
-					}
-					if (TypeAsset->NodeTemplates.IsValidIndex(Idx))
-					{
-						NodeTemplate = TypeAsset->NodeTemplates[Idx];
-						NodeIndex = Idx;
-						if (TypeAsset->NodePinOverrides.IsValidIndex(Idx))
-						{
-							RuntimePinOverrides = TypeAsset->NodePinOverrides[Idx].Overrides;
-						}
-					}
+					NodeTemplate = TypeAsset->ComputeNodeTemplates[Idx];
+					NodeIndex = Idx;
+					RuntimePinOverrides = TypeAsset->ComputeNodePinOverrides.IsValidIndex(Idx)
+						? TypeAsset->ComputeNodePinOverrides[Idx].Overrides
+						: TArray<FComposableCameraPinOverride>();
+				}
+			}
+			else
+			{
+				int32 Idx = TemplateGuid.IsValid() ? TypeAsset->NodeTemplateGuids.IndexOfByKey(TemplateGuid) : INDEX_NONE;
+				if (Idx == INDEX_NONE && TypeAsset->NodeTemplates.IsValidIndex(NodeIndex))
+				{
+					Idx = NodeIndex;
+				}
+				if (TypeAsset->NodeTemplates.IsValidIndex(Idx))
+				{
+					NodeTemplate = TypeAsset->NodeTemplates[Idx];
+					NodeIndex = Idx;
+					RuntimePinOverrides = TypeAsset->NodePinOverrides.IsValidIndex(Idx)
+						? TypeAsset->NodePinOverrides[Idx].Overrides
+						: TArray<FComposableCameraPinOverride>();
 				}
 			}
 		}
@@ -507,6 +503,13 @@ void UComposableCameraNodeGraphNode::ExposePinAsParameter(FName PinName)
 
 			TypeAsset->MarkPackageDirty();
 
+			if (FProperty* ExposedProp = UComposableCameraTypeAsset::StaticClass()->FindPropertyByName(
+				GET_MEMBER_NAME_CHECKED(UComposableCameraTypeAsset, ExposedParameters)))
+			{
+				FPropertyChangedEvent PropEvent(ExposedProp, EPropertyChangeType::ArrayAdd);
+				FCoreUObjectDelegates::OnObjectPropertyChanged.Broadcast(TypeAsset, PropEvent);
+			}
+
 			// Tell the user when we had to suffix the name. Without the
 			// notification the rename would happen silently and the user
 			// would have no idea why the new entry in the Details panel
@@ -560,6 +563,13 @@ void UComposableCameraNodeGraphNode::UnexposePinParameter(FName PinName)
 			});
 
 			TypeAsset->MarkPackageDirty();
+
+			if (FProperty* ExposedProp = UComposableCameraTypeAsset::StaticClass()->FindPropertyByName(
+				GET_MEMBER_NAME_CHECKED(UComposableCameraTypeAsset, ExposedParameters)))
+			{
+				FPropertyChangedEvent PropEvent(ExposedProp, EPropertyChangeType::ArrayRemove);
+				FCoreUObjectDelegates::OnObjectPropertyChanged.Broadcast(TypeAsset, PropEvent);
+			}
 		}
 	}
 
@@ -569,6 +579,89 @@ void UComposableCameraNodeGraphNode::UnexposePinParameter(FName PinName)
 	{
 		OwningGraph->NotifyGraphChanged();
 	}
+}
+
+FName UComposableCameraNodeGraphNode::GetExposedPinParameterName(FName PinName) const
+{
+	if (!NodeTemplate || NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
+	{
+		return NAME_None;
+	}
+	if (UEdGraph* Graph = GetGraph())
+	{
+		if (const UComposableCameraTypeAsset* TypeAsset = Cast<UComposableCameraTypeAsset>(Graph->GetOuter()))
+		{
+			for (const FComposableCameraExposedParameter& Param : TypeAsset->ExposedParameters)
+			{
+				if (Param.TargetNodeIndex == NodeIndex && Param.TargetPinName == PinName)
+				{
+					return Param.ParameterName;
+				}
+			}
+		}
+	}
+	return NAME_None;
+}
+
+FName UComposableCameraNodeGraphNode::RenameExposedPinParameter(FName PinName, FName NewParameterName)
+{
+	if (NewParameterName.IsNone() || !NodeTemplate || NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
+	{
+		return NAME_None;
+	}
+
+	UEdGraph* Graph = GetGraph();
+	UComposableCameraTypeAsset* TypeAsset = Graph ? Cast<UComposableCameraTypeAsset>(Graph->GetOuter()) : nullptr;
+	if (!TypeAsset)
+	{
+		return NAME_None;
+	}
+
+	FComposableCameraExposedParameter* FoundParam = nullptr;
+	for (FComposableCameraExposedParameter& Param : TypeAsset->ExposedParameters)
+	{
+		if (Param.TargetNodeIndex == NodeIndex && Param.TargetPinName == PinName)
+		{
+			FoundParam = &Param;
+			break;
+		}
+	}
+	if (!FoundParam)
+	{
+		return NAME_None;
+	}
+
+	const FName OldName = FoundParam->ParameterName;
+	const FName UniqueName = TypeAsset->MakeUniqueExposedName(NewParameterName, OldName);
+	if (UniqueName == OldName)
+	{
+		return OldName;
+	}
+
+	Modify();
+	TypeAsset->Modify();
+
+	FoundParam->ParameterName = UniqueName;
+	if (FoundParam->DisplayName.IsEmpty() || FoundParam->DisplayName.ToString() == OldName.ToString())
+	{
+		FoundParam->DisplayName = FText::FromName(UniqueName);
+	}
+
+	TypeAsset->MarkPackageDirty();
+
+	if (FProperty* ExposedProp = UComposableCameraTypeAsset::StaticClass()->FindPropertyByName(
+		GET_MEMBER_NAME_CHECKED(UComposableCameraTypeAsset, ExposedParameters)))
+	{
+		FPropertyChangedEvent PropEvent(ExposedProp, EPropertyChangeType::ValueSet);
+		FCoreUObjectDelegates::OnObjectPropertyChanged.Broadcast(TypeAsset, PropEvent);
+	}
+
+	ReconstructPins();
+	if (Graph)
+	{
+		Graph->NotifyGraphChanged();
+	}
+	return UniqueName;
 }
 
 const FComposableCameraPinOverride* UComposableCameraNodeGraphNode::FindPinOverride(FName PinName) const

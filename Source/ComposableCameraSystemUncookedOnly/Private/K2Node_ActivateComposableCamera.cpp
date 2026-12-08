@@ -184,13 +184,26 @@ void UK2Node_ActivateComposableCamera::GetFixedInputPinNames(TArray<FName, TInli
 
 void UK2Node_ActivateComposableCamera::OnPrePostLoadParameterSetup()
 {
+	if (!CachedTypeAsset)
+	{
+		RecoverParameterSourceAssetFromOldPins(Pins);
+	}
+	EnsureSourceAssetPreloaded(CachedTypeAsset);
+
 	if (!bUserOverridesInitialized)
 	{
 		if (CachedTypeAsset != nullptr)
 		{
-			PopulateAllOptionalOverridesFromAsset();
+			if (!CachedTypeAsset->HasAnyFlags(RF_NeedLoad))
+			{
+				PopulateAllOptionalOverridesFromAsset();
+				bUserOverridesInitialized = true;
+			}
 		}
-		bUserOverridesInitialized = true;
+		else
+		{
+			bUserOverridesInitialized = true;
+		}
 	}
 }
 

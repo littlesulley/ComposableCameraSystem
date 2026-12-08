@@ -10,6 +10,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraEvaluationTreeTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace ComposableCameraTest
 {
 	/**
@@ -381,5 +383,7 @@ bool FEvalTreeSourceDestroyedCollapseTest::RunTest(const FString& Parameters)
 
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

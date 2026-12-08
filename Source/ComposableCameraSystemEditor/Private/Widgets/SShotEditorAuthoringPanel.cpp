@@ -127,18 +127,31 @@ bool SShotEditorAuthoringPanel::IsTemplateSource(const UObject* Object) const
 TSharedRef<SWidget> SShotEditorAuthoringPanel::BuildNavigation()
 {
 	using namespace ComposableCameraSystem::ShotEditorStyle;
-	const auto PageTab = [this](EPage Page, const FText& Label, const FName Icon) -> TSharedRef<SWidget>
+	TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = StaticCastSharedRef<SShotEditorAuthoringPanel>(AsShared());
+	const auto PageTab = [WeakPanel](EPage Page, const FText& Label, const FName Icon) -> TSharedRef<SWidget>
 	{
 		return SNew(SBox).HeightOverride(28.f)
-			.Visibility_Lambda([this, Page]() { return Session->IsGenericInstance() && (Page == EPage::Presets || Page == EPage::Advanced) ? EVisibility::Collapsed : EVisibility::Visible; })
+			.Visibility_Lambda([WeakPanel, Page]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return (!Self.IsValid() || (Self->Session->IsGenericInstance() && (Page == EPage::Presets || Page == EPage::Advanced)))
+					? EVisibility::Collapsed : EVisibility::Visible;
+			})
 			[SNew(SButton).ButtonStyle(TabStyle()).ContentPadding(FMargin(8.f, 2.f))
-				.ButtonColorAndOpacity_Lambda([this, Page]() { return TabColor(ActivePage == Page); })
-				.OnClicked_Lambda([this, Page]()
+				.ButtonColorAndOpacity_Lambda([WeakPanel, Page]()
 				{
-					if (!Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive()))
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return TabColor(Self.IsValid() && Self->ActivePage == Page);
+				})
+				.OnClicked_Lambda([WeakPanel, Page]()
+				{
+					if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
 					{
-						ActivePage = Page;
-						UpdateGuideSelection();
+						if (!Self->Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive()))
+						{
+							Self->ActivePage = Page;
+							Self->UpdateGuideSelection();
+						}
 					}
 					return FReply::Handled();
 				})
@@ -150,41 +163,77 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::BuildNavigation()
 					[SNew(STextBlock).Text(Label).Font(FCoreStyle::GetDefaultFontStyle("Regular", 9))
 						.ColorAndOpacity(FStyleColors::ForegroundHover)]]];
 	};
-	const auto EditTab = [this](EEditSection Section, const FText& Label) -> TSharedRef<SWidget>
+	const auto EditTab = [WeakPanel](EEditSection Section, const FText& Label) -> TSharedRef<SWidget>
 	{
 		return SNew(SBox).HeightOverride(28.f)
-			.Visibility_Lambda([this, Section]() { return Session->IsGenericInstance() && Section != EEditSection::Follow && Section != EEditSection::Subjects ? EVisibility::Collapsed : EVisibility::Visible; })
+			.Visibility_Lambda([WeakPanel, Section]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return (!Self.IsValid() || (Self->Session->IsGenericInstance() && Section != EEditSection::Follow && Section != EEditSection::Subjects))
+					? EVisibility::Collapsed : EVisibility::Visible;
+			})
 			[SNew(SButton).ButtonStyle(SecondaryTabStyle()).ContentPadding(0.f).HAlign(HAlign_Fill).VAlign(VAlign_Fill)
-				.OnClicked_Lambda([this, Section]()
+				.OnClicked_Lambda([WeakPanel, Section]()
 				{
-					if (!Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive()))
+					if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
 					{
-						ActiveEditSection = Section;
-						UpdateGuideSelection();
+						if (!Self->Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive()))
+						{
+							Self->ActiveEditSection = Section;
+							Self->UpdateGuideSelection();
+						}
 					}
 					return FReply::Handled();
 				})
 				[SNew(SVerticalBox)
 					+ SVerticalBox::Slot().FillHeight(1.f).VAlign(VAlign_Center).Padding(12.f, 0.f)
-					[SNew(STextBlock).Text_Lambda([this, Section, Label]() { return Session->IsGenericInstance() && Section == EEditSection::Follow ? LOCTEXT("ParametersTab", "Parameters") : Label; })
+					[SNew(STextBlock).Text_Lambda([WeakPanel, Section, Label]()
+					{
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						return (Self.IsValid() && Self->Session->IsGenericInstance() && Section == EEditSection::Follow)
+							? LOCTEXT("ParametersTab", "Parameters") : Label;
+					})
 						.Font(FCoreStyle::GetDefaultFontStyle("Regular", 9))
-						.ColorAndOpacity_Lambda([this, Section]() { return ActiveEditSection == Section ? FStyleColors::ForegroundHover : FStyleColors::Foreground; })]
+						.ColorAndOpacity_Lambda([WeakPanel, Section]()
+						{
+							const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+							return (Self.IsValid() && Self->ActiveEditSection == Section) ? FStyleColors::ForegroundHover : FStyleColors::Foreground;
+						})]
 					+ SVerticalBox::Slot().AutoHeight().Padding(8.f, 0.f)
 					[SNew(SBox).HeightOverride(2.f)
 						[SNew(SBorder).BorderImage(FAppStyle::GetBrush("WhiteBrush")).Padding(0.f)
-							.BorderBackgroundColor_Lambda([this, Section]() { return ActiveEditSection == Section ? Accent() : FLinearColor::Transparent; })]]]];
+							.BorderBackgroundColor_Lambda([WeakPanel, Section]()
+							{
+								const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+								return (Self.IsValid() && Self->ActiveEditSection == Section) ? Accent() : FLinearColor::Transparent;
+							})]]]];
 	};
 	const TSharedRef<SWidget> LevelPreview = SNew(SBox).WidthOverride(104.f).HeightOverride(24.f)
-			.Visibility_Lambda([this]() { return Session->IsGenericInstance() ? EVisibility::Collapsed : EVisibility::Visible; })
+			.Visibility_Lambda([WeakPanel]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return (!Self.IsValid() || Self->Session->IsGenericInstance()) ? EVisibility::Collapsed : EVisibility::Visible;
+			})
 			[SNew(SButton).ButtonStyle(TabStyle()).HAlign(HAlign_Center).VAlign(VAlign_Center).ContentPadding(0.f)
 				.Tag(FName(TEXT("ShotEditor.LevelPreview")))
-				.IsEnabled_Lambda([this]() { return !Session->IsGenericInstance(); })
-				.ToolTipText(LOCTEXT("LevelPreviewTip", "Render the current level. Turn off for isolated preview."))
-				.ButtonColorAndOpacity_Lambda([this]() { return TabColor(Session->bUseLevelWorld); })
-				.OnClicked_Lambda([this]()
+				.IsEnabled_Lambda([WeakPanel]()
 				{
-					Session->bUseLevelWorld = !Session->bUseLevelWorld;
-					Session->RequestPreview();
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && !Self->Session->IsGenericInstance();
+				})
+				.ToolTipText(LOCTEXT("LevelPreviewTip", "Render the current level. Turn off for isolated preview."))
+				.ButtonColorAndOpacity_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return TabColor(Self.IsValid() && Self->Session->bUseLevelWorld);
+				})
+				.OnClicked_Lambda([WeakPanel]()
+				{
+					if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
+					{
+						Self->Session->bUseLevelWorld = !Self->Session->bUseLevelWorld;
+						Self->Session->RequestPreview();
+					}
 					return FReply::Handled();
 				})
 				[SNew(STextBlock).Text(LOCTEXT("LevelPreview", "Level Preview")).Font(FCoreStyle::GetDefaultFontStyle("Regular", 9))
@@ -206,11 +255,19 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::BuildNavigation()
 				[SNew(STextBlock).Text(LOCTEXT("LevelPreviewStatus", "Preview: Level"))
 					.Font(FCoreStyle::GetDefaultFontStyle("Regular", 9)).ColorAndOpacity(FStyleColors::Foreground)
 					.ToolTipText(LOCTEXT("GenericLevelPreviewTip", "This Camera Type previews in the focused Level Sequence's world."))
-					.Visibility_Lambda([this]() { return Session->IsGenericInstance() ? EVisibility::Visible : EVisibility::Collapsed; })]]]
+					.Visibility_Lambda([WeakPanel]()
+					{
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						return (Self.IsValid() && Self->Session->IsGenericInstance()) ? EVisibility::Visible : EVisibility::Collapsed;
+					})]]]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)
 		[SNew(SBorder).BorderImage(FAppStyle::GetBrush("WhiteBrush"))
 			.BorderBackgroundColor(FStyleColors::Panel).Padding(FMargin(8.f, 3.f, 8.f, 0.f))
-			.Visibility_Lambda([this]() { return ActivePage == EPage::Edit ? EVisibility::Visible : EVisibility::Collapsed; })
+			.Visibility_Lambda([WeakPanel]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return (Self.IsValid() && Self->ActivePage == EPage::Edit) ? EVisibility::Visible : EVisibility::Collapsed;
+			})
 			[SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(2.f, 3.f))
 				+ SWrapBox::Slot()[EditTab(EEditSection::Follow, LOCTEXT("FollowTab", "Follow"))]
 				+ SWrapBox::Slot()[EditTab(EEditSection::LookAt, LOCTEXT("AimTab", "Aim"))]
@@ -576,29 +633,88 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::Subjects()
 	Rows = SNew(SVerticalBox);
 	Rows->SetEnabled(TAttribute<bool>::CreateLambda([this]() { return Session->CanEdit(); }));
 	const FString Prefix = TEXT("ShotEditor.Edit");
+	TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	const TSharedRef<SWidget> Actions = SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(8.f, 8.f))
 		+ SWrapBox::Slot()
 		[ComposableCameraSystem::ShotEditorStyle::Action(SNew(SButton).Tag(FName(*(Prefix + TEXT(".AddSubject"))))
 			.Text(LOCTEXT("AddSubject", "+ Add Subject"))
-			.IsEnabled_Lambda([this]() { return Session->CanAddTargets(); })
+			.IsEnabled_Lambda([WeakPanel]() { const auto Self = WeakPanel.Pin(); return Self.IsValid() && Self->Session->CanAddTargets(); })
 			.ToolTipText(LOCTEXT("AddSubjectTip", "Append an empty subject, then choose an actor or preview model."))
-			.OnClicked_Lambda([this]()
+			.OnClicked_Lambda([WeakPanel]()
 			{
-				FString Reason; if (!Session->AddTarget(nullptr, Reason)) SetMessage(Reason);
-				else Message = FText::GetEmpty();
+				if (const auto Self = WeakPanel.Pin())
+				{
+					FString Reason;
+					if (!Self->Session->AddTarget(nullptr, Reason)) Self->SetMessage(Reason);
+					else Self->Message = FText::GetEmpty();
+				}
 				return FReply::Handled();
 			}))]
 		+ SWrapBox::Slot()
 		[ComposableCameraSystem::ShotEditorStyle::Action(SNew(SButton).Tag(FName(*(Prefix + TEXT(".AddSelectedSubjects"))))
 			.Text(LOCTEXT("AppendSelectedSubjects", "Add Selected Actors"))
-			.IsEnabled_Lambda([this]() { return Session->CanAddTargets() && GEditor && GEditor->GetSelectedActors()->Num() > 0; })
+			.IsEnabled_Lambda([WeakPanel]() { const auto Self = WeakPanel.Pin(); return Self.IsValid() && Self->Session->CanAddTargets() && GEditor && GEditor->GetSelectedActors()->Num() > 0; })
 			.ToolTipText(LOCTEXT("AppendSelectedSubjectsTip", "Append the selected actors. Existing subjects and composition are kept."))
-			.OnClicked_Lambda([this]()
+			.OnClicked_Lambda([WeakPanel]()
 			{
-				FString Reason; if (!Session->AddSelectedTargets(Reason)) SetMessage(Reason);
-				else Message = FText::GetEmpty();
+				if (const auto Self = WeakPanel.Pin())
+				{
+					FString Reason;
+					if (!Self->Session->AddSelectedTargets(Reason)) Self->SetMessage(Reason);
+					else Self->Message = FText::GetEmpty();
+				}
 				return FReply::Handled();
-			}))];
+			}))]
+		+ SWrapBox::Slot()
+		[SNew(SComboButton).Tag(FName(*(Prefix + TEXT(".QuickFrame"))))
+			.IsEnabled_Lambda([WeakPanel]()
+			{
+				const auto Self = WeakPanel.Pin();
+				const auto* CurrentShot = Self.IsValid() ? Self->Session->GetShot() : nullptr;
+				return Self.IsValid() && Self->Session->CanEdit() && !Self->Session->IsEditing()
+					&& (!GEditor || !GEditor->IsTransactionActive())
+					&& CurrentShot && !CurrentShot->Targets.IsEmpty();
+			})
+			.ToolTipText(LOCTEXT("QuickFrameTip", "Generate adaptive Close-up / Medium / Full body / Two-shot / Over-the-Shoulder / Group framing for the currently bound Subjects."))
+			.OnGetMenuContent_Lambda([WeakPanel]()
+			{
+				FMenuBuilder Menu(true, nullptr);
+				static constexpr EComposableShotTemplate AllTemplates[] = {
+					EComposableShotTemplate::CloseUp,
+					EComposableShotTemplate::Medium,
+					EComposableShotTemplate::FullBody,
+					EComposableShotTemplate::TwoShot,
+					EComposableShotTemplate::ShoulderLeft,
+					EComposableShotTemplate::ShoulderRight,
+					EComposableShotTemplate::ReverseShoulder,
+					EComposableShotTemplate::Group
+				};
+				for (EComposableShotTemplate Tmpl : AllTemplates)
+				{
+					Menu.AddMenuEntry(
+						TemplateLabel(Tmpl),
+						LOCTEXT("ApplyQuickFrameEntryTip", "Fit framing, anchors, lens and focus to the current Subjects without altering their identities or bindings."),
+						FSlateIcon(),
+						FUIAction(
+							FExecuteAction::CreateLambda([WeakPanel, Tmpl]()
+							{
+								if (const auto Self = WeakPanel.Pin())
+								{
+									FString Reason;
+									if (!Self->Session->ApplyQuickFraming(Tmpl, Reason)) Self->SetMessage(Reason);
+									else Self->Message = FText::GetEmpty();
+								}
+							}),
+							FCanExecuteAction::CreateLambda([WeakPanel, Tmpl]()
+							{
+								const auto Self = WeakPanel.Pin();
+								return Self.IsValid() && Self->Session->CanApplyQuickFraming(Tmpl);
+							})));
+				}
+				return Menu.MakeWidget();
+			})
+			.ButtonContent()
+			[SNew(STextBlock).Text(LOCTEXT("QuickFrameButton", "Quick Frame..."))]];
 	SyncSubjects();
 	return SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 6.f)[Actions]
@@ -659,19 +775,74 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SubjectCard(int32 Index)
 	};
 	const FText Label = ComposableCameraSystem::ShotSubjectLabels::ToText(Index);
 	const FString Prefix = FString::Printf(TEXT("ShotEditor.Edit.Targets[%d]"), Index);
+	TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	const TSharedRef<SWidget> Header = SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot().FillWidth(1.f)[ComposableCameraSystem::ShotEditorStyle::GroupHeader(Label)]
-		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4.f, 0.f, 6.f, 0.f)
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.f, 0.f)
+		[SNew(SBox).WidthOverride(24.f).HeightOverride(24.f)
+			[SNew(SButton).Tag(FName(*(Prefix + TEXT(".MoveSubjectUp"))))
+				.HAlign(HAlign_Center).VAlign(VAlign_Center).ContentPadding(FMargin(3.f))
+				.NormalPaddingOverride(FMargin(0.f)).PressedPaddingOverride(FMargin(0.f))
+				.IsEnabled_Lambda([WeakPanel, Index]()
+				{
+					const auto Self = WeakPanel.Pin();
+					const auto* CurrentShot = Self.IsValid() ? Self->Session->GetShot() : nullptr;
+					return Self.IsValid() && Self->Session->CanEdit() && !Self->Session->IsEditing()
+						&& (!GEditor || !GEditor->IsTransactionActive())
+						&& CurrentShot && CurrentShot->Targets.IsValidIndex(Index) && Index > 0;
+				})
+				.ToolTipText(LOCTEXT("MoveSubjectUpTip", "Move this Subject up one role slot (automatically remaps Follow / Aim / Focus anchor indices)."))
+				.OnClicked_Lambda([WeakPanel, Index]()
+				{
+					if (const auto Self = WeakPanel.Pin())
+					{
+						if (Self->Session->MoveTarget(Index, Index - 1)) Self->Message = FText::GetEmpty();
+					}
+					return FReply::Handled();
+				})
+				[SNew(SImage).Image(FAppStyle::GetBrush("Icons.ChevronUp"))]]]
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.f, 0.f)
+		[SNew(SBox).WidthOverride(24.f).HeightOverride(24.f)
+			[SNew(SButton).Tag(FName(*(Prefix + TEXT(".MoveSubjectDown"))))
+				.HAlign(HAlign_Center).VAlign(VAlign_Center).ContentPadding(FMargin(3.f))
+				.NormalPaddingOverride(FMargin(0.f)).PressedPaddingOverride(FMargin(0.f))
+				.IsEnabled_Lambda([WeakPanel, Index]()
+				{
+					const auto Self = WeakPanel.Pin();
+					const auto* CurrentShot = Self.IsValid() ? Self->Session->GetShot() : nullptr;
+					return Self.IsValid() && Self->Session->CanEdit() && !Self->Session->IsEditing()
+						&& (!GEditor || !GEditor->IsTransactionActive())
+						&& CurrentShot && CurrentShot->Targets.IsValidIndex(Index) && (Index + 1) < CurrentShot->Targets.Num();
+				})
+				.ToolTipText(LOCTEXT("MoveSubjectDownTip", "Move this Subject down one role slot (automatically remaps Follow / Aim / Focus anchor indices)."))
+				.OnClicked_Lambda([WeakPanel, Index]()
+				{
+					if (const auto Self = WeakPanel.Pin())
+					{
+						if (Self->Session->MoveTarget(Index, Index + 1)) Self->Message = FText::GetEmpty();
+					}
+					return FReply::Handled();
+				})
+				[SNew(SImage).Image(FAppStyle::GetBrush("Icons.ChevronDown"))]]]
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.f, 0.f, 6.f, 0.f)
 		[SNew(SBox).WidthOverride(28.f).HeightOverride(24.f)
 			[SNew(SButton).Tag(FName(*(Prefix + TEXT(".RemoveSubject"))))
 				.HAlign(HAlign_Center).VAlign(VAlign_Center).ContentPadding(FMargin(4.f))
 				.NormalPaddingOverride(FMargin(0.f)).PressedPaddingOverride(FMargin(0.f))
-				.IsEnabled_Lambda([this, Index]() { return Session->CanRemoveTarget(Index); })
-				.ToolTipText(LOCTEXT("RemoveSubjectTip", "Delete this subject from the Shot."))
-				.OnClicked_Lambda([this, Index]()
+				.IsEnabled_Lambda([WeakPanel, Index]()
 				{
-					FString Reason; if (!Session->RemoveTarget(Index, Reason)) SetMessage(Reason);
-					else Message = FText::GetEmpty();
+					const auto Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session->CanRemoveTarget(Index);
+				})
+				.ToolTipText(LOCTEXT("RemoveSubjectTip", "Delete this subject from the Shot."))
+				.OnClicked_Lambda([WeakPanel, Index]()
+				{
+					if (const auto Self = WeakPanel.Pin())
+					{
+						FString Reason;
+						if (!Self->Session->RemoveTarget(Index, Reason)) Self->SetMessage(Reason);
+						else Self->Message = FText::GetEmpty();
+					}
 					return FReply::Handled();
 				})
 				[SNew(SImage).Image(FAppStyle::GetBrush("Icons.Delete"))]]];
@@ -690,28 +861,40 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SubjectCard(int32 Index)
 
 TSharedRef<SWidget> SShotEditorAuthoringPanel::ComponentPicker(int32 Index)
 {
-	return SNew(SComboButton).ButtonContent()[SNew(STextBlock).Text_Lambda([this, Index]()
+	TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = StaticCastSharedRef<SShotEditorAuthoringPanel>(AsShared());
+	return SNew(SComboButton).ButtonContent()[SNew(STextBlock).Text_Lambda([WeakPanel, Index]()
 	{
-		const auto* Shot = Session->GetShot();
+		const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+		const auto* Shot = Self.IsValid() ? Self->Session->GetShot() : nullptr;
 		const FName Name = Shot && Shot->Targets.IsValidIndex(Index) ? Shot->Targets[Index].Target.ComponentName : NAME_None;
 		return Name.IsNone() ? LOCTEXT("AutoComponent", "Component: Actor / Auto mesh") : FText::FromName(Name);
-	})].OnGetMenuContent_Lambda([this, Index]()
+	})].OnGetMenuContent_Lambda([WeakPanel, Index]()
 	{
 		FMenuBuilder Menu(true, nullptr);
+		const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+		if (!Self.IsValid())
+		{
+			return Menu.MakeWidget();
+		}
 		TArray<FName> Names; Names.Add(NAME_None);
-		if (AActor* Actor = Session->ResolveTarget(Index))
+		if (AActor* Actor = Self->Session->ResolveTarget(Index))
 			for (UActorComponent* Component : Actor->GetComponents())
 				if (Component && Component->IsA<USceneComponent>()) Names.Add(Component->GetFName());
 		for (FName Name : Names)
 			Menu.AddMenuEntry(Name.IsNone() ? LOCTEXT("ActorPivot", "Actor / Auto mesh") : FText::FromName(Name), FText(), FSlateIcon(),
-				FUIAction(FExecuteAction::CreateLambda([this, Index, Name]()
+				FUIAction(FExecuteAction::CreateLambda([WeakPanel, Index, Name]()
 				{
-					if (auto* Shot = Session->GetShot(); Shot && Session->CanEdit() && Shot->Targets.IsValidIndex(Index))
+					const TSharedPtr<SShotEditorAuthoringPanel> InnerSelf = WeakPanel.Pin();
+					if (!InnerSelf.IsValid())
 					{
-						Session->BeginEdit(LOCTEXT("Component", "Set Subject Component"));
+						return;
+					}
+					if (auto* Shot = InnerSelf->Session->GetShot(); Shot && InnerSelf->Session->CanEdit() && Shot->Targets.IsValidIndex(Index))
+					{
+						InnerSelf->Session->BeginEdit(LOCTEXT("Component", "Set Subject Component"));
 						auto& Target = Shot->Targets[Index]; Target.Target.ComponentName = Name;
 						Target.Target.Offset = FVector::ZeroVector; Target.Target.BoneName = NAME_None; Target.Target.bUseBoneAsPivot = false;
-						Target.CachedBoundsMeshComponent.Reset(); Target.RefreshAutoBoundsCache(); Session->Changed(); Session->EndEdit();
+						Target.CachedBoundsMeshComponent.Reset(); Target.RefreshAutoBoundsCache(); InnerSelf->Session->Changed(); InnerSelf->Session->EndEdit();
 					}
 				})));
 		return Menu.MakeWidget();
@@ -720,19 +903,26 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::ComponentPicker(int32 Index)
 
 TSharedRef<SWidget> SShotEditorAuthoringPanel::BonePicker(int32 Index)
 {
-	return SNew(SComboButton).ButtonContent()[SNew(STextBlock).Text_Lambda([this, Index]()
+	TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = StaticCastSharedRef<SShotEditorAuthoringPanel>(AsShared());
+	return SNew(SComboButton).ButtonContent()[SNew(STextBlock).Text_Lambda([WeakPanel, Index]()
 	{
-		const auto* Shot = Session->GetShot();
+		const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+		const auto* Shot = Self.IsValid() ? Self->Session->GetShot() : nullptr;
 		const FName Name = Shot && Shot->Targets.IsValidIndex(Index) && Shot->Targets[Index].Target.bUseBoneAsPivot ? Shot->Targets[Index].Target.BoneName : NAME_None;
 		return Name.IsNone() ? LOCTEXT("NoBone", "Pivot: Actor / Component") : FText::FromName(Name);
-	})].OnGetMenuContent_Lambda([this, Index]()
+	})].OnGetMenuContent_Lambda([WeakPanel, Index]()
 	{
 		FMenuBuilder Menu(true, nullptr);
+		const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+		if (!Self.IsValid())
+		{
+			return SNew(SBox).MaxDesiredHeight(320.f)[Menu.MakeWidget()];
+		}
 		TArray<FName> Names; Names.Add(NAME_None);
-		const auto* Shot = Session->GetShot();
+		const auto* Shot = Self->Session->GetShot();
 		if (Shot && Shot->Targets.IsValidIndex(Index))
 		{
-			if (AActor* Actor = Session->ResolveTarget(Index))
+			if (AActor* Actor = Self->Session->ResolveTarget(Index))
 			{
 				for (UActorComponent* Component : Actor->GetComponents())
 					if (auto* Mesh = Cast<USkeletalMeshComponent>(Component); Mesh && (Shot->Targets[Index].Target.ComponentName.IsNone() || Mesh->GetFName() == Shot->Targets[Index].Target.ComponentName))
@@ -743,13 +933,18 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::BonePicker(int32 Index)
 		}
 		for (FName Name : Names)
 			Menu.AddMenuEntry(Name.IsNone() ? LOCTEXT("ClearBone", "Actor / Component pivot") : FText::FromName(Name), FText(), FSlateIcon(),
-				FUIAction(FExecuteAction::CreateLambda([this, Index, Name]()
+				FUIAction(FExecuteAction::CreateLambda([WeakPanel, Index, Name]()
 				{
-					if (auto* Data = Session->GetShot(); Data && Session->CanEdit() && Data->Targets.IsValidIndex(Index))
+					const TSharedPtr<SShotEditorAuthoringPanel> InnerSelf = WeakPanel.Pin();
+					if (!InnerSelf.IsValid())
 					{
-						Session->BeginEdit(LOCTEXT("Bone", "Set Subject Bone"));
+						return;
+					}
+					if (auto* Data = InnerSelf->Session->GetShot(); Data && InnerSelf->Session->CanEdit() && Data->Targets.IsValidIndex(Index))
+					{
+						InnerSelf->Session->BeginEdit(LOCTEXT("Bone", "Set Subject Bone"));
 						auto& Target = Data->Targets[Index].Target; Target.BoneName = Name; Target.bUseBoneAsPivot = !Name.IsNone(); Target.Offset = FVector::ZeroVector;
-						Session->Changed(); Session->EndEdit();
+						InnerSelf->Session->Changed(); InnerSelf->Session->EndEdit();
 					}
 				})));
 		return SNew(SBox).MaxDesiredHeight(320.f)[Menu.MakeWidget()];

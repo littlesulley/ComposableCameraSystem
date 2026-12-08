@@ -10,6 +10,7 @@
 
 class UComposableCameraDirector;
 class UComposableCameraInstance;
+class UComposableCameraTransitionBase;
 class UComposableCameraTransitionDataAsset;
 class AComposableCameraPlayerCameraManager;
 struct FComposableCameraEvaluationTreeNode;
@@ -30,6 +31,9 @@ struct FComposableCameraContextEntry
 
 	/** Configured context name, or a collision-free internal temporary name. */
 	FName ContextName;
+
+	/** True for the foundational context created first on the stack. Never poppable. */
+	bool bIsBase { false };
 
 	/** Non-owning retirement observation; active snapshots own the actual tree. */
 	TWeakPtr<FComposableCameraEvaluationTreeNode> RetiredRoot;
@@ -90,7 +94,8 @@ public:
 	 */
 	FName PushTemporaryContext(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
-		FName DebugNameHint = NAME_None);
+		FName DebugNameHint = NAME_None,
+		FName InsertBelowContextName = NAME_None);
 
 	/**
 	 * Pop a specific context by name.
@@ -108,6 +113,12 @@ public:
 		FName ContextName,
 		AComposableCameraPlayerCameraManager* PlayerCameraManager = nullptr,
 		UComposableCameraTransitionDataAsset* TransitionOverride = nullptr,
+		const FComposableCameraActivateParams& ActivationParams = FComposableCameraActivateParams());
+
+	void PopContextWithTransitionInstance(
+		FName ContextName,
+		AComposableCameraPlayerCameraManager* PlayerCameraManager,
+		UComposableCameraTransitionBase* TransitionInstance,
 		const FComposableCameraActivateParams& ActivationParams = FComposableCameraActivateParams());
 
 	/**
@@ -138,6 +149,9 @@ public:
 	/** Get the active context's name. Returns NAME_None if the stack is empty. */
 	FName GetActiveContextName() const;
 
+	/** True when the base context is currently at the top of the stack. */
+	bool IsBaseContextActive() const { return Entries.Num() == 1 || (Entries.Num() > 0 && Entries.Last().bIsBase); }
+
 	/**
 	 * Evaluate the active context for this frame.
 	 * Only the top context is ticked (unless a lower context is referenced by a reference leaf
@@ -147,6 +161,7 @@ public:
 	 * @return The final camera pose for this frame.
 	 */
 	[[nodiscard]] FComposableCameraPose Evaluate(float DeltaTime);
+	void EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose);
 
 	/**
 	 * Remove non-top transient contexts after inter-context activation.
@@ -197,5 +212,7 @@ private:
 	 */
 	void PopActiveContextInternal(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
-		UComposableCameraTransitionDataAsset* TransitionOverride);
+		UComposableCameraTransitionDataAsset* TransitionOverride,
+		const FComposableCameraActivateParams& ActivationParams = FComposableCameraActivateParams(),
+		UComposableCameraTransitionBase* DirectTransitionInstance = nullptr);
 };

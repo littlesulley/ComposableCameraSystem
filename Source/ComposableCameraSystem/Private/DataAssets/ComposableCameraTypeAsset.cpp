@@ -8,6 +8,7 @@
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
+#include "UObject/LinkerLoad.h"
 #if WITH_EDITOR
 #include "UObject/ObjectSaveContext.h"
 #endif
@@ -82,22 +83,39 @@ bool FComposableCameraInternalVariable::CopyInitialValueIntoBlock(
 FString UComposableCameraTypeAsset::GetExposedParameterDefaultValue(
 	const FComposableCameraExposedParameter& Param) const
 {
-	// Validate target node index.
-	if (!NodeTemplates.IsValidIndex(Param.TargetNodeIndex))
+	const UComposableCameraCameraNodeBase* Node = nullptr;
+	const TArray<FComposableCameraPinOverride>* OverridesPtr = nullptr;
+
+	if (NodeTemplates.IsValidIndex(Param.TargetNodeIndex))
 	{
-		return FString();
+		Node = NodeTemplates[Param.TargetNodeIndex];
+		if (NodePinOverrides.IsValidIndex(Param.TargetNodeIndex))
+		{
+			OverridesPtr = &NodePinOverrides[Param.TargetNodeIndex].Overrides;
+		}
+	}
+	else
+	{
+		const int32 ComputeIdx = Param.TargetNodeIndex - NodeTemplates.Num();
+		if (ComputeNodeTemplates.IsValidIndex(ComputeIdx))
+		{
+			Node = ComputeNodeTemplates[ComputeIdx];
+			if (ComputeNodePinOverrides.IsValidIndex(ComputeIdx))
+			{
+				OverridesPtr = &ComputeNodePinOverrides[ComputeIdx].Overrides;
+			}
+		}
 	}
 
-	const UComposableCameraCameraNodeBase* Node = NodeTemplates[Param.TargetNodeIndex];
 	if (!Node)
 	{
 		return FString();
 	}
 
-	// Check per-instance override first.
-	if (NodePinOverrides.IsValidIndex(Param.TargetNodeIndex))
+	// Priority 1: per-instance pin override authored in the graph.
+	if (OverridesPtr)
 	{
-		for (const FComposableCameraPinOverride& Override : NodePinOverrides[Param.TargetNodeIndex].Overrides)
+		for (const FComposableCameraPinOverride& Override : *OverridesPtr)
 		{
 			if (Override.PinName == Param.TargetPinName && Override.bHasDefaultOverride)
 			{
@@ -106,18 +124,82 @@ FString UComposableCameraTypeAsset::GetExposedParameterDefaultValue(
 		}
 	}
 
-	// Fall back to the class-level pin declaration default.
 	TArray<FComposableCameraNodePinDeclaration> Pins;
 	Node->GatherAllPinDeclarations(Pins);
+	const FComposableCameraNodePinDeclaration* MatchedDecl = nullptr;
 	for (const FComposableCameraNodePinDeclaration& Decl : Pins)
 	{
-		if (Decl.PinName == Param.TargetPinName)
+		if (Decl.PinName == Param.TargetPinName && Decl.Direction == EComposableCameraPinDirection::Input)
 		{
-			return Decl.DefaultValueString;
+			MatchedDecl = &Decl;
+			break;
 		}
 	}
 
-	return FString();
+	// Priority 2: live reflected property on NodeTemplate if modified from CDO
+	// or if the pin declaration lacks a default string.
+	if (Param.PinType != EComposableCameraPinType::Actor
+		&& Param.PinType != EComposableCameraPinType::Delegate)
+	{
+		const auto BindingTable = Node->GetOrBuildPinBindings();
+		for (const FComposableCameraNodePinBinding& Binding : BindingTable->InputBindings)
+		{
+			if (Binding.PinName == Param.TargetPinName
+				&& Binding.BackingProperty != nullptr
+				&& Binding.PinType == Param.PinType)
+			{
+				const UObject* CDO = Node->GetClass()->GetDefaultObject();
+				const bool bDiffersFromCDO = !CDO || !Binding.BackingProperty->Identical_InContainer(Node, CDO);
+				const bool bDeclEmpty = !MatchedDecl || MatchedDecl->DefaultValueString.IsEmpty();
+				if (bDiffersFromCDO || bDeclEmpty)
+				{
+					if (Param.PinType == EComposableCameraPinType::Object)
+					{
+						if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Binding.BackingProperty))
+						{
+							const UObject* ObjVal = ObjProp->GetObjectPropertyValue_InContainer(Node);
+							return ObjVal ? ObjVal->GetPathName() : FString();
+						}
+					}
+					else if (Param.PinType == EComposableCameraPinType::Enum && Param.EnumType)
+					{
+						int64 RawEnumVal = 0;
+						if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Binding.BackingProperty))
+						{
+							if (const FNumericProperty* Underlying = EnumProp->GetUnderlyingProperty())
+							{
+								RawEnumVal = Underlying->GetSignedIntPropertyValue(
+									EnumProp->ContainerPtrToValuePtr<void>(Node));
+							}
+						}
+						else if (const FByteProperty* ByteProp = CastField<FByteProperty>(Binding.BackingProperty))
+						{
+							RawEnumVal = ByteProp->GetPropertyValue_InContainer(Node);
+						}
+						return Param.EnumType->GetNameStringByValue(RawEnumVal);
+					}
+					else
+					{
+						FString Exported;
+						Binding.BackingProperty->ExportText_InContainer(
+							0,
+							Exported,
+							Node,
+							Node,
+							const_cast<UComposableCameraCameraNodeBase*>(Node),
+							PPF_None);
+						if (!Exported.IsEmpty())
+						{
+							return Exported;
+						}
+					}
+				}
+				break;
+			}
+		}
+	}
+
+	return MatchedDecl ? MatchedDecl->DefaultValueString : FString();
 }
 
 #if WITH_EDITOR
@@ -407,6 +489,26 @@ void UComposableCameraTypeAsset::PostLoad()
 {
 	Super::PostLoad();
 
+	const auto PreloadAndPostLoadDependency = [](UObject* Dependency)
+	{
+		if (!Dependency)
+		{
+			return;
+		}
+		if (Dependency->HasAnyFlags(RF_NeedLoad))
+		{
+			if (FLinkerLoad* Linker = Dependency->GetLinker())
+			{
+				Linker->Preload(Dependency);
+			}
+		}
+		if (!Dependency->HasAnyFlags(RF_NeedLoad)
+			&& (IsInGameThread() || Dependency->IsPostLoadThreadSafe()))
+		{
+			Dependency->ConditionalPostLoad();
+		}
+	};
+
 	if (CameraTag.IsValid())
 	{
 		if (CameraTags.IsEmpty())
@@ -414,6 +516,21 @@ void UComposableCameraTypeAsset::PostLoad()
 			CameraTags.AddTag(CameraTag);
 		}
 		CameraTag = FGameplayTag::EmptyTag;
+	}
+
+	const bool bLoadedInstance = !HasAnyFlags(RF_ClassDefaultObject | RF_NeedLoad);
+	if (bLoadedInstance)
+	{
+		for (const FComposableCameraInternalVariable& Var : InternalVariables)
+		{
+			PreloadAndPostLoadDependency(Var.StructType);
+			PreloadAndPostLoadDependency(Var.EnumType);
+		}
+		for (const FComposableCameraInternalVariable& Var : ExposedVariables)
+		{
+			PreloadAndPostLoadDependency(Var.StructType);
+			PreloadAndPostLoadDependency(Var.EnumType);
+		}
 	}
 
 	for (FComposableCameraInternalVariable& Var : InternalVariables)
@@ -433,36 +550,21 @@ void UComposableCameraTypeAsset::PostLoad()
 	RebuildCompiledVariableReads();
 #endif
 
-	if (!HasAnyFlags(RF_ClassDefaultObject | RF_NeedLoad))
+	if (bLoadedInstance)
 	{
 		for (UComposableCameraCameraNodeBase* Node : NodeTemplates)
 		{
-			if (Node)
-			{
-				Node->ConditionalPostLoad();
-			}
+			PreloadAndPostLoadDependency(Node);
 		}
 		for (UComposableCameraComputeNodeBase* Node : ComputeNodeTemplates)
 		{
-			if (Node)
-			{
-				Node->ConditionalPostLoad();
-			}
+			PreloadAndPostLoadDependency(Node);
 		}
 		for (const FComposableCameraExposedParameter& Param : ExposedParameters)
 		{
-			if (Param.StructType) { Param.StructType->ConditionalPostLoad(); }
-			if (Param.EnumType) { Param.EnumType->ConditionalPostLoad(); }
-		}
-		for (const FComposableCameraInternalVariable& Var : InternalVariables)
-		{
-			if (Var.StructType) { Var.StructType->ConditionalPostLoad(); }
-			if (Var.EnumType) { Var.EnumType->ConditionalPostLoad(); }
-		}
-		for (const FComposableCameraInternalVariable& Var : ExposedVariables)
-		{
-			if (Var.StructType) { Var.StructType->ConditionalPostLoad(); }
-			if (Var.EnumType) { Var.EnumType->ConditionalPostLoad(); }
+			PreloadAndPostLoadDependency(Param.StructType);
+			PreloadAndPostLoadDependency(Param.EnumType);
+			PreloadAndPostLoadDependency(Param.SignatureFunction);
 		}
 		CachedCompiledLayout.Reset();
 		(void)GetCompiledLayout();

@@ -7,6 +7,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Math/ComposableCameraMath.h"
+#include "Misc/ScopeExit.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraEvaluationTree.h"
 #include "Core/ComposableCameraInstance.h"
@@ -472,6 +473,11 @@ bool FSpiralPivotActorInitialForwardCapturesOnceTest::RunTest(const FString& Par
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	AActor* PivotActor = SpawnTestActorWithRoot(
 		World,
@@ -504,8 +510,6 @@ bool FSpiralPivotActorInitialForwardCapturesOnceTest::RunTest(const FString& Par
 	FComposableCameraPose SecondOutPose = InPose;
 	Node->TickNode(0.016f, InPose, SecondOutPose);
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("Initial pivot actor forward stays captured",
 		FirstOutPose.Position.Equals(FVector(100.f, 0.f, 0.f), KINDA_SMALL_NUMBER));
@@ -680,6 +684,11 @@ bool FScreenSpacePivotActorPositionUpOffsetTest::RunTest(const FString& Paramete
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 
@@ -707,8 +716,6 @@ bool FScreenSpacePivotActorPositionUpOffsetTest::RunTest(const FString& Paramete
 
 	const bool bPitchStayedZero = FMath::IsNearlyZero(OutPose.Rotation.Pitch, 0.01f);
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_FALSE("ActorPosition up offset changes pitch", bPitchStayedZero);
 
@@ -734,6 +741,11 @@ bool FCollisionPushPreTickRestoresInFlightPoseTest::RunTest(const FString& Param
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 
@@ -761,8 +773,6 @@ bool FCollisionPushPreTickRestoresInFlightPoseTest::RunTest(const FString& Param
 	const bool bRestoredInFlightPose =
 		NextFrameInFlightPose.Position.Equals(PreCollisionPose.Position, KINDA_SMALL_NUMBER);
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("PreTick restores the in-flight pose, not only CameraPose", bRestoredInFlightPose);
 
@@ -785,6 +795,11 @@ bool FSetRotationFromActorTest::RunTest(const FString& Parameters)
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	AActor* ReferenceActor = SpawnTestActorWithRoot(
 		World,
@@ -819,8 +834,6 @@ bool FSetRotationFromActorTest::RunTest(const FString& Parameters)
 
 	const FRotator Expected = UKismetMathLibrary::MakeRotFromX(ReferenceActor->GetActorForwardVector());
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("SetRotation FromActor uses actor forward",
 		OutPose.Rotation.Equals(Expected, 0.01f));
@@ -889,6 +902,11 @@ bool FBeginPlaySetRotationFromRotatorTest::RunTest(const FString& Parameters)
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 	Camera->GetEvaluator().CameraPose.Rotation = FRotator::ZeroRotator;
@@ -902,8 +920,6 @@ bool FBeginPlaySetRotationFromRotatorTest::RunTest(const FString& Parameters)
 	const FRotator ResultRotation = Camera->GetEvaluator().CameraPose.Rotation;
 	const FRotator ResultLastFrameRotation = Camera->GetEvaluator().LastFrameCameraPose.Rotation;
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("BeginPlay SetRotation writes initial camera rotation",
 		ResultRotation.Equals(Node->Rotation, 0.01f));
@@ -925,6 +941,11 @@ bool FBeginPlaySetRotationSeedsRotationConstraintsTest::RunTest(const FString& P
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 	Camera->GetEvaluator().CameraPose.Rotation = FRotator(0.f, 180.f, 0.f);
@@ -954,8 +975,6 @@ bool FBeginPlaySetRotationSeedsRotationConstraintsTest::RunTest(const FString& P
 	FComposableCameraPose OutPose = Camera->GetCameraPose();
 	ConstraintNode->TickNode(0.016f, Camera->GetCameraPose(), OutPose);
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("RotationConstraints starts from pivot forward instead of clamping old camera yaw",
 		FMath::IsNearlyEqual(FMath::FindDeltaAngleDegrees(OutPose.Rotation.Yaw, 90.f), 0.f, 0.01f));
@@ -975,6 +994,11 @@ bool FBeginPlaySetRotationFeedsFirstRuntimeTickTest::RunTest(const FString& Para
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 	FComposableCameraEvaluator& Eval = Camera->GetEvaluator();
@@ -1036,8 +1060,6 @@ bool FBeginPlaySetRotationFeedsFirstRuntimeTickTest::RunTest(const FString& Para
 	Camera->InvalidateTickCache();
 	const FComposableCameraPose FirstTickPose = Camera->TickCamera(0.016f);
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("BeginPlay chain sets camera to pivot actor forward before the first tick",
 		FMath::IsNearlyEqual(FMath::FindDeltaAngleDegrees(BeginPlayRotation.Yaw, 90.f), 0.f, 0.01f));
@@ -1094,6 +1116,11 @@ bool FRotationConstraintsActorSpaceUsesExplicitActorPinDefaultsTest::RunTest(con
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	AActor* ReferenceActor = SpawnTestActorWithRoot(
 		World,
@@ -1153,9 +1180,6 @@ bool FRotationConstraintsActorSpaceUsesExplicitActorPinDefaultsTest::RunTest(con
 		OutPose.Rotation.Yaw,
 		OutPose.Rotation.Pitch));
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
-
 	UTEST_TRUE("Yaw range is centered on explicit actor forward",
 		FMath::IsNearlyEqual(FMath::FindDeltaAngleDegrees(OutPose.Rotation.Yaw, 100.f), 0.f, 0.01f));
 	UTEST_TRUE("Pitch range is centered on explicit actor forward",
@@ -1176,6 +1200,11 @@ bool FRotationConstraintsActorSpaceYawRangeWrapsAroundTest::RunTest(const FStrin
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	AActor* ReferenceActor = SpawnTestActorWithRoot(
 		World,
@@ -1197,8 +1226,6 @@ bool FRotationConstraintsActorSpaceYawRangeWrapsAroundTest::RunTest(const FStrin
 	FComposableCameraPose OutPose = InPose;
 	Node->TickNode(0.016f, InPose, OutPose);
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("Yaw inside actor-relative range across +/-180 is preserved",
 		FMath::IsNearlyEqual(FMath::FindDeltaAngleDegrees(OutPose.Rotation.Yaw, -175.f), 0.f, 0.01f));
@@ -1400,6 +1427,11 @@ bool FPhase1PreTickCapabilityGateAndPatchCowTest::RunTest(const FString& Paramet
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>(World);
 	UComposableCameraCameraOffsetNode* OffsetNode = NewObject<UComposableCameraCameraOffsetNode>(Camera);
@@ -1445,8 +1477,6 @@ bool FPhase1PreTickCapabilityGateAndPatchCowTest::RunTest(const FString& Paramet
 	const bool bCollisionBoundPreTick = Camera->GetEvaluator().PreTickNodes.Contains(CollisionNode)
 		&& Camera->GetEvaluator().PostTickNodes.IsEmpty();
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("Standard nodes do not bind OnPreTick", bNoUnneededPreTick);
 	UTEST_TRUE("Standard nodes do not bind OnPostTick", bNoUnneededPostTick);
@@ -1573,6 +1603,11 @@ bool FPhase2CompiledLayoutSeedAndFastPathTest::RunTest(const FString& Parameters
 	WorldContext.SetCurrentWorld(World);
 	World->InitializeActorsForPlay(FURL());
 	World->BeginPlay();
+	ON_SCOPE_EXIT
+	{
+		GEngine->DestroyWorldContext(World);
+		World->DestroyWorld(false);
+	};
 
 	UComposableCameraInstance* CameraDefault = NewObject<UComposableCameraInstance>(World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(CameraDefault, Asset, FComposableCameraParameterBlock());
@@ -1599,8 +1634,6 @@ bool FPhase2CompiledLayoutSeedAndFastPathTest::RunTest(const FString& Parameters
 	const bool bCookedVarReadsIntact = CookedBlock.InputPinSourceOffsets.Contains(FComposableCameraPinKey{ 0, TEXT("A") })
 		&& CookedBlock.InputPinSourceOffsets.Contains(FComposableCameraPinKey{ 0, TEXT("B") });
 
-	GEngine->DestroyWorldContext(World);
-	World->DestroyWorld(false);
 
 	UTEST_TRUE("Orphan node outside FullExecChain skipped during duplication", bOrphanSkipped);
 	UTEST_NEARLY_EQUAL("SeedStorage + Inline Math evaluates 72 + 15 = 87 deg FOV", EvalFovDefault, 87.0, 1e-3);

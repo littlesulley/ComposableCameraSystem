@@ -14,22 +14,39 @@ AComposableCameraImpulseBox::AComposableCameraImpulseBox()
 
 FVector AComposableCameraImpulseBox::GetForce(const FVector& CameraPosition)
 {
-	FVector Origin = GetOrigin(CameraPosition);
+	const FVector Origin = GetOrigin(CameraPosition);
 	FVector Direction = CameraPosition - Origin;
-	float Distance = Direction.Length();
-	Direction.Normalize();
+	const float Distance = static_cast<float>(Direction.Length());
+	if (!Direction.Normalize())
+	{
+		switch (DistanceType)
+		{
+		case EComposableCameraImpulseBoxDistanceType::XYPlane:
+			Direction = BoxComponent ? BoxComponent->GetUpVector() : FVector::UpVector;
+			break;
+		case EComposableCameraImpulseBoxDistanceType::XZPlane:
+			Direction = BoxComponent ? BoxComponent->GetRightVector() : FVector::RightVector;
+			break;
+		case EComposableCameraImpulseBoxDistanceType::YZPlane:
+			Direction = BoxComponent ? BoxComponent->GetForwardVector() : FVector::ForwardVector;
+			break;
+		default:
+			Direction = BoxComponent ? BoxComponent->GetForwardVector() : FVector::ForwardVector;
+			break;
+		}
+		Direction = Direction.GetSafeNormal();
+		if (Direction.IsNearlyZero())
+		{
+			Direction = FVector::UpVector;
+		}
+	}
 
 	float ForceMag = 0.f;
-	
-	if (FRichCurve* InternalCurve = ForceCurve.GetRichCurve())
+	if (const FRichCurve* Curve = ForceCurve.GetRichCurveConst())
 	{
-		ForceMag = InternalCurve->Eval(Distance);
+		ForceMag = Curve->Eval(Distance);
 	}
-	else if (UCurveFloat* ExternalCurve = ForceCurve.ExternalCurve)
-	{
-		ForceMag = ExternalCurve->GetFloatValue(Distance);
-	}
-	
+
 	return Direction * ForceMag;
 }
 

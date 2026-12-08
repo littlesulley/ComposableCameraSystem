@@ -29,72 +29,73 @@ struct FComposableCameraRayDefinition
 		FVector O2 = OtherRay.Origin + D2 * OtherRay.MinimumDistance;
 		FVector W0 = O1 - O2;
 		
-		float W1 = FVector::DotProduct(D1, W0);
-		float W2 = FVector::DotProduct(D2, W0);
-		float Dot = FVector::DotProduct(D1, D2);
-		float SquaredDot = FMath::Square(Dot);
+		const double W1 = FVector::DotProduct(D1, W0);
+		const double W2 = FVector::DotProduct(D2, W0);
+		const double Dot = FVector::DotProduct(D1, D2);
+		const double Denom = 1.0 - Dot * Dot;
 
-		if (FMath::IsNearlyEqual(FMath::Abs(Dot), 1.f, 1e-2f))
+		auto ComputeParallelPoints = [&]() -> FComposableCameraNearestPointsOnRaysResult
 		{
-			// In the same direction.
-			if (Dot > 0.f)
+			FComposableCameraNearestPointsOnRaysResult ParallelResult;
+			if (Dot > 0.0)
 			{
-				if (W2 <= 0.f)  // Camera pushes forward.
+				if (W2 <= 0.0)
 				{
-					Result.SecondPoint = O2;
-					Result.FirstPoint = O1 + (-W1) * D1;
+					ParallelResult.SecondPoint = O2;
+					ParallelResult.FirstPoint = O1 + (-W1) * D1;
 				}
-				else  // Camera pulls back.
+				else
 				{
-					Result.FirstPoint = O1;
-					Result.SecondPoint = O2 + W2 * D2;
+					ParallelResult.FirstPoint = O1;
+					ParallelResult.SecondPoint = O2 + W2 * D2;
 				}
 			}
-			// In the opposite direction.
 			else
 			{
-				if (W2 <= 0.f)                       //   <---------x (O1)
-				{                                    //                  (O2) x-------->
-					Result.FirstPoint = O1;
-					Result.SecondPoint = O2;
+				if (W2 <= 0.0)
+				{
+					ParallelResult.FirstPoint = O1;
+					ParallelResult.SecondPoint = O2;
 				}
-				else                                //  <---------x (O1)
-				{                                   //    (O2) x-------->
-					Result.FirstPoint = O1 + (-W1 / 2.) * D1;
-					Result.SecondPoint = O2 + (W2 / 2.) * D2;
+				else
+				{
+					ParallelResult.FirstPoint = O1 + (-W1 * 0.5) * D1;
+					ParallelResult.SecondPoint = O2 + (W2 * 0.5) * D2;
 				}
 			}
+			return ParallelResult;
+		};
 
-			return Result;
+		if (Denom <= 1e-7)
+		{
+			return ComputeParallelPoints();
 		}
 
-		float T1 = (Dot * W2 - W1) / (1. - SquaredDot);
-		float T2 = (W2 - Dot * W1) / (1. - SquaredDot);
+		double T1 = (Dot * W2 - W1) / Denom;
+		double T2 = (W2 - Dot * W1) / Denom;
 
 		// Considering if T1 or T2 is negative.
-		if (T1 < 0.f && T2 >= 0.f)
+		if (T1 < 0.0 && T2 >= 0.0)
 		{
-			T1 = 0.f;
-			T2 = FMath::Max(0.f, W2);
+			T1 = 0.0;
+			T2 = FMath::Max(0.0, W2);
 		}
-		else if (T2 < 0.f && T1 >= 0.f)
+		else if (T2 < 0.0 && T1 >= 0.0)
 		{
-			T2 = 0.f;
-			T1 = FMath::Max(0.f, -W1);
+			T2 = 0.0;
+			T1 = FMath::Max(0.0, -W1);
 		}
-		else if (T1 < 0.f && T2 < 0.f)
+		else if (T1 < 0.0 && T2 < 0.0)
 		{
-			// Case 1: Use O1 and O2
-			float BackupT1 = 0.f;
-			float BackupT2 = 0.f;
-			float BackupDist = FVector::Dist(O1, O2);
+			double BackupT1 = 0.0;
+			double BackupT2 = 0.0;
+			double BackupDist = FVector::Dist(O1, O2);
 			T1 = BackupT1;
 			T2 = BackupT2;
 
-			// Case 2: Use O1 and projected O2
-			BackupT1 = 0.f;
-			BackupT2 = FMath::Max(0.f, W2);
-			float Dist = FVector::Dist(O1 + BackupT1 * D1, O2 + BackupT2 * D2);
+			BackupT1 = 0.0;
+			BackupT2 = FMath::Max(0.0, W2);
+			double Dist = FVector::Dist(O1 + BackupT1 * D1, O2 + BackupT2 * D2);
 			if (Dist < BackupDist)
 			{
 				BackupDist = Dist;
@@ -102,9 +103,8 @@ struct FComposableCameraRayDefinition
 				T2 = BackupT2;
 			}
 
-			// Case 3: Use projected O1 and O2
-			BackupT1 = FMath::Max(0.f, -W1);
-			BackupT2 = 0.f;
+			BackupT1 = FMath::Max(0.0, -W1);
+			BackupT2 = 0.0;
 			Dist = FVector::Dist(O1 + BackupT1 * D1, O2 + BackupT2 * D2);
 			if (Dist < BackupDist)
 			{
@@ -115,6 +115,15 @@ struct FComposableCameraRayDefinition
 		
 		Result.FirstPoint = O1 + T1 * D1;
 		Result.SecondPoint = O2 + T2 * D2;
+
+		// Smoothly cross-fade near exact collinearity [1e-7, 1e-4] so rays crossing 0/180 deg never pop.
+		if (Denom < 1e-4)
+		{
+			const FComposableCameraNearestPointsOnRaysResult ParallelResult = ComputeParallelPoints();
+			const double Alpha = FMath::Clamp((Denom - 1e-7) / (1e-4 - 1e-7), 0.0, 1.0);
+			Result.FirstPoint = FMath::Lerp(ParallelResult.FirstPoint, Result.FirstPoint, Alpha);
+			Result.SecondPoint = FMath::Lerp(ParallelResult.SecondPoint, Result.SecondPoint, Alpha);
+		}
 		
 		return Result;
 	}

@@ -50,10 +50,10 @@ namespace
 		return Actor ? Actor->FindComponentByClass<UComposableCameraLevelSequenceComponent>() : nullptr;
 	}
 
-	/** Resolve the input's current evaluation frame via the linker's instance
-	 *  registry. Falls back to the section's lower bound if the
-	 *  registry lookup fails (defensive. Shouldn't normally happen). */
-	FFrameNumber ResolveCurrentFrame(
+	/** Resolve the input's current subframe evaluation time via the linker's
+	 *  instance registry. Falls back to the section's lower bound if the
+	 *  registry lookup fails. */
+	FFrameTime ResolveCurrentTime(
 		const UMovieSceneEntitySystemLinker* Linker,
 		const FMovieSceneTrackInstanceInput& Input)
 	{
@@ -64,7 +64,7 @@ namespace
 				if (Registry->IsHandleValid(Input.InstanceHandle))
 				{
 					const UE::MovieScene::FSequenceInstance& Instance = Registry->GetInstance(Input.InstanceHandle);
-					return Instance.GetContext().GetTime().FloorToFrame();
+					return Instance.GetContext().GetTime();
 				}
 			}
 		}
@@ -73,10 +73,10 @@ namespace
 			const TRange<FFrameNumber> Range = Section->GetTrueRange();
 			if (Range.HasLowerBound())
 			{
-				return Range.GetLowerBoundValue();
+				return FFrameTime(Range.GetLowerBoundValue());
 			}
 		}
-		return FFrameNumber(0);
+		return FFrameTime(0);
 	}
 
 	/** Resolve the section's effective enter / exit duration in seconds for
@@ -140,26 +140,44 @@ void UMovieSceneComposableCameraPatchTrackInstance::OnAnimate()
 	for (const FMovieSceneTrackInstanceInput& Input : GetInputs())
 	{
 		UMovieSceneComposableCameraPatchSection* Section = Cast<UMovieSceneComposableCameraPatchSection>(Input.Section);
+		const FOverlayInputKey InputKey{ Section, Input.InstanceHandle };
+		UComposableCameraLevelSequenceComponent* PreviousTarget = nullptr;
+		if (const TWeakObjectPtr<UComposableCameraLevelSequenceComponent>* FoundPrev = ActiveOverlayTargets.Find(InputKey))
+		{
+			PreviousTarget = FoundPrev->Get();
+		}
+
 		if (!Section || !Section->PatchAsset)
 		{
+			if (Section && IsValid(PreviousTarget))
+			{
+				PreviousTarget->RemoveSequencerPatchOverlay(Section);
+			}
+			ActiveOverlayTargets.Remove(InputKey);
 			UE_LOG(LogComposableCameraSystem, Verbose,
 				TEXT("  input '%s': skipped (no PatchAsset)."),
 				Section ? *Section->GetName() : TEXT("<null>"));
 			continue;
 		}
 		UComposableCameraLevelSequenceComponent* LSComp = ResolvePatchTrackLSComponent(Linker, Input, *Section);
+		if (IsValid(PreviousTarget) && PreviousTarget != LSComp)
+		{
+			PreviousTarget->RemoveSequencerPatchOverlay(Section);
+		}
 		if (!LSComp)
 		{
+			ActiveOverlayTargets.Remove(InputKey);
 			UE_LOG(LogComposableCameraSystem, Verbose,
 				TEXT("  input '%s': skipped (TargetActorBinding %s did not resolve to an LS Component this frame)."),
 				*Section->GetName(),
 				Section->TargetActorBinding.IsValid() ? TEXT("set but unresolved") : TEXT("not set"));
 			continue;
 		}
+		ActiveOverlayTargets.Add(InputKey, LSComp);
 
-		const FFrameNumber CurrentFrame = ResolveCurrentFrame(Linker, Input);
+		const FFrameTime CurrentTime = ResolveCurrentTime(Linker, Input);
 
-		// Envelope alpha. Stateless, recomputed each frame from playhead vs
+		// Envelope alpha. Stateless, recomputed each frame from subframe playhead vs
 		// section bounds. Same ease curve as runtime PatchManager via shared
 		// PatchEnvelope::ApplyEase.
 		float EnterSeconds = 0.f;
@@ -174,24 +192,23 @@ void UMovieSceneComposableCameraPatchTrackInstance::OnAnimate()
 		const FFrameNumber SectionEnd   = Range.HasUpperBound() ? Range.GetUpperBoundValue() : FFrameNumber(MAX_int32);
 
 		const float Alpha = UE::ComposableCameras::PatchEnvelope::ComputeStatelessAlpha(
-			CurrentFrame, SectionStart, SectionEnd,
+			CurrentTime, SectionStart, SectionEnd,
 			EnterSeconds, ExitSeconds,
 			Section->PatchAsset->DefaultEaseType, TickRate);
 
-		// Sample channel-driven parameters (channels override bag defaults).
-		FComposableCameraParameterBlock Block;
-		Section->BuildParameterBlock(CurrentFrame, Block);
+		// Sample channel-driven parameters into persistent scratch block (channels override bag defaults).
+		Section->BuildParameterBlock(CurrentTime, ScratchParameters);
 
-		LSComp->SetSequencerPatchOverlay(Section, Block, Alpha);
+		LSComp->SetSequencerPatchOverlay(Section, ScratchParameters, Alpha);
 
 		UE_LOG(LogComposableCameraSystem, Verbose,
-			TEXT("  input '%s' ->LSComp '%s', frame=%d, range=[%d..%d), enter=%.3fs (%d ticks), exit=%.3fs (%d ticks), alpha=%.3f"),
+			TEXT("  input '%s' ->LSComp '%s', tick=%.3f, range=[%d..%d), enter=%.3fs, exit=%.3fs, alpha=%.3f"),
 			*Section->GetName(),
 			*LSComp->GetName(),
-			CurrentFrame.Value,
+			CurrentTime.AsDecimal(),
 			SectionStart.Value, SectionEnd.Value,
-			EnterSeconds, (EnterSeconds * TickRate).FloorToFrame().Value,
-			ExitSeconds, (ExitSeconds * TickRate).FloorToFrame().Value,
+			EnterSeconds,
+			ExitSeconds,
 			Alpha);
 	}
 }
@@ -199,22 +216,38 @@ void UMovieSceneComposableCameraPatchTrackInstance::OnAnimate()
 void UMovieSceneComposableCameraPatchTrackInstance::OnInputRemoved(const FMovieSceneTrackInstanceInput& InInput)
 {
 	UMovieSceneComposableCameraPatchSection* Section = Cast<UMovieSceneComposableCameraPatchSection>(InInput.Section);
+	const FOverlayInputKey InputKey{ Section, InInput.InstanceHandle };
+	TWeakObjectPtr<UComposableCameraLevelSequenceComponent> PrevTargetWeak;
+	ActiveOverlayTargets.RemoveAndCopyValue(InputKey, PrevTargetWeak);
 	if (!Section)
 	{
 		return;
 	}
+	UComposableCameraLevelSequenceComponent* PrevComp = PrevTargetWeak.Get();
+	if (IsValid(PrevComp))
+	{
+		PrevComp->RemoveSequencerPatchOverlay(Section);
+	}
 	if (UComposableCameraLevelSequenceComponent* LSComp = ResolvePatchTrackLSComponent(GetLinker(), InInput, *Section))
 	{
-		LSComp->RemoveSequencerPatchOverlay(Section);
+		if (LSComp != PrevComp)
+		{
+			LSComp->RemoveSequencerPatchOverlay(Section);
+		}
 	}
 }
 
 void UMovieSceneComposableCameraPatchTrackInstance::OnDestroyed()
 {
-	// Defensive teardown: walk every input and tell its bound LS Component to
-	// drop the overlay. Mirrors the per-input path of OnInputRemoved. Handles
-	// Sequencer hot-reload / linker shutdown where OnInputRemoved isn't
-	// guaranteed to fire for every still-active input.
+	for (const TPair<FOverlayInputKey, TWeakObjectPtr<UComposableCameraLevelSequenceComponent>>& Pair : ActiveOverlayTargets)
+	{
+		UMovieSceneComposableCameraPatchSection* TrackedSection = Pair.Key.Section.Get();
+		UComposableCameraLevelSequenceComponent* TrackedComp = Pair.Value.Get();
+		if (TrackedSection && IsValid(TrackedComp))
+		{
+			TrackedComp->RemoveSequencerPatchOverlay(TrackedSection);
+		}
+	}
 	UMovieSceneEntitySystemLinker* Linker = GetLinker();
 	for (const FMovieSceneTrackInstanceInput& Input : GetInputs())
 	{
@@ -228,4 +261,5 @@ void UMovieSceneComposableCameraPatchTrackInstance::OnDestroyed()
 			LSComp->RemoveSequencerPatchOverlay(Section);
 		}
 	}
+	ActiveOverlayTargets.Reset();
 }

@@ -28,6 +28,7 @@
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraViewTargetProxyNode.h"
+#include "Patches/ComposableCameraPatchManager.h"
 #include "Transitions/ComposableCameraViewTargetTransition.h"
 #include "Utils/ComposableCameraDebugFormatUtils.h"
 
@@ -37,6 +38,7 @@ AComposableCameraPlayerCameraManager::AComposableCameraPlayerCameraManager(const
 {
 	ContextStack = CreateDefaultSubobject<UComposableCameraContextStack>(TEXT("ContextStack"));
 	ModifierManager = CreateDefaultSubobject<UComposableCameraModifierManager>(TEXT("ModifierManager"));
+	GlobalPatchManager = CreateDefaultSubobject<UComposableCameraPatchManager>(TEXT("GlobalPatchManager"));
 }
 
 void AComposableCameraPlayerCameraManager::PopCameraContext(
@@ -50,8 +52,18 @@ void AComposableCameraPlayerCameraManager::PopCameraContext(
 			"PopCameraContext: ContextStack is null. Aborting."));
 		return;
 	}
+	UComposableCameraInstance* PreviousCamera = RunningCamera;
 	ContextStack->PopContext(ContextName, this, TransitionOverride, ActivationParams);
+	if (ContextName == ImplicitViewTargetContextName)
+	{
+		ImplicitViewTargetContextName = NAME_None;
+		PendingImplicitViewTarget.Reset();
+	}
 	RunningCamera = ContextStack->GetRunningCamera();
+	if (RunningCamera != PreviousCamera)
+	{
+		OnModifierChanged();
+	}
 }
 
 void AComposableCameraPlayerCameraManager::TerminateCurrentCamera(
@@ -64,8 +76,19 @@ void AComposableCameraPlayerCameraManager::TerminateCurrentCamera(
 			"TerminateCurrentCamera: ContextStack is null. Aborting."));
 		return;
 	}
+	const FName ActiveName = ContextStack->GetActiveContextName();
+	UComposableCameraInstance* PreviousCamera = RunningCamera;
 	ContextStack->PopActiveContext(this, TransitionOverride, ActivationParams);
+	if (ActiveName == ImplicitViewTargetContextName && !ContextStack->GetDirectorForContext(ImplicitViewTargetContextName))
+	{
+		ImplicitViewTargetContextName = NAME_None;
+		PendingImplicitViewTarget.Reset();
+	}
 	RunningCamera = ContextStack->GetRunningCamera();
+	if (RunningCamera != PreviousCamera)
+	{
+		OnModifierChanged();
+	}
 }
 
 int32 AComposableCameraPlayerCameraManager::GetContextStackDepth() const
@@ -76,6 +99,26 @@ int32 AComposableCameraPlayerCameraManager::GetContextStackDepth() const
 FName AComposableCameraPlayerCameraManager::GetActiveContextName() const
 {
 	return ContextStack ? ContextStack->GetActiveContextName() : NAME_None;
+}
+
+void AComposableCameraPlayerCameraManager::SetExplicitViewTargetDirector(UComposableCameraDirector* InDirector)
+{
+	ExplicitViewTargetDirector = InDirector;
+}
+
+void AComposableCameraPlayerCameraManager::ClearExplicitViewTargetDirector(UComposableCameraDirector* InDirector)
+{
+	if (ExplicitViewTargetDirector.Get() == InDirector)
+	{
+		ExplicitViewTargetDirector.Reset();
+	}
+}
+
+FName AComposableCameraPlayerCameraManager::PushTemporaryCameraContext(FName DebugNameHint)
+{
+	return ContextStack
+		? ContextStack->PushTemporaryContext(this, DebugNameHint)
+		: NAME_None;
 }
 
 void AComposableCameraPlayerCameraManager::BeginPlay()
@@ -95,6 +138,8 @@ void AComposableCameraPlayerCameraManager::InitializeFor(APlayerController* Play
 	}
 
 	Super::InitializeFor(PlayerController);
+	bHasLastDesiredView = false;
+	bLastDesiredViewHadPostProcess = true;
 
 	// Push the base context. The first entry in project settings.
 	// Done here (not BeginPlay) because InitializeFor runs during PostInitializeComponents,
@@ -137,6 +182,10 @@ void AComposableCameraPlayerCameraManager::ReconcileCameraEvaluation()
 
 void AComposableCameraPlayerCameraManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (GlobalPatchManager)
+	{
+		GlobalPatchManager->DestroyAll();
+	}
 	for (const TWeakPtr<FComposableCameraEvaluator>& EvaluatorWeak : RegisteredEvaluators)
 	{
 		if (TSharedPtr<FComposableCameraEvaluator> Evaluator = EvaluatorWeak.Pin())
@@ -146,6 +195,28 @@ void AComposableCameraPlayerCameraManager::EndPlay(const EEndPlayReason::Type En
 	}
 	RegisteredEvaluators.Reset();
 	Super::EndPlay(EndPlayReason);
+}
+
+void AComposableCameraPlayerCameraManager::ConstructImplicitViewTargetCamera(UComposableCameraInstance* Camera)
+{
+	if (!Camera)
+	{
+		return;
+	}
+	AActor* TargetActor = PendingImplicitViewTarget.Get();
+	if (!TargetActor)
+	{
+		return;
+	}
+
+	Camera->GetCameraNodes().Empty();
+	Camera->GetComputeNodes().Empty();
+
+	UComposableCameraViewTargetProxyNode* ProxyNode =
+		NewObject<UComposableCameraViewTargetProxyNode>(Camera);
+	ProxyNode->SetViewTargetActor(TargetActor);
+	Camera->GetCameraNodes().Add(ProxyNode);
+	Camera->InitializeNodes();
 }
 
 void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
@@ -174,19 +245,12 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 	// one that IS the root component or is a direct child of root. This filters
 	// out internal camera components buried inside other components (e.g.,
 	// GameplayCameraComponent's OutputCameraComponent, which is a grandchild).
-	// Actors without a qualifying camera (e.g. the player pawn) fall through
-	// - CCS continues evaluating whatever cameras are already active.
-	if (!NewViewTarget)
+	UCameraComponent* ImplicitCameraComp = NewViewTarget
+		? Cast<UCameraComponent>(NewViewTarget->GetRootComponent())
+		: nullptr;
+	if (!ImplicitCameraComp && NewViewTarget)
 	{
-		return;
-	}
-
-	UCameraComponent* ImplicitCameraComp = Cast<UCameraComponent>(NewViewTarget->GetRootComponent());
-	if (!ImplicitCameraComp)
-	{
-		// Check direct children of root.
-		USceneComponent* Root = NewViewTarget->GetRootComponent();
-		if (Root)
+		if (USceneComponent* Root = NewViewTarget->GetRootComponent())
 		{
 			TArray<USceneComponent*> RootChildren;
 			Root->GetChildrenComponents(false, RootChildren);
@@ -203,21 +267,44 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 
 	if (!ImplicitCameraComp)
 	{
+		// Switching back to a non-camera actor (e.g. PlayerPawn) pops any
+		// standalone implicit ViewTarget temporary context so the underlying
+		// gameplay camera seamlessly resumes instead of staying hijacked.
+		if (!ImplicitViewTargetContextName.IsNone()
+			&& ContextStack
+			&& ContextStack->GetDirectorForContext(ImplicitViewTargetContextName))
+		{
+			TGuardValue<bool> ReentrancyGuard(bIsImplicitlyActivating, true);
+			UComposableCameraTransitionBase* ReturnTransition = nullptr;
+			if (TransitionParams.BlendTime > 0.f)
+			{
+				UComposableCameraViewTargetTransition* VTTransition =
+					NewObject<UComposableCameraViewTargetTransition>(this);
+				VTTransition->InitFromViewTargetParams(TransitionParams);
+				ReturnTransition = VTTransition;
+			}
+			const FName ContextToPop = ImplicitViewTargetContextName;
+			ImplicitViewTargetContextName = NAME_None;
+			PendingImplicitViewTarget.Reset();
+			UComposableCameraInstance* PreviousCamera = RunningCamera;
+			ContextStack->PopContextWithTransitionInstance(ContextToPop, this, ReturnTransition);
+			RunningCamera = ContextStack->GetRunningCamera();
+			if (RunningCamera != PreviousCamera)
+			{
+				OnModifierChanged();
+			}
+		}
 		return;
 	}
 
-	// Don't activate if there's no context stack / director yet.
-	if (!GetActiveDirectorSafe())
+	UComposableCameraDirector* ActiveDirector = ResolveActiveDirectorOrFallback(TEXT("SetViewTarget"));
+	if (!ActiveDirector)
 	{
 		return;
 	}
 
 	TGuardValue<bool> ReentrancyGuard(bIsImplicitlyActivating, true);
 
-	// Create a proxy camera with a ViewTargetProxyNode that reads from the
-	// new view target's UCameraComponent each tick. NOT transient. The
-	// context lifecycle is managed by whoever pushed it (PlayCutsceneSequence
-	// pops explicitly; for arbitrary SetViewTarget, the user returns manually).
 	FComposableCameraActivateParams ActivationParams;
 
 	// Convert FViewTargetTransitionParams to a CCS transition.
@@ -230,32 +317,87 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 		Transition = VTTransition;
 	}
 
-	UComposableCameraDirector* ActiveDirector = GetActiveDirectorSafe();
-	UComposableCameraInstance* ProxyCamera = ActiveDirector->ActivateNewCamera(
-		this,
-		AComposableCameraCameraBase::StaticClass(),
-		Transition,
-		ActivationParams,
-		FOnCameraFinishConstructed());
-	UComposableCameraInstance* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
-	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
+	PendingImplicitViewTarget = NewViewTarget;
+	FOnCameraFinishConstructed ConstructDelegate;
+	ConstructDelegate.BindDynamic(this, &AComposableCameraPlayerCameraManager::ConstructImplicitViewTargetCamera);
+
+	UComposableCameraInstance* ProxyCamera = nullptr;
+	if (ExplicitViewTargetDirector.IsValid() && ActiveDirector == ExplicitViewTargetDirector.Get())
+	{
+		ProxyCamera = ActiveDirector->ActivateNewCamera(
+			this,
+			AComposableCameraCameraBase::StaticClass(),
+			Transition,
+			ActivationParams,
+			ConstructDelegate);
+	}
+	else
+	{
+		UComposableCameraDirector* ImplicitDirector = (!ImplicitViewTargetContextName.IsNone() && ContextStack)
+			? ContextStack->GetDirectorForContext(ImplicitViewTargetContextName)
+			: nullptr;
+		if (ImplicitDirector && ImplicitDirector == ActiveDirector)
+		{
+			ProxyCamera = ImplicitDirector->ActivateNewCamera(
+				this,
+				AComposableCameraCameraBase::StaticClass(),
+				Transition,
+				ActivationParams,
+				ConstructDelegate);
+		}
+		else
+		{
+			if (ImplicitDirector && ContextStack)
+			{
+				ContextStack->PopContext(ImplicitViewTargetContextName, this);
+				ImplicitViewTargetContextName = NAME_None;
+				ActiveDirector = ResolveActiveDirectorOrFallback(TEXT("SetViewTarget"));
+			}
+
+			const FName TempContextName = ContextStack
+				? ContextStack->PushTemporaryContext(this, TEXT("ImplicitViewTarget"))
+				: NAME_None;
+			UComposableCameraDirector* NewImplicitDirector = (!TempContextName.IsNone() && ContextStack)
+				? ContextStack->GetDirectorForContext(TempContextName)
+				: nullptr;
+			if (NewImplicitDirector && ActiveDirector)
+			{
+				ProxyCamera = NewImplicitDirector->ActivateNewCameraWithReferenceSource(
+					this,
+					AComposableCameraCameraBase::StaticClass(),
+					Transition,
+					ActivationParams,
+					ConstructDelegate,
+					ActiveDirector);
+				if (ProxyCamera)
+				{
+					ImplicitViewTargetContextName = TempContextName;
+				}
+				else
+				{
+					ContextStack->PopContext(TempContextName, this);
+				}
+			}
+			else if (ActiveDirector)
+			{
+				ProxyCamera = ActiveDirector->ActivateNewCamera(
+					this,
+					AComposableCameraCameraBase::StaticClass(),
+					Transition,
+					ActivationParams,
+					ConstructDelegate);
+			}
+		}
+	}
 
 	if (!ProxyCamera)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("SetViewTarget: Failed to create proxy camera for '%s'."),
 			*NewViewTarget->GetName());
+		RunningCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
 		return;
 	}
-
-	ProxyCamera->GetCameraNodes().Empty();
-	ProxyCamera->GetComputeNodes().Empty();
-
-	UComposableCameraViewTargetProxyNode* ProxyNode =
-		NewObject<UComposableCameraViewTargetProxyNode>(ProxyCamera);
-	ProxyNode->SetViewTargetActor(NewViewTarget);
-	ProxyCamera->GetCameraNodes().Add(ProxyNode);
-	ProxyCamera->InitializeNodes();
 
 	{
 		const FName DesiredName(*FString::Printf(TEXT("ViewTargetProxy_%s"),
@@ -265,7 +407,8 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 		ProxyCamera->Rename(*UniqueName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional);
 	}
 
-	ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
+	CurrentOnPreBeginplayEvent = ConstructDelegate;
+	UComposableCameraInstance* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
 	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
 
 	UE_LOG(LogComposableCameraSystem, Log,
@@ -380,8 +523,8 @@ UComposableCameraInstance* AComposableCameraPlayerCameraManager::ActivateNewCame
 
 	if (!TransitionInstance)
 	{
-		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
-			"Transition instance is not valid. Will use camera cut."));
+		UE_LOG(LogComposableCameraSystem, Verbose, TEXT(
+			"ActivateNewCamera: No transition specified; using camera cut."));
 	}
 
 	// Determine the target Director (same logic as the DataAsset overload).
@@ -537,7 +680,8 @@ AComposableCameraPlayerCameraManager::ActivateNewCameraFromTypeAssetInTemporaryC
 	const FComposableCameraActivateParams& ActivationParams,
 	const FComposableCameraParameterBlock& Parameters,
 	FName DebugNameHint,
-	FName& OutTemporaryContextName)
+	FName& OutTemporaryContextName,
+	FName InsertBelowContextName)
 {
 	OutTemporaryContextName = NAME_None;
 	if (!CameraTypeAsset)
@@ -570,7 +714,7 @@ AComposableCameraPlayerCameraManager::ActivateNewCameraFromTypeAssetInTemporaryC
 	}
 
 	const FName TemporaryContextName =
-		ContextStack->PushTemporaryContext(this, DebugNameHint);
+		ContextStack->PushTemporaryContext(this, DebugNameHint, InsertBelowContextName);
 	UComposableCameraDirector* TargetDirector =
 		ContextStack->GetDirectorForContext(TemporaryContextName);
 	if (TemporaryContextName.IsNone())
@@ -582,6 +726,30 @@ AComposableCameraPlayerCameraManager::ActivateNewCameraFromTypeAssetInTemporaryC
 		ContextStack->PopContext(TemporaryContextName, this);
 		RunningCamera = ContextStack->GetRunningCamera();
 		return RunningCamera;
+	}
+
+	const bool bInsertedAsActiveTop = (ContextStack->GetActiveContextName() == TemporaryContextName);
+	if (!bInsertedAsActiveTop)
+	{
+		UComposableCameraInstance* BackgroundCamera =
+			TargetDirector->ActivateNewCameraFromTypeAsset(
+				this,
+				CameraTypeAsset,
+				Parameters,
+				nullptr,
+				ActivationParams);
+		RefreshEffectiveModifierSelection();
+		if (BackgroundCamera)
+		{
+			CurrentOnPreBeginplayEvent.Clear();
+			RunningCamera = ContextStack->GetRunningCamera();
+			OutTemporaryContextName = TemporaryContextName;
+			return BackgroundCamera;
+		}
+
+		ContextStack->PopContext(TemporaryContextName, this);
+		RunningCamera = ContextStack->GetRunningCamera();
+		return nullptr;
 	}
 
 	const UComposableCameraTypeAsset* SourceTypeAsset =
@@ -674,9 +842,6 @@ void AComposableCameraPlayerCameraManager::PopulateCameraViewFromCameraPose(
 		DesiredView.AspectRatioAxisConstraint = OutPose.AspectRatioAxisConstraint;
 	}
 
-	static const FPostProcessSettings DefaultBasePostProcessSettings{};
-	DesiredView.PostProcessSettings = DefaultBasePostProcessSettings;
-
 	if (RunningCamera)
 	{
 		const FComposableCameraLensViewConfig& LensConfig = RunningCamera->GetEvaluator().LensViewConfig;
@@ -688,16 +853,27 @@ void AComposableCameraPlayerCameraManager::PopulateCameraViewFromCameraPose(
 		DesiredView.PostProcessBlendWeight = LensConfig.PostProcessBlendWeight;
 	}
 
+	const FPostProcessSettings* PosePP = OutPose.GetPostProcessSettings();
+	const bool bHasPhysicalPP = (OutPose.PhysicalCameraBlendWeight > 0.f) || (OutPose.ExposureBlendWeight > 0.f);
+	const bool bNeedsPostProcessWrite = (PosePP != nullptr) || bHasPhysicalPP;
+	if (bNeedsPostProcessWrite || bLastDesiredViewHadPostProcess)
+	{
+		static const FPostProcessSettings DefaultBasePostProcessSettings{};
+		DesiredView.PostProcessSettings = DefaultBasePostProcessSettings;
+	}
+	bLastDesiredViewHadPostProcess = bNeedsPostProcessWrite;
+
 	// Layer 1: Apply pose's post-process settings on top of the component's base ONLY when present.
-	// Cameras without a PostProcessNode or proxy carry no PostProcessPayload, skipping the 200-field scan.
-	if (const FPostProcessSettings* PosePP = OutPose.GetPostProcessSettings())
+	if (PosePP)
 	{
 		FPostProcessUtils::OverridePostProcessSettings(DesiredView.PostProcessSettings, *PosePP);
 	}
 
 	// Layer 2: Apply physical camera settings (DoF, exposure) on top.
-	// No-op when both physical DoF and exposure blend weights are <= 0.
-	OutPose.ApplyPhysicalCameraSettings(DesiredView.PostProcessSettings, /*bOverwriteSettings=*/false);
+	if (bHasPhysicalPP)
+	{
+		OutPose.ApplyPhysicalCameraSettings(DesiredView.PostProcessSettings, /*bOverwriteSettings=*/false);
+	}
 }
 
 
@@ -728,6 +904,7 @@ void AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_PCM_Super_DoUpdateCamera);
 		Super::DoUpdateCamera(DeltaTime);
 	}
+	if (bHasLastDesiredView)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_PCM_RestorePriorFrameCache);
 		FillCameraCache(LastDesiredView);
@@ -736,12 +913,6 @@ void AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)
 	// Update camera actions.
 	UpdateActions(DeltaTime);
 
-	// Per-frame guard for ContextStack. Tick is the hot path. If the stack
-	// subobject is missing (post-teardown reentry, exotic spawn order, GC race
-	// before the next frame), bail out cleanly. Super::DoUpdateCamera already
-	// ran above and the prior-frame cache is already restored, so the engine
-	// sees a stable view and does not crash; we just skip our own Evaluate /
-	// writeback for this frame.
 	if (!ContextStack)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
@@ -750,20 +921,38 @@ void AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)
 		return;
 	}
 
-	FComposableCameraPose OutPose = ContextStack->Evaluate(DeltaTime);
-	// Reconcile after the entire tree and patch pass: live referenced cameras
-	// still contribute, while suspended/frozen cameras release world effects.
+	if (!ContextStack->GetRunningCamera())
+	{
+		ReconcileCameraEvaluation();
+		return;
+	}
+
+	ContextStack->EvaluateInto(DeltaTime, CurrentCameraPose);
+	if (GlobalPatchManager)
+	{
+		CurrentCameraPose = GlobalPatchManager->Apply(DeltaTime, CurrentCameraPose);
+	}
 	ReconcileCameraEvaluation();
 
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_PCM_PostEvaluate);
 
-		// Update RunningCamera and debug state. May change due to context auto-pop.
+		UComposableCameraInstance* PreviousCamera = RunningCamera;
 		RunningCamera = ContextStack->GetRunningCamera();
 		CurrentContext = ContextStack->GetActiveContextName();
-		LastDesiredView = GetCameraCacheView();
-		PopulateCameraViewFromCameraPose(OutPose, LastDesiredView);
-		CurrentCameraPose = OutPose;
+		if (RunningCamera != PreviousCamera)
+		{
+			OnModifierChanged();
+			RunningCamera = ContextStack->GetRunningCamera();
+			CurrentContext = ContextStack->GetActiveContextName();
+		}
+		if (!bHasLastDesiredView)
+		{
+			LastDesiredView = GetCameraCacheView();
+			bLastDesiredViewHadPostProcess = true;
+		}
+		PopulateCameraViewFromCameraPose(CurrentCameraPose, LastDesiredView);
+		bHasLastDesiredView = true;
 		SetActorLocationAndRotation(
 			LastDesiredView.Location,
 			LastDesiredView.Rotation,
@@ -771,17 +960,22 @@ void AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)
 			/*OutSweepHitResult=*/nullptr,
 			ETeleportType::TeleportPhysics);
 
-		if (bSyncToControlRotation)
+		if (bSyncToControlRotation && (!bSyncControlRotationOnlyInBaseContext || ContextStack->IsBaseContextActive()))
 		{
 			if (APlayerController* PC = GetOwningPlayerController())
 			{
-				PC->SetControlRotation(LastDesiredView.Rotation);
+				FRotator SyncRotation = LastDesiredView.Rotation;
+				if (bStripRollWhenSyncingControlRotation)
+				{
+					SyncRotation.Roll = 0.f;
+				}
+				PC->SetControlRotation(SyncRotation);
 			}
 		}
 
 #if UE_COMPOSABLE_CAMERA_TRACE
 		TraceCCSEvaluationFrame(
-			OutPose,
+			CurrentCameraPose,
 			EComposableCameraTraceProjectionStatus::ProjectedToPCMCache,
 			RewindTraceFrameCycle);
 #endif

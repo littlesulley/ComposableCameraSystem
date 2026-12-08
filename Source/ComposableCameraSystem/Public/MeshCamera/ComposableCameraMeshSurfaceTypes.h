@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "DataAssets/ComposableCameraParameterTableRow.h"
 #include "Engine/EngineTypes.h"
 #include "ComposableCameraMeshSurfaceTypes.generated.h"
 
@@ -33,6 +34,18 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraMeshLayerDefinition
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Layer")
 	bool bEnabled = true;
+
+	/** Explicit layer priority. Higher priority wins before list row order across overlapping layers and sublevels. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Layer")
+	int32 Priority = 0;
+
+	/** When true (default), authoring projections trace complex mesh triangles. Disable for stairs/grates where runtime floor hits use simple collision ramps. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Layer")
+	bool bTraceComplex = true;
+
+	/** Optional per-layer parameter overrides layered on top of Profile's parameters (supports level AActor* references). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Layer", meta = (DisplayName = "Parameter Overrides"))
+	FComposableCameraExposedParameterValues ParameterOverrides;
 };
 
 /** Cooked, replaceable query output. It is not a StaticMesh or collision asset. */
@@ -219,6 +232,18 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraMeshSurfaceEditorPreview
 	UPROPERTY() double CellSize = 10.0;
 	UPROPERTY() FBox2D Bounds = FBox2D(ForceInit);
 	UPROPERTY() TArray<FComposableCameraMeshPreviewCell> Cells;
+
+	bool Serialize(FArchive& Ar);
+};
+
+template<>
+struct TStructOpsTypeTraits<FComposableCameraMeshSurfaceEditorPreview>
+	: public TStructOpsTypeTraitsBase2<FComposableCameraMeshSurfaceEditorPreview>
+{
+	enum
+	{
+		WithSerializer = true,
+	};
 };
 
 /** Matches saved Layer geometry to a ground hit supplied by business code. Does not trace the scene. */
@@ -230,6 +255,14 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraMeshGroundQueryParams
 	/** Maximum absolute world-Z separation between GroundHit.ImpactPoint and each Layer's exact triangle hit, in cm. Zero requires an exact height match. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mesh Camera", meta = (ClampMin = "0.0", Units = "cm"))
 	double SurfaceTolerance = 5.0;
+
+	/** Optional wider world-Z retention tolerance for already-active Layers during UpdateMeshLayers, preventing stair/grate step flicker. Values <= SurfaceTolerance use SurfaceTolerance. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mesh Camera", meta = (ClampMin = "0.0", Units = "cm"))
+	double ExitSurfaceTolerance = 0.0;
+
+	/** Optional horizontal XY retention margin (in cm) for already-active Layers during UpdateMeshLayers, preventing polygon-edge boundary flicker. Zero disables XY hysteresis. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mesh Camera", meta = (ClampMin = "0.0", Units = "cm"))
+	double XYHysteresisMargin = 0.0;
 };
 
 USTRUCT(BlueprintType)
@@ -246,6 +279,10 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraMeshLayerQueryResult
 	/** Zero-based order in the Mesh Camera Layers list. Lower draws above higher. */
 	UPROPERTY(BlueprintReadOnly, Category = "Mesh Camera")
 	int32 LayerOrder = INDEX_NONE;
+
+	/** Explicit layer priority copied from FComposableCameraMeshLayerDefinition. Higher wins first. */
+	UPROPERTY(BlueprintReadOnly, Category = "Mesh Camera")
+	int32 Priority = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Mesh Camera")
 	TObjectPtr<UComposableCameraMeshProfile> Profile;

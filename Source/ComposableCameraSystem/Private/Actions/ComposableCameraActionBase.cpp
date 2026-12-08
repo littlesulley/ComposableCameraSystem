@@ -9,14 +9,28 @@
 #include "EnhancedPlayerInput.h"
 #include "GameFramework/PlayerController.h"
 
+void UComposableCameraActionBase::BindScopedCamera(UComposableCameraInstance* InCamera)
+{
+	ScopedCamera = InCamera;
+	bHasScopedCamera = (InCamera != nullptr);
+}
+
 bool UComposableCameraActionBase::OnCanExecute(float DeltaTime)
 {
+	if (!bCanExecuteManual)
+	{
+		return false;
+	}
+	if (bOnlyForCurrentCamera && bHasScopedCamera && (!ScopedCamera.IsValid() || ScopedCamera->IsRetired()))
+	{
+		return false;
+	}
+
 	bConditionCheckedThisUpdate = false;
 	bCanExecuteCondition = true;
 	bool bCanExecuteInstantThisTick { true };
 	bool bCanExecuteDurationThisTick { true };
-	bool bCanExecuteManulThisTick { true };
-	
+
 	if (ExpirationType & static_cast<uint8>(EComposableCameraActionExpirationType::Instant))
 	{
 		bCanExecuteInstantThisTick = bCanExecuteInstant;
@@ -36,12 +50,7 @@ bool UComposableCameraActionBase::OnCanExecute(float DeltaTime)
 		}
 	}
 
-	if (ExpirationType & static_cast<uint8>(EComposableCameraActionExpirationType::Manual))
-	{
-		bCanExecuteManulThisTick = bCanExecuteManual;
-	}
-
-	return bCanExecuteInstantThisTick && bCanExecuteDurationThisTick && bCanExecuteManulThisTick;
+	return bCanExecuteInstantThisTick && bCanExecuteDurationThisTick;
 }
 
 void UComposableCameraActionBase::ExecuteForCamera(UComposableCameraInstance* Camera,
@@ -53,6 +62,7 @@ void UComposableCameraActionBase::ExecuteForCamera(UComposableCameraInstance* Ca
 	{
 		return;
 	}
+	TGuardValue<UComposableCameraInstance*> ExecutingCameraGuard(CurrentExecutingCamera, Camera);
 
 	// A persistent action can be bound to both sides of a blend: only the
 	// running camera may expire it. A current-camera-only action stays bound

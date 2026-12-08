@@ -11,6 +11,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraPivotLookAheadNodeTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace
 {
 	void AddPivotLookAheadVectorOutputSlot(FComposableCameraRuntimeDataBlock& RuntimeData, int32 NodeIndex, FName PinName, int32 Offset)
@@ -116,5 +118,7 @@ bool FPivotLookAheadFallsBackToPivotDeltaTest::RunTest(const FString& Parameters
 
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

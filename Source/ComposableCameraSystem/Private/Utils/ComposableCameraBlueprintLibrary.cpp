@@ -4,6 +4,7 @@
 
 #include "Actions/ComposableCameraActionBase.h"
 #include "AsyncActions/AsyncPlayCutsceneSequence.h"
+#include "Blueprint/BlueprintExceptionInfo.h"
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
@@ -149,15 +150,47 @@ UComposableCameraInstance* UComposableCameraBlueprintLibrary::ActivateComposable
 		Row->ActivationParams);
 }
 
+namespace
+{
+	AComposableCameraPlayerCameraManager* ResolvePCMOrPlayerZero(
+		const UObject* WorldContextObject,
+		AComposableCameraPlayerCameraManager* ExplicitPCM,
+		const TCHAR* CallerName)
+	{
+		if (ExplicitPCM)
+		{
+			return ExplicitPCM;
+		}
+		if (!WorldContextObject)
+		{
+			return nullptr;
+		}
+		APlayerController* PC = UGameplayStatics::GetPlayerController(WorldContextObject, 0);
+		if (!PC || !PC->PlayerCameraManager)
+		{
+			return nullptr;
+		}
+		if (AComposableCameraPlayerCameraManager* CastPCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager))
+		{
+			return CastPCM;
+		}
+		UE_LOG(LogComposableCameraSystem, Warning,
+			TEXT("%s: Player 0's PlayerCameraManager is '%s', not AComposableCameraPlayerCameraManager. Configure PlayerCameraManagerClass = AComposableCameraPlayerCameraManager on your PlayerController."),
+			CallerName,
+			*PC->PlayerCameraManager->GetClass()->GetName());
+		return nullptr;
+	}
+}
+
 void UComposableCameraBlueprintLibrary::TerminateCurrentCamera(
 	const UObject* WorldContextObject,
 	AComposableCameraPlayerCameraManager* PlayerCameraManager,
 	UComposableCameraTransitionDataAsset* TransitionOverride,
 	FComposableCameraActivateParams ActivationParams)
 {
-	if (PlayerCameraManager)
+	if (AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("TerminateCurrentCamera")))
 	{
-		PlayerCameraManager->TerminateCurrentCamera(TransitionOverride, ActivationParams);
+		PCM->TerminateCurrentCamera(TransitionOverride, ActivationParams);
 	}
 }
 
@@ -168,9 +201,9 @@ void UComposableCameraBlueprintLibrary::PopCameraContext(
 	UComposableCameraTransitionDataAsset* TransitionOverride,
 	FComposableCameraActivateParams ActivationParams)
 {
-	if (PlayerCameraManager)
+	if (AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("PopCameraContext")))
 	{
-		PlayerCameraManager->PopCameraContext(ContextName, TransitionOverride, ActivationParams);
+		PCM->PopCameraContext(ContextName, TransitionOverride, ActivationParams);
 	}
 }
 
@@ -178,9 +211,9 @@ int32 UComposableCameraBlueprintLibrary::GetCameraContextStackDepth(
 	const UObject* WorldContextObject,
 	AComposableCameraPlayerCameraManager* PlayerCameraManager)
 {
-	if (PlayerCameraManager)
+	if (AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("GetCameraContextStackDepth")))
 	{
-		return PlayerCameraManager->GetContextStackDepth();
+		return PCM->GetContextStackDepth();
 	}
 	return 0;
 }
@@ -189,9 +222,9 @@ FName UComposableCameraBlueprintLibrary::GetActiveContextName(
 	const UObject* WorldContextObject,
 	AComposableCameraPlayerCameraManager* PlayerCameraManager)
 {
-	if (PlayerCameraManager)
+	if (AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("GetActiveContextName")))
 	{
-		return PlayerCameraManager->GetActiveContextName();
+		return PCM->GetActiveContextName();
 	}
 	return NAME_None;
 }
@@ -199,27 +232,27 @@ FName UComposableCameraBlueprintLibrary::GetActiveContextName(
 void UComposableCameraBlueprintLibrary::AddModifier(const UObject* WorldContextObject,
 	AComposableCameraPlayerCameraManager* PlayerCameraManager, UComposableCameraNodeModifierDataAsset* ModifierAsset)
 {
-	if (PlayerCameraManager)
+	if (AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("AddModifier")))
 	{
-		PlayerCameraManager->AddModifier(ModifierAsset);
+		PCM->AddModifier(ModifierAsset);
 	}
 }
 
 void UComposableCameraBlueprintLibrary::RemoveModifier(const UObject* WorldContextObject,
 	AComposableCameraPlayerCameraManager* PlayerCameraManager, UComposableCameraNodeModifierDataAsset* ModifierAsset)
 {
-	if (PlayerCameraManager)
+	if (AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("RemoveModifier")))
 	{
-		PlayerCameraManager->RemoveModifier(ModifierAsset);
+		PCM->RemoveModifier(ModifierAsset);
 	}
 }
 
 UComposableCameraActionBase* UComposableCameraBlueprintLibrary::AddAction(const UObject* WorldContextObject,
 	AComposableCameraPlayerCameraManager* PlayerCameraManager, TSubclassOf<UComposableCameraActionBase> ActionClass, bool bOnlyForCurrentCamera)
 {
-	if (PlayerCameraManager)
+	if (AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("AddAction")))
 	{
-		return PlayerCameraManager->AddCameraAction(ActionClass, bOnlyForCurrentCamera);
+		return PCM->AddCameraAction(ActionClass, bOnlyForCurrentCamera);
 	}
 
 	return nullptr;
@@ -232,9 +265,9 @@ UComposableCameraActionBase* UComposableCameraBlueprintLibrary::AddActionFromAss
 	bool bOnlyForCurrentCamera,
 	const FComposableCameraParameterBlock& Parameters)
 {
-	return PlayerCameraManager
-		? PlayerCameraManager->AddCameraActionFromAsset(ActionAsset, Parameters,
-			bOnlyForCurrentCamera)
+	AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("AddActionFromAsset"));
+	return PCM
+		? PCM->AddCameraActionFromAsset(ActionAsset, Parameters, bOnlyForCurrentCamera)
 		: nullptr;
 }
 
@@ -250,9 +283,9 @@ void UComposableCameraBlueprintLibrary::RemoveActionInstance(
 void UComposableCameraBlueprintLibrary::ExpireAction(const UObject* WorldContextObject,
 	AComposableCameraPlayerCameraManager* PlayerCameraManager, TSubclassOf<UComposableCameraActionBase> ActionClass)
 {
-	if (PlayerCameraManager)
+	if (AComposableCameraPlayerCameraManager* PCM = ResolvePCMOrPlayerZero(WorldContextObject, PlayerCameraManager, TEXT("ExpireAction")))
 	{
-		PlayerCameraManager->ExpireCameraAction(ActionClass);
+		PCM->ExpireCameraAction(ActionClass);
 	}
 }
 
@@ -260,7 +293,19 @@ AComposableCameraPlayerCameraManager* UComposableCameraBlueprintLibrary::GetComp
 	const UObject* WorldContextObject, int Index)
 {
 	APlayerController* PC = UGameplayStatics::GetPlayerController(WorldContextObject, Index);
-	return Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
+	if (!PC || !PC->PlayerCameraManager)
+	{
+		return nullptr;
+	}
+	if (AComposableCameraPlayerCameraManager* CastPCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager))
+	{
+		return CastPCM;
+	}
+	UE_LOG(LogComposableCameraSystem, Warning,
+		TEXT("GetComposableCameraPlayerCameraManager: Player %d's PlayerCameraManager is '%s', not AComposableCameraPlayerCameraManager. Configure PlayerCameraManagerClass = AComposableCameraPlayerCameraManager on your PlayerController."),
+		Index,
+		*PC->PlayerCameraManager->GetClass()->GetName());
+	return nullptr;
 }
 
 FVector UComposableCameraBlueprintLibrary::MakeLiteralVector(FVector Value)
@@ -394,6 +439,68 @@ void UComposableCameraBlueprintLibrary::SetParameterBlockObject(
 	ParameterBlock.SetObject(ParameterName, Value);
 }
 
+void UComposableCameraBlueprintLibrary::SetParameterBlockStructFromString(
+	FComposableCameraParameterBlock& ParameterBlock,
+	FName ParameterName,
+	UScriptStruct* StructType,
+	const FString& ValueString)
+{
+	if (!StructType)
+	{
+		ParameterBlock.RemoveValue(ParameterName);
+		return;
+	}
+
+	if (ValueString.IsEmpty())
+	{
+		const int32 Size = StructType->GetStructureSize();
+		if (Size <= 0)
+		{
+			ParameterBlock.RemoveValue(ParameterName);
+			return;
+		}
+		if (IsBytewiseSafeStruct(StructType))
+		{
+			const uint32 Alignment = FMath::Max<uint32>(16u, static_cast<uint32>(StructType->GetMinAlignment()));
+			void* TempMemory = FMemory::Malloc(Size, Alignment);
+			FMemory::Memzero(TempMemory, Size);
+			StructType->InitializeStruct(TempMemory);
+
+			FComposableCameraParameterValue Entry;
+			Entry.PinType = EComposableCameraPinType::Struct;
+			Entry.StructType = StructType;
+			Entry.Data.SetNumUninitialized(Size);
+			FMemory::Memcpy(Entry.Data.GetData(), TempMemory, Size);
+
+			StructType->DestroyStruct(TempMemory);
+			FMemory::Free(TempMemory);
+			ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));
+		}
+		else
+		{
+			FInstancedStruct Slot;
+			Slot.InitializeAs(StructType);
+			ParameterBlock.SetStruct(ParameterName, StructType, Slot.GetMemory());
+		}
+		return;
+	}
+
+	FString ParseError;
+	if (!FComposableCameraParameterBlock::ApplyStringValue(
+		ParameterBlock,
+		ParameterName,
+		EComposableCameraPinType::Struct,
+		StructType,
+		nullptr,
+		ValueString,
+		&ParseError))
+	{
+		UE_LOG(LogComposableCameraSystem, Warning,
+			TEXT("SetParameterBlockStructFromString: failed to parse '%s' for parameter '%s' (%s): %s"),
+			*ValueString, *ParameterName.ToString(), *StructType->GetName(), *ParseError);
+	}
+}
+
 //  Camera Patch
 
 namespace
@@ -515,3 +622,165 @@ float UComposableCameraBlueprintLibrary::GetPatchElapsedTime(const UComposableCa
 {
 	return Handle ? Handle->GetElapsedTime() : 0.f;
 }
+
+#define LOCTEXT_NAMESPACE "ComposableCameraSystemBlueprintLibrary"
+
+DEFINE_FUNCTION(UComposableCameraBlueprintLibrary::execSetParameterBlockValue)
+{
+	P_GET_STRUCT_REF(FComposableCameraParameterBlock, ParameterBlock);
+	P_GET_PROPERTY(FNameProperty, ParameterName);
+
+	Stack.MostRecentPropertyAddress = nullptr;
+	Stack.MostRecentPropertyContainer = nullptr;
+	Stack.StepCompiledIn<FProperty>(nullptr);
+
+	const FProperty* ValueProperty = Stack.MostRecentProperty;
+	void* ValuePtr = Stack.MostRecentPropertyAddress;
+
+	P_FINISH;
+
+	if (!ValuePtr)
+	{
+		FBlueprintExceptionInfo LiteralException(
+			EBlueprintExceptionType::AbortExecution,
+			FText::Format(
+				LOCTEXT("LiteralWildcardSetParameterBlockValue",
+					"SetParameterBlockValue cannot accept a literal wildcard value for parameter '{0}'. Wire this pin via Make Struct, a typed setter, or a temporary variable so the value arrives via property address."),
+				FText::FromName(ParameterName)));
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, LiteralException);
+		return;
+	}
+
+	if (ValueProperty == nullptr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("InvalidSetParameterBlockValue", "Failed to resolve Value for SetParameterBlockValue"));
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
+	if (CastField<FDelegateProperty>(ValueProperty) != nullptr)
+	{
+		const FScriptDelegate& Delegate = *static_cast<const FScriptDelegate*>(ValuePtr);
+		ParameterBlock.SetDelegate(ParameterName, Delegate);
+		return;
+	}
+
+	P_NATIVE_BEGIN
+
+	FComposableCameraParameterValue Entry;
+	bool bHandled = false;
+
+	if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(ValueProperty))
+	{
+		if (const FNumericProperty* Underlying = EnumProp->GetUnderlyingProperty())
+		{
+			const int64 Value = Underlying->GetSignedIntPropertyValue(ValuePtr);
+			Entry.Set<int64>(EComposableCameraPinType::Enum, Value);
+			bHandled = true;
+		}
+	}
+	else if (const FByteProperty* ByteProp = CastField<FByteProperty>(ValueProperty))
+	{
+		if (ByteProp->GetIntPropertyEnum() != nullptr)
+		{
+			const int64 Value = ByteProp->GetSignedIntPropertyValue(ValuePtr);
+			Entry.Set<int64>(EComposableCameraPinType::Enum, Value);
+			bHandled = true;
+		}
+	}
+
+	if (!bHandled)
+	{
+		if (const FObjectPropertyBase* ObjectProp = CastField<FObjectPropertyBase>(ValueProperty))
+		{
+			if (!ObjectProp->IsA<FObjectProperty>() && !ObjectProp->IsA<FClassProperty>())
+			{
+				FBlueprintExceptionInfo SoftRefException(
+					EBlueprintExceptionType::AbortExecution,
+					FText::Format(
+						LOCTEXT("UnsupportedSoftObjectProperty",
+							"SetParameterBlockValue does not support TSoftObjectPtr / TWeakObjectPtr / TLazyObjectPtr wildcards (parameter '{0}'). Resolve to a raw UObject* / TObjectPtr at the call site (e.g. via SoftObjectPtr::Get) before activation."),
+						FText::FromName(ParameterName)));
+				FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, SoftRefException);
+				return;
+			}
+
+			UObject* ObjValue = ObjectProp->GetObjectPropertyValue(ValuePtr);
+			const EComposableCameraPinType ObjPinType =
+				(ObjectProp->PropertyClass && ObjectProp->PropertyClass->IsChildOf(AActor::StaticClass()))
+				? EComposableCameraPinType::Actor
+				: EComposableCameraPinType::Object;
+			Entry.Set<UObject*>(ObjPinType, ObjValue);
+			bHandled = true;
+		}
+	}
+
+	if (!bHandled)
+	{
+		if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(ValueProperty))
+		{
+			const bool Value = BoolProp->GetPropertyValue(ValuePtr);
+			Entry.Set<bool>(EComposableCameraPinType::Bool, Value);
+			bHandled = true;
+		}
+	}
+
+	if (!bHandled)
+	{
+		bool bMemcpySafe = ValueProperty->IsA<FIntProperty>()
+			|| ValueProperty->IsA<FFloatProperty>()
+			|| ValueProperty->IsA<FDoubleProperty>()
+			|| ValueProperty->IsA<FNameProperty>();
+
+		const FStructProperty* StructProp = CastField<FStructProperty>(ValueProperty);
+		if (StructProp && StructProp->Struct)
+		{
+			bMemcpySafe = IsBytewiseSafeStruct(StructProp->Struct);
+		}
+
+		if (bMemcpySafe)
+		{
+			EComposableCameraPinType DerivedPinType = EComposableCameraPinType::Float;
+			if (ValueProperty->IsA<FIntProperty>())         { DerivedPinType = EComposableCameraPinType::Int32; }
+			else if (ValueProperty->IsA<FFloatProperty>())  { DerivedPinType = EComposableCameraPinType::Float; }
+			else if (ValueProperty->IsA<FDoubleProperty>()) { DerivedPinType = EComposableCameraPinType::Double; }
+			else if (ValueProperty->IsA<FNameProperty>())   { DerivedPinType = EComposableCameraPinType::Name; }
+			else if (StructProp && StructProp->Struct)
+			{
+				UScriptStruct* Struct = StructProp->Struct;
+				if      (Struct == TBaseStructure<FVector>::Get())    { DerivedPinType = EComposableCameraPinType::Vector3D; }
+				else if (Struct == TBaseStructure<FVector2D>::Get())  { DerivedPinType = EComposableCameraPinType::Vector2D; }
+				else if (Struct == TBaseStructure<FVector4>::Get())   { DerivedPinType = EComposableCameraPinType::Vector4; }
+				else if (Struct == TBaseStructure<FRotator>::Get())   { DerivedPinType = EComposableCameraPinType::Rotator; }
+				else if (Struct == TBaseStructure<FTransform>::Get()) { DerivedPinType = EComposableCameraPinType::Transform; }
+				else                                                   { DerivedPinType = EComposableCameraPinType::Struct; }
+			}
+
+			const int32 Size = ValueProperty->GetSize();
+			Entry.PinType = DerivedPinType;
+			Entry.StructType = DerivedPinType == EComposableCameraPinType::Struct
+				? StructProp->Struct : nullptr;
+			Entry.Data.SetNumUninitialized(Size);
+			FMemory::Memcpy(Entry.Data.GetData(), ValuePtr, Size);
+			ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));
+		}
+		else if (StructProp && StructProp->Struct)
+		{
+			ParameterBlock.SetStruct(ParameterName, StructProp->Struct, ValuePtr);
+		}
+		else
+		{
+			ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));
+		}
+	}
+	else
+	{
+		ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));
+	}
+
+	P_NATIVE_END
+}
+
+#undef LOCTEXT_NAMESPACE

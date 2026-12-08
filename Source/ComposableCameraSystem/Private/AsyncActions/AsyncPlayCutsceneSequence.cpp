@@ -40,16 +40,7 @@ void UAsyncPlayCutsceneSequence::Activate()
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("PlayCutsceneSequence: LevelSequence is null. Action cancelled."));
-		OnFinished.Broadcast();
-		SetReadyToDestroy();
-		return;
-	}
-
-	if (CutsceneContextName == NAME_None)
-	{
-		UE_LOG(LogComposableCameraSystem, Warning,
-			TEXT("PlayCutsceneSequence: ContextName is NAME_None. Action cancelled."));
-		OnFinished.Broadcast();
+		OnCancelled.Broadcast();
 		SetReadyToDestroy();
 		return;
 	}
@@ -60,7 +51,7 @@ void UAsyncPlayCutsceneSequence::Activate()
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("PlayCutsceneSequence: No valid world. Action cancelled."));
-		OnFinished.Broadcast();
+		OnCancelled.Broadcast();
 		SetReadyToDestroy();
 		return;
 	}
@@ -70,7 +61,7 @@ void UAsyncPlayCutsceneSequence::Activate()
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("PlayCutsceneSequence: No player controller. Action cancelled."));
-		OnFinished.Broadcast();
+		OnCancelled.Broadcast();
 		SetReadyToDestroy();
 		return;
 	}
@@ -80,42 +71,88 @@ void UAsyncPlayCutsceneSequence::Activate()
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("PlayCutsceneSequence: PlayerCameraManager is not AComposableCameraPlayerCameraManager. Action cancelled."));
-		OnFinished.Broadcast();
+		OnCancelled.Broadcast();
 		SetReadyToDestroy();
 		return;
 	}
 
-	// A cutscene owns a fresh named context. Sharing an existing Director would
-	// let either action tear down the other's camera at completion.
+	// A cutscene owns a fresh context. When ContextName is omitted (NAME_None),
+	// automatically allocate a unique temporary context so Blueprint authors work
+	// out-of-the-box without pre-registering a context name in Project Settings.
 	const UComposableCameraContextStack* Stack = CachedPCM->GetContextStack();
-	if (!Stack || Stack->GetStackDepth() == 0 || Stack->GetDirectorForContext(CutsceneContextName)
+	if (!Stack || Stack->GetStackDepth() == 0)
+	{
+		UE_LOG(LogComposableCameraSystem, Warning,
+			TEXT("PlayCutsceneSequence: ContextStack is empty or unavailable. Action cancelled."));
+		OnCancelled.Broadcast();
+		SetReadyToDestroy();
+		return;
+	}
+
+	bool bUsedTemporaryContext = false;
+	UComposableCameraDirector* PrePushDirector = Stack->GetActiveDirector();
+	if (CutsceneContextName == NAME_None)
+	{
+		CutsceneContextName = CachedPCM->PushTemporaryCameraContext(TEXT("Cutscene"));
+		if (CutsceneContextName == NAME_None)
+		{
+			UE_LOG(LogComposableCameraSystem, Warning,
+				TEXT("PlayCutsceneSequence: Failed to allocate temporary cutscene context. Action cancelled."));
+			OnCancelled.Broadcast();
+			SetReadyToDestroy();
+			return;
+		}
+		bUsedTemporaryContext = true;
+	}
+	else if (Stack->GetDirectorForContext(CutsceneContextName)
 		|| !GetDefault<UComposableCameraProjectSettings>()->IsValidContextName(CutsceneContextName))
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("PlayCutsceneSequence: Context '%s' is already in use or unavailable."), *CutsceneContextName.ToString());
-		OnFinished.Broadcast();
+		OnCancelled.Broadcast();
 		SetReadyToDestroy();
 		return;
 	}
 
-	// 1. Push the cutscene context onto the context stack.
-	//    We push an empty context (no camera yet). The first CameraCut in the LS
-	//    will fire SetViewTarget on the PCM, which creates a proxy camera and
-	//    activates it in this cutscene context via implicit activation.
-	//
-	//    For the inter-context transition (gameplay->cutscene), we use
-	//    ActivateNewCamera with a dummy camera that will be immediately replaced
-	//    by the first LS camera's SetViewTarget call. The inter-context transition
-	//    is between the gameplay context and the cutscene context.
+	// 1. Push the cutscene context onto the context stack (or activate in the newly pushed temporary context).
 	FOnCameraFinishConstructed CaptureOwner;
 	CaptureOwner.BindDynamic(this, &UAsyncPlayCutsceneSequence::CaptureContextOwner);
 	bCapturingContext = true;
-	UComposableCameraInstance* DummyCamera = CachedPCM->ActivateNewCamera(
-		AComposableCameraCameraBase::StaticClass(),
-		EnterTransition.Get(),
-		FComposableCameraActivateParams(),
-		CaptureOwner,
-		CutsceneContextName);
+	UComposableCameraInstance* DummyCamera = nullptr;
+	if (bUsedTemporaryContext)
+	{
+		UComposableCameraDirector* TempDirector = Stack->GetDirectorForContext(CutsceneContextName);
+		UComposableCameraTransitionBase* RawEnter =
+			(EnterTransition && EnterTransition->Transition) ? EnterTransition->Transition.Get() : nullptr;
+		if (TempDirector && PrePushDirector && PrePushDirector != TempDirector)
+		{
+			DummyCamera = TempDirector->ActivateNewCameraWithReferenceSource(
+				CachedPCM.Get(),
+				AComposableCameraCameraBase::StaticClass(),
+				RawEnter,
+				FComposableCameraActivateParams(),
+				CaptureOwner,
+				PrePushDirector);
+		}
+		else if (TempDirector)
+		{
+			DummyCamera = TempDirector->ActivateNewCamera(
+				CachedPCM.Get(),
+				AComposableCameraCameraBase::StaticClass(),
+				RawEnter,
+				FComposableCameraActivateParams(),
+				CaptureOwner);
+		}
+	}
+	else
+	{
+		DummyCamera = CachedPCM->ActivateNewCamera(
+			AComposableCameraCameraBase::StaticClass(),
+			EnterTransition.Get(),
+			FComposableCameraActivateParams(),
+			CaptureOwner,
+			CutsceneContextName);
+	}
 	bCapturingContext = false;
 
 	if (!IsValid(DummyCamera) || DummyCamera != InitialCamera.Get()
@@ -125,11 +162,16 @@ void UAsyncPlayCutsceneSequence::Activate()
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("PlayCutsceneSequence: Failed to push cutscene context '%s'. Action cancelled."),
 			*CutsceneContextName.ToString());
+		if (bUsedTemporaryContext && CachedPCM.IsValid() && Stack->GetDirectorForContext(CutsceneContextName))
+		{
+			CachedPCM->PopCameraContext(CutsceneContextName);
+		}
 		CleanUp();
-		OnFinished.Broadcast();
+		OnCancelled.Broadcast();
 		SetReadyToDestroy();
 		return;
 	}
+	CachedPCM->SetExplicitViewTargetDirector(OwnedContextDirector.Get());
 
 	{
 		const FName DesiredName(*FString::Printf(TEXT("CutsceneInitial_%s"),
@@ -156,7 +198,7 @@ void UAsyncPlayCutsceneSequence::Activate()
 		UE_LOG(LogComposableCameraSystem, Warning,
 			TEXT("PlayCutsceneSequence: Failed to create LevelSequencePlayer. Cleaning up."));
 		CleanUp();
-		OnFinished.Broadcast();
+		OnCancelled.Broadcast();
 		SetReadyToDestroy();
 		return;
 	}
@@ -171,6 +213,8 @@ void UAsyncPlayCutsceneSequence::Activate()
 	{
 		SequencePlayer->OnFinished.AddDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceFinished);
 	}
+	SequencePlayer->OnStop.AddDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceStopped);
+	WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddUObject(this, &UAsyncPlayCutsceneSequence::HandleWorldCleanup);
 
 	// 3. Start playback. The engine's CameraCut track will call SetViewTarget
 	//    on the PCM for each camera cut, creating proxy cameras in the cutscene
@@ -203,6 +247,7 @@ void UAsyncPlayCutsceneSequence::StopCutsceneSequence(UComposableCameraTransitio
 	}
 
 	CleanUp(ExitTransition);
+	OnCancelled.Broadcast();
 	SetReadyToDestroy();
 }
 
@@ -235,15 +280,50 @@ void UAsyncPlayCutsceneSequence::OnSequenceFinished()
 	}
 }
 
+void UAsyncPlayCutsceneSequence::OnSequenceStopped()
+{
+	if (!bIsActive || bCleaningUp)
+	{
+		return;
+	}
+	CleanUp();
+	OnCancelled.Broadcast();
+	SetReadyToDestroy();
+}
+
+void UAsyncPlayCutsceneSequence::HandleWorldCleanup(UWorld* InWorld, bool /*bSessionEnded*/, bool /*bCleanupResources*/)
+{
+	if (InWorld && InWorld == CachedWorld.Get() && !bCleaningUp)
+	{
+		const bool bWasActive = bIsActive;
+		CleanUp();
+		if (bWasActive)
+		{
+			OnCancelled.Broadcast();
+		}
+		SetReadyToDestroy();
+	}
+}
+
 void UAsyncPlayCutsceneSequence::CleanUp(UComposableCameraTransitionDataAsset* PopTransition)
 {
 	if (bCleaningUp) return;
 	TGuardValue<bool> CleaningGuard(bCleaningUp, true);
 	bIsActive = false;
 
+	if (WorldCleanupHandle.IsValid())
+	{
+		FWorldDelegates::OnWorldCleanup.Remove(WorldCleanupHandle);
+		WorldCleanupHandle.Reset();
+	}
+
 	// Release our identity before callbacks. A replacement with the same name
 	// belongs to its new owner, even if the old Director is still retained by GC.
 	const TWeakObjectPtr<UComposableCameraDirector> Director = OwnedContextDirector;
+	if (CachedPCM.IsValid() && Director.IsValid())
+	{
+		CachedPCM->ClearExplicitViewTargetDirector(Director.Get());
+	}
 	OwnedContextDirector.Reset();
 	InitialCamera.Reset();
 	// Stop before popping: Sequencer can restore its previous view target during
@@ -252,6 +332,7 @@ void UAsyncPlayCutsceneSequence::CleanUp(UComposableCameraTransitionDataAsset* P
 	if (SequencePlayer)
 	{
 		SequencePlayer->OnFinished.RemoveDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceFinished);
+		SequencePlayer->OnStop.RemoveDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceStopped);
 		SequencePlayer->Stop();
 		SequencePlayer = nullptr;
 	}

@@ -10,6 +10,7 @@
 #include "DataAssets/ComposableCameraParameterTableRow.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
+#include "MeshCamera/ComposableCameraMeshSurfaceTypes.h"
 #include "DetailLayoutBuilder.h"
 #include "DetailWidgetRow.h"
 #include "IDetailChildrenBuilder.h"
@@ -155,6 +156,31 @@ void FComposableCameraParameterTableRowCustomization::ResolveSelectedAssets(
 		return;
 	}
 
+	if (MeshProfileHandle.IsValid())
+	{
+		UObject* RawProfileObj = nullptr;
+		if (MeshProfileHandle->GetValue(RawProfileObj) == FPropertyAccess::Success)
+		{
+			if (const UComposableCameraMeshProfile* Profile = Cast<UComposableCameraMeshProfile>(RawProfileObj))
+			{
+				switch (Profile->Type)
+				{
+				case EComposableCameraMeshProfileType::CameraType:
+					OutTypeAsset = Profile->Camera.CameraType.LoadSynchronous();
+					break;
+				case EComposableCameraMeshProfileType::Patch:
+					OutTypeAsset = Profile->Patch.PatchAsset.LoadSynchronous();
+					break;
+				case EComposableCameraMeshProfileType::Action:
+					OutActionAsset = Profile->Action.ActionAsset.LoadSynchronous();
+					break;
+				default:
+					break;
+				}
+			}
+		}
+		return;
+	}
 	if (ActionAssetHandle.IsValid())
 	{
 		OutActionAsset = static_cast<TSoftObjectPtr<UComposableCameraActionTypeAsset>*>(RawData[0])->LoadSynchronous();
@@ -190,6 +216,7 @@ void FComposableCameraParameterTableRowCustomization::CustomizeChildren(
 	CameraTypeHandle = RowPropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraParameterTableRow, CameraType));
 	PatchAssetHandle = RowPropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraMeshPatchConfig, PatchAsset));
 	ActionAssetHandle = RowPropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraMeshActionConfig, ActionAsset));
+	MeshProfileHandle = RowPropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraMeshLayerDefinition, Profile));
 	if (PatchAssetHandle.IsValid())
 	{
 		CameraTypeHandle = PatchAssetHandle;
@@ -197,6 +224,10 @@ void FComposableCameraParameterTableRowCustomization::CustomizeChildren(
 	if (ActionAssetHandle.IsValid())
 	{
 		CameraTypeHandle = ActionAssetHandle;
+	}
+	if (MeshProfileHandle.IsValid())
+	{
+		CameraTypeHandle = MeshProfileHandle;
 	}
 	PropertyBagHandle = PropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraExposedParameterValues, PropertyBag));
 	ValuesHandle = PropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraExposedParameterValues, Values));
@@ -864,6 +895,54 @@ TSharedRef<SWidget> FComposableCameraParameterTableRowCustomization::BuildTypedV
 {
 	const TWeakPtr<FComposableCameraParameterTableRowCustomization> WeakSelf =
 		StaticCastSharedRef<FComposableCameraParameterTableRowCustomization>(AsShared());
+
+	if (MeshProfileHandle.IsValid() && (PinType == EComposableCameraPinType::Actor || PinType == EComposableCameraPinType::Object))
+	{
+		UClass* AllowedObjClass = (PinType == EComposableCameraPinType::Actor) ? AActor::StaticClass() : UObject::StaticClass();
+		return SNew(SObjectPropertyEntryBox)
+			.AllowedClass(AllowedObjClass)
+			.AllowClear(true)
+			.ObjectPath_Lambda([WeakSelf, ParameterName]() -> FString
+			{
+				if (const TSharedPtr<FComposableCameraParameterTableRowCustomization> Pinned = WeakSelf.Pin())
+				{
+					if (const FComposableCameraExposedParameterValues* Wrapper = Pinned->GetWrapperPtr())
+					{
+						if (auto R = Wrapper->PropertyBag.GetValueObject(ParameterName); R.HasValue() && IsValid(R.GetValue()))
+						{
+							return R.GetValue()->GetPathName();
+						}
+					}
+				}
+				return FString();
+			})
+			.OnObjectChanged_Lambda([WeakSelf, ParameterName, AllowedObjClass](const FAssetData& Asset)
+			{
+				if (const TSharedPtr<FComposableCameraParameterTableRowCustomization> Pinned = WeakSelf.Pin())
+				{
+					FComposableCameraExposedParameterValues* Wrapper = Pinned->GetWrapperPtr();
+					if (!Wrapper || !Pinned->PropertyBagHandle.IsValid() || !Pinned->ValuesHandle.IsValid())
+					{
+						return;
+					}
+					UObject* ResolvedObj = Asset.IsValid() ? Asset.GetAsset() : nullptr;
+					FScopedTransaction Transaction(LOCTEXT("EditLayerObjectOverride", "Edit Layer Object Override"));
+					Pinned->PropertyBagHandle->NotifyPreChange();
+					Pinned->ValuesHandle->NotifyPreChange();
+					const FPropertyBagPropertyDesc* Existing = Wrapper->PropertyBag.FindPropertyDescByName(ParameterName);
+					if (!Existing || Existing->ValueType != EPropertyBagPropertyType::Object)
+					{
+						Wrapper->PropertyBag.AddProperty(ParameterName, EPropertyBagPropertyType::Object, AllowedObjClass, /*bOverwrite=*/true);
+					}
+					Wrapper->PropertyBag.SetValueObject(ParameterName, ResolvedObj);
+					Wrapper->Values.Remove(ParameterName);
+					Pinned->PropertyBagHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
+					Pinned->ValuesHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
+					Pinned->PropertyBagHandle->NotifyFinishedChangingProperties();
+					Pinned->ValuesHandle->NotifyFinishedChangingProperties();
+				}
+			});
+	}
 
 	if (GetActionConfigPtr() && (PinType == EComposableCameraPinType::Actor || PinType == EComposableCameraPinType::Delegate))
 	{

@@ -107,6 +107,7 @@ public:
 
 	virtual void OnInitialize_Implementation() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
+	virtual void OnEvaluationStopped() override;
 	virtual void OnTeardown() override;
 	virtual void BeginDestroy() override;
 #if WITH_EDITOR
@@ -168,10 +169,11 @@ private:
 	TArray<FComposableCameraPose> PosesScratch;
 	TArray<FRotator> RotationsScratch;
 	bool bEvaluatingMix = false;
+	bool bHasWarnedWeightCountMismatch = false;
 
 private:
 	void PrepareEvaluationBuffers();
-	void NormalizeWeights(TArray<float>& Array);
+	bool NormalizeWeights(TArray<float>& Array);
 	void TickCameras(TArray<FComposableCameraPose>& Poses, float DeltaTime);
 
 	FVector GetMixedPosition(const TArray<FComposableCameraPose>& Poses, const TArray<float>& Weights);

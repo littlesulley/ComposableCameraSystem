@@ -234,6 +234,9 @@ void FComposableCameraShotEditorViewportClient::RunSolverAndDriveCamera(float De
 	// Use the current ViewFOV as the previous-frame FOV - the solver's
 	// SolvedFromBoundsFit mode converges in 1-2 frames; Manual mode ignores it.
 	Context.PreviousFrameFOV = ViewFOV;
+	// Preview diagnostics are rendered directly in the Shot Editor HUD/status bar;
+	// suppress 60Hz Output Log warnings when targets/Sequencer bindings are unbound.
+	Context.bLogWarnings = false;
 
 	// Apply per-section TargetActorOverrides before solving so the camera
 	// follows the bound LS actor instead of the Shot's placeholder. Without

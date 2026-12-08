@@ -31,10 +31,20 @@ namespace
 void UComposableCameraDynamicDeocclusionTransition::OnBeginPlay_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose)
 {
+	PreviousOffset = FVector::ZeroVector;
+	ElapsedWaitingTime = 0.f;
+
 	if (DrivingTransition)
 	{
+		float EffectiveTransitionTime = TransitionTime;
+		if (EffectiveTransitionTime <= 0.f && DrivingTransition->GetTransitionTime() > 0.f)
+		{
+			EffectiveTransitionTime = DrivingTransition->GetTransitionTime();
+			SetTransitionTime(EffectiveTransitionTime);
+			RemainingTime = EffectiveTransitionTime;
+		}
 		DrivingTransition->TransitionEnabled(InitParams);
-		DrivingTransition->SetTransitionTime(TransitionTime);
+		DrivingTransition->SetTransitionTime(EffectiveTransitionTime);
 		DrivingTransition->ResetTransitionState();
 	}
 
@@ -133,16 +143,24 @@ FComposableCameraPose UComposableCameraDynamicDeocclusionTransition::OnEvaluate_
 
 	const float TotalTransitionTime = GetTransitionTime();
 	const float TransitionPct = (TotalTransitionTime > UE_KINDA_SMALL_NUMBER)
-		? ((TotalTransitionTime - GetRemainingTime()) / TotalTransitionTime)
+		? FMath::Clamp((TotalTransitionTime - GetRemainingTime()) / TotalTransitionTime, 0.f, 1.f)
 		: 1.f;
-	if (ElapsedWaitingTime >= ResumeWaitingTime || TransitionPct >= DeadPercentage)
+	const float ClampedDeadPct = FMath::Clamp(DeadPercentage, 0.f, 1.f);
+	if (ElapsedWaitingTime >= ResumeWaitingTime || TransitionPct >= ClampedDeadPct)
 	{
 		AggregateOffset = FMath::VInterpTo(
 			PreviousOffset,
 			FVector::ZeroVector,
 			DeltaTime,
-			DeocclusionSpeed
+			FMath::Max(0.f, ResumeSpeed)
 		);
+		if (TransitionPct >= ClampedDeadPct)
+		{
+			const float TailSpan = FMath::Max(1.f - ClampedDeadPct, 1e-4f);
+			const float TailAlpha = FMath::Clamp((TransitionPct - ClampedDeadPct) / TailSpan, 0.f, 1.f);
+			const float SmoothFade = 1.f - (TailAlpha * TailAlpha * (3.f - 2.f * TailAlpha));
+			AggregateOffset *= SmoothFade;
+		}
 	}
 	else
 	{
@@ -150,7 +168,7 @@ FComposableCameraPose UComposableCameraDynamicDeocclusionTransition::OnEvaluate_
 			PreviousOffset,
 			PreviousOffset + AggregateOffset,
 			DeltaTime,
-			DeocclusionSpeed
+			FMath::Max(0.f, DeocclusionSpeed)
 		);
 	}
 	

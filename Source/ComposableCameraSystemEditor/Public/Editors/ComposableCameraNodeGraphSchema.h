@@ -83,6 +83,8 @@ public:
 
 	virtual void BreakNodeLinks(UEdGraphNode& TargetNode) const override;
 
+	virtual bool SafeDeleteNodeFromGraph(UEdGraph* Graph, UEdGraphNode* NodeToDelete) const override;
+
 	virtual void OnPinConnectionDoubleCicked(UEdGraphPin* PinA, UEdGraphPin* PinB, const FVector2f& GraphPosition) const override;
 
 	// Context Menu 
@@ -123,6 +125,13 @@ public:
 	 * array it was added to, and Sync/Rebuild phases thread the two index
 	 * spaces independently - they do not overlap. */
 	static UEdGraphNode* AddNodeToGraph(UEdGraph* Graph, TSubclassOf<UComposableCameraCameraNodeBase> NodeClass, const FVector2D& Location);
+
+	/** Create a new Internal or Exposed variable matching a node pin's type + default value, spawn a Get (for Input pin) or Set (for Output pin) variable graph node adjacent to the node, and wire them together. */
+	static class UComposableCameraVariableGraphNode* PromotePinToVariable(
+		UComposableCameraNodeGraphNode* CameraGraphNode,
+		FName PinName,
+		EEdGraphPinDirection Direction,
+		bool bExposedVariable);
 
 	/** Classify a graph node as belonging to the camera chain or the compute
 	 * chain. See EComposableCameraGraphChain for the rule set. Used by

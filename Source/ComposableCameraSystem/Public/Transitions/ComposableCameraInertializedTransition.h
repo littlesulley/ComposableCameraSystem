@@ -84,17 +84,29 @@ private:
 
 	static std::pair<float, float> GetBlendCurveValue(float BlendPct, UCurveFloat* Curve, float CurveWeight, float CurveShape)
 	{
-		float CurveValue = Curve->GetFloatValue(BlendPct);
-		float Weight;
-		
+		if (!Curve)
 		{
-			if (BlendPct > 0.5f)
-			{
-				BlendPct = 1.0 -  BlendPct;
-			}
-			BlendPct *= 2;
-			float BlendPoly = FMath::Pow(BlendPct, 4) * (35 - 84 * BlendPct + 70 * FMath::Pow(BlendPct, 2) - 20 * FMath::Pow(BlendPct, 3));
-			Weight = CurveWeight * FMath::Loge(1 + BlendPoly * CurveShape) / FMath::Loge(1.0 + CurveShape); 
+			return { 0.f, 0.f };
+		}
+		const float CurveValue = Curve->GetFloatValue(BlendPct);
+		float Weight = 0.f;
+
+		if (BlendPct > 0.5f)
+		{
+			BlendPct = 1.0f - BlendPct;
+		}
+		BlendPct = FMath::Clamp(BlendPct * 2.0f, 0.0f, 1.0f);
+		const float BlendPoly = FMath::Pow(BlendPct, 4) * (35.f - 84.f * BlendPct + 70.f * FMath::Pow(BlendPct, 2) - 20.f * FMath::Pow(BlendPct, 3));
+		if (FMath::Abs(CurveShape) <= UE_KINDA_SMALL_NUMBER || CurveShape <= -1.0f + UE_KINDA_SMALL_NUMBER)
+		{
+			Weight = CurveWeight * BlendPoly;
+		}
+		else
+		{
+			const float Denom = FMath::Loge(1.0f + CurveShape);
+			Weight = (FMath::Abs(Denom) > UE_KINDA_SMALL_NUMBER)
+				? (CurveWeight * FMath::Loge(FMath::Max(UE_KINDA_SMALL_NUMBER, 1.0f + BlendPoly * CurveShape)) / Denom)
+				: (CurveWeight * BlendPoly);
 		}
 
 		return { CurveValue, Weight };
@@ -117,21 +129,32 @@ public:
 		float BlendTime,
 		float DeltaTime)
 	{
-		FVector LastSourceCameraPosition = LastSourceCameraPose.Position;
-		FVector ThisSourceCameraPosition = ThisSourceCameraPose.Position;
-		FVector ThisTargetCameraPosition = ThisTargetCameraPose.Position;
-		
-		FVector InitialDirection = ThisSourceCameraPosition - ThisTargetCameraPosition;
-		FVector InitialVelocity = (ThisSourceCameraPosition - LastSourceCameraPosition) / DeltaTime;
+		const FVector LastSourceCameraPosition = LastSourceCameraPose.Position;
+		const FVector ThisSourceCameraPosition = ThisSourceCameraPose.Position;
+		const FVector ThisTargetCameraPosition = ThisTargetCameraPose.Position;
+
+		const FVector InitialDirection = ThisSourceCameraPosition - ThisTargetCameraPosition;
 		_InitialDirection = InitialDirection;
-		
-		FVector PositionInitialAcceleration = (-8.0 * InitialVelocity * BlendTime - 20.0 * InitialDirection) / (BlendTime * BlendTime);
-		FVector PositionA = -(PositionInitialAcceleration * BlendTime * BlendTime + 6.0 * InitialVelocity * BlendTime + 12.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 5.0));
-		FVector PositionB = (3.0 * PositionInitialAcceleration * BlendTime * BlendTime + 16.0 * InitialVelocity * BlendTime + 30.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 4.0));
-		FVector PositionC = -(3.0 * PositionInitialAcceleration * BlendTime * BlendTime + 12.0 * InitialVelocity * BlendTime + 20.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 3.0));
-		FVector PositionD = PositionInitialAcceleration / 2.0;
-		FVector PositionE = InitialVelocity;
-		FVector PositionF = InitialDirection;
+
+		if (BlendTime <= UE_KINDA_SMALL_NUMBER)
+		{
+			Poly = ComposableCameraPolynomial<5, FVector>{
+				FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector,
+				FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector };
+			return;
+		}
+
+		const FVector InitialVelocity = (DeltaTime > UE_KINDA_SMALL_NUMBER)
+			? ((ThisSourceCameraPosition - LastSourceCameraPosition) / DeltaTime)
+			: FVector::ZeroVector;
+
+		const FVector PositionInitialAcceleration = (-8.0 * InitialVelocity * BlendTime - 20.0 * InitialDirection) / (BlendTime * BlendTime);
+		const FVector PositionA = -(PositionInitialAcceleration * BlendTime * BlendTime + 6.0 * InitialVelocity * BlendTime + 12.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 5.0));
+		const FVector PositionB = (3.0 * PositionInitialAcceleration * BlendTime * BlendTime + 16.0 * InitialVelocity * BlendTime + 30.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 4.0));
+		const FVector PositionC = -(3.0 * PositionInitialAcceleration * BlendTime * BlendTime + 12.0 * InitialVelocity * BlendTime + 20.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 3.0));
+		const FVector PositionD = PositionInitialAcceleration / 2.0;
+		const FVector PositionE = InitialVelocity;
+		const FVector PositionF = InitialDirection;
 		Poly = ComposableCameraPolynomial<5, FVector>{PositionA, PositionB, PositionC, PositionD, PositionE, PositionF};
 	}
 
@@ -169,28 +192,38 @@ public:
 		float BlendTime,
 		float DeltaTime)
 	{
-		FRotator LastSourceCameraRotation = LastSourceCameraPose.Rotation;
-		FRotator ThisSourceCameraRotation = ThisSourceCameraPose.Rotation;
-		FRotator ThisTargetCameraRotation = ThisTargetCameraPose.Rotation;
-		
-		FVector VectorThisSourceCameraRotation = FVector(ThisSourceCameraRotation.Yaw, ThisSourceCameraRotation.Pitch, ThisSourceCameraRotation.Roll);
-		FVector VectorLastSourceCameraRotation = FVector(LastSourceCameraRotation.Yaw, LastSourceCameraRotation.Pitch, LastSourceCameraRotation.Roll);
-		FVector VectorThisTargetCameraRotation = FVector(ThisTargetCameraRotation.Yaw, ThisTargetCameraRotation.Pitch, ThisTargetCameraRotation.Roll);
-		FVector InitialDirection = VectorThisSourceCameraRotation - VectorThisTargetCameraRotation;
-		FVector InitialVelocity = VectorThisSourceCameraRotation - VectorLastSourceCameraRotation;
-		
-		InitialDirection = FVector(ComposableCameraSystem::NormalizeYaw(InitialDirection.X), InitialDirection.Y, InitialDirection.Z);
-		InitialVelocity = FVector(ComposableCameraSystem::NormalizeYaw(InitialVelocity.X), InitialVelocity.Y, InitialVelocity.Z) / DeltaTime;
+		const FRotator LastSourceCameraRotation = LastSourceCameraPose.Rotation;
+		const FRotator ThisSourceCameraRotation = ThisSourceCameraPose.Rotation;
+		const FRotator ThisTargetCameraRotation = ThisTargetCameraPose.Rotation;
 
+		const FVector InitialDirection(
+			FRotator::NormalizeAxis(ThisSourceCameraRotation.Yaw - ThisTargetCameraRotation.Yaw),
+			FRotator::NormalizeAxis(ThisSourceCameraRotation.Pitch - ThisTargetCameraRotation.Pitch),
+			FRotator::NormalizeAxis(ThisSourceCameraRotation.Roll - ThisTargetCameraRotation.Roll));
 		_InitialDirection = InitialDirection;
-		
-		FVector RotInitialAcceleration = (-8.0 * InitialVelocity * BlendTime - 20.0 * InitialDirection) / (BlendTime * BlendTime);
-		FVector RotA = -(RotInitialAcceleration * BlendTime * BlendTime + 6.0 * InitialVelocity * BlendTime + 12.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 5.0));
-		FVector RotB = (3.0 * RotInitialAcceleration * BlendTime * BlendTime + 16.0 * InitialVelocity * BlendTime + 30.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 4.0));
-		FVector RotC = -(3.0 * RotInitialAcceleration * BlendTime * BlendTime + 12.0 * InitialVelocity * BlendTime + 20.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 3.0));
-		FVector RotD = RotInitialAcceleration / 2.0;
-		FVector RotE = InitialVelocity;
-		FVector RotF = InitialDirection;
+
+		if (BlendTime <= UE_KINDA_SMALL_NUMBER)
+		{
+			Poly = ComposableCameraPolynomial<5, FVector>{
+				FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector,
+				FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector };
+			return;
+		}
+
+		const FVector InitialVelocity = (DeltaTime > UE_KINDA_SMALL_NUMBER)
+			? (FVector(
+				FRotator::NormalizeAxis(ThisSourceCameraRotation.Yaw - LastSourceCameraRotation.Yaw),
+				FRotator::NormalizeAxis(ThisSourceCameraRotation.Pitch - LastSourceCameraRotation.Pitch),
+				FRotator::NormalizeAxis(ThisSourceCameraRotation.Roll - LastSourceCameraRotation.Roll)) / DeltaTime)
+			: FVector::ZeroVector;
+
+		const FVector RotInitialAcceleration = (-8.0 * InitialVelocity * BlendTime - 20.0 * InitialDirection) / (BlendTime * BlendTime);
+		const FVector RotA = -(RotInitialAcceleration * BlendTime * BlendTime + 6.0 * InitialVelocity * BlendTime + 12.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 5.0));
+		const FVector RotB = (3.0 * RotInitialAcceleration * BlendTime * BlendTime + 16.0 * InitialVelocity * BlendTime + 30.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 4.0));
+		const FVector RotC = -(3.0 * RotInitialAcceleration * BlendTime * BlendTime + 12.0 * InitialVelocity * BlendTime + 20.0 * InitialDirection) / (2.0 * FMath::Pow(BlendTime, 3.0));
+		const FVector RotD = RotInitialAcceleration / 2.0;
+		const FVector RotE = InitialVelocity;
+		const FVector RotF = InitialDirection;
 		Poly = ComposableCameraPolynomial<5, FVector>{RotA, RotB, RotC, RotD, RotE, RotF};
 	}
 

@@ -62,6 +62,7 @@ UComposableCameraDirector* UComposableCameraContextStack::EnsureContext(
 	FComposableCameraContextEntry NewEntry;
 	NewEntry.Director = NewDirector;
 	NewEntry.ContextName = ContextName;
+	NewEntry.bIsBase = Entries.IsEmpty();
 
 	Entries.Add(NewEntry);
 
@@ -73,7 +74,8 @@ UComposableCameraDirector* UComposableCameraContextStack::EnsureContext(
 
 FName UComposableCameraContextStack::PushTemporaryContext(
 	AComposableCameraPlayerCameraManager* PlayerCameraManager,
-	FName DebugNameHint)
+	FName DebugNameHint,
+	FName InsertBelowContextName)
 {
 	if (Entries.IsEmpty())
 	{
@@ -119,9 +121,22 @@ FName UComposableCameraContextStack::PushTemporaryContext(
 		return NAME_None;
 	}
 
-	FComposableCameraContextEntry& NewEntry = Entries.AddDefaulted_GetRef();
+	int32 InsertIndex = INDEX_NONE;
+	if (!InsertBelowContextName.IsNone())
+	{
+		const int32 ExistingAboveIdx = FindContextIndex(InsertBelowContextName);
+		if (ExistingAboveIdx > 0 && !Entries[ExistingAboveIdx].bIsBase)
+		{
+			InsertIndex = ExistingAboveIdx;
+		}
+	}
+
+	FComposableCameraContextEntry& NewEntry = (InsertIndex != INDEX_NONE)
+		? Entries.InsertDefaulted_GetRef(InsertIndex)
+		: Entries.AddDefaulted_GetRef();
 	NewEntry.Director = NewDirector;
 	NewEntry.ContextName = ContextName;
+	NewEntry.bIsBase = false;
 
 	UE_LOG(LogComposableCameraSystem, Log, TEXT(
 		"Pushed temporary camera context '%s'. Stack depth: %d."),
@@ -144,8 +159,8 @@ void UComposableCameraContextStack::PopContext(
 		return;
 	}
 
-	// Prevent popping if this is the last context.
-	if (Entries.Num() <= 1)
+	// Prevent popping the base context or the last remaining context.
+	if (Entries.Num() <= 1 || Entries[Index].bIsBase)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT("Cannot pop the base camera context '%s'."),
 			*ContextName.ToString());
@@ -153,10 +168,9 @@ void UComposableCameraContextStack::PopContext(
 	}
 
 	// If this is the active (top) context, use the transition flow.
-	(void)ActivationParams;
 	if (Index == Entries.Num() - 1)
 	{
-		PopActiveContextInternal(PlayerCameraManager, TransitionOverride);
+		PopActiveContextInternal(PlayerCameraManager, TransitionOverride, ActivationParams);
 		return;
 	}
 
@@ -169,24 +183,50 @@ void UComposableCameraContextStack::PopContext(
 		*ContextName.ToString(), Entries.Num());
 }
 
+void UComposableCameraContextStack::PopContextWithTransitionInstance(
+	FName ContextName,
+	AComposableCameraPlayerCameraManager* PlayerCameraManager,
+	UComposableCameraTransitionBase* TransitionInstance,
+	const FComposableCameraActivateParams& ActivationParams)
+{
+	const int32 Index = FindContextIndex(ContextName);
+	if (Index == INDEX_NONE)
+	{
+		return;
+	}
+	if (Entries.Num() <= 1 || Entries[Index].bIsBase)
+	{
+		return;
+	}
+	if (Index == Entries.Num() - 1)
+	{
+		PopActiveContextInternal(PlayerCameraManager, nullptr, ActivationParams, TransitionInstance);
+		return;
+	}
+	FComposableCameraContextEntry Entry = MoveTemp(Entries[Index]);
+	Entries.RemoveAt(Index, 1, EAllowShrinking::No);
+	RetireContext(MoveTemp(Entry));
+}
+
 void UComposableCameraContextStack::PopActiveContext(
 	AComposableCameraPlayerCameraManager* PlayerCameraManager,
 	UComposableCameraTransitionDataAsset* TransitionOverride,
 	const FComposableCameraActivateParams& ActivationParams)
 {
-	(void)ActivationParams;
-	if (Entries.Num() <= 1)
+	if (Entries.Num() <= 1 || Entries.Last().bIsBase)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT("Cannot pop the base camera context."));
 		return;
 	}
 
-	PopActiveContextInternal(PlayerCameraManager, TransitionOverride);
+	PopActiveContextInternal(PlayerCameraManager, TransitionOverride, ActivationParams);
 }
 
 void UComposableCameraContextStack::PopActiveContextInternal(
 	AComposableCameraPlayerCameraManager* PlayerCameraManager,
-	UComposableCameraTransitionDataAsset* TransitionOverride)
+	UComposableCameraTransitionDataAsset* TransitionOverride,
+	const FComposableCameraActivateParams& ActivationParams,
+	UComposableCameraTransitionBase* DirectTransitionInstance)
 {
 	check(Entries.Num() > 1);
 
@@ -208,15 +248,28 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 		return;
 	}
 
-	// Resolve transition through the five-tier chain:
-	//   1. Caller override -> 2. Table -> 3. Source exit -> 4. Target enter -> 5. Cut
+	if (!ActivationParams.bPreserveCameraPose)
+	{
+		FTransform ForcedTransform = ActivationParams.InitialTransform;
+		ResumingCamera->ForcePoses(ForcedTransform);
+	}
+	else if (ActivationParams.bUseInitialTransformRotation)
+	{
+		const FTransform ForcedTransform(
+			ActivationParams.InitialTransform.GetRotation(),
+			ResumingCamera->GetCameraPose().Position);
+		ResumingCamera->ForcePoses(ForcedTransform);
+	}
+
+	// Resolve transition through the five-tier chain unless an explicit runtime instance was supplied.
 	UComposableCameraInstance* PoppedCamera = PoppedEntry.Director->GetRunningCamera();
 	const UComposableCameraTypeAsset* SourceTypeAsset =
 		PoppedCamera ? PoppedCamera->GetSourceTypeAsset() : nullptr;
 	const UComposableCameraTypeAsset* TargetTypeAsset =
 		ResumingCamera->GetSourceTypeAsset();
-	UComposableCameraTransitionBase* ResolvedTransition =
-		PlayerCameraManager->ResolveTransition(SourceTypeAsset, TargetTypeAsset, TransitionOverride);
+	UComposableCameraTransitionBase* ResolvedTransition = DirectTransitionInstance
+		? DirectTransitionInstance
+		: PlayerCameraManager->ResolveTransition(SourceTypeAsset, TargetTypeAsset, TransitionOverride);
 
 	if (!ResolvedTransition)
 	{
@@ -226,35 +279,12 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 		return;
 	}
 
-	// Pop path: resume the ORIGINAL ResumingCamera in place. Do NOT spawn
-	// a fresh instance of the same class. The pre-push camera has been
-	// ticking throughout the push period (via the pushed context's
-	// RefLeaf->ResumeEntry.Director) and its per-node state (damping,
-	// interpolators, spline progress, etc.) is continuous. Spawning a
-	// replacement instance at pop time would reset all that state and
-	// produce a visible "snap" on the first post-pop frame. The new
-	// `ResumeCurrentCameraWithReferenceSource` path wraps the existing
-	// tree root (holding ResumingCamera) under a new pop Inner node
-	// with a RefLeaf ->popped director as the blend source.
 	UComposableCameraTransitionBase* PopTransition = DuplicateObject(ResolvedTransition, PlayerCameraManager);
 
-	// Pop with live (not frozen) source: the RefLeaf we install below
-	// captures a TSharedPtr snapshot of the popped director's tree. That
-	// snapshot re-evaluates each frame. The popped cameras and any
-	// in-flight push transition inside them keep ticking. But the
-	// snapshot root is fixed at the shape the popped tree had AT POP TIME,
-	// so it cannot self-reference the newly-installed pop Inner. No cycle,
-	// no feedback loop, no need to freeze.
-	//
-	// `bFreezeSourceCamera` is a semantic option for transition authors
-	// who explicitly want "B holds its last pose during the pop blend"
-	// behaviour (e.g. a cinematic freeze-frame). It is NOT needed to make
-	// pop mechanically safe anymore. Default to false. Honour whatever
-	// the transition data asset / type asset specified.
 	ResumeEntry.Director->ResumeCurrentCameraWithReferenceSource(
 		PopTransition,
 		PoppedEntry.Director,
-		/*bFreezeSourceCamera=*/false);
+		ActivationParams.bFreezeSourceCamera);
 
 	RetireContext(MoveTemp(PoppedEntry));
 }
@@ -270,12 +300,18 @@ void UComposableCameraContextStack::RetireContext(FComposableCameraContextEntry 
 	{
 		Entry.RetiredRoot = Tree->GetRootNode();
 	}
-	// Only the director's ownership is released. Captured trees retain actors
+	// Only the director's ownership is released. Captured trees retain cameras
 	// until their final path disappears, including overlapping pop transitions.
-	Entry.Director->DestroyAllCameras();
+	// Keep PatchManager alive while RetiredRoot is still referenced by a RefLeaf
+	// so active patches blend out smoothly during inter-context pop transitions.
+	Entry.Director->DestroyAllCameras(/*bDestroyPatches=*/false);
 	if (Entry.RetiredRoot.IsValid())
 	{
 		PendingDestroyEntries.Add(MoveTemp(Entry));
+	}
+	else
+	{
+		Entry.Director->DestroyAllPatches();
 	}
 	PruneRetiredContexts();
 }
@@ -286,6 +322,10 @@ void UComposableCameraContextStack::PruneRetiredContexts()
 	{
 		if (!PendingDestroyEntries[Index].RetiredRoot.IsValid())
 		{
+			if (PendingDestroyEntries[Index].Director)
+			{
+				PendingDestroyEntries[Index].Director->DestroyAllPatches();
+			}
 			PendingDestroyEntries.RemoveAt(Index, 1, EAllowShrinking::No);
 		}
 	}
@@ -316,7 +356,7 @@ void UComposableCameraContextStack::DemoteNonTopTransientContextsToPending()
 			});
 		// A callback may have removed/recreated this Context or made it active.
 		// Newly added Directors are left to their own activation operation.
-		if (Index == INDEX_NONE || Index == Entries.Num() - 1)
+		if (Index == INDEX_NONE || Index == Entries.Num() - 1 || Entries[Index].bIsBase)
 		{
 			continue;
 		}
@@ -371,13 +411,21 @@ DECLARE_CYCLE_STAT(TEXT("ContextStack Evaluate"), STAT_CCS_ContextStack_Evaluate
 
 FComposableCameraPose UComposableCameraContextStack::Evaluate(float DeltaTime)
 {
+	FComposableCameraPose ResultPose;
+	EvaluateInto(DeltaTime, ResultPose);
+	return ResultPose;
+}
+
+void UComposableCameraContextStack::EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose)
+{
 	SCOPE_CYCLE_COUNTER(STAT_CCS_ContextStack_Evaluate);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_ContextStack_Evaluate);
 
 	if (Entries.Num() == 0)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT("Context stack is empty."));
-		return FComposableCameraPose{};
+		OutPose = FComposableCameraPose{};
+		return;
 	}
 
 	UComposableCameraDirector* ActiveDirector = GetActiveDirector();
@@ -385,17 +433,13 @@ FComposableCameraPose UComposableCameraContextStack::Evaluate(float DeltaTime)
 	{
 		UE_LOG(LogComposableCameraSystem, Error, TEXT("Active context '%s' has no Director."),
 			*Entries.Last().ContextName.ToString());
-		return FComposableCameraPose{};
+		OutPose = FComposableCameraPose{};
+		return;
 	}
 
-	// Evaluate only the active (top) context.
-	// Lower contexts may still tick if the active context's tree contains a reference leaf
-	// pointing to them. Reference leaves evaluate captured subtrees directly.
-	FComposableCameraPose ResultPose = ActiveDirector->Evaluate(DeltaTime);
+	ActiveDirector->EvaluateInto(DeltaTime, OutPose);
 
-	// Auto-pop: if the active context's running camera is transient and finished,
-	// pop the context with a transition. The camera drives lifecycle, not the context.
-	if (Entries.Num() > 1 && GetActiveDirector() == ActiveDirector)
+	if (Entries.Num() > 1 && !Entries.Last().bIsBase && GetActiveDirector() == ActiveDirector)
 	{
 		UComposableCameraInstance* RunningCamera = ActiveDirector->GetRunningCamera();
 		if (IsValid(RunningCamera) && RunningCamera->IsTransient() && RunningCamera->IsFinished())
@@ -409,10 +453,6 @@ FComposableCameraPose UComposableCameraContextStack::Evaluate(float DeltaTime)
 		}
 	}
 
-	// A lower context's transition may finish through a live snapshot while
-	// its Director is suspended. Normalize every remaining root without ticking
-	// it, then prune pending observations after those source paths are released.
-	// Cleanup can broadcast OnDestroyed; keep no entry references across it.
 	for (int32 Index = Entries.Num() - 1; Index >= 0; --Index)
 	{
 		if (!Entries.IsValidIndex(Index))
@@ -430,11 +470,11 @@ FComposableCameraPose UComposableCameraContextStack::Evaluate(float DeltaTime)
 	}
 
 	PruneRetiredContexts();
-	return ResultPose;
 }
 
 void UComposableCameraContextStack::BuildDebugSnapshot(FComposableCameraContextStackSnapshot& OutSnapshot) const
 {
+#if !UE_BUILD_SHIPPING
 	OutSnapshot.Contexts.Reset();
 	OutSnapshot.LiveStackDepth     = Entries.Num();
 	OutSnapshot.PendingDestroyCount = PendingDestroyEntries.Num();
@@ -449,7 +489,7 @@ void UComposableCameraContextStack::BuildDebugSnapshot(FComposableCameraContextS
 		FComposableCameraContextSnapshot Snap;
 		Snap.ContextName       = Entry.ContextName;
 		Snap.bIsActive         = (i == Entries.Num() - 1);
-		Snap.bIsBase           = (i == 0);
+		Snap.bIsBase           = Entry.bIsBase || (i == 0);
 		Snap.bIsPendingDestroy = false;
 		if (Entry.Director)
 		{
@@ -473,6 +513,9 @@ void UComposableCameraContextStack::BuildDebugSnapshot(FComposableCameraContextS
 		}
 		OutSnapshot.Contexts.Add(MoveTemp(Snap));
 	}
+#else
+	(void)OutSnapshot;
+#endif
 }
 
 void UComposableCameraContextStack::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)

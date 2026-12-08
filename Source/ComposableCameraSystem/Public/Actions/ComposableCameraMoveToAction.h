@@ -22,9 +22,21 @@ public:
 
 	// Target position the camera moves to.
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Action")
-	FVector TargetPosition;
+	FVector TargetPosition { FVector::ZeroVector };
 
 	// Move speed.
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Action")
 	float MoveSpeed { 1.f };
+
+	// Distance threshold in cm within which TargetPosition is considered reached.
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Action", meta = (ClampMin = "0.01"))
+	float ArrivalTolerance { 0.5f };
+
+private:
+	struct FPerCameraMoveState
+	{
+		TWeakObjectPtr<UComposableCameraInstance> Camera;
+		FVector CurrentMovedPosition { FVector::ZeroVector };
+	};
+	TArray<FPerCameraMoveState, TInlineAllocator<2>> PerCameraStates;
 };

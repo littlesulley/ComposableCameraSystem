@@ -51,6 +51,7 @@ void UComposableCameraDirectionalMoveNode::GetPinDeclarations_Implementation(
 		Pin.PinType = EComposableCameraPinType::Transform;
 		Pin.bRequired = false;
 		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = InitialTransform.ToString();
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "DirectionalMove_InitialTransform_Tip",
 			"Starting transform. Its rotation converts Direction from camera space to world space.");
 		OutPins.Add(Pin);

@@ -11,6 +11,7 @@
 #include "Debug/DebugDrawService.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
+#include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "Camera/PlayerCameraManager.h"
@@ -30,6 +31,13 @@ namespace
 		TEXT("viewport for every active CompositionFramingNode whose Aim or\n")
 		TEXT("Placement zones are enabled. Independent of `CCS.Debug.Viewport`\n")
 		TEXT("(the 3D-gizmo master switch). Pure editor LS preview is ignored.\n")
+		TEXT("0 = off (default), 1 = on."),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarShowShotZonesDiagnostics(
+		TEXT("CCS.Debug.Viewport.ShotZones.Diagnostics"),
+		0,
+		TEXT("Show diagnostic heartbeat text and center crosshair for CCS.Debug.Viewport.ShotZones.\n")
 		TEXT("0 = off (default), 1 = on."),
 		ECVF_Default);
 
@@ -332,54 +340,63 @@ namespace
 		}
 		FCanvas& Canvas = *UCanvasObj->Canvas;
 
-		// On-screen diagnostic readout. Top-right corner. Confirms the
-		// overlay callback is firing AND surfaces the active-instance
-		// count. Resolves the four likely "I see nothing" causes at a
-		// glance:
-		//   - No readout at all  means overlay not registered / CVar misread.
-		//   - "Active=0"         means FramingNode never registered (no LS
-		//                          shot active, or InitializeNodes path
-		//                          didn't fire).
-		//   - "Active=N, PC=..." means overlay path works; problem is in the
-		//                          per-anchor draw (mode gating, anchor
-		//                          unresolvable, or off-screen).
-		// Also draws a small red crosshair at canvas center as a "render
-		// path verified" signal that doesn't depend on any Shot data.
-		if (UFont* DiagFont = GEngine ? GEngine->GetSmallFont() : nullptr)
+		UComposableCameraCompositionFramingNode::PruneStaleActiveInstances();
+
+		const FSceneView* SceneView = UCanvasObj->SceneView;
+		const UWorld* TargetWorld = PC
+			? PC->GetWorld()
+			: ((SceneView && SceneView->Family && SceneView->Family->Scene)
+				? SceneView->Family->Scene->GetWorld()
+				: nullptr);
+		if (!PC && TargetWorld && GEngine)
 		{
-			const int32 SetSize = UComposableCameraCompositionFramingNode::GetActiveInstances().Num();
-			const FString Diag = FString::Printf(
-				TEXT("ShotZones: Active=%d  PC=%s  Canvas=%dx%d"),
-				SetSize,
-				PC ? *PC->GetName() : TEXT("<none>"),
-				UCanvasObj->SizeX, UCanvasObj->SizeY);
-			FCanvasTextItem DiagItem(
-				FVector2D(8.f, 8.f),
-				FText::FromString(Diag),
-				DiagFont,
-				FLinearColor(1.f, 0.5f, 0.5f, 1.f));
-			DiagItem.EnableShadow(FLinearColor::Black);
-			Canvas.DrawItem(DiagItem);
-		}
-		// Center crosshair. Pure-render heartbeat, independent of Shot
-		// data. If the user sees the crosshair but no zone fills, the
-		// Canvas path works and the bug is in the FramingNode iteration
-		// or the per-anchor draw.
-		{
-			const FVector2D Center(UCanvasObj->SizeX * 0.5f, UCanvasObj->SizeY * 0.5f);
-			const FLinearColor Red(1.f, 0.2f, 0.2f, 1.f);
-			FCanvasLineItem H(Center - FVector2D(8.f, 0.f), Center + FVector2D(8.f, 0.f));
-			H.SetColor(Red);  H.LineThickness = 2.f;
-			Canvas.DrawItem(H);
-			FCanvasLineItem V(Center - FVector2D(0.f, 8.f), Center + FVector2D(0.f, 8.f));
-			V.SetColor(Red);  V.LineThickness = 2.f;
-			Canvas.DrawItem(V);
+			if (SceneView && SceneView->PlayerIndex != INDEX_NONE)
+			{
+				if (ULocalPlayer* LP = GEngine->GetLocalPlayerFromControllerId(const_cast<UWorld*>(TargetWorld), SceneView->PlayerIndex))
+				{
+					PC = LP->PlayerController;
+				}
+			}
+			if (!PC)
+			{
+				PC = TargetWorld->GetFirstPlayerController();
+			}
 		}
 
-		// Resolve the current viewport's view info. Preferred source is
-		// the supplied PlayerController's PCM (PIE / Game / Standalone).
-		// In editor channels without a PC bound, fall back to whatever
-		// the canvas is rendering for (e.g. Sequencer preview viewport).
+		if (CVarShowShotZonesDiagnostics.GetValueOnGameThread() != 0)
+		{
+			if (UFont* DiagFont = GEngine ? GEngine->GetSmallFont() : nullptr)
+			{
+				const int32 SetSize = UComposableCameraCompositionFramingNode::GetActiveInstances().Num();
+				const FString Diag = FString::Printf(
+					TEXT("ShotZones: Active=%d  PC=%s  Canvas=%dx%d"),
+					SetSize,
+					PC ? *PC->GetName() : TEXT("<none>"),
+					UCanvasObj->SizeX, UCanvasObj->SizeY);
+				// Top-right corner so it never overlaps CCS.Debug.Panel at (8, 8).
+				int32 TextW = 0, TextH = 0;
+				DiagFont->GetStringHeightAndWidth(Diag, TextH, TextW);
+				const float RightAlignedX = FMath::Max(8.f, static_cast<float>(UCanvasObj->SizeX - TextW) - 16.f);
+				FCanvasTextItem DiagItem(
+					FVector2D(RightAlignedX, 8.f),
+					FText::FromString(Diag),
+					DiagFont,
+					FLinearColor(1.f, 0.5f, 0.5f, 1.f));
+				DiagItem.EnableShadow(FLinearColor::Black);
+				Canvas.DrawItem(DiagItem);
+			}
+			{
+				const FVector2D Center(UCanvasObj->SizeX * 0.5f, UCanvasObj->SizeY * 0.5f);
+				const FLinearColor Red(1.f, 0.2f, 0.2f, 1.f);
+				FCanvasLineItem H(Center - FVector2D(8.f, 0.f), Center + FVector2D(8.f, 0.f));
+				H.SetColor(Red);  H.LineThickness = 2.f;
+				Canvas.DrawItem(H);
+				FCanvasLineItem V(Center - FVector2D(0.f, 8.f), Center + FVector2D(0.f, 8.f));
+				V.SetColor(Red);  V.LineThickness = 2.f;
+				Canvas.DrawItem(V);
+			}
+		}
+
 		FMinimalViewInfo VI;
 		if (PC && PC->PlayerCameraManager)
 		{
@@ -388,20 +405,12 @@ namespace
 		}
 		else
 		{
-			// Editor-channel without PC: use the canvas's scene view if
-			// available. `UCanvas::SceneView` is set by UDebugDrawService
-			// per draw call. Skip when the scene view isn't there. The
-			// "no game world" case (unrelated editor viewport firing the
-			// channel) can't possibly need this overlay.
-			const FSceneView* SceneView = UCanvasObj->SceneView;
 			if (!SceneView)
 			{
 				return;
 			}
 			VI.Location = SceneView->ViewMatrices.GetViewOrigin();
 			VI.Rotation = SceneView->ViewMatrices.GetViewMatrix().InverseFast().Rotator();
-			// FOV from the view's projection matrix. Half-angle stored
-			// at index [0][0] = 1 / tan(HFOV/2). Cheap reverse.
 			const float Proj00 = static_cast<float>(SceneView->ViewMatrices.GetProjectionMatrix().M[0][0]);
 			const float TanHalfH = (FMath::Abs(Proj00) > UE_KINDA_SMALL_NUMBER) ? (1.f / Proj00) : 1.f;
 			VI.FOV = FMath::RadiansToDegrees(2.f * FMath::Atan(FMath::Abs(TanHalfH)));
@@ -414,10 +423,8 @@ namespace
 			return;
 		}
 		const float TanHalfHOR = FMath::Tan(FMath::DegreesToRadians(VI.FOV * 0.5f));
+		const AActor* ActiveViewTarget = (PC && PC->PlayerCameraManager) ? PC->GetViewTarget() : nullptr;
 
-		// Iterate every active framing node. Stale weak ptrs (GC'd nodes
-		// that didn't BeginDestroy in time, e.g. forced GC) silently drop
-		// out via the `Get()` null check.
 		for (const TWeakObjectPtr<UComposableCameraCompositionFramingNode>& Weak
 			: UComposableCameraCompositionFramingNode::GetActiveInstances())
 		{
@@ -425,6 +432,22 @@ namespace
 			if (!Node)
 			{
 				continue;
+			}
+			if (TargetWorld && Node->GetWorld() != TargetWorld)
+			{
+				continue;
+			}
+			// Filter out background / uncut Sequencer Shot actors in the same world
+			// when a specific ViewTarget is active on the viewport's PlayerController.
+			if (ActiveViewTarget)
+			{
+				if (const AActor* HostActor = Node->GetTypedOuter<AActor>())
+				{
+					if (HostActor != ActiveViewTarget)
+					{
+						continue;
+					}
+				}
 			}
 			DrawShotOverlay(Canvas, SizeX, SizeY, VI.Location, VI.Rotation, TanHalfHOR, Node->Shot);
 		}

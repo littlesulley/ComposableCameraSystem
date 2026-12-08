@@ -259,6 +259,7 @@ public:
 		CompiledPinCopyOps = {};
 		CompiledOutputPins = {};
 		bHasCompiledPinSlices = false;
+		CachedActiveSubobjectPinBindings.Reset();
 	}
 
 	// --- Pin Gathering (preferred entry point) --------------------------
@@ -324,6 +325,9 @@ public:
 	/** Returns true when a PCM modifier already owns this field for this camera instance. */
 	bool HasModifierOverrideFieldOffset(int32 FieldOffset) const;
 
+	/** Clear one-shot modifier ownership records when resetting node properties back to template defaults. */
+	void ClearModifierOverrideFieldOffsets() { ModifierOverrideFieldOffsets.Reset(); }
+
 	/**
 	 * Register a modifier override with both property and pin identity.
 	 * In-place values and changed one-shot Custom fields use the same lookup so
@@ -382,8 +386,8 @@ protected:
 	virtual void OnModifierPropertyChanged(FName PropertyName) {}
 
 #if WITH_EDITOR
-	/** Default refresh rebuilds cached configuration. Resource-owning nodes can specialize cleanup. */
-	virtual void OnLiveEditRefresh(FName PropertyName) { CacheBlueprintDispatchFlags(); OnInitialize(); }
+	/** Default refresh rebuilds cached configuration without wiping scalar animation timers unless subobjects or full state changed. */
+	virtual void OnLiveEditRefresh(FName PropertyName);
 #endif
 
 private:
@@ -441,6 +445,24 @@ private:
 	void ApplySubobjectPinValues(
 		FName SubobjectPropertyName,
 		UObject* Subobject);
+	void ApplySubobjectPinValuesAndCache(
+		FName SubobjectPropertyName,
+		FName TopLevelPropertyName,
+		int32 TopLevelPropertyOffset,
+		UObject* Subobject);
+	void ResolveCachedSubobjectPins();
+
+	struct FCachedSubobjectPinBinding
+	{
+		TWeakObjectPtr<UObject> Subobject;
+		FProperty* Property = nullptr;
+		int32 TopLevelPropertyOffset = INDEX_NONE;
+		FName TopLevelPropertyName = NAME_None;
+		FName PinName = NAME_None;
+		EComposableCameraPinType PinType = EComposableCameraPinType::Float;
+		UScriptStruct* StructType = nullptr;
+	};
+	TArray<FCachedSubobjectPinBinding> CachedActiveSubobjectPinBindings;
 
 public:
 	/**
@@ -815,21 +837,19 @@ protected:
 	/** This node's index in the camera type asset's NodeTemplates array. */
 	int32 RuntimeNodeIndex = INDEX_NONE;
 
-#if WITH_EDITOR
+#if !UE_BUILD_SHIPPING
 public:
-	/** Snapshot of the camera pose captured immediately after this node's
-	 *  TickNode completed. Written by TickNode's debug wrapper; read by the
-	 *  editor's debug ticker to populate the graph overlay. Zero-cost in
-	 *  shipping builds (compiled out). */
+	/** Snapshot of the camera pose captured immediately before and after this
+	 *  node's TickNode completed. Written by TickNode's debug wrapper; read by
+	 *  the runtime debug panel / dump commands and the editor's debug ticker.
+	 *  Zero-cost in shipping builds (compiled out). */
+	FComposableCameraPose DebugPoseBeforeTick;
 	FComposableCameraPose DebugPoseAfterTick;
 
 	/** Set to true each frame this node is ticked, cleared at the start of
-	 *  TickCamera so the editor can distinguish active vs. skipped nodes. */
+	 *  TickCamera so debug surfaces can distinguish active vs. skipped nodes. */
 	bool bDebugWasTickedThisFrame = false;
-#endif
 
-#if !UE_BUILD_SHIPPING
-public:
 	/**
 	 * Called each frame when the `CCS.Debug.Viewport` CVar is enabled, for
 	 * every node on the currently running camera. Override to draw world-space

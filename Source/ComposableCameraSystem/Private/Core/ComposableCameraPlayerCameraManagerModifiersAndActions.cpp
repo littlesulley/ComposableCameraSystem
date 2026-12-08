@@ -188,6 +188,10 @@ void AComposableCameraPlayerCameraManager::BindCameraActionToRunningCamera(UComp
 	{
 		return;
 	}
+	if (Action->bOnlyForCurrentCamera)
+	{
+		Action->BindScopedCamera(RunningCamera);
+	}
 	switch (Action->ExecutionType)
 	{
 	case EComposableCameraActionExecutionType::PreCameraTick:
@@ -237,6 +241,11 @@ UComposableCameraActionBase* AComposableCameraPlayerCameraManager::RegisterCamer
 	}
 	Action->bOnlyForCurrentCamera = bOnlyForCurrentCamera;
 	Action->PlayerCameraManager = this;
+
+	if (Action->bExclusiveByClass)
+	{
+		ExpireCameraAction(Action->GetClass());
+	}
 
 	if (bIsUpdatingActions)
 	{
@@ -343,9 +352,23 @@ void AComposableCameraPlayerCameraManager::RemoveCameraAction(UComposableCameraA
 
 void AComposableCameraPlayerCameraManager::ExpireCameraAction(TSubclassOf<UComposableCameraActionBase> ActionClass)
 {
-	if (auto* Action = FindCameraAction(ActionClass))
+	if (!*ActionClass)
 	{
-		Action->ExpireAction();
+		return;
+	}
+	for (UComposableCameraActionBase* Action : CameraActions)
+	{
+		if (Action && Action->IsA(ActionClass))
+		{
+			Action->ExpireAction();
+		}
+	}
+	for (UComposableCameraActionBase* PendingAction : CameraActionsPendingAddScratch)
+	{
+		if (PendingAction && PendingAction->IsA(ActionClass))
+		{
+			PendingAction->ExpireAction();
+		}
 	}
 }
 
@@ -355,7 +378,7 @@ void AComposableCameraPlayerCameraManager::BindCameraActionsForNewCamera(UCompos
 	{
 		return;
 	}
-	for (auto* Action: GetCameraActions())
+	for (UComposableCameraActionBase* Action : GetCameraActions())
 	{
 		if (!Action || Action->bOnlyForCurrentCamera)
 		{
@@ -376,7 +399,7 @@ void AComposableCameraPlayerCameraManager::BindCameraActionsForNewCamera(UCompos
 	}
 }
 
-const TSet<UComposableCameraActionBase*>& AComposableCameraPlayerCameraManager::GetCameraActions()
+const TSet<TObjectPtr<UComposableCameraActionBase>>& AComposableCameraPlayerCameraManager::GetCameraActions()
 {
 	return CameraActions;
 }

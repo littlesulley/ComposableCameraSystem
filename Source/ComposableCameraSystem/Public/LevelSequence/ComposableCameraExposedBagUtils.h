@@ -34,7 +34,8 @@ namespace UE::ComposableCameras::ExposedBag
 		EComposableCameraPinType PinType,
 		const UScriptStruct* StructType,
 		const UEnum* EnumType,
-		TArray<FPropertyBagPropertyDesc>& OutDescs);
+		TArray<FPropertyBagPropertyDesc>& OutDescs,
+		const FInstancedPropertyBag* ExistingBag = nullptr);
 
 	/**
 	 * Copy a single bag value (keyed by Name) into OutBlock via the matching

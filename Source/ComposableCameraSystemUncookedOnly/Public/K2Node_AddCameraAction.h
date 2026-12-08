@@ -32,12 +32,14 @@ public:
 	virtual FSlateIcon GetIconAndTint(FLinearColor& OutColor) const override;
 	virtual void GetMenuActions(FBlueprintActionDatabaseRegistrar& ActionRegistrar) const override;
 	virtual FText GetMenuCategory() const override;
+	virtual void PreloadRequiredAssets() override;
 	virtual void ExpandNode(FKismetCompilerContext& CompilerContext, UEdGraph* SourceGraph) override;
 	virtual void ValidateNodeDuringCompilation(FCompilerResultsLog& MessageLog) const override;
 	virtual bool IsNodePure() const override { return false; }
 	virtual bool NodeCausesStructuralBlueprintChange() const override { return true; }
 
 private:
+	static void EnsureActionAssetPreloaded(UComposableCameraActionTypeAsset* ActionAsset);
 	void CreateDynamicParameterPins();
 	void RefreshAsset();
 	void SubscribeToAssetChanges();

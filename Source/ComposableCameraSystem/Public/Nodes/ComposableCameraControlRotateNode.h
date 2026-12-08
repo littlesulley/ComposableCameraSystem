@@ -32,6 +32,9 @@ public:
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
+	/** Apply a raw 2D rotation input vector (pre-invert, pre-speed, pre-damping) onto CurrentCameraPose. */
+	void ApplyRotationInput(float DeltaTime, FVector2D RawInput, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose);
+
 protected:
 
 public:
@@ -70,6 +73,26 @@ public:
 	// Whether to invert pitch.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)
 	bool bInvertPitch { true };
+
+	/** When true (default), scales rotation speed by DeltaTime * 60 so speed 1.0 equals 60 deg/s regardless of frame rate. Disable only for raw per-frame pixel deltas (unscaled Mouse XY). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)
+	bool bScaleByDeltaTime { true };
+
+	/** Radial dead zone [0..0.95] applied to raw 2D stick/rate input with smooth [DeadZone..1] -> [0..1] rescaling. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.0", ClampMax = "0.95"))
+	float InputDeadZone { 0.f };
+
+	/** Response curve exponent (1.0 = linear; >1.0 = finer center precision with full edge speed). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.1", ClampMax = "5.0"))
+	float ResponseExponent { 1.f };
+
+	/** Multiplier [0.05..1.0] applied to acceleration/deceleration damping time when input reverses direction (e.g. 0.25 = 4x snappier stick reversal). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.05", ClampMax = "1.0"))
+	float TurnAroundDampingMultiplier { 1.f };
+
+	/** Dynamic speed multiplier (e.g. [0..1] aim-assist friction slowdown when hovering a target). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.0", ClampMax = "2.0"))
+	float AimAssistSlowdown { 1.f };
 
 private:
 	void ApplyAcceleration(float DeltaTime, const FVector2D& Damping, double& ThisFrameRotationInput, const double& LastFrameRotationInput);

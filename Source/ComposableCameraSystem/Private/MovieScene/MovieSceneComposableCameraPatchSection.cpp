@@ -135,7 +135,7 @@ void UMovieSceneComposableCameraPatchSection::RebuildBagsFromPatchAsset()
 			continue;
 		}
 		UE::ComposableCameras::ExposedBag::AddDescIfSupported(
-			Param.ParameterName, Param.PinType, Param.StructType, Param.EnumType, ParameterDescs);
+			Param.ParameterName, Param.PinType, Param.StructType, Param.EnumType, ParameterDescs, &Parameters);
 	}
 
 	TArray<FPropertyBagPropertyDesc> VariableDescs;
@@ -147,16 +147,85 @@ void UMovieSceneComposableCameraPatchSection::RebuildBagsFromPatchAsset()
 			continue;
 		}
 		UE::ComposableCameras::ExposedBag::AddDescIfSupported(
-			Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, VariableDescs);
+			Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, VariableDescs, &Variables);
+	}
+
+	TSet<FName> SurvivingParameters;
+	for (const FComposableCameraExposedParameter& Param : PatchAsset->ExposedParameters)
+	{
+		if (Param.ParameterName.IsNone())
+		{
+			continue;
+		}
+		if (const FPropertyBagPropertyDesc* OldDesc = Parameters.FindPropertyDescByName(Param.ParameterName))
+		{
+			if (UE::ComposableCameras::ExposedBag::MatchesPinType(*OldDesc, Param.PinType, Param.StructType, Param.EnumType))
+			{
+				SurvivingParameters.Add(Param.ParameterName);
+			}
+		}
+	}
+
+	TSet<FName> SurvivingVariables;
+	for (const FComposableCameraInternalVariable& Var : PatchAsset->ExposedVariables)
+	{
+		if (Var.VariableName.IsNone())
+		{
+			continue;
+		}
+		if (const FPropertyBagPropertyDesc* OldDesc = Variables.FindPropertyDescByName(Var.VariableName))
+		{
+			if (UE::ComposableCameras::ExposedBag::MatchesPinType(*OldDesc, Var.VariableType, Var.StructType, Var.EnumType))
+			{
+				SurvivingVariables.Add(Var.VariableName);
+			}
+		}
 	}
 
 	if (const UPropertyBag* NewParamStruct = UPropertyBag::GetOrCreateFromDescs(ParameterDescs))
 	{
 		Parameters.MigrateToNewBagStruct(NewParamStruct);
 	}
+	else
+	{
+		Parameters.Reset();
+	}
+
 	if (const UPropertyBag* NewVarStruct = UPropertyBag::GetOrCreateFromDescs(VariableDescs))
 	{
 		Variables.MigrateToNewBagStruct(NewVarStruct);
+	}
+	else
+	{
+		Variables.Reset();
+	}
+
+	for (const FComposableCameraExposedParameter& Param : PatchAsset->ExposedParameters)
+	{
+		if (!Param.ParameterName.IsNone() && !SurvivingParameters.Contains(Param.ParameterName))
+		{
+			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+				Parameters,
+				Param.ParameterName,
+				Param.PinType,
+				Param.StructType,
+				Param.EnumType,
+				PatchAsset->GetExposedParameterDefaultValue(Param));
+		}
+	}
+
+	for (const FComposableCameraInternalVariable& Var : PatchAsset->ExposedVariables)
+	{
+		if (!Var.VariableName.IsNone() && !SurvivingVariables.Contains(Var.VariableName))
+		{
+			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+				Variables,
+				Var.VariableName,
+				Var.VariableType,
+				Var.StructType,
+				Var.EnumType,
+				Var.GetInitialValueAsString());
+		}
 	}
 }
 
@@ -338,13 +407,18 @@ namespace
 void UMovieSceneComposableCameraPatchSection::BuildParameterBlock(
 	FFrameNumber CurrentFrame, FComposableCameraParameterBlock& OutBlock) const
 {
+	BuildParameterBlock(FFrameTime(CurrentFrame), OutBlock);
+}
+
+void UMovieSceneComposableCameraPatchSection::BuildParameterBlock(
+	FFrameTime Time, FComposableCameraParameterBlock& OutBlock) const
+{
+	OutBlock.Reset();
 	if (!PatchAsset)
 	{
 		return;
 	}
 	OutBlock.Reserve(PatchAsset->ExposedParameters.Num() + PatchAsset->ExposedVariables.Num());
-
-	const FFrameTime Time(CurrentFrame);
 
 	// For each ExposedParameter on the asset:
 	//   1. Try to sample a matching channel (if user promoted this param to keyable).

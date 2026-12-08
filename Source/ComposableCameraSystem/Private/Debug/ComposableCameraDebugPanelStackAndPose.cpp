@@ -696,7 +696,7 @@ namespace ComposableCameraDebugPanelPrivate
 					const float StemX = X + KTreeGutterInset + L * KTreeIndentPx;
 					if (StemX + KTreeGutterThick > RightX) { break; } // past right edge
 					const bool bAncestorAtLPlus1Last =
-						(TN.AncestorLastFlagsBitmask & (1u << (L + 1))) != 0;
+						((L + 1) < 32) && ((TN.AncestorLastFlagsBitmask & (1u << (L + 1))) != 0);
 					if (!bAncestorAtLPlus1Last)
 					{
 						DrawFilledRect(Canvas,

@@ -4,7 +4,9 @@
 
 #include "CoreMinimal.h"
 #include "Actions/ComposableCameraActionBase.h"
+#include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
+#include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "GameFramework/PlayerController.h"
 #include "ComposableCameraTestObjects.generated.h"
@@ -57,6 +59,7 @@ public:
 	}
 
 	/** The blend factor returned by this transition (0 = full source, 1 = full target). */
+	UPROPERTY()
 	float BlendFactor { 0.5f };
 
 protected:
@@ -248,4 +251,151 @@ protected:
 
 private:
 	TSet<FName> NotifiedProperties;
+};
+
+/** 16-byte SIMD-aligned POD custom USTRUCT without native WithImportTextItem (FQuat member enforces alignof >= 16). */
+USTRUCT(BlueprintType)
+struct FComposableCameraSimdAlignedTestStruct
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Test")
+	FQuat Rotation;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Test")
+	float Scale;
+};
+
+template<>
+struct TStructOpsTypeTraits<FComposableCameraSimdAlignedTestStruct>
+	: public TStructOpsTypeTraitsBase2<FComposableCameraSimdAlignedTestStruct>
+{
+	enum
+	{
+		WithZeroConstructor = true,
+	};
+};
+
+/** Per-instance Patch condition fixture verifying world context, duplication isolation, and dynamic expiration. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraTestPatchCondition : public UComposableCameraPatchConditionBase
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, Category = "Test")
+	bool bAllowRemain = true;
+
+	int32 EvalCount = 0;
+	bool bSawValidWorld = false;
+
+	virtual bool CanRemain_Implementation(float DeltaTime, const FComposableCameraPose& UpstreamPose) override
+	{
+		++EvalCount;
+		bSawValidWorld = (GetWorld() != nullptr);
+		return bAllowRemain;
+	}
+};
+
+/** Instanced subobject fixture with adjacent bitfields + float for NODE-09 pin resolution tests. */
+UCLASS(Hidden, MinimalAPI, EditInlineNew, DefaultToInstanced)
+class UComposableCameraTestBitfieldSubobject : public UObject
+{
+	GENERATED_BODY()
+
+public:
+	UComposableCameraTestBitfieldSubobject()
+		: bFlagA(false)
+		, bFlagB(true)
+	{
+	}
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	uint8 bFlagA : 1;
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	uint8 bFlagB : 1;
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	float Gain = 2.f;
+};
+
+/** Struct wrapper containing an Instanced subobject (models SpringDamper / Interpolator struct layout). */
+USTRUCT()
+struct FComposableCameraNestedSubobjectTestWrapper
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Instanced, Category = "Test")
+	TObjectPtr<UComposableCameraTestBitfieldSubobject> InnerSubConfig = nullptr;
+};
+
+/** Camera node fixture for CORE-02 optional ExposedParameter defaults, NODE-09 subobject pins, and PTCH-02 PCM propagation. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraBatch1SubobjectTestNode : public UComposableCameraCameraNodeBase
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, Category = "Test")
+	float OptionalOffsetZ = 75.f;
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	bool bOverwritePosition = false;
+
+	UPROPERTY(EditAnywhere, Instanced, Category = "Test")
+	TObjectPtr<UComposableCameraTestBitfieldSubobject> SubConfig = nullptr;
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	FComposableCameraNestedSubobjectTestWrapper NestedWrapper;
+
+	virtual void GetPinDeclarations_Implementation(
+		TArray<FComposableCameraNodePinDeclaration>& OutPins) const override
+	{
+		FComposableCameraNodePinDeclaration& Pin = OutPins.AddDefaulted_GetRef();
+		Pin.PinName = GET_MEMBER_NAME_CHECKED(UComposableCameraBatch1SubobjectTestNode, OptionalOffsetZ);
+		Pin.DisplayName = FText::FromString(TEXT("Optional Offset Z"));
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Float;
+		Pin.bRequired = false;
+		Pin.DefaultValueString = FString::SanitizeFloat(OptionalOffsetZ);
+	}
+
+	virtual void OnTickNode_Implementation(
+		float DeltaTime,
+		const FComposableCameraPose& CurrentCameraPose,
+		FComposableCameraPose& OutCameraPose) override
+	{
+		OutCameraPose = CurrentCameraPose;
+		const float EffectiveGain = SubConfig ? SubConfig->Gain : 1.f;
+		const float VarBonus = GetInternalVariable<float>(TEXT("SeededVar"));
+		const double ComputedZ = static_cast<double>(OptionalOffsetZ * EffectiveGain + VarBonus);
+		if (bOverwritePosition)
+		{
+			OutCameraPose.Position = FVector(0.0, 0.0, ComputedZ);
+		}
+		else
+		{
+			OutCameraPose.Position.Z += ComputedZ;
+		}
+	}
+};
+
+/** One-shot BeginPlay compute node fixture for PTCH-02 & SEQ-01 BeginPlayEvaluator() regression tests. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraBatch1TestComputeNode : public UComposableCameraComputeNodeBase
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, Category = "Test")
+	float PublishedOffset = 48.f;
+
+	int32 ExecuteCount = 0;
+
+	virtual void ExecuteBeginPlay() override
+	{
+		++ExecuteCount;
+		SetInternalVariable<float>(TEXT("SeededVar"), PublishedOffset);
+	}
 };

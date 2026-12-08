@@ -84,4 +84,6 @@ private:
 	TWeakObjectPtr<USkeletalMeshComponent> SkeletalMeshComponentForRelativeActor;
 
 	TWeakObjectPtr<AActor> LastResolvedRelativeActor;
+	FTransform LastValidRelativeTransform { FTransform::Identity };
+	bool bHasValidRelativeTransform { false };
 };

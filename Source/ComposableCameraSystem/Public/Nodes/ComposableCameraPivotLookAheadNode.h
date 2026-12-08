@@ -58,6 +58,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.0"))
 	float VelocityDampingTime { 0.f };
 
+	/** Maximum look-ahead offset distance in cm (0 = unclamped). Prevents extreme camera excursions during dashes or teleports. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.0"))
+	float MaxLookAheadDistance { 0.f };
+
+	/** Scale [0..1] applied to vertical (Z) velocity before look-ahead projection (defaults to 0 so jump impulses do not spike the camera vertically). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float VerticalVelocityScale { 0.f };
+
 private:
 	FVector LastPivotPosition { FVector::ZeroVector };
 	FVector SmoothedVelocity { FVector::ZeroVector };

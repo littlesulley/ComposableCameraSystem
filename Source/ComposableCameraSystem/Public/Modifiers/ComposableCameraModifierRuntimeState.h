@@ -109,6 +109,7 @@ struct FComposableCameraModifierPropertyState
 	FComposableCameraNodePinDeclaration InputPin;
 	bool bContinuous = false;
 	bool bSourceUsesLiveLower = false;
+	bool bDiscreteSourceApplied = false;
 	bool bTargetApplied = false;
 	bool bPendingRemoval = false;
 
@@ -183,6 +184,7 @@ public:
 	void BeginCameraTick(float DeltaTime);
 	void ApplyForNode(UComposableCameraCameraNodeBase* Node);
 	void EndCameraTick();
+	void ReapplyAfterNodeReset();
 
 	bool HasBindings() const;
 

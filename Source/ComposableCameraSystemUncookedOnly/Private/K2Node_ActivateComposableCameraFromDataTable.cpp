@@ -9,6 +9,10 @@
 #include "Engine/DataTable.h"
 #include "K2Node_CallFunction.h"
 #include "KismetCompiler.h"
+#if WITH_EDITOR
+#include "Editor.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#endif
 
 #include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraParameterTableRow.h"
@@ -21,6 +25,47 @@ const FName UK2Node_ActivateComposableCameraFromDataTable::DataTablePinName(TEXT
 const FName UK2Node_ActivateComposableCameraFromDataTable::RowNamePinName(TEXT("RowName"));
 const FName UK2Node_ActivateComposableCameraFromDataTable::PN_PlayerIndex(TEXT("PlayerIndex"));
 const FName UK2Node_ActivateComposableCameraFromDataTable::PN_ReturnValue(TEXT("ReturnValue"));
+
+void UK2Node_ActivateComposableCameraFromDataTable::PostLoad()
+{
+	Super::PostLoad();
+	RefreshWatchedDataTableSubscription();
+}
+
+void UK2Node_ActivateComposableCameraFromDataTable::BeginDestroy()
+{
+	UnsubscribeFromDataTableChanged();
+	Super::BeginDestroy();
+}
+
+void UK2Node_ActivateComposableCameraFromDataTable::PostReconstructNode()
+{
+	Super::PostReconstructNode();
+	RefreshWatchedDataTableSubscription();
+}
+
+bool UK2Node_ActivateComposableCameraFromDataTable::CanJumpToDefinition() const
+{
+#if WITH_EDITOR
+	return CachedTypeAsset != nullptr || ResolveLiteralDataTable() != nullptr;
+#else
+	return false;
+#endif
+}
+
+void UK2Node_ActivateComposableCameraFromDataTable::JumpToDefinition() const
+{
+#if WITH_EDITOR
+	UObject* TargetAsset = CachedTypeAsset ? static_cast<UObject*>(CachedTypeAsset.Get()) : static_cast<UObject*>(ResolveLiteralDataTable());
+	if (TargetAsset && GEditor)
+	{
+		if (UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+		{
+			AssetEditorSubsystem->OpenEditorForAsset(TargetAsset);
+		}
+	}
+#endif
+}
 
 void UK2Node_ActivateComposableCameraFromDataTable::AllocateDefaultPins()
 {
@@ -106,6 +151,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::PinDefaultValueChanged(UEdGr
 
 	if (Pin->PinName == DataTablePinName)
 	{
+		RefreshWatchedDataTableSubscription();
 		ClearRowNameIfInvalidForCurrentDataTable();
 		OnDataTablePinChangedDelegate.Broadcast();
 		ResolveCameraTypeFromDataTable();
@@ -127,6 +173,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::PinConnectionListChanged(UEd
 
 	if (Pin->PinName == DataTablePinName)
 	{
+		RefreshWatchedDataTableSubscription();
 		ClearRowNameIfInvalidForCurrentDataTable();
 		OnDataTablePinChangedDelegate.Broadcast();
 		ResolveCameraTypeFromDataTable();
@@ -169,6 +216,57 @@ void UK2Node_ActivateComposableCameraFromDataTable::ResolveCameraTypeFromDataTab
 		CachedTypeAsset = NewAsset;
 		PruneOverridesAndReconstruct(/*bMarkBlueprintModified=*/true);
 	}
+}
+
+void UK2Node_ActivateComposableCameraFromDataTable::RefreshWatchedDataTableSubscription()
+{
+	if (HasAnyFlags(RF_ClassDefaultObject))
+	{
+		return;
+	}
+
+	UDataTable* CurrentTable = ResolveLiteralDataTable();
+	if (WatchedDataTable.Get() == CurrentTable && (!CurrentTable || WatchedDataTableChangedHandle.IsValid()))
+	{
+		return;
+	}
+
+	UnsubscribeFromDataTableChanged();
+	if (CurrentTable)
+	{
+		WatchedDataTable = CurrentTable;
+		WatchedDataTableChangedHandle = CurrentTable->OnDataTableChanged().AddUObject(
+			this, &UK2Node_ActivateComposableCameraFromDataTable::HandleWatchedDataTableChanged);
+	}
+}
+
+void UK2Node_ActivateComposableCameraFromDataTable::UnsubscribeFromDataTableChanged()
+{
+	if (WatchedDataTableChangedHandle.IsValid())
+	{
+		if (UDataTable* Table = WatchedDataTable.Get())
+		{
+			Table->OnDataTableChanged().Remove(WatchedDataTableChangedHandle);
+		}
+		WatchedDataTableChangedHandle.Reset();
+	}
+	WatchedDataTable.Reset();
+}
+
+void UK2Node_ActivateComposableCameraFromDataTable::HandleWatchedDataTableChanged()
+{
+	if (bIsReconstructing || !GetGraph() || !GetOuter())
+	{
+		return;
+	}
+
+	ClearRowNameIfInvalidForCurrentDataTable();
+	UComposableCameraTypeAsset* NewAsset = FindCameraTypeInLiteralRow(TEXT("K2Node DataTableChanged"));
+	if (NewAsset != CachedTypeAsset)
+	{
+		CachedTypeAsset = NewAsset;
+	}
+	PruneOverridesAndReconstruct(/*bMarkBlueprintModified=*/false);
 }
 
 void UK2Node_ActivateComposableCameraFromDataTable::ClearRowNameIfInvalidForCurrentDataTable()
@@ -222,6 +320,8 @@ UDataTable* UK2Node_ActivateComposableCameraFromDataTable::ResolveLiteralDataTab
 		return nullptr;
 	}
 
+	EnsureObjectPreloaded(DataTable);
+
 	const UScriptStruct* RowStruct = DataTable->GetRowStruct();
 	return (RowStruct && RowStruct->IsChildOf(GetRequiredRowStruct())) ? DataTable : nullptr;
 }
@@ -267,7 +367,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::RecoverParameterSourceAssetF
 		{
 			if (UComposableCameraTypeAsset* Recovered = Row->CameraType.LoadSynchronous())
 			{
-				Recovered->ConditionalPostLoad();
+				EnsureSourceAssetPreloaded(Recovered);
 				CachedTypeAsset = Recovered;
 			}
 		}
@@ -284,11 +384,33 @@ void UK2Node_ActivateComposableCameraFromDataTable::GetFixedInputPinNames(TArray
 	});
 }
 
+void UK2Node_ActivateComposableCameraFromDataTable::PreloadRequiredAssets()
+{
+	if (UDataTable* Table = ResolveLiteralDataTable())
+	{
+		EnsureObjectPreloaded(Table);
+	}
+	if (!CachedTypeAsset)
+	{
+		RecoverParameterSourceAssetFromOldPins(Pins);
+	}
+	if (UComposableCameraTypeAsset* ResolvedAsset = FindCameraTypeInLiteralRow(TEXT("K2Node PreloadRequiredAssets")))
+	{
+		CachedTypeAsset = ResolvedAsset;
+	}
+	Super::PreloadRequiredAssets();
+}
+
 void UK2Node_ActivateComposableCameraFromDataTable::OnPrePostLoadParameterSetup()
 {
 	if (UComposableCameraTypeAsset* ResolvedAsset = FindCameraTypeInLiteralRow(TEXT("K2Node PostLoad")))
 	{
+		EnsureSourceAssetPreloaded(ResolvedAsset);
 		CachedTypeAsset = ResolvedAsset;
+	}
+	else if (CachedTypeAsset)
+	{
+		EnsureSourceAssetPreloaded(CachedTypeAsset);
 	}
 }
 

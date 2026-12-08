@@ -239,8 +239,20 @@ bool FComposableCameraRewindDebuggerExtension::FindPlaybackFrames(
 		{
 			if (DoesEvaluationMatchActiveFrameForPlayback(OutActiveFrame, FrameData))
 			{
-				OutEvaluationFrame = FrameData;
-				bOutHasEvaluationFrame = true;
+				// Do not let a late-running implicit ViewTargetProxy PCM frame (CameraTypeAssetName == None)
+				// overwrite a rich CCS_LevelSequence Shot evaluation frame for the same view target actor.
+				const bool bKeepExistingLevelSequenceGizmos =
+					bOutHasEvaluationFrame
+					&& OutEvaluationFrame.SourceKind == EComposableCameraTraceSourceKind::CCS_LevelSequence
+					&& FrameData.SourceKind == EComposableCameraTraceSourceKind::CCS_PCM
+					&& FrameData.CameraTypeAssetName.IsNone()
+					&& OutActiveFrame.ViewTargetActorId != 0
+					&& OutEvaluationFrame.ViewTargetActorId == OutActiveFrame.ViewTargetActorId;
+				if (!bKeepExistingLevelSequenceGizmos)
+				{
+					OutEvaluationFrame = FrameData;
+					bOutHasEvaluationFrame = true;
+				}
 			}
 			return TraceServices::EEventEnumerate::Continue;
 		});

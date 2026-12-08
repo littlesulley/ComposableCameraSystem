@@ -9,6 +9,26 @@
 #include "ComposableCameraPatchTypeAsset.generated.h"
 
 /**
+ * Instanced per-Patch runtime condition subobject evaluated by the Condition
+ * expiration channel. Duplicated per UComposableCameraPatchInstance at AddPatch
+ * time so Blueprint or C++ subclasses have isolated per-instance state and a
+ * valid UWorld via their outer chain (Condition -> PatchInstance -> PatchManager).
+ */
+UCLASS(Abstract, Blueprintable, BlueprintType, EditInlineNew, DefaultToInstanced, CollapseCategories, ClassGroup = ComposableCameraSystem)
+class COMPOSABLECAMERASYSTEM_API UComposableCameraPatchConditionBase : public UObject
+{
+	GENERATED_BODY()
+
+public:
+	virtual UWorld* GetWorld() const override;
+
+	/** Return true while the owning Patch may remain in the Active phase; returning false flips it to Exiting. */
+	UFUNCTION(BlueprintNativeEvent, DisplayName = "CanRemain", Category = "ComposableCameraSystem|Patch")
+	bool CanRemain(float DeltaTime, const FComposableCameraPose& UpstreamPose);
+	virtual bool CanRemain_Implementation(float DeltaTime, const FComposableCameraPose& UpstreamPose) { return true; }
+};
+
+/**
  * Data asset describing a Camera Patch type. A small, time-bounded, additively-
  * composable overlay that reads upstream pose, applies a node graph, writes a
  * modified pose. Authored in the same visual editor as UComposableCameraTypeAsset,
@@ -60,7 +80,11 @@ public:
 	 *  AddPatch's Duration sentinel (== 0) is supplied AND the Duration channel
 	 *  is enabled. */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Patch|Lifetime", meta = (ClampMin = "0.0"))
-	float DefaultDuration = 0.f;
+	float DefaultDuration = 1.0f;
+
+	/** Optional instanced Blueprint/C++ condition evaluated each Active frame when the Condition expiration channel is enabled. */
+	UPROPERTY(EditDefaultsOnly, Instanced, BlueprintReadOnly, Category = "Patch|Lifetime")
+	TObjectPtr<UComposableCameraPatchConditionBase> RemainCondition;
 
 public:
 	/**

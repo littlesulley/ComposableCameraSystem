@@ -72,7 +72,9 @@ public:
 	 * its input unchanged.
 	 */
 	[[nodiscard]] FComposableCameraPose Apply(
-		float DeltaTime, const FComposableCameraPose& InputPose);
+		float DeltaTime,
+		const FComposableCameraPose& InputPose,
+		bool bDeduplicateWithinFrame = false);
 
 	/**
 	 * Synchronous teardown of every active Patch. Called when the owning context
@@ -139,6 +141,7 @@ private:
 
 	bool bApplyingPatches = false;
 	bool bDestroyingAllPatches = false;
+	uint64 LastEnvelopeStepFrame = MAX_uint64;
 
 	/** Monotonic counter. Assigned to each new instance's PushSequence on insert. */
 	UPROPERTY(Transient)

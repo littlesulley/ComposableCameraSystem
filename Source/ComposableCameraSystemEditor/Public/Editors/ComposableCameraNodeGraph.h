@@ -36,6 +36,7 @@ class COMPOSABLECAMERASYSTEMEDITOR_API UComposableCameraNodeGraph : public UEdGr
 public:
 	UComposableCameraNodeGraph();
 	virtual void PostLoad() override;
+	virtual void PostEditUndo() override;
 
 	/** The camera type asset that owns this graph. */
 	UPROPERTY()

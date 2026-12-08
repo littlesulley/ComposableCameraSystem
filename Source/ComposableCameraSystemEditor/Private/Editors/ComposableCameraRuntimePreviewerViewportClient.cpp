@@ -119,6 +119,13 @@ FComposableCameraRuntimePreviewerViewportClient::FComposableCameraRuntimePreview
 	SetViewRotation(FRotator(-18.0f, 45.0f, 0.0f));
 	ViewFOV = 60.0f;
 	bSetListenerPosition = false;
+	FallbackPawnMesh = LoadObject<UStaticMesh>(nullptr, kFallbackPawnMeshPath);
+}
+
+void FComposableCameraRuntimePreviewerViewportClient::AddReferencedObjects(FReferenceCollector& Collector)
+{
+	FEditorViewportClient::AddReferencedObjects(Collector);
+	Collector.AddReferencedObject(FallbackPawnMesh);
 }
 
 FComposableCameraRuntimePreviewerViewportClient::~FComposableCameraRuntimePreviewerViewportClient()
@@ -324,7 +331,10 @@ void FComposableCameraRuntimePreviewerViewportClient::DestroyPawnProxy()
 {
 	if (AActor* Proxy = ProxyActor.Get())
 	{
-		Proxy->Destroy();
+		if (!IsGarbageCollecting() && IsValid(Proxy))
+		{
+			Proxy->Destroy();
+		}
 	}
 	ProxyActor.Reset();
 	LastSkeletalMesh.Reset();
@@ -465,7 +475,7 @@ AActor* FComposableCameraRuntimePreviewerViewportClient::SpawnProxyForPawn(AActo
 		}
 	}
 
-	UStaticMesh* FallbackMesh = LoadObject<UStaticMesh>(nullptr, kFallbackPawnMeshPath);
+	UStaticMesh* FallbackMesh = FallbackPawnMesh.Get();
 	AStaticMeshActor* Proxy = PreviewWorld->SpawnActor<AStaticMeshActor>(Params);
 	if (Proxy && Proxy->GetStaticMeshComponent())
 	{

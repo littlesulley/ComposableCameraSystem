@@ -1,12 +1,14 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 #pragma once
 #include "CoreMinimal.h"
+#include "EntitySystem/MovieSceneEntitySystem.h"
 #include "EntitySystem/TrackInstance/MovieSceneTrackInstance.h"
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "MovieScene/ComposableCameraInstanceTime.h"
 #include "MovieSceneComposableCameraInstanceTrackInstance.generated.h"
 
 class UComposableCameraLevelSequenceComponent;
+class UMovieSceneTrackInstanceInstantiator;
 
 USTRUCT()
 struct FComposableCameraInstanceEvaluation
@@ -32,6 +34,8 @@ UCLASS()
 class UMovieSceneComposableCameraInstanceTrackInstance : public UMovieSceneTrackInstance
 {
 	GENERATED_BODY()
+public:
+	void EvaluateFinalized();
 private:
 #if WITH_EDITOR
 	virtual void OnInitialize() override;
@@ -43,4 +47,23 @@ private:
 	virtual void OnDestroyed() override;
 	UPROPERTY()
 	TArray<FComposableCameraInstanceEvaluation> Evaluations;
+};
+
+/**
+ * Evaluates Composable Camera Instance tracks in ESystemPhase::Finalization after
+ * component transforms, deferred movement flushes, and skeletal animations have settled,
+ * avoiding Frame-0 origin reads and 1-frame subject lag.
+ */
+UCLASS()
+class UMovieSceneComposableCameraInstanceFinalizationSystem : public UMovieSceneEntitySystem
+{
+	GENERATED_BODY()
+public:
+	UMovieSceneComposableCameraInstanceFinalizationSystem(const FObjectInitializer& ObjInit);
+private:
+	virtual void OnLink() override;
+	virtual void OnUnlink() override;
+	virtual void OnRun(FSystemTaskPrerequisites& InPrerequisites, FSystemSubsequentTasks& Subsequents) override;
+	UPROPERTY()
+	TObjectPtr<UMovieSceneTrackInstanceInstantiator> Instantiator;
 };

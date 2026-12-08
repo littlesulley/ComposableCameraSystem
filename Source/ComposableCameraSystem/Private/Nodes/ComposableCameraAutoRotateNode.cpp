@@ -13,6 +13,7 @@ void UComposableCameraAutoRotateNode::OnInitialize_Implementation()
 
 	Interpolator_T = IsValid(RotateInterpolator) ? RotateInterpolator->BuildRotatorInterpolator() : nullptr;
 	bInAutoRotate = false;
+	bHasWarnedZeroDirection = false;
 	BeyondValidRangeCooldownRemaining = 0.f;
 	InputInterruptCooldownRemaining = 0.f;
 }
@@ -50,10 +51,15 @@ void UComposableCameraAutoRotateNode::OnTickNode_Implementation(float DeltaTime,
 
 	if (ResolvedDirection.IsNearlyZero())
 	{
-		UE_LOG(LogComposableCameraSystem, Error, TEXT("Reference direction is zero in AutoRotate node (DirectionMode=%d), will not proceed."),
-			static_cast<int32>(DirectionMode));
+		if (!bHasWarnedZeroDirection)
+		{
+			bHasWarnedZeroDirection = true;
+			UE_LOG(LogComposableCameraSystem, Error, TEXT("Reference direction is zero in AutoRotate node (DirectionMode=%d), will not proceed."),
+				static_cast<int32>(DirectionMode));
+		}
 		return;
 	}
+	bHasWarnedZeroDirection = false;
 
 	InputInterruptCooldownRemaining = FMath::Max(InputInterruptCooldownRemaining - DeltaTime, 0.f);
 	BeyondValidRangeCooldownRemaining = FMath::Max(BeyondValidRangeCooldownRemaining - DeltaTime, 0.f);

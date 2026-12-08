@@ -128,6 +128,7 @@ EComposableCameraMeshToolMode UComposableCameraMeshLayerToolSettings::GetToolMod
 {
 	if (Tool == EComposableCameraMeshDrawTool::Select) { return EComposableCameraMeshToolMode::Select; }
 	if (Tool == EComposableCameraMeshDrawTool::Erase) { return EComposableCameraMeshToolMode::Erase; }
+	if (Tool == EComposableCameraMeshDrawTool::Probe) { return EComposableCameraMeshToolMode::Probe; }
 	return EComposableCameraMeshToolMode::Draw;
 }
 
@@ -146,13 +147,20 @@ void UComposableCameraMeshLayerToolSettings::SetToolMode(EComposableCameraMeshTo
 	case EComposableCameraMeshToolMode::Draw: Tool = LastDrawTool; break;
 	case EComposableCameraMeshToolMode::Select: Tool = EComposableCameraMeshDrawTool::Select; break;
 	case EComposableCameraMeshToolMode::Erase: Tool = EComposableCameraMeshDrawTool::Erase; break;
+	case EComposableCameraMeshToolMode::Probe: Tool = EComposableCameraMeshDrawTool::Probe; break;
 	}
 	OnToolSettingsChanged.ExecuteIfBound();
 }
 
 void UComposableCameraMeshLayerToolSettings::SetDrawTool(EComposableCameraMeshDrawTool NewTool)
 {
-	if (NewTool == EComposableCameraMeshDrawTool::Select || NewTool == EComposableCameraMeshDrawTool::Erase || Tool == NewTool) { return; }
+	if (NewTool == EComposableCameraMeshDrawTool::Select
+		|| NewTool == EComposableCameraMeshDrawTool::Erase
+		|| NewTool == EComposableCameraMeshDrawTool::Probe
+		|| Tool == NewTool)
+	{
+		return;
+	}
 	OnBeforeEdit.ExecuteIfBound();
 	LastDrawTool = NewTool;
 	Tool = NewTool;
@@ -185,11 +193,17 @@ bool UComposableCameraMeshLayerToolSettings::IsToolPropertyVisible(FName Propert
 	}
 	if (PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ProjectionDistance))
 	{
-		return Mode != EComposableCameraMeshToolMode::Select;
+		return Mode == EComposableCameraMeshToolMode::Draw || Mode == EComposableCameraMeshToolMode::Erase;
 	}
 	if (PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, MinimumFloorNormalZ))
 	{
 		return Mode == EComposableCameraMeshToolMode::Draw;
+	}
+	if (PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ProbeSurfaceTolerance)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ProbeGroundChannel)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, bProbeTraceComplex))
+	{
+		return Mode == EComposableCameraMeshToolMode::Probe;
 	}
 	// Tool is chosen by the mode buttons and Draw menu, never by a mixed enum row.
 	return false;
@@ -222,7 +236,10 @@ void UComposableCameraMeshLayerToolSettings::PostEditChangeProperty(
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, BrushRadius)
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, BrushSegments)
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ProjectionDistance)
-		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, MinimumFloorNormalZ);
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, MinimumFloorNormalZ)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ProbeSurfaceTolerance)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ProbeGroundChannel)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, bProbeTraceComplex);
 	if (!bToolOnlyProperty)
 	{
 		NotifyLayerDataChanged();

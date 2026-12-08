@@ -48,6 +48,7 @@ void UComposableCameraImpulseResolutionNode::OnInitialize_Implementation()
 	Super::OnInitialize_Implementation();
 
 	Interpolator_T = Interpolator ? Interpolator->BuildVector3dInterpolator() : nullptr;
+	RawVelocity = FVector::ZeroVector;
 	OldVelocity = FVector::ZeroVector;
 
 	AActor* HostActor = OwningPlayerCameraManager.Get();
@@ -142,18 +143,18 @@ void UComposableCameraImpulseResolutionNode::OnTickNode_Implementation(float Del
 		CombinedForce += Shape->GetForce(CurrentCameraPose.Position);
 	}
 
-	FVector Impulse = CombinedForce * DeltaTime;
-	FVector NewVelocity = OldVelocity + Impulse;
-	NewVelocity *= FMath::Clamp(1.f - VelocityDamping * DeltaTime, 0.f, 1.f);
-	
+	const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(DeltaTime, 0.f) : 0.f;
+	const float Decay = FMath::Exp(-FMath::Max(0.f, VelocityDamping) * SafeDeltaTime);
+	RawVelocity = (RawVelocity + CombinedForce * SafeDeltaTime) * Decay;
+
+	FVector NewVelocity = RawVelocity;
 	if (Interpolator_T)
 	{
-		Interpolator_T->Reset(OldVelocity, NewVelocity);
-		NewVelocity = Interpolator_T->Run(DeltaTime);
+		Interpolator_T->Reset(OldVelocity, RawVelocity);
+		NewVelocity = Interpolator_T->Run(SafeDeltaTime);
 	}
 	
-	FVector AdditivePosition = NewVelocity * DeltaTime;
-	OutCameraPose.Position += AdditivePosition;
+	OutCameraPose.Position += NewVelocity * SafeDeltaTime;
 	OldVelocity = NewVelocity;
 }
 
@@ -168,6 +169,7 @@ void UComposableCameraImpulseResolutionNode::GetPinDeclarations_Implementation(T
 	PinDecl.PinType = EComposableCameraPinType::Float;
 	PinDecl.bRequired = false;
 	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(VelocityDamping);
 	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraImpulseResolutionNode", "VelocityDampingTip", "Controls camera movement speed (default from UPROPERTY).");
 	OutPins.Add(PinDecl);
 }

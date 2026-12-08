@@ -78,7 +78,7 @@ public:
 	uint8 ExpirationType { static_cast<uint8>(EComposableCameraActionExpirationType::Duration | EComposableCameraActionExpirationType::Condition) };
 	
 	// Duration if this action expiration type is Duration. If <=0, this action will not be added.
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Action", meta = (EditCondition = "ExpirationType & \"/Script/ComposableCameraSystem.EComposableCameraActionExpirationType::Duration", EditConditionHides))
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Action", meta = (EditCondition = "(ExpirationType & 2) != 0", EditConditionHides))
 	float Duration { 1.f };
 
 public:
@@ -108,9 +108,16 @@ public:
 		bCanExecuteManual = false;
 	}
 
+	/** Bind a camera-scoped (bOnlyForCurrentCamera) action to its owning camera instance so it automatically expires once that camera retires. */
+	void BindScopedCamera(UComposableCameraInstance* InCamera);
+
 public:
 	UPROPERTY(BlueprintReadOnly, EditDefaultsOnly, Category = "Action")
 	bool bOnlyForCurrentCamera { true };
+
+	/** When true, registering a new instance of this action class automatically expires any existing active instance of the same class. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Action")
+	bool bExclusiveByClass { false };
 
 	UPROPERTY(BlueprintReadOnly, Category = "Action")
 	TObjectPtr<AComposableCameraPlayerCameraManager> PlayerCameraManager { nullptr };
@@ -130,9 +137,15 @@ protected:
 	/** True when InputAction resolves to a non-zero 2D look axis vector on the owning local player. */
 	bool HasNonZero2DActionInput(const UInputAction* InputAction);
 
+	/** Camera instance currently invoking CanExecute / OnExecute inside ExecuteForCamera. */
+	UComposableCameraInstance* GetCurrentExecutingCamera() const { return CurrentExecutingCamera; }
+
 private:
 	TWeakObjectPtr<UEnhancedInputLocalPlayerSubsystem> CachedSubsystem;
 	TWeakObjectPtr<ULocalPlayer> CachedLocalPlayer;
+	TWeakObjectPtr<UComposableCameraInstance> ScopedCamera;
+	UComposableCameraInstance* CurrentExecutingCamera { nullptr };
+	bool bHasScopedCamera { false };
 
 	bool bCanExecuteInstant { true };
 	bool bCanExecuteDuration { true };

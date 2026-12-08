@@ -324,8 +324,9 @@ UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffective
 		}
 	};
 
-	// Compare old and new winners per (exact node class, property).
-	for (const auto& NodeModifiers : EffectiveModifiers)
+	// Compare old and new winners per (exact node class, property) against the evaluator's applied set.
+	const T_EffectiveModifier& PreviousModifiers = Evaluator.AppliedEffectiveModifiers;
+	for (const auto& NodeModifiers : PreviousModifiers)
 	{
 		const T_NodeClass& NodeClass = NodeModifiers.Key;
 		const T_PropertyModifier* NewProperties =
@@ -353,7 +354,7 @@ UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffective
 	{
 		const T_NodeClass& NodeClass = NodeModifiers.Key;
 		const T_PropertyModifier* OldProperties =
-			EffectiveModifiers.Find(NodeClass);
+			PreviousModifiers.Find(NodeClass);
 
 		for (const auto& PropertyModifier : NodeModifiers.Value)
 		{
@@ -366,7 +367,8 @@ UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffective
 		}
 	}
 
-	EffectiveModifiers = MoveTemp(NewEffectiveModifiers);
+	EffectiveModifiers = NewEffectiveModifiers;
+	Evaluator.AppliedEffectiveModifiers = MoveTemp(NewEffectiveModifiers);
 	
 	return Result;
 }

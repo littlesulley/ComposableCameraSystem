@@ -12,6 +12,8 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraLockOnAimPointNodeTests"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 namespace
 {
 	const FVector2D DefaultPitchRange(-45.f, 45.f);
@@ -334,5 +336,7 @@ bool FLockOnAimPointNodeResolvesActorSourcesTest::RunTest(const FString& Paramet
 
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

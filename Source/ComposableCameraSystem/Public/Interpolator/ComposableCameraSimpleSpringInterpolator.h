@@ -75,7 +75,7 @@ public:
 	TSimpleSpringInterpolator(const UComposableCameraSimpleSpringInterpolator* Interpolator)
 		: TCameraInterpolator<TValueTypeWrapper<ValueType>>()
 		, SimpleSpringInterpolator(Interpolator)
-		, DampTime(Interpolator->DampTime)
+		, DampTime(Interpolator ? Interpolator->DampTime : 1.f)
 	{}
 
 	TSimpleSpringInterpolator(const float DampTime)
@@ -89,9 +89,9 @@ public:
 
 	virtual ValueType Run(const float DeltaTime) override
 	{
-		if (SimpleSpringInterpolator)
+		if (const UComposableCameraSimpleSpringInterpolator* Interp = SimpleSpringInterpolator.Get())
 		{
-			DampTime = SimpleSpringInterpolator->DampTime;
+			DampTime = Interp->DampTime;
 		}
 
 		return TSimpleSpringInterpolatorTraits<ValueType>::Damp(
@@ -103,6 +103,6 @@ protected:
 	{ }
 
 private:
-	const UComposableCameraSimpleSpringInterpolator* SimpleSpringInterpolator;
+	TWeakObjectPtr<const UComposableCameraSimpleSpringInterpolator> SimpleSpringInterpolator;
 	float DampTime = 1.f;
 };

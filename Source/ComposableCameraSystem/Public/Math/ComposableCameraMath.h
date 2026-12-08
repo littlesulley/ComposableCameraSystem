@@ -184,11 +184,17 @@ namespace ComposableCameraSystem
 		float AspectRatio,
 		const FVector& Direction,
 		float ScreenX,
-		float ScreenY)
+		float ScreenY,
+		float FallbackYaw = 0.f)
 	{
+		if (AspectRatio <= UE_KINDA_SMALL_NUMBER || TanHalfHOR <= UE_KINDA_SMALL_NUMBER)
+		{
+			return { 0.f, FallbackYaw };
+		}
+
 		// Math is done in double. Arcsin near 1 and atan2 near (0, 0) both
 		// benefit from the extra precision; cost is negligible vs. the trig.
-		const double TanHalfVOR = TanHalfHOR / AspectRatio;
+		const double TanHalfVOR = static_cast<double>(TanHalfHOR) / static_cast<double>(AspectRatio);
 		const double u = 2.0 * ScreenX * TanHalfHOR;
 		const double v = 2.0 * ScreenY * TanHalfVOR;
 		const double s = FMath::Sqrt(1.0 + u * u + v * v);
@@ -200,9 +206,7 @@ namespace ComposableCameraSystem
 
 		if (L < UE_DOUBLE_KINDA_SMALL_NUMBER)
 		{
-			// Pivot collocated with camera. Identity preserves the caller's
-			// existing rotation through downstream NormalizedDeltaRotator.
-			return { 0.f, 0.f };
+			return { 0.f, FallbackYaw };
 		}
 
 		const double K = s / L;
@@ -218,15 +222,20 @@ namespace ComposableCameraSystem
 		// Solve Y (Yaw) from equations (I) and (II).
 		if (A * A + B * B < UE_DOUBLE_KINDA_SMALL_NUMBER)
 		{
-			// Direction parallel to world Z. Gimbal lock. Yaw is
-			// genuinely free; return 0 as the stable choice.
-			return { static_cast<float>(FMath::RadiansToDegrees(X)), 0.f };
+			// Direction parallel to world Z. Gimbal lock: preserve FallbackYaw.
+			return { static_cast<float>(FMath::RadiansToDegrees(X)), FallbackYaw };
 		}
 
 		const double SinX = FMath::Sin(X);
 		const double CosX = FMath::Cos(X);
 		const double Alpha = CosX - v * SinX;
-		const double Y = FMath::Atan2(Alpha * B - u * A, Alpha * A + u * B);
+		// When ScreenX == 0 (u == 0) and vertical pitch saturates (T == +-1),
+		// Alpha = Cos(+-pi/2 - Atan(v)) - v*Sin(+-pi/2 - Atan(v)) == 0 identically,
+		// which would feed Atan2(0, 0) = 0 deg and whip Yaw to world North.
+		// Fall back directly to the target's horizontal bearing Atan2(B, A).
+		const double Y = (Alpha * Alpha + u * u < UE_DOUBLE_KINDA_SMALL_NUMBER)
+			? FMath::Atan2(B, A)
+			: FMath::Atan2(Alpha * B - u * A, Alpha * A + u * B);
 
 		return { static_cast<float>(FMath::RadiansToDegrees(X)),
 		         static_cast<float>(FMath::RadiansToDegrees(Y)) };
@@ -276,6 +285,10 @@ namespace ComposableCameraSystem
 		float AspectRatio,
 		FVector2D& OutScreenCoord)
 	{
+		if (AspectRatio <= UE_KINDA_SMALL_NUMBER || TanHalfHOR <= UE_KINDA_SMALL_NUMBER)
+		{
+			return false;
+		}
 		const FVector PCam = CameraRot.UnrotateVector(WorldPoint - CameraPos);
 		if (PCam.X <= UE_KINDA_SMALL_NUMBER)
 		{
@@ -288,22 +301,68 @@ namespace ComposableCameraSystem
 		return true;
 	}
 
-	/** Power iteration to find eigenvector. Ref https://en.wikipedia.org/wiki/Power_iteration
-	 *  Rayleigh quotient iteration converges faster, but involving computing matrix inverse. Ref https://en.wikipedia.org/wiki/Rayleigh_quotient_iteration
-	 */
+	/** Power iteration to find dominant eigenvector of symmetric 4x4 quaternion covariance matrix. */
 	inline FVector4 FindEigenVectorByPowerIteration(const FMatrix& M, const FVector4& V, const int Steps, const float Epsilon = UE_SMALL_NUMBER)
 	{
-		FVector4 EigenVector = V;
-		float EigenValue = M.TransformFVector4(EigenVector).X / EigenVector.X;
+		auto SafeLengthSq4 = [](const FVector4& Vec) -> double
+		{
+			return static_cast<double>(Vec.X) * Vec.X
+				+ static_cast<double>(Vec.Y) * Vec.Y
+				+ static_cast<double>(Vec.Z) * Vec.Z
+				+ static_cast<double>(Vec.W) * Vec.W;
+		};
+
+		FVector4 EigenVector = (SafeLengthSq4(V) > 1e-12)
+			? NormalizeVector4(V)
+			: FVector4(0.0, 0.0, 0.0, 1.0);
+
+		// If the seed lies in M's null space (orthogonal to dominant eigenvector), probe basis vectors.
+		if (SafeLengthSq4(M.TransformFVector4(EigenVector)) <= 1e-12)
+		{
+			static const FVector4 BasisCandidates[4] = {
+				FVector4(0.0, 0.0, 0.0, 1.0),
+				FVector4(1.0, 0.0, 0.0, 0.0),
+				FVector4(0.0, 1.0, 0.0, 0.0),
+				FVector4(0.0, 0.0, 1.0, 0.0)
+			};
+			double BestLenSq = 0.0;
+			for (const FVector4& Candidate : BasisCandidates)
+			{
+				const double CandidateLenSq = SafeLengthSq4(M.TransformFVector4(Candidate));
+				if (CandidateLenSq > BestLenSq)
+				{
+					BestLenSq = CandidateLenSq;
+					EigenVector = Candidate;
+				}
+			}
+			if (BestLenSq <= 1e-12)
+			{
+				return FVector4(0.0, 0.0, 0.0, 1.0);
+			}
+		}
+
+		// Use Rayleigh quotient Dot4(v, M*v) instead of component division (.X / .X),
+		// which produced 0/0 = NaN whenever .X == 0 (identity or pure-Yaw rotations).
+		double EigenValue = Dot4(EigenVector, M.TransformFVector4(EigenVector));
 
 		for (int i = 0; i < Steps; ++i)
 		{
-			FVector4 Mul = M.TransformFVector4(EigenVector);
-			FVector4 NewEigenVector = NormalizeVector4(Mul);
-			float NewEigenValue = M.TransformFVector4(NewEigenVector).X / NewEigenVector.X;
-
-			if (FMath::Abs(EigenValue - NewEigenValue) < Epsilon)
+			const FVector4 Mul = M.TransformFVector4(EigenVector);
+			if (SafeLengthSq4(Mul) <= 1e-12)
 			{
+				break;
+			}
+			FVector4 NewEigenVector = NormalizeVector4(Mul);
+			if (Dot4(NewEigenVector, EigenVector) < 0.0f)
+			{
+				NewEigenVector = -NewEigenVector;
+			}
+			const double NewEigenValue = Dot4(NewEigenVector, M.TransformFVector4(NewEigenVector));
+
+			if (FMath::Abs(EigenValue - NewEigenValue) < static_cast<double>(Epsilon)
+				&& (1.0 - FMath::Abs(static_cast<double>(Dot4(NewEigenVector, EigenVector)))) < static_cast<double>(Epsilon))
+			{
+				EigenVector = NewEigenVector;
 				break;
 			}
 
@@ -311,7 +370,12 @@ namespace ComposableCameraSystem
 			EigenValue = NewEigenValue;
 		}
 
-		return NormalizeVector4(EigenVector);
+		EigenVector = NormalizeVector4(EigenVector);
+		if (SafeLengthSq4(V) > 1e-12 && Dot4(EigenVector, V) < 0.0f)
+		{
+			EigenVector = -EigenVector;
+		}
+		return EigenVector;
 	}
 
 	inline std::pair<FRotator, FVector4> MatrixInterpRotation(const TArray<FRotator>& Rotations, const TArray<float>& Weights, FVector4 InitialEigenVector = FVector4{ 0, 0, 0, 1})
@@ -338,12 +402,18 @@ namespace ComposableCameraSystem
 			Accumulated += M * Weights[i];
 		}
 
-		InitialEigenVector = NormalizeVector4(InitialEigenVector);
+		const double SeedLenSq = static_cast<double>(InitialEigenVector.X) * InitialEigenVector.X
+			+ static_cast<double>(InitialEigenVector.Y) * InitialEigenVector.Y
+			+ static_cast<double>(InitialEigenVector.Z) * InitialEigenVector.Z
+			+ static_cast<double>(InitialEigenVector.W) * InitialEigenVector.W;
+		InitialEigenVector = (SeedLenSq > 1e-12)
+			? NormalizeVector4(InitialEigenVector)
+			: FVector4(0.0, 0.0, 0.0, 1.0);
 		FVector4 V = FindEigenVectorByPowerIteration(Accumulated, InitialEigenVector, 64);
-		
+
 		FQuat Q = FQuat(V.X, V.Y, V.Z, V.W);
-		Q = Q.W < 0 ? -Q : Q;
-		
+		Q.Normalize();
+
 		return { Q.Rotator(), V };
 	}
 

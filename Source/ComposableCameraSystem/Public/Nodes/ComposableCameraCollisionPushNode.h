@@ -13,8 +13,9 @@ class USkeletalMeshComponent;
 
 struct FComposableCameraHitResult
 {
-	bool bHasHit;
-	FVector HitTargetLocation;
+	bool bHasHit { false };
+	bool bInExemptionWindow { false };
+	FVector HitTargetLocation { FVector::ZeroVector };
 };
 
 /**
@@ -34,10 +35,10 @@ public:
 	UComposableCameraCollisionPushNode() { PaletteCategory = TEXT("Collision & Occlusion"); }
 
 public:
-	virtual void OnInitialize_Implementation() override;
-	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual bool WantsPreTick() const override { return true; }
 	virtual void OnPreTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
+	virtual void OnInitialize_Implementation() override;
+	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
 #if !UE_BUILD_SHIPPING
@@ -103,6 +104,30 @@ public:
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters)
 	TObjectPtr<UComposableCameraInterpolatorBase> PullInterpolator;
 
+	/** Optional hold delay (seconds) after an obstacle clears before pulling the camera back out (prevents rapid pumping behind pillars/railings). */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (ClampMin = "0.0"))
+	double PullOutDelay { 0.0 };
+
+	/** Enable predictive side whisker rays from the pivot to soften corner snaps before the main arm trace is blocked. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters)
+	bool bEnableWhiskerRays { false };
+
+	/** Horizontal yaw spread angle (degrees) of left/right predictive whisker rays around the desired camera arm. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bEnableWhiskerRays == true", ClampMin = "1.0", ClampMax = "85.0"))
+	double WhiskerAngleDegrees { 25.0 };
+
+	/** Fraction [0.05..1.0] of desired arm length probed by side whisker rays. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bEnableWhiskerRays == true", ClampMin = "0.05", ClampMax = "1.0"))
+	double WhiskerDistanceRatio { 0.65 };
+
+	/** Blend weight [0..1] determining how strongly a side whisker hit pre-compresses the camera arm. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bEnableWhiskerRays == true", ClampMin = "0.0", ClampMax = "1.0"))
+	double WhiskerPullInWeight { 0.5 };
+
+	/** Normalized arm compression [0..1] (0 = full desired arm length, 1 = pushed all the way to pivot). Published as an output pin each tick. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "Output")
+	float CollisionCompressionAlpha { 0.f };
+
 	// World space Z offset to the pivot actor's position, used as the collision detection origin.
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = InputParameters, meta = (EditCondition = "bUseBoneForDetection == false"))
 	double PivotZOffset { 50. };
@@ -116,9 +141,8 @@ public:
 	FName BoneName;
 
 private:
-	FComposableCameraHitResult FindCollisionPoint(double DeltaTime,  const FVector& Start, const FVector& End, const FRotator& CameraRotation);
-	FVector StartResolveCollision(double DeltaTime, const FVector& TargetLocation, const FVector& CameraPosition);
-	FVector ResumeFromCollision(double DeltaTime, const FVector& PivotPosition, const FVector& CameraPosition);
+	FComposableCameraHitResult FindCollisionPoint(double DeltaTime, const FVector& Start, const FVector& End, const FRotator& CameraRotation, AActor* InPivotActor);
+	FVector ResolveArmCompression(double DeltaTime, const FVector& PivotPosition, const FVector& DesiredCameraPosition, const FComposableCameraHitResult& HitResult);
 	
 private:
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<double>>> PushInterpolator_T;
@@ -146,12 +170,17 @@ private:
 	// count and was a real cost on actor-heavy levels.
 	TArray<TWeakObjectPtr<AActor>> ActorsToIgnoreWeak;
 	TArray<AActor*> ResolvedActorsToIgnore;
+	TArray<FHitResult> SelfHitResultsScratch;
 
 	double ElapsedExemptionTime { 0. };
+	double ElapsedPullOutDelay { 0. };
+	/** Compression along the (DesiredCameraPosition - PivotPosition) arm, clamped to [0, DesiredArmLength]. */
 	double CurrentDistanceFromCamera { 0. };
 
-	FVector OriginalCameraPosition;
+	FVector OriginalCameraPosition { FVector::ZeroVector };
+	FVector LastOutputCameraPosition { FVector::ZeroVector };
 	bool bHasOriginalCameraPosition { false };
+	bool bHasWarnedMissingPivot { false };
 
 #if !UE_BUILD_SHIPPING
 	/** Cache populated in FindCollisionPoint each frame so DrawNodeDebug can

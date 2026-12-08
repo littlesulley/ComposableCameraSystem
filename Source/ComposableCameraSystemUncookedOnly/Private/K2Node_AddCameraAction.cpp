@@ -19,6 +19,7 @@
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "Styling/AppStyle.h"
 #include "Textures/SlateIcon.h"
+#include "UObject/LinkerLoad.h"
 #include "UObject/SoftObjectPath.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
@@ -102,9 +103,68 @@ void UK2Node_AddCameraAction::AllocateDefaultPins()
 	Super::AllocateDefaultPins();
 }
 
+void UK2Node_AddCameraAction::EnsureActionAssetPreloaded(UComposableCameraActionTypeAsset* ActionAsset)
+{
+	const auto PreloadSingleObject = [](UObject* Object)
+	{
+		if (!Object)
+		{
+			return;
+		}
+		if (Object->HasAnyFlags(RF_NeedLoad))
+		{
+			if (FLinkerLoad* Linker = Object->GetLinker())
+			{
+				Linker->Preload(Object);
+			}
+		}
+		if (!Object->HasAnyFlags(RF_NeedLoad) && (IsInGameThread() || Object->IsPostLoadThreadSafe()))
+		{
+			Object->ConditionalPostLoad();
+		}
+	};
+
+	if (!ActionAsset)
+	{
+		return;
+	}
+
+	PreloadSingleObject(ActionAsset);
+	if (UComposableCameraActionBase* Template = ActionAsset->ActionTemplate.Get())
+	{
+		PreloadSingleObject(Template->GetClass());
+		PreloadSingleObject(Template);
+	}
+}
+
+void UK2Node_AddCameraAction::PreloadRequiredAssets()
+{
+	if (!CachedActionAsset)
+	{
+		if (const UEdGraphPin* Pin = FindPin(PN_ActionAsset))
+		{
+			if (Pin->LinkedTo.IsEmpty())
+			{
+				if (UComposableCameraActionTypeAsset* Resolved = Cast<UComposableCameraActionTypeAsset>(Pin->DefaultObject))
+				{
+					CachedActionAsset = Resolved;
+				}
+				else if (!Pin->DefaultValue.IsEmpty())
+				{
+					const FSoftObjectPath Path(Pin->DefaultValue);
+					CachedActionAsset = Cast<UComposableCameraActionTypeAsset>(Path.TryLoad());
+				}
+			}
+		}
+	}
+	EnsureActionAssetPreloaded(CachedActionAsset);
+	Super::PreloadRequiredAssets();
+}
+
 void UK2Node_AddCameraAction::CreateDynamicParameterPins()
 {
 	DynamicParameterPinNames.Reset();
+	EnsureActionAssetPreloaded(CachedActionAsset);
 	if (!CachedActionAsset || !CachedActionAsset->ActionTemplate)
 	{
 		AdvancedPinDisplay = ENodeAdvancedPins::NoPins;
@@ -176,7 +236,7 @@ void UK2Node_AddCameraAction::ReallocatePinsDuringReconstruction(
 		}
 		if (CachedActionAsset)
 		{
-			CachedActionAsset->ConditionalPostLoad();
+			EnsureActionAssetPreloaded(CachedActionAsset);
 		}
 		break;
 	}
@@ -259,6 +319,7 @@ void UK2Node_AddCameraAction::ValidateNodeDuringCompilation(
 	FCompilerResultsLog& MessageLog) const
 {
 	Super::ValidateNodeDuringCompilation(MessageLog);
+	EnsureActionAssetPreloaded(CachedActionAsset);
 	const UEdGraphPin* AssetPin = FindPin(PN_ActionAsset);
 	if (AssetPin && AssetPin->LinkedTo.IsEmpty() && CachedActionAsset
 		&& !CachedActionAsset->ActionTemplate)
@@ -283,7 +344,14 @@ void UK2Node_AddCameraAction::ExpandNode(
 	for (FName Name : DynamicParameterPinNames)
 	{
 		UEdGraphPin* Input = FindPin(ComposableCameraK2ParameterPins::PinName(Name));
-		if (!Input || Input->LinkedTo.IsEmpty())
+		if (!Input)
+		{
+			continue;
+		}
+		const bool bIsSplitPin = Input->SubPins.Num() > 0;
+		const bool bHasLink = ComposableCameraK2ParameterPins::HasAnyPinLink(Input);
+		const bool bHasSplitEdit = bIsSplitPin && ComposableCameraK2ParameterPins::HasAnyModifiedPinDefault(Input);
+		if (!bHasLink && !bHasSplitEdit)
 		{
 			continue;
 		}
@@ -304,7 +372,22 @@ void UK2Node_AddCameraAction::ExpandNode(
 		SetterNode->FindPinChecked(TEXT("ParameterName"))->DefaultValue = Name.ToString();
 		UEdGraphPin* ValuePin = SetterNode->FindPinChecked(TEXT("Value"));
 		ValuePin->PinType = Input->PinType;
-		CompilerContext.MovePinLinksToIntermediate(*Input, *ValuePin);
+		const bool bIsWildcardSetter =
+			(SetterName == GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, SetParameterBlockValue));
+		if (bIsSplitPin)
+		{
+			if (!ComposableCameraK2ParameterPins::TransferSplitPinToSetterValue(
+				CompilerContext, SourceGraph, this, Input, ValuePin, bIsWildcardSetter))
+			{
+				CompilerContext.MessageLog.Error(TEXT("Add Camera Action node @@ failed to expand split struct parameter pin."), this);
+				BreakAllNodeLinks();
+				return;
+			}
+		}
+		else
+		{
+			CompilerContext.MovePinLinksToIntermediate(*Input, *ValuePin);
+		}
 		if (!FirstSetterExec)
 		{
 			FirstSetterExec = SetterNode->GetExecPin();

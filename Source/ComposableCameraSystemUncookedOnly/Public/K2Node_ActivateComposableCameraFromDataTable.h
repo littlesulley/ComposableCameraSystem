@@ -21,15 +21,23 @@ class COMPOSABLECAMERASYSTEMUNCOOKEDONLY_API UK2Node_ActivateComposableCameraFro
 	GENERATED_BODY()
 
 public:
+	// UObject Interface
+	virtual void PostLoad() override;
+	virtual void BeginDestroy() override;
+
 	// UEdGraphNode Interface
 	virtual void AllocateDefaultPins() override;
+	virtual void PostReconstructNode() override;
 	virtual FText GetTooltipText() const override;
 	virtual FText GetNodeTitle(ENodeTitleType::Type TitleType) const override;
 	virtual FLinearColor GetNodeTitleColor() const override;
 	virtual void PinDefaultValueChanged(UEdGraphPin* Pin) override;
 	virtual void PinConnectionListChanged(UEdGraphPin* Pin) override;
+	virtual bool CanJumpToDefinition() const override;
+	virtual void JumpToDefinition() const override;
 
 	// UK2Node Interface
+	virtual void PreloadRequiredAssets() override;
 	virtual void GetMenuActions(FBlueprintActionDatabaseRegistrar& ActionRegistrar) const override;
 	virtual FText GetMenuCategory() const override;
 	virtual void ExpandNode(FKismetCompilerContext& CompilerContext, UEdGraph* SourceGraph) override;
@@ -62,11 +70,18 @@ private:
 	UComposableCameraTypeAsset* FindCameraTypeInLiteralRow(const TCHAR* ContextString) const;
 	void ResolveCameraTypeFromDataTable();
 	void ClearRowNameIfInvalidForCurrentDataTable();
+	void RefreshWatchedDataTableSubscription();
+	void UnsubscribeFromDataTableChanged();
+	void HandleWatchedDataTableChanged();
 
 private:
 	/** Camera type asset resolved from the DataTable row. */
 	UPROPERTY()
 	TObjectPtr<UComposableCameraTypeAsset> CachedTypeAsset;
+
+	/** Weak handle to the literal UDataTable currently subscribed for OnDataTableChanged live updates. */
+	TWeakObjectPtr<UDataTable> WatchedDataTable;
+	FDelegateHandle WatchedDataTableChangedHandle;
 
 	/** Delegate broadcast when the DataTable pin changes. */
 	FOnDataTablePinChanged OnDataTablePinChangedDelegate;

@@ -23,7 +23,8 @@ void UComposableCameraFieldOfViewNode::OnTickNode_Implementation(float DeltaTime
 	if (!bDynamicFov)
 	{
 		SmoothedDynamicFoV = -1.0;
-		OutCameraPose.SetFieldOfViewDegrees(FieldOfView);
+		const double ClampedStaticFoV = FMath::Clamp(FMath::IsFinite(FieldOfView) ? double(FieldOfView) : 79.0, 1.0, 179.0);
+		OutCameraPose.SetFieldOfViewDegrees(ClampedStaticFoV);
 		return;
 	}
 
@@ -55,12 +56,25 @@ void UComposableCameraFieldOfViewNode::OnTickNode_Implementation(float DeltaTime
 		? OwningPlayerCameraManager->GetOwningPlayerController() : nullptr;
 	const ULocalPlayer* LocalPlayer = PlayerController ? PlayerController->GetLocalPlayer() : nullptr;
 	FIntPoint ViewportSize;
-	UE::ComposableCameras::TryGetEffectiveViewportSize(OwningPlayerCameraManager, ViewportSize);
-	if (LocalPlayer)
+	int32 PlayerViewX = 0;
+	int32 PlayerViewY = 0;
+	if (PlayerController)
 	{
-		// PlayerController reports the whole viewport; account for split screen.
-		ViewportSize.X = FMath::Max(1, FMath::FloorToInt(ViewportSize.X * LocalPlayer->Size.X));
-		ViewportSize.Y = FMath::Max(1, FMath::FloorToInt(ViewportSize.Y * LocalPlayer->Size.Y));
+		PlayerController->GetViewportSize(PlayerViewX, PlayerViewY);
+	}
+	if (PlayerViewX > 0 && PlayerViewY > 0)
+	{
+		// APlayerController::GetViewportSize already accounts for split-screen LocalPlayer->Size.
+		ViewportSize = FIntPoint(PlayerViewX, PlayerViewY);
+	}
+	else
+	{
+		UE::ComposableCameras::TryGetEffectiveViewportSize(OwningPlayerCameraManager, ViewportSize);
+		if (LocalPlayer)
+		{
+			ViewportSize.X = FMath::Max(1, FMath::FloorToInt(ViewportSize.X * LocalPlayer->Size.X));
+			ViewportSize.Y = FMath::Max(1, FMath::FloorToInt(ViewportSize.Y * LocalPlayer->Size.Y));
+		}
 	}
 	FMinimalViewInfo ReferenceView;
 	ReferenceView.FOV = 90.f;

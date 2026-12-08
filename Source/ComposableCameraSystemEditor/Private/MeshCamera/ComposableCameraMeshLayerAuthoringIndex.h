@@ -16,8 +16,8 @@ namespace UE::ComposableCamera::MeshEditor
 	public:
 		static constexpr int32 TrianglesPerBlock = 128;
 		void Reset();
-		void Build(const FComposableCameraMeshSurfaceAuthoringData& Data);
-		bool IsCurrent(const FComposableCameraMeshSurfaceAuthoringData& Data) const;
+		void Build(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& InRevision = FGuid());
+		bool IsCurrent(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& InRevision = FGuid()) const;
 		void Append(const FComposableCameraMeshSurfaceAuthoringData& Data, int32 FirstTriangle);
 		void MarkChanged(int32 FirstTriangle, int32 EndTriangle);
 		void RefreshChanged(const FComposableCameraMeshSurfaceAuthoringData& Data);
@@ -48,6 +48,7 @@ namespace UE::ComposableCamera::MeshEditor
 		TSet<int32> ChangedBlocks;
 		int32 IndexedTriangles = INDEX_NONE;
 		int32 IndexedVertices = INDEX_NONE;
+		FGuid IndexedRevision;
 		int32 LastRefreshedTriangleCount = 0;
 	};
 }

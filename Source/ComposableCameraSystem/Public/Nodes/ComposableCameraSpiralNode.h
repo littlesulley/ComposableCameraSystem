@@ -254,6 +254,9 @@ private:
 	// Cleared on activation so each camera run captures a fresh pivot actor forward.
 	bool bHasCapturedInitialPivotActorForward { false };
 
+	// Throttles missing-actor errors/warnings to once per unresolved episode.
+	mutable bool bHasWarnedMissingPivotActor { false };
+
 	// Spiral Space resolution
 
 	/** Resolve the pivot location from PivotSourceType + PivotActor/PivotPosition.

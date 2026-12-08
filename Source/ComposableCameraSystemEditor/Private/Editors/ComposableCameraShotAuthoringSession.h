@@ -75,6 +75,8 @@ public:
 	/** Pick an existing actor binding without requiring its Spawnable to be alive. Invalid Guid clears it. */
 	bool SetTargetBinding(int32 Index, const FGuid& BindingGuid, FString& Reason);
 	bool MoveTarget(int32 From, int32 To);
+	bool CanApplyQuickFraming(EComposableShotTemplate Template) const;
+	bool ApplyQuickFraming(EComposableShotTemplate Template, FString& Reason);
 	bool ApplyPreset(UComposableCameraShotAsset* Preset, FString& Reason);
 	UComposableCameraShotAsset* SavePreset();
 	bool bUseLevelWorld = true;

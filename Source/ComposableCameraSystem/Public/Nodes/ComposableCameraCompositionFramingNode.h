@@ -76,6 +76,8 @@ public:
 
 public:
 	virtual void OnInitialize_Implementation() override;
+	virtual void OnEvaluationStopped() override;
+	virtual void OnTeardown() override;
 	virtual void OnTickNode_Implementation(float DeltaTime,
 		const FComposableCameraPose& CurrentCameraPose,
 		FComposableCameraPose& OutCameraPose) override;
@@ -87,23 +89,13 @@ public:
 	virtual void DrawNodeDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override;
 
 	/**
-	 * Per-process registry of all currently-initialized framing nodes - read by `FComposableCameraShotZoneOverlay` (the LS / PIE viewport
-	 * `CCS.Debug.Viewport.ShotZones` overlay) so it can paint anchor +
-	 * zone gizmos for every active Shot regardless of whether the host
-	 * camera is on the PCM context stack or owned by an LS Component.
-	 *
-	 * Ownership: each instance adds itself in `OnInitialize` and removes
-	 * itself in `BeginDestroy`. `TWeakObjectPtr` keys ensure GC'd nodes
-	 * silently drop out of iteration without needing manual cleanup.
-	 *
-	 * Cost: a single static `TSet` insert/remove per camera lifecycle
-	 * boundary; iteration cost is paid only when the overlay CVar is on.
-	 * Compiled out in shipping. */
+	 * Per-process registry of all currently-evaluating framing nodes - read by `FComposableCameraShotZoneOverlay`
+	 * (`CCS.Debug.Viewport.ShotZones` overlay). Each instance adds itself in `OnInitialize` and removes itself
+	 * immediately in `OnEvaluationStopped` / `OnTeardown` while still a live UObject (never in `BeginDestroy`,
+	 * where `TWeakObjectPtr(this)` hashes as null).
+	 */
 	static const TSet<TWeakObjectPtr<UComposableCameraCompositionFramingNode>>& GetActiveInstances();
-#endif
-
-#if !UE_BUILD_SHIPPING
-	virtual void BeginDestroy() override;
+	static void PruneStaleActiveInstances();
 #endif
 
 public:

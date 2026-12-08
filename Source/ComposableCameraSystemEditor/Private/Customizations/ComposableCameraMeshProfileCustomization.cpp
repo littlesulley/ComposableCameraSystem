@@ -143,6 +143,7 @@ void FComposableCameraMeshProfileCustomization::CustomizeDetails(
 			GET_MEMBER_NAME_CHECKED(FComposableCameraParameterTableRow, Parameters)});
 		const TSharedRef<IPropertyHandle> Camera = DetailBuilder.GetProperty(GET_MEMBER_NAME_CHECKED(UComposableCameraMeshProfile, Camera));
 		Category.AddProperty(Camera->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraParameterTableRow, TransitionOverride)).ToSharedRef(), EPropertyLocation::Advanced);
+		Category.AddProperty(Camera->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraParameterTableRow, ExitTransitionOverride)).ToSharedRef(), EPropertyLocation::Advanced);
 		IDetailGroup& Activation = Category.AddGroup(TEXT("Activation"), LOCTEXT("Activation", "Activation"), true);
 		const TSharedPtr<IPropertyHandle> Params = Camera->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraParameterTableRow, ActivationParams));
 		for (FName Name : {GET_MEMBER_NAME_CHECKED(FComposableCameraActivateParams, bPreserveCameraPose),
@@ -177,6 +178,7 @@ void FComposableCameraMeshProfileCustomization::CustomizeDetails(
 		Category.SetSortOrder(1);
 		AddChildren(Category, GET_MEMBER_NAME_CHECKED(UComposableCameraMeshProfile, Patch), {
 			GET_MEMBER_NAME_CHECKED(FComposableCameraMeshPatchConfig, PatchAsset),
+			GET_MEMBER_NAME_CHECKED(FComposableCameraMeshPatchConfig, bContextScoped),
 			GET_MEMBER_NAME_CHECKED(FComposableCameraMeshPatchConfig, ActivationParams),
 			GET_MEMBER_NAME_CHECKED(FComposableCameraMeshPatchConfig, Parameters)});
 		break;

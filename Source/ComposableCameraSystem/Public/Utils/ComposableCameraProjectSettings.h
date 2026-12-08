@@ -30,7 +30,7 @@ public:
 	 * The context stack is strict LIFO: contexts push on top and pop from top.
 	 */
 	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Context Stack")
-	TArray<FName> ContextNames;
+	TArray<FName> ContextNames { FName(TEXT("Gameplay")) };
 
 	/** Returns true if the given name is a registered context. */
 	bool IsValidContextName(FName ContextName) const

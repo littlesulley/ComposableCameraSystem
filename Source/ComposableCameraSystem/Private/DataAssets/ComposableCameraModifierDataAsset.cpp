@@ -47,10 +47,55 @@ void UComposableCameraNodeModifierDataAsset::PostLoad()
 	// empty-query wildcard.
 	if (!CameraTags.IsEmpty())
 	{
-		if (CameraTagQuery.IsEmpty())
+		if (!CameraTagQuery.IsEmpty())
+		{
+		}
+		else
 		{
 			CameraTagQuery = FGameplayTagQuery::MakeQuery_MatchAnyTags(CameraTags);
 		}
 		CameraTags.Reset();
 	}
 }
+
+#if WITH_EDITOR
+void UComposableCameraNodeModifierDataAsset::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+
+	const FName PropertyName = PropertyChangedEvent.GetPropertyName();
+	const FName MemberName = PropertyChangedEvent.MemberProperty
+		? PropertyChangedEvent.MemberProperty->GetFName()
+		: NAME_None;
+	if (PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraNodeModifierDataAsset, Modifiers)
+		|| MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraNodeModifierDataAsset, Modifiers))
+	{
+		for (TObjectPtr<UComposableCameraModifierBase>& Entry : Modifiers)
+		{
+			UComposableCameraModifierBase* Existing = Entry.Get();
+			if (!Existing)
+			{
+				if (PropertyChangedEvent.ChangeType == EPropertyChangeType::ArrayAdd
+					|| PropertyChangedEvent.ChangeType == EPropertyChangeType::ValueSet
+					|| PropertyChangedEvent.ChangeType == EPropertyChangeType::Duplicate)
+				{
+					Entry = NewObject<UComposableCameraModifierBase>(
+						this, UComposableCameraModifierBase::StaticClass(), NAME_None, RF_Transactional);
+				}
+			}
+			else if (Existing->GetClass() != UComposableCameraModifierBase::StaticClass())
+			{
+				UComposableCameraModifierBase* Wrapper = NewObject<UComposableCameraModifierBase>(
+					this, UComposableCameraModifierBase::StaticClass(), NAME_None, RF_Transactional);
+				if (UComposableCameraModifierBase* CustomModifier = DuplicateObject<UComposableCameraModifierBase>(Existing, Wrapper))
+				{
+					CustomModifier->SetFlags(RF_Transactional);
+					Wrapper->bUseCustomModifierClass = true;
+					Wrapper->CustomModifier = CustomModifier;
+					Entry = Wrapper;
+				}
+			}
+		}
+	}
+}
+#endif

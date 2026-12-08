@@ -146,6 +146,20 @@ void UComposableCameraNodeGraph::PostLoad()
 	}
 }
 
+void UComposableCameraNodeGraph::PostEditUndo()
+{
+	Super::PostEditUndo();
+
+	// Do NOT reconstruct pins or mutate sibling UEdGraphNodes here: during
+	// FTransaction::Apply(), sibling nodes may still hold UnresolvedPinReferences
+	// awaiting their own UEdGraphNode::PostEditUndo(). Full post-transaction graph
+	// <-> TypeAsset reconciliation runs in FComposableCameraTypeAssetEditorToolkit::PostUndo/PostRedo.
+	if (!OwningTypeAsset)
+	{
+		OwningTypeAsset = Cast<UComposableCameraTypeAsset>(GetOuter());
+	}
+}
+
 bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
 {
 	if (!OwningTypeAsset)

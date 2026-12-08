@@ -255,11 +255,11 @@ protected:
 protected:
 	// Transition time.
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition")
-	float TransitionTime;
+	float TransitionTime { 0.5f };
 
 	// Remaining transition time.
 	UPROPERTY(BlueprintReadOnly, Category = "Transition")
-	float RemainingTime;
+	float RemainingTime { 0.5f };
 
 	// If finished transition.
 	UPROPERTY(BlueprintReadOnly, Category = "Transition")

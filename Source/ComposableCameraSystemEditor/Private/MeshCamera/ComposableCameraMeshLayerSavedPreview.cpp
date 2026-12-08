@@ -73,7 +73,8 @@ namespace UE::ComposableCamera::MeshEditor
 			for (const auto& Patch : Cell.Patches)
 			{
 				const int32* Layer = LayerIndices.Find(Patch.LayerId);
-				if (!Layer || !Layers[*Layer].bEnabled || Patch.Vertices.Num() < 3 || Patch.Normal.ContainsNaN()) { return false; }
+				if (!Layer || Patch.Vertices.Num() < 3 || Patch.Normal.ContainsNaN()) { return false; }
+				if (!Layers[*Layer].bEnabled) { continue; }
 				for (const FVector& Point : Patch.Vertices) { if (Point.ContainsNaN()) { return false; } }
 				auto& Copy = Target.Patches.AddDefaulted_GetRef(); Copy.LayerIndex = *Layer; Copy.LocalNormal = Patch.Normal;
 				Copy.LocalVertices.Append(Patch.Vertices.GetData(), Patch.Vertices.Num());

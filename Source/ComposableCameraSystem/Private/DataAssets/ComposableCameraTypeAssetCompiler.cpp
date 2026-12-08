@@ -574,6 +574,74 @@ FComposableCameraRuntimeDataBlock UComposableCameraTypeAsset::BuildRuntimeDataLa
 		}
 	}
 
+	// --- Seed exposed parameter slots with authored defaults ---
+	//
+	// Optional (!bRequired) exposed parameters may be omitted by callers
+	// (K2 nodes without override pins, C++ callers passing partial blocks,
+	// MixingCameraNode, PathGuidedTransition). Seed every exposed parameter
+	// slot with its authored default so omitted parameters preserve the
+	// node's configured value instead of reading zero-initialized bytes.
+	for (const FComposableCameraExposedParameter& Param : ExposedParameters)
+	{
+		if (Param.PinType == EComposableCameraPinType::Actor
+			|| Param.PinType == EComposableCameraPinType::Delegate)
+		{
+			continue;
+		}
+		const int32* ParamOffset = DataBlock.ExposedParameterOffsets.Find(Param.ParameterName);
+		if (!ParamOffset)
+		{
+			continue;
+		}
+
+		if (Param.PinType == EComposableCameraPinType::Object)
+		{
+			const FString DefaultObjPath = GetExposedParameterDefaultValue(Param);
+			if (!DefaultObjPath.IsEmpty())
+			{
+				const UComposableCameraCameraNodeBase* TargetNode = NodeTemplates.IsValidIndex(Param.TargetNodeIndex)
+					? NodeTemplates[Param.TargetNodeIndex].Get()
+					: (ComputeNodeTemplates.IsValidIndex(Param.TargetNodeIndex - ComputeNodeIndexBase)
+						? static_cast<const UComposableCameraCameraNodeBase*>(ComputeNodeTemplates[Param.TargetNodeIndex - ComputeNodeIndexBase].Get())
+						: nullptr);
+				bool bSeededDirectObject = false;
+				if (TargetNode)
+				{
+					const auto BindingTable = TargetNode->GetOrBuildPinBindings();
+					for (const FComposableCameraNodePinBinding& Binding : BindingTable->InputBindings)
+					{
+						if (Binding.PinName == Param.TargetPinName && Binding.BackingProperty)
+						{
+							if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Binding.BackingProperty))
+							{
+								UObject* ObjVal = ObjProp->GetObjectPropertyValue_InContainer(TargetNode);
+								if (ObjVal && ObjVal->GetPathName() == DefaultObjPath)
+								{
+									DataBlock.WriteValue<UObject*>(*ParamOffset, ObjVal);
+									bSeededDirectObject = true;
+								}
+							}
+							break;
+						}
+					}
+				}
+				if (!bSeededDirectObject)
+				{
+					SeedSlot(*ParamOffset, Param.PinType, Param.StructType, Param.EnumType,
+						Param.ParameterName, DefaultObjPath, Param.TargetNodeIndex, TEXT("exposed-parameter"));
+				}
+			}
+			continue;
+		}
+
+		const FString DefaultVal = GetExposedParameterDefaultValue(Param);
+		if (!DefaultVal.IsEmpty())
+		{
+			SeedSlot(*ParamOffset, Param.PinType, Param.StructType, Param.EnumType,
+				Param.ParameterName, DefaultVal, Param.TargetNodeIndex, TEXT("exposed-parameter"));
+		}
+	}
+
 	// Phase 2: Build the connection and exposure mappings for input pins.
 	//
 	// Every Add into InputPinSourceOffsets / ExposedInputPinOffsets is type-
@@ -1249,6 +1317,7 @@ uint64 UComposableCameraTypeAsset::ComputeAuthoringFingerprint() const
 		Mix(reinterpret_cast<UPTRINT>(P.EnumType.Get()));
 		Mix(static_cast<uint64>(P.TargetNodeIndex));
 		Mix(GetTypeHash(P.TargetPinName));
+		Mix(GetTypeHash(GetExposedParameterDefaultValue(P)));
 	}
 
 	auto MixVars = [&Mix](const TArray<FComposableCameraInternalVariable>& Vars)
@@ -1261,6 +1330,7 @@ uint64 UComposableCameraTypeAsset::ComputeAuthoringFingerprint() const
 			Mix(static_cast<uint64>(V.VariableType));
 			Mix(reinterpret_cast<UPTRINT>(V.StructType.Get()));
 			Mix(reinterpret_cast<UPTRINT>(V.EnumType.Get()));
+			Mix(V.bResetEveryFrame ? 1ULL : 0ULL);
 			Mix(GetTypeHash(V.GetInitialValueAsString()));
 		}
 	};
@@ -1323,6 +1393,36 @@ TSharedRef<FComposableCameraCompiledLayout> UComposableCameraTypeAsset::CompileR
 		Layout->SeedStructSlotsWithVariables = MoveTemp(Seeded.StructSlots);
 		Layout->SeedObjectRefsWithVariables = MoveTemp(Seeded.ObjectReferenceSlots);
 	}
+
+	// Compile per-frame variable reset ops (bResetEveryFrame == true).
+	auto AppendResetOps = [&](const TArray<FComposableCameraInternalVariable>& Vars, bool bIsExposed)
+	{
+		for (const FComposableCameraInternalVariable& Var : Vars)
+		{
+			if (!Var.bResetEveryFrame || Var.VariableName.IsNone())
+			{
+				continue;
+			}
+			const int32* VarOffset = BaseBlock.InternalVariableOffsets.Find(Var.VariableName);
+			if (!VarOffset)
+			{
+				continue;
+			}
+			const auto* Shape = BaseBlock.SlotShapes.Find(*VarOffset);
+			if (!Shape)
+			{
+				continue;
+			}
+			FComposableCameraCompiledResetOp& Op = Layout->PerFrameVariableResetOps.AddDefaulted_GetRef();
+			Op.VariableName = Var.VariableName;
+			Op.Offset = *VarOffset;
+			Op.ByteSize = BaseBlock.IsStructSlotOffset(*VarOffset) ? 0 : Shape->Size;
+			Op.PinType = Shape->PinType;
+			Op.bIsExposedVariable = bIsExposed;
+		}
+	};
+	AppendResetOps(InternalVariables, /*bIsExposed=*/false);
+	AppendResetOps(ExposedVariables, /*bIsExposed=*/true);
 
 	// Pre-compute active node masks for camera and compute chains.
 	const int32 CameraNodeCount = NodeTemplates.Num();

@@ -22,6 +22,7 @@
 #include "PropertyEditorModule.h"
 #include "Rendering/SlateRenderer.h"
 #include "Styling/AppStyle.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UObjectIterator.h"
 #include "Widgets/Input/SButton.h"
@@ -50,7 +51,25 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 	FGraphAppearanceInfo GraphAppearance;
 	GraphAppearance.InstructionText = LOCTEXT("EmptyChain", "Choose a PIE camera with a connected Start chain.");
 	PropertyChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddRaw(this, &SComposableCameraLiveEditPanel::OnObjectPropertyChanged);
+	PIEStartedHandle = FEditorDelegates::PostPIEStarted.AddRaw(this, &SComposableCameraLiveEditPanel::OnPIEStarted);
 	PIEEndingHandle = FEditorDelegates::PrePIEEnded.AddRaw(this, &SComposableCameraLiveEditPanel::OnPIEEnding);
+	const TWeakPtr<SComposableCameraLiveEditPanel> WeakPanel = SharedThis(this);
+	auto ResolveBoundTypeAsset = [WeakPanel]() -> UComposableCameraTypeAsset*
+	{
+		const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+		if (!Self.IsValid())
+		{
+			return nullptr;
+		}
+		if (const UComposableCameraInstance* LiveCam = Self->Session.GetCamera())
+		{
+			if (UComposableCameraTypeAsset* LiveAsset = LiveCam->GetSourceTypeAsset())
+			{
+				return LiveAsset;
+			}
+		}
+		return Self->LastBoundSourceAsset.Get();
+	};
 	ChildSlot
 	[
 		SNew(SVerticalBox)
@@ -71,8 +90,30 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 			[
 				SNew(SBox).WidthOverride(ActionButtonWidth).HeightOverride(ActionButtonHeight)
 				[
+				SNew(SButton).Text(LOCTEXT("OpenAsset", "Open Asset")).ContentPadding(ActionButtonPadding)
+				.Tag(TEXT("LiveEdit.OpenAsset")).HAlign(HAlign_Center).VAlign(VAlign_Center)
+				.ToolTipText(LOCTEXT("OpenAssetTip", "Open the bound Camera Type Asset in the Type Asset Editor."))
+				.IsEnabled_Lambda([ResolveBoundTypeAsset]() { return IsValid(ResolveBoundTypeAsset()); })
+				.OnClicked_Lambda([ResolveBoundTypeAsset]()
+				{
+					if (UComposableCameraTypeAsset* Asset = ResolveBoundTypeAsset(); IsValid(Asset) && GEditor)
+					{
+						if (UAssetEditorSubsystem* AssetEditorSub = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+						{
+							AssetEditorSub->OpenEditorForAsset(Asset);
+						}
+					}
+					return FReply::Handled();
+				})
+				]
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0)
+			[
+				SNew(SBox).WidthOverride(ActionButtonWidth).HeightOverride(ActionButtonHeight)
+				[
 				SNew(SButton).ButtonColorAndOpacity(FLinearColor(0.025f, 0.24f, 0.62f))
 				.Tag(TEXT("LiveEdit.ApplyToAsset")).HAlign(HAlign_Center).VAlign(VAlign_Center)
+				.IsEnabled_Lambda([this]() { return Session.HasChanges(); })
 				.ForegroundColor(FLinearColor::White).ContentPadding(ActionButtonPadding).Text(LOCTEXT("Apply", "Apply to Asset"))
 				.ToolTipText(LOCTEXT("ApplyTip", "Commit all edited node defaults in one Undo transaction. Trial stays active until Reset."))
 				.OnClicked_Lambda([this]()
@@ -112,7 +153,7 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 				[
 					SNew(SVerticalBox)
 					+ SVerticalBox::Slot().AutoHeight().Padding(4, 2, 4, 6)
-					[SNew(STextBlock).Font(FAppStyle::GetFontStyle("NormalFontBold")).Text(LOCTEXT("NodeChain", "Node Chain"))]
+					[SNew(STextBlock).Font(FAppStyle::GetFontStyle("NormalFontBold")).Text(LOCTEXT("NodeChain", "Node Chain (Click Node to Select — Topology Read-Only)"))]
 					+ SVerticalBox::Slot().FillHeight(1)
 					[
 						SAssignNew(NodeChainEditor, SGraphEditor).GraphToEdit(NodeChainGraph).GraphEvents(GraphEvents)
@@ -137,12 +178,14 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 		[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]() { return Status; })]
 	];
 	RebuildNodePanels();
+	TryAutoBindCamera();
 	RefreshDescriptions();
 }
 
 SComposableCameraLiveEditPanel::~SComposableCameraLiveEditPanel()
 {
 	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(PropertyChangedHandle);
+	FEditorDelegates::PostPIEStarted.Remove(PIEStartedHandle);
 	FEditorDelegates::PrePIEEnded.Remove(PIEEndingHandle);
 	for (const auto& Panel : NodePanels)
 	{
@@ -198,6 +241,8 @@ void SComposableCameraLiveEditPanel::SelectCamera(TWeakObjectPtr<UComposableCame
 {
 	if (Camera.IsValid() && Session.GetCamera() == Camera.Get()) return;
 	if (!Session.BindCamera(Camera.Get())) { Status = LOCTEXT("CannotSwitch", "Camera unavailable, or pending defaults need Apply / Reset before switching."); return; }
+	bAllowAutoRebind = true;
+	LastBoundSourceAsset = Camera->GetSourceTypeAsset();
 	const FString InstanceLabel = Camera->GetSourceTypeAsset()
 		? FString::Printf(TEXT("%s (%s)"), *Camera->GetSourceTypeAsset()->GetName(), *Camera->GetName())
 		: Camera->GetName();
@@ -205,6 +250,52 @@ void SComposableCameraLiveEditPanel::SelectCamera(TWeakObjectPtr<UComposableCame
 	Status = FText();
 	RebuildNodePanels();
 	RefreshDescriptions();
+}
+
+void SComposableCameraLiveEditPanel::TryAutoBindCamera()
+{
+	if (!bAllowAutoRebind || Session.IsLive() || Session.HasChanges() || !GEngine)
+	{
+		return;
+	}
+	TArray<UComposableCameraInstance*> AllLive;
+	TArray<UComposableCameraInstance*> MatchingAssetLive;
+	const UComposableCameraTypeAsset* PreferredAsset = LastBoundSourceAsset.Get();
+	for (const FWorldContext& Context : GEngine->GetWorldContexts())
+	{
+		UWorld* World = Context.World();
+		if (!World || World->WorldType != EWorldType::PIE || World->bIsTearingDown)
+		{
+			continue;
+		}
+		for (TObjectIterator<UComposableCameraInstance> It; It; ++It)
+		{
+			UComposableCameraInstance* Instance = *It;
+			if (!IsValid(Instance) || Instance->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject)
+				|| Instance->IsRetired() || Instance->GetWorld() != World || !Instance->GetSourceTypeAsset())
+			{
+				continue;
+			}
+			AllLive.Add(Instance);
+			if (PreferredAsset && Instance->GetSourceTypeAsset() == PreferredAsset)
+			{
+				MatchingAssetLive.Add(Instance);
+			}
+		}
+	}
+	if (MatchingAssetLive.Num() == 1)
+	{
+		const bool bWasPreviouslyBound = Session.GetCamera() != nullptr;
+		SelectCamera(MatchingAssetLive[0]);
+		if (bWasPreviouslyBound && Session.IsLive())
+		{
+			Status = LOCTEXT("AutoRebound", "Camera reactivated; rebound to active PIE instance.");
+		}
+	}
+	else if (!PreferredAsset && AllLive.Num() == 1)
+	{
+		SelectCamera(AllLive[0]);
+	}
 }
 
 void SComposableCameraLiveEditPanel::RebuildNodePanels()
@@ -355,17 +446,39 @@ void SComposableCameraLiveEditPanel::OnObjectPropertyChanged(UObject* Object, FP
 	Status = Session.ApplyProperty(Name, Reason) ? LOCTEXT("TrialApplied", "Trial active. Apply to Asset keeps defaults; Reset resumes current drivers.") : FText::FromString(Reason);
 }
 
+void SComposableCameraLiveEditPanel::OnPIEStarted(bool /*bSimulating*/)
+{
+	bAllowAutoRebind = true;
+	TryAutoBindCamera();
+	RefreshDescriptions();
+}
+
 void SComposableCameraLiveEditPanel::OnPIEEnding(bool /*bSimulating*/)
 {
+	bAllowAutoRebind = false;
 	Session.DetachRuntime();
-	Status = Session.HasChanges() ? LOCTEXT("PendingAfterPIE", "PIE ended. Pending defaults remain available for Apply to Asset.") : LOCTEXT("PIEEnded", "PIE ended. Choose a camera in the next session.");
+	Status = Session.HasChanges()
+		? LOCTEXT("PendingAfterPIE", "PIE ended (parameters read-only). Pending defaults remain available for Apply to Asset.")
+		: LOCTEXT("PIEEnded", "PIE ended (parameters read-only). Start PIE or choose a camera in the next session.");
 	RefreshDescriptions();
 }
 
 void SComposableCameraLiveEditPanel::RefreshDescriptions()
 {
-	PropertyDescriptions = FText::FromString(Session.DescribeProperties());
 	const bool bLive = Session.IsLive();
+	if (!bLive && Session.GetCamera() != nullptr)
+	{
+		// Bound camera retired mid-PIE: detach runtime pointers and strip PIE world actor
+		// references from FGCObject-rooted proxy nodes immediately instead of retaining them until PIE ends.
+		Session.DetachRuntime();
+	}
+	PropertyDescriptions = FText::FromString(Session.DescribeProperties());
+	if (!bLive && !NodePanels.IsEmpty() && bAllowAutoRebind && Status.IsEmpty())
+	{
+		Status = Session.HasChanges()
+			? LOCTEXT("RetiredWithChanges", "Parameters read-only: bound camera retired in PIE. Apply to Asset or Reset Trial, then choose an active PIE camera.")
+			: LOCTEXT("RetiredNoChanges", "Parameters read-only: bound camera retired in PIE. Choose an active PIE camera above.");
+	}
 	for (const auto& Panel : NodePanels)
 	{
 		TSet<FName> Editable;
@@ -389,6 +502,14 @@ void SComposableCameraLiveEditPanel::RefreshDescriptions()
 void SComposableCameraLiveEditPanel::Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime)
 {
 	SCompoundWidget::Tick(Geometry, CurrentTime, DeltaTime);
-	if (CurrentTime >= NextRefreshTime) { RefreshDescriptions(); NextRefreshTime = CurrentTime + 0.25; }
+	if (CurrentTime >= NextRefreshTime)
+	{
+		if (bAllowAutoRebind && !Session.IsLive() && !Session.HasChanges())
+		{
+			TryAutoBindCamera();
+		}
+		RefreshDescriptions();
+		NextRefreshTime = CurrentTime + 0.25;
+	}
 }
 #undef LOCTEXT_NAMESPACE

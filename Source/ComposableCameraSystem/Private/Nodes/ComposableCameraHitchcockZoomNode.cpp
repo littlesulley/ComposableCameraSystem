@@ -49,6 +49,11 @@ void UComposableCameraHitchcockZoomNode::OnInitialize_Implementation()
 	InitialFOVDegrees = 0.0;
 	LockConstant = 0.0;
 	bHasCapturedInitialState = false;
+	bHasWarnedMissingPivot = false;
+	bHasWarnedNearTarget = false;
+	CachedSkeletalMesh.Reset();
+	CachedPivotActor.Reset();
+	CachedBoneName = NAME_None;
 }
 
 void UComposableCameraHitchcockZoomNode::OnTickNode_Implementation(
@@ -73,11 +78,16 @@ void UComposableCameraHitchcockZoomNode::OnTickNode_Implementation(
 	FVector TargetPoint;
 	if (!ResolveTargetPoint(TargetPoint))
 	{
-		UE_LOG(LogComposableCameraSystem, Warning,
-			TEXT("HitchcockZoomNode: resolved PivotActor is null on '%s'; pass-through this tick."),
-			*GetNameSafe(this));
+		if (!bHasWarnedMissingPivot)
+		{
+			bHasWarnedMissingPivot = true;
+			UE_LOG(LogComposableCameraSystem, Warning,
+				TEXT("HitchcockZoomNode: resolved PivotActor is null on '%s'; pass-through this tick."),
+				*GetNameSafe(this));
+		}
 		return;
 	}
+	bHasWarnedMissingPivot = false;
 
 	const FVector UpstreamPos = OutCameraPose.Position;
 
@@ -87,18 +97,16 @@ void UComposableCameraHitchcockZoomNode::OnTickNode_Implementation(
 		const double Dist = FVector::Distance(UpstreamPos, TargetPoint);
 		if (Dist < MinSafeDistance)
 		{
-			// Upstream placed the camera essentially at the subject. We
-			// cannot meaningfully derive a lock constant (tan(FOV/2) *
-			// near-zero distance = near-zero constant ->any subsequent
-			// FOV change would yield wild distances). Skip capture this
-			// frame and try again on the next one; typical cameras settle
-			// into their authored distance within a frame or two of a
-			// transition.
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("HitchcockZoomNode: camera is within %.2f units of the target on first tick; waiting for upstream to settle."),
-				MinSafeDistance);
+			if (!bHasWarnedNearTarget)
+			{
+				bHasWarnedNearTarget = true;
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("HitchcockZoomNode: camera is within %.2f units of the target on first tick; waiting for upstream to settle."),
+					MinSafeDistance);
+			}
 			return;
 		}
+		bHasWarnedNearTarget = false;
 
 		InitialDistance = Dist;
 
@@ -232,15 +240,30 @@ bool UComposableCameraHitchcockZoomNode::ResolveTargetPoint(FVector& OutTargetPo
 
 	if (bUseBoneForDetection && !BoneName.IsNone())
 	{
-		TArray<USkeletalMeshComponent*> SkelComps;
-		EffectivePivotActor->GetComponents<USkeletalMeshComponent>(SkelComps);
-		for (USkeletalMeshComponent* Skel : SkelComps)
+		if (CachedPivotActor.Get() != EffectivePivotActor
+			|| CachedBoneName != BoneName
+			|| !CachedSkeletalMesh.IsValid())
 		{
-			if (Skel && Skel->DoesSocketExist(BoneName))
+			CachedPivotActor = EffectivePivotActor;
+			CachedBoneName = BoneName;
+			CachedSkeletalMesh.Reset();
+
+			TArray<USkeletalMeshComponent*, TInlineAllocator<4>> SkelComps;
+			EffectivePivotActor->GetComponents<USkeletalMeshComponent>(SkelComps);
+			for (USkeletalMeshComponent* Skel : SkelComps)
 			{
-				OutTargetPoint = Skel->GetSocketLocation(BoneName);
-				return true;
+				if (IsValid(Skel) && Skel->DoesSocketExist(BoneName))
+				{
+					CachedSkeletalMesh = Skel;
+					break;
+				}
 			}
+		}
+
+		if (USkeletalMeshComponent* Skel = CachedSkeletalMesh.Get(); IsValid(Skel) && Skel->DoesSocketExist(BoneName))
+		{
+			OutTargetPoint = Skel->GetSocketLocation(BoneName);
+			return true;
 		}
 		// Bone missing. Fall through to actor + Z offset.
 	}
@@ -308,6 +331,7 @@ void UComposableCameraHitchcockZoomNode::GetPinDeclarations_Implementation(
 		Pin.PinType = EComposableCameraPinType::Name;
 		Pin.bRequired = false;
 		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = BoneName.ToString();
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "Hitchcock_BoneName_Tip",
 			"Bone / socket name on the pivot actor's skeletal mesh.");
 		OutPins.Add(Pin);
@@ -444,6 +468,9 @@ void UComposableCameraHitchcockZoomNode::GetPinDeclarations_Implementation(
 		Pin.StructType = TBaseStructure<FFloatInterval>::Get();
 		Pin.bRequired = false;
 		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = FString::Printf(TEXT("(Min=%s,Max=%s)"),
+			*FString::SanitizeFloat(CameraDistanceClamp.Min),
+			*FString::SanitizeFloat(CameraDistanceClamp.Max));
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "Hitchcock_Range_Tip",
 			"Min/max clamp on the derived camera-to-subject distance (safety rail for pathological curves).");
 		OutPins.Add(Pin);

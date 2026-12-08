@@ -11,6 +11,7 @@
 class UComposableCameraTransitionBase;
 class UComposableCameraInstance;
 class UComposableCameraDirector;
+class UComposableCameraPatchManager;
 class FComposableCameraDebugDrawSink;
 
 // Forward declaration: inner nodes hold TSharedPtr to tree nodes.
@@ -61,6 +62,7 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationTreeLeafNodeWrapper
 	bool bFrozen { false };
 
 	FComposableCameraPose Evaluate(float DeltaTime);
+	void EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose);
 };
 
 /**
@@ -98,6 +100,10 @@ struct FComposableCameraEvaluationTreeReferenceLeafNodeWrapper
 	 *  the subtree are tracked via `AddTreeReferencedObjects`. */
 	TSharedPtr<FComposableCameraEvaluationTreeNode> SnapshotRoot;
 
+	/** Source context's PatchManager captured alongside SnapshotRoot so active
+	 *  context-scoped patches blend out smoothly during inter-context transitions. */
+	TObjectPtr<UComposableCameraPatchManager> SourcePatchManager { nullptr };
+
 	/** Debug-only: the director that provided the snapshot. Used for
 	 *  human-readable labels; never dereferenced on the evaluation path. */
 	TWeakObjectPtr<UComposableCameraDirector> DebugSourceDirector;
@@ -113,9 +119,10 @@ struct FComposableCameraEvaluationTreeReferenceLeafNodeWrapper
 	FComposableCameraPose CachedPose;
 
 	/** GFrameCounter at the last time the snapshot was evaluated. */
-	uint64 LastEvaluatedFrameCounter { 0 };
+	uint64 LastEvaluatedFrameCounter { MAX_uint64 };
 
 	FComposableCameraPose Evaluate(float DeltaTime);
+	void EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose);
 };
 
 /**
@@ -137,12 +144,13 @@ struct FComposableCameraEvaluationTreeInnerNodeWrapper
 	TSharedPtr<FComposableCameraEvaluationTreeNode> RightNode;
 
 	/** GFrameCounter at the last time this node's Evaluate advanced the transition. */
-	uint64 LastEvaluatedFrameCounter { 0 };
+	uint64 LastEvaluatedFrameCounter { MAX_uint64 };
 
 	/** Blended pose from the last Evaluate at `LastEvaluatedFrameCounter`. */
 	FComposableCameraPose CachedBlendedPose;
 
 	FComposableCameraPose Evaluate(float DeltaTime);
+	void EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose);
 };
 
 /** A node in the evaluation tree. Can be a leaf (camera), a reference leaf (another context's Director), or an inner (transition) node. */
@@ -157,6 +165,7 @@ public:
 
 public:
 	FComposableCameraPose Evaluate(float DeltaTime);
+	void EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose);
 
 	/** Returns true if this is a leaf node (wraps a camera). */
 	bool IsLeaf() const;
@@ -214,6 +223,7 @@ public:
 
 	/** Evaluate the full tree for this frame and return the final blended camera pose. */
 	[[nodiscard]] FComposableCameraPose Evaluate(float DeltaTime);
+	void EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose);
 
 	/** Called when a new camera is activated, optionally with a transition from the current state.
 	 *
@@ -376,11 +386,11 @@ private:
 		TSharedPtr<FComposableCameraEvaluationTreeNode> Node, uint64 PruneOperation);
 
 	/**
-	 * Recursively set bFrozen on all leaf and reference-leaf nodes in a subtree.
-	 * Used when bFreezeSourceCamera is set on activation. The entire outgoing
-	 * blend tree holds its last pose during the transition.
+	 * Recursively set bFrozen on all leaf and reference-leaf nodes in a subtree,
+	 * Copy-On-Write cloning any node shared with external SnapshotRoot references.
 	 */
-	static void FreezeSubtree(const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node, bool bFrozen);
+	static TSharedPtr<FComposableCameraEvaluationTreeNode> CloneFrozenSubtree(
+		const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node, bool bFrozen);
 
 	/** Recursively flatten a subtree into the snapshot node array.
 	 *  DominantNodePtr marks the one node along the root->Right* ->leaf chain

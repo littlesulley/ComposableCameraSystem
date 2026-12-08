@@ -4,6 +4,8 @@
 
 #include "Misc/AutomationTest.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 #define LOCTEXT_NAMESPACE "ComposableCameraCameraOffsetNodeTests"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -33,3 +35,5 @@ bool FCameraOffsetAddsForwardDeltaByPitchCurveTest::RunTest(const FString& Param
 }
 
 #undef LOCTEXT_NAMESPACE
+
+#endif // WITH_DEV_AUTOMATION_TESTS

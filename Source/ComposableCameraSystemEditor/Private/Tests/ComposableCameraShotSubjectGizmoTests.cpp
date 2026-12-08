@@ -1,4 +1,6 @@
 // Copyright 2026 Sulley. All Rights Reserved.
+#if WITH_DEV_AUTOMATION_TESTS
+
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "DataAssets/ComposableCameraShotAsset.h"
@@ -7,6 +9,7 @@
 #include "Editors/ComposableCameraShotEditorViewportClient.h"
 #include "Engine/World.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "PreviewScene.h"
 #include "PrimitiveDrawInterface.h"
 #include "SceneView.h"
@@ -18,7 +21,6 @@
 #include "Widgets/SShotEditorViewport.h"
 #include "Widgets/ComposableCameraShotSubjectGizmoUtils.h"
 
-#if WITH_DEV_AUTOMATION_TESTS
 namespace
 {
 class FSubjectGuidePDI final : public FPrimitiveDrawInterface
@@ -161,6 +163,12 @@ bool FShotEditorSubjectGizmosTest::RunTest(const FString&)
 	Session->OnChanged = [&](bool bStructural) { if (bStructural) { ++Structural; Authoring->Refresh(); Parameters->RefreshSource(); } };
 	const auto CommitHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddLambda([&](UObject* Object, FPropertyChangedEvent&) { if (Object == Asset.Get()) ++Commits; });
 	const auto ModifiedHandle = FCoreUObjectDelegates::OnObjectModified.AddLambda([&](UObject* Object) { if (Object == Asset.Get()) ++Modified; });
+	ON_SCOPE_EXIT
+	{
+		FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(CommitHandle);
+		FCoreUObjectDelegates::OnObjectModified.Remove(ModifiedHandle);
+		Session->OnChanged = nullptr;
+	};
 	auto Hit = MakeHit(EHandle::SubjectOffsetAxis);
 	Client->StartHandleDrag(Hit, 100, 100); Client->ApplyDragToShot(120, 90); Client->ApplyDragToShot(140, 80);
 	TestTrue(TEXT("Local offset writes selected authored axis"), CurrentSubject().Target.Offset.Equals(BeforeOffset + FVector(20, 0, 0)));
@@ -223,9 +231,6 @@ bool FShotEditorSubjectGizmosTest::RunTest(const FString&)
 	TestEqual(TEXT("Mouse/axis scaling preserves world delta at 200 percent DPI"), DragDelta(FVector2D(40, -20), FVector2D(4, -2)), DragDelta(FVector2D(20, -10), FVector2D(2, -1)));
 	TestTrue(TEXT("First subject stays untouched"), Asset->Shot.Targets[0].Target.Offset.IsZero());
 	TestEqual(TEXT("Gizmo/navigation changes retain task pages"), Authoring->GetPageBuildCountForTesting(), 1u);
-	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(CommitHandle);
-	FCoreUObjectDelegates::OnObjectModified.Remove(ModifiedHandle);
-	Session->OnChanged = nullptr;
 	return true;
 }
 #endif

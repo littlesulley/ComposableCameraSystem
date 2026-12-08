@@ -5,28 +5,17 @@
 void UComposableCameraFilmbackNode::OnTickNode_Implementation(float DeltaTime,
                                                               const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	// SensorWidth, SensorHeight, SqueezeFactor, Overscan, bConstrainAspectRatio, and
-	// bOverrideAspectRatioAxisConstraint match top-level UPROPERTY FNames and are
+	// All declared input pins match top-level UPROPERTY FNames and are
 	// auto-resolved by UComposableCameraCameraNodeBase::ResolveAllInputPins().
-	// AspectRatioAxisConstraint is declared as an Int32 pin (backing UPROPERTY is TEnumAsByte),
-	// so it is read explicitly through GetInputPinValue<int32>.
-	const int32 PinAxis = GetInputPinValue<int32>("AspectRatioAxisConstraint");
-
-	OutCameraPose.SensorWidth   = SensorWidth;
-	OutCameraPose.SensorHeight  = SensorHeight;
-	OutCameraPose.SqueezeFactor = SqueezeFactor;
-	OutCameraPose.Overscan      = Overscan;
+	OutCameraPose.SensorWidth   = FMath::Max(0.1f, SensorWidth);
+	OutCameraPose.SensorHeight  = FMath::Max(0.1f, SensorHeight);
+	OutCameraPose.SqueezeFactor = FMath::Max(0.01f, SqueezeFactor);
+	// FilmbackNode::Overscan is authored in percentage [0..100%], while
+	// FComposableCameraPose::Overscan is a fractional multiplier (0.1 = 10%).
+	OutCameraPose.Overscan      = FMath::Max(0.f, Overscan * 0.01f);
 	OutCameraPose.ConstrainAspectRatio              = bConstrainAspectRatio;
 	OutCameraPose.OverrideAspectRatioAxisConstraint = bOverrideAspectRatioAxisConstraint;
-
-	if (PinAxis > 0 && PinAxis < EAspectRatioAxisConstraint::AspectRatio_MAX)
-	{
-		OutCameraPose.AspectRatioAxisConstraint = static_cast<EAspectRatioAxisConstraint>(PinAxis);
-	}
-	else
-	{
-		OutCameraPose.AspectRatioAxisConstraint = AspectRatioAxisConstraint;
-	}
+	OutCameraPose.AspectRatioAxisConstraint         = AspectRatioAxisConstraint;
 }
 
 void UComposableCameraFilmbackNode::GetPinDeclarations_Implementation(
@@ -117,17 +106,21 @@ void UComposableCameraFilmbackNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 
-	// Input: AspectRatioAxisConstraint (as int32. Enum index into EAspectRatioAxisConstraint)
+	// Input: AspectRatioAxisConstraint
 	{
 		FComposableCameraNodePinDeclaration Pin;
 		Pin.PinName = "AspectRatioAxisConstraint";
 		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "Filmback_AxisIn", "Aspect Ratio Axis Constraint");
 		Pin.Direction = EComposableCameraPinDirection::Input;
-		Pin.PinType = EComposableCameraPinType::Int32;
+		Pin.PinType = EComposableCameraPinType::Enum;
+		Pin.EnumType = StaticEnum<EAspectRatioAxisConstraint>();
 		Pin.bRequired = false;
-		Pin.DefaultValueString = FString::FromInt(static_cast<int32>(AspectRatioAxisConstraint.GetValue()));
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = Pin.EnumType
+			? Pin.EnumType->GetNameStringByValue(static_cast<int64>(AspectRatioAxisConstraint.GetValue()))
+			: FString();
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "Filmback_AxisTooltip",
-			"Axis constraint index (EAspectRatioAxisConstraint). Only honoured when OverrideAspectRatioAxisConstraint is true.");
+			"Axis constraint (EAspectRatioAxisConstraint). Only honoured when OverrideAspectRatioAxisConstraint is true.");
 		OutPins.Add(Pin);
 	}
 }

@@ -63,6 +63,17 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraExposedParameterValues
 
 	/** True when neither PropertyBag nor legacy Values contains any entries. */
 	bool IsEmpty() const;
+
+	/** Overlay any overridden entries onto an existing parameter block built for TypeAsset. */
+	void ApplyOverridesToTypeParameterBlock(
+		const UComposableCameraTypeAsset& TypeAsset,
+		FComposableCameraParameterBlock& InOutParameters,
+		const FString& SourceDescription) const;
+
+	/** Overlay any overridden entries onto an existing parameter block built for ActionAsset. */
+	void ApplyOverridesToActionParameterBlock(
+		const class UComposableCameraActionTypeAsset& ActionAsset,
+		FComposableCameraParameterBlock& InOutParameters) const;
 };
 
 /**
@@ -98,6 +109,10 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterTableRow : public FT
 	 *  transition is used. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera")
 	TSoftObjectPtr<UComposableCameraTransitionDataAsset> TransitionOverride;
+
+	/** Optional exit transition override used when popping a temporary context (e.g. exiting a Mesh Camera Layer). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera")
+	TSoftObjectPtr<UComposableCameraTransitionDataAsset> ExitTransitionOverride;
 
 	/** Activation parameters forwarded to the context stack when this row is
 	 *  used. Contains pose preservation, initial transform, transient settings,

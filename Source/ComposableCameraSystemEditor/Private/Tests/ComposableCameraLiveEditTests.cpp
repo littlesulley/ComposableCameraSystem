@@ -561,7 +561,7 @@ bool FComposableCameraLiveEditActionAlignmentTest::RunTest(const FString& /*Para
 		}
 		return nullptr;
 	};
-	for (const FName Tag : { FName(TEXT("LiveEdit.ApplyToAsset")), FName(TEXT("LiveEdit.ResetTrial")) })
+	for (const FName Tag : { FName(TEXT("LiveEdit.OpenAsset")), FName(TEXT("LiveEdit.ApplyToAsset")), FName(TEXT("LiveEdit.ResetTrial")) })
 	{
 		const auto Button = FindButton(Panel, Tag);
 		if (!TestNotNull(Tag.ToString(), Button.Get())) return false;
@@ -975,6 +975,37 @@ bool FComposableCameraLiveEditGraphStabilityTest::RunTest(const FString& /*Param
 	Graph->RebuildFromTypeAsset();
 	Graph->SyncToTypeAsset();
 	TestEqual(TEXT("Graph rebuild/sync preserves durable data outside edited defaults"), UneditedAssetState(Fixture.Asset), Before);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraLiveEditNonZeroTemplateNameSuffixTest,
+	"ComposableCameraSystem.Editor.LiveEdit.NonZeroTemplateNameSuffixBinding",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraLiveEditNonZeroTemplateNameSuffixTest::RunTest(const FString& /*Parameters*/)
+{
+	FLiveEditFixture Fixture;
+	// Simulate previously added/deleted same-class templates on Asset so the surviving template has a non-zero FName suffix (_2).
+	NewObject<UComposableCameraCameraOffsetNode>(Fixture.Asset, NAME_None, RF_Transactional);
+	NewObject<UComposableCameraCameraOffsetNode>(Fixture.Asset, NAME_None, RF_Transactional);
+	auto* SurvivingTemplate = NewObject<UComposableCameraCameraOffsetNode>(Fixture.Asset, NAME_None, RF_Transactional);
+	Fixture.Asset->NodeTemplates = { SurvivingTemplate };
+	Fixture.Asset->ExecutionOrder = { 0 };
+	Fixture.Asset->NodePinOverrides.SetNum(1);
+
+	UComposableCameraInstance* FreshCamera = NewObject<UComposableCameraInstance>(Fixture.World);
+	UE::ComposableCameras::ConstructCameraFromTypeAsset(FreshCamera, Fixture.Asset, FComposableCameraParameterBlock());
+	ON_SCOPE_EXIT { FreshCamera->Retire(); };
+
+	if (!TestEqual(TEXT("Runtime camera has 1 node"), FreshCamera->GetCameraNodes().Num(), 1)) return false;
+	TestEqual(TEXT("BuildFromTypeAsset preserves non-zero template FName on fresh camera outer"),
+		FreshCamera->GetCameraNodes()[0]->GetFName(), SurvivingTemplate->GetFName());
+
+	FComposableCameraLiveEditSession Session;
+	if (!TestTrue(TEXT("LiveEdit binds camera with non-zero template FName"), Session.BindCamera(FreshCamera))) return false;
+	if (!TestEqual(TEXT("Executed node retained in LiveEdit chain"), Session.GetNodeIndices().Num(), 1)) return false;
+	FString Reason;
+	TestTrue(TEXT("Node property is editable in LiveEdit"), Session.SelectNode(0) && Session.CanEditProperty(TEXT("CameraOffset"), Reason));
 	return true;
 }
 

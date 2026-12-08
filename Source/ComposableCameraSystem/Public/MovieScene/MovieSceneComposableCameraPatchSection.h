@@ -118,17 +118,13 @@ public:
 	 *  designer right-clicks a parameter in the section context menu and chooses
 	 *  "Add Keyable Channel" (which calls AddScalarParameterKey / etc. with the
 	 *  bag value as the seed key). */
-	void RebuildBagsFromPatchAsset();
+	COMPOSABLECAMERASYSTEM_API void RebuildBagsFromPatchAsset();
 
-	/** Build a parameter block at the given frame time. Channel-keyed params
+	/** Build a parameter block at the given subframe time. Channel-keyed params
 	 *  are sampled from their curves; un-keyed params fall back to bag values.
-	 *
-	 *  @param CurrentFrame  Frame position to sample channels at. Pass the
-	 *                       section start frame for OnInputAdded; pass the
-	 *                       sequence instance's current context time for
-	 *                       OnAnimate's per-frame re-sync.
-	 *  @param OutBlock      Parameter block to populate. */
-	void BuildParameterBlock(FFrameNumber CurrentFrame, FComposableCameraParameterBlock& OutBlock) const;
+	 *  Resets OutBlock while retaining its internal hash-table capacity. */
+	COMPOSABLECAMERASYSTEM_API void BuildParameterBlock(FFrameTime CurrentTime, FComposableCameraParameterBlock& OutBlock) const;
+	COMPOSABLECAMERASYSTEM_API void BuildParameterBlock(FFrameNumber CurrentFrame, FComposableCameraParameterBlock& OutBlock) const;
 
 public:
 	/** The Patch asset to add when the section enters its range. Required -

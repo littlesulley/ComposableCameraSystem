@@ -57,6 +57,8 @@ void UComposableCameraReceivePivotActorNode::OnInitialize_Implementation()
 	SkeletalMeshComponentForPivotActor.Reset();
 	LastResolvedPivotActor.Reset();
 	LastEffectivePivotActor.Reset();
+	LastValidPivotPosition = FVector::ZeroVector;
+	bHasValidPivotPosition = false;
 }
 
 void UComposableCameraReceivePivotActorNode::OnTickNode_Implementation(
@@ -75,13 +77,25 @@ void UComposableCameraReceivePivotActorNode::OnTickNode_Implementation(
 	FVector OutPivotPosition = FVector::ZeroVector;
 
 	USkeletalMeshComponent* PivotSkelMesh = SkeletalMeshComponentForPivotActor.Get();
-	if (bUseBoneForPivot && IsValid(PivotSkelMesh))
+	if (bUseBoneForPivot && IsValid(PivotSkelMesh) && (BoneName.IsNone() || PivotSkelMesh->DoesSocketExist(BoneName)))
 	{
 		OutPivotPosition = PivotSkelMesh->GetSocketLocation(BoneName);
+		LastValidPivotPosition = OutPivotPosition;
+		bHasValidPivotPosition = true;
 	}
 	else if (IsValid(InPivotActor))
 	{
 		OutPivotPosition = InPivotActor->GetActorLocation();
+		LastValidPivotPosition = OutPivotPosition;
+		bHasValidPivotPosition = true;
+	}
+	else if (bHasValidPivotPosition)
+	{
+		OutPivotPosition = LastValidPivotPosition;
+	}
+	else
+	{
+		OutPivotPosition = CurrentCameraPose.Position;
 	}
 
 	SetOutputPinValue<FVector>("PivotPosition", OutPivotPosition);
@@ -167,6 +181,21 @@ void UComposableCameraReceivePivotActorNode::GetPinDeclarations_Implementation(
 		Pin.DefaultValueString = bUseBoneForPivot ? TEXT("true") : TEXT("false");
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "UseBoneForPivotTooltip",
 			"When true, use the named bone on the pivot actor's skeletal mesh as the pivot position.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: bone name for bone-based pivot resolution.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = "BoneName";
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "PivotBoneName", "Bone Name");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Name;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = BoneName.ToString();
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "PivotBoneNameTooltip",
+			"Bone or socket name on the pivot actor's skeletal mesh when Use Bone For Pivot is enabled.");
 		OutPins.Add(Pin);
 	}
 

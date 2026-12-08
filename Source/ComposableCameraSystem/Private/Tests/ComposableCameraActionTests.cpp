@@ -12,6 +12,8 @@
 #include "Engine/World.h"
 #include "Misc/AutomationTest.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FComposableCameraActionNonPositiveDurationTest,
 	"System.Engine.ComposableCameraSystem.Actions.NonPositiveDurationRejected",
@@ -269,3 +271,5 @@ bool FComposableCameraActionAssetParametersTest::RunTest(const FString& Paramete
 	World->DestroyWorld(false);
 	return true;
 }
+
+#endif // WITH_DEV_AUTOMATION_TESTS

@@ -26,10 +26,10 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
     4. EvaluationTree::ActivateNewCamera(Instance, Transition)
        - Wraps previous root + new Leaf in InnerTransition (or replaces root if instant)
  -> Next DoUpdateCamera(DeltaTime):
-    - ContextStack::Evaluate -> Director::Evaluate -> EvaluationTree::Evaluate
-    - Evaluator::Tick(DeltaTime): PreTickNodes -> CameraExecSteps (PinCopyOps -> TickNode -> SetVariable) -> PostTickNodes
+    - ContextStack::EvaluateInto(DeltaTime, OutPose) -> Director::EvaluateInto -> EvaluationTree::EvaluateInto (zero intermediate pose copies; preserves ViewTarget cache if Frame 0 has no active camera)
+    - Evaluator::Tick(DeltaTime): PerFrameVariableResetOps -> PreTickNodes -> CameraExecSteps (PinCopyOps -> TickNode -> SetVariable) -> PostTickNodes
     - Director PatchManager::Apply -> PCM Global PatchManager::Apply
-    - PopulateCameraViewFromCameraPose -> FillCameraCache
+    - PopulateCameraViewFromCameraPose -> FillCameraCache (copies FPostProcessSettings only when bLastDesiredViewHadPostProcess)
 ```
 
 ---
@@ -38,14 +38,14 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
 
 ```text
 1. Gameplay is active on stack [Base("Gameplay")].
-2. Push Cutscene:
-   - ContextStack::EnsureContext("Cutscene") captures Base Director's current TreeRoot as SnapshotRoot.
-   - Cutscene Director installs InnerTransition(ReferenceLeaf(SnapshotRoot), NewCutsceneLeaf).
-   - Both Gameplay's live cameras and Cutscene evaluate during the blend (memoized by GFrameCounter).
+2. Push Cutscene (explicit ContextName or PushTemporaryCameraContext("Cutscene")):
+   - ContextStack::EnsureContext / PushTemporaryContext captures Base Director's TreeRoot as SnapshotRoot (COW via CloneFrozenSubtree) + Base Director's SourcePatchManager.
+   - Cutscene Director installs InnerTransition(ReferenceLeaf(SnapshotRoot, SourcePatchManager), NewCutsceneLeaf); if SnapshotRoot was empty, ReferenceLeaf short-circuits directly to TargetPose instead of world origin (0,0,0).
+   - Both Gameplay's live cameras (+ live SourcePatchManager while unfrozen) and Cutscene evaluate during the blend (memoized by GFrameCounter).
    - Once blend finishes, CollapseFinishedTransitions prunes ReferenceLeaf without destroying Gameplay cameras.
    - Gameplay stays suspended underneath on the stack.
 3. Pop Cutscene (explicit PopCameraContext or Auto-Pop):
-   - ContextStack captures Cutscene's TreeRoot as SnapshotRoot, pops Cutscene off top, restores Gameplay to top.
+   - ContextStack captures Cutscene's TreeRoot + SourcePatchManager as SnapshotRoot (deferring Cutscene DestroyAllPatches until RetiredRoot expires), pops Cutscene off top, restores Gameplay to top.
    - Gameplay Director blends from ReferenceLeaf(CutsceneSnapshot) back to its preserved Gameplay camera.
    - When Cutscene blend completes, the last FComposableCameraEvaluationCameraLifetime ref drops -> Cutscene nodes run OnTeardown() deterministically outside GC.
 ```
@@ -72,14 +72,16 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
 
 ```text
 1. Sequencer evaluates UMovieSceneComposableCameraInstanceTrack at playhead T:
-   - UMovieSceneComposableCameraInstanceTrackInstance drives AComposableCameraLevelSequenceActor's
-     UComposableCameraLevelSequenceComponent (hosting FComposableCameraEvaluator).
-   - UMovieSceneComposableCameraInstanceParameterTrack samples keyframed FInstancedPropertyBag overrides
-     into FComposableCameraParameterBlock (no LoadSynchronous, no Actor respawn).
+   - Scheduling phase: UMovieSceneComposableCameraInstanceTrackInstance binds/updates UComposableCameraLevelSequenceComponent
+     (hosting FComposableCameraEvaluator), samples keyframed FInstancedPropertyBag overrides from
+     UMovieSceneComposableCameraInstanceParameterTrack into FComposableCameraParameterBlock, and UMovieSceneComposableCameraPatchTrack
+     stages post-tree Sequencer patch overlays (zero LoadSynchronous, zero Actor respawn).
+   - Finalization phase (ESystemPhase::Finalization — UMovieSceneComposableCameraInstanceFinalizationSystem):
+     Runs AFTER component transforms, deferred movement flushes, skeletal animation, and track instances finish,
+     eliminating Frame-0 origin reads and 1-frame scrub lag on bound subjects/bones.
    - For composition shots, UComposableCameraCompositionFramingNode runs FComposableCameraShotSolver
      with resolved Sequencer subject bindings (FMovieSceneObjectBindingID).
    - Scrubbing/seeking calls Evaluator.ResetState() + re-seeds SeedStorage cleanly.
-2. UMovieSceneComposableCameraPatchTrack evaluates Sequencer-scoped patches as post-tree overlays.
 ```
 
 ---
@@ -127,17 +129,21 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
 
 ```text
 1. Authoring (FComposableCameraMeshLayerEdMode):
-   - Designer paints brushes or draws shapes onto level geometry; strokes/shapes project asynchronously
-     into storage-actor-local authoring triangles (durable source) on AComposableCameraMeshSurfaceStorageActor.
-   - Save simplifies runtime surface data + rebuilds disposable BVH preview; Discard restores SavedDocument.
-2. Runtime (UComposableCameraMeshWorldSubsystem — strictly caller-driven):
-   - Business code calls Query(GroundHit, Params): read-only exact saved-triangle check at GroundHit.ImpactPoint XY
-     within GroundZ +/- SurfaceTolerance (never triggers effects or builds acceleration on query).
-   - Business code calls Update(PlayerController, GroundHit, Params):
-     - Computes active (StorageActor, LayerGuid) membership.
+   - Designer paints brushes, draws shapes, or uses Probe mode (live non-PIE tolerance gizmo + layer match diagnostics)
+     onto level geometry; strokes/shapes project asynchronously into storage-actor-local authoring triangles (durable source)
+     on AComposableCameraMeshSurfaceStorageActor, while shape rebuilds prune disjoint or superseded Shape.Erasures.
+   - Save prunes degenerate/duplicate runtime triangles + serializes compact binary EditorPreview (GUID palette deduplication);
+     Discard restores SavedDocument.
+2. Runtime (UComposableCameraMeshWorldSubsystem — caller-driven or zero-code UComposableCameraMeshLayerComponent):
+   - Query(GroundHit, Params): read-only exact saved-triangle check at GroundHit.ImpactPoint XY within GroundZ +/- SurfaceTolerance
+     (never triggers effects or builds acceleration on query).
+   - Update(PlayerController, GroundHit, Params) (or UComposableCameraMeshLayerComponent ticking PostPhysics):
+     - Computes active (StorageActor, LayerGuid) membership with Z hysteresis (ExitSurfaceTolerance) and XY edge hysteresis (XYHysteresisMargin),
+       sorted deterministically by (Priority desc, LayerOrder asc, Package, Actor, LayerId).
      - Loads UComposableCameraMeshProfile asynchronously; revalidates membership before entering.
-     - Dispatches the profile's single selected effect family (Camera temporary Context, Patch, Modifier, or Action).
-     - On exit, pops ONLY that Layer's temporary Context / removes exact owned Patch/Modifier/Action instances.
+     - Dispatches the profile's selected effect family: CameraType temporary Contexts insert in strict priority order (InsertBelowContextName);
+       Patch profiles attach to PCM GlobalPatchManager by default (bContextScoped opt-in); Modifier and Action track exact owned instances.
+     - On exit, pops ONLY that Layer's temporary Context (honoring ExitTransitionOverride) / removes exact owned Patch/Modifier/Action instances.
 ```
 
 ---

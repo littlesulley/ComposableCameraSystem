@@ -15,7 +15,9 @@
 #include "ISequencer.h"
 #include "LevelEditor.h"
 #include "LevelSequence/ComposableCameraLevelSequenceActor.h"
+#include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "MovieScene.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "MovieSceneBindingReferences.h"
 #include "MovieSceneObjectBindingID.h"
 #include "MovieScenePossessable.h"
@@ -180,9 +182,19 @@ namespace
 
 		if (FMovieSceneSpawnable* Spawnable = MovieScene.FindSpawnable(BindingGuid))
 		{
-			const UObject* ObjectTemplate = Spawnable->GetObjectTemplate();
-			if (ObjectTemplate && ObjectTemplate->IsA<AComposableCameraLevelSequenceActor>())
+			if (UMovieSceneComposableCameraInstanceTrack::Find(&MovieScene, BindingGuid))
 			{
+				return {};
+			}
+			const UObject* ObjectTemplate = Spawnable->GetObjectTemplate();
+			if (const AComposableCameraLevelSequenceActor* ActorTemplate = Cast<AComposableCameraLevelSequenceActor>(ObjectTemplate))
+			{
+				const UComposableCameraLevelSequenceComponent* Comp =
+					ActorTemplate->FindComponentByClass<UComposableCameraLevelSequenceComponent>();
+				if (Comp && Comp->bCameraInstanceDriven)
+				{
+					return {};
+				}
 				return BindingGuid;
 			}
 		}
@@ -256,9 +268,23 @@ namespace
 				continue;
 			}
 
+			if (const UComposableCameraLevelSequenceComponent* Comp =
+					Actor->FindComponentByClass<UComposableCameraLevelSequenceComponent>();
+				Comp && Comp->bCameraInstanceDriven)
+			{
+				continue;
+			}
+
 			const FGuid ActorBindingGuid = Sequencer.GetHandleToObject(Actor, /*bCreateHandleIfMissing=*/ false);
 			if (ActorBindingGuid.IsValid())
 			{
+				if (UMovieScene* FocusedScene = Sequencer.GetFocusedMovieSceneSequence()
+						? Sequencer.GetFocusedMovieSceneSequence()->GetMovieScene()
+						: nullptr;
+					FocusedScene && UMovieSceneComposableCameraInstanceTrack::Find(FocusedScene, ActorBindingGuid))
+				{
+					continue;
+				}
 				return ActorBindingGuid;
 			}
 		}

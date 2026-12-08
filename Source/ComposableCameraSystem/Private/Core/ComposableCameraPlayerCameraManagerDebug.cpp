@@ -73,6 +73,11 @@ static FComposableCameraTracePose MakeTracePoseFromMinimalView(const FMinimalVie
 void AComposableCameraPlayerCameraManager::DisplayDebug(class UCanvas* Canvas,
 	const FDebugDisplayInfo& DebugDisplay, float& YL, float& YPos)
 {
+#if !UE_BUILD_SHIPPING
+	if (!Canvas || !GEngine)
+	{
+		return;
+	}
 	FDisplayDebugManager& DisplayDebugManager = Canvas->DisplayDebugManager;
 	const FMinimalViewInfo& CurrentPOV = GetCameraCacheView();
 
@@ -359,6 +364,7 @@ void AComposableCameraPlayerCameraManager::DisplayDebug(class UCanvas* Canvas,
 
 	// ========== Modifiers ==========
 	BuildModifierDebugString(DisplayDebugManager);
+#endif // !UE_BUILD_SHIPPING
 }
 
 
@@ -378,6 +384,7 @@ void AComposableCameraPlayerCameraManager::TraceCCSEvaluationFrame(
 	Frame.WorldId = GetComposableCameraTraceObjectId(GetWorld());
 	Frame.CCSPose = MakeTracePoseFromCCSPose(Pose);
 	Frame.ContextName = CurrentContext;
+	Frame.ContextStackDepth = GetContextStackDepth();
 
 	if (APlayerController* PC = GetOwningPlayerController())
 	{
@@ -388,6 +395,28 @@ void AComposableCameraPlayerCameraManager::TraceCCSEvaluationFrame(
 	if (AActor* ViewTargetActor = GetViewTarget())
 	{
 		Frame.ViewTargetActorId = GetComposableCameraTraceObjectId(ViewTargetActor);
+	}
+
+	if (ContextStack)
+	{
+		if (UComposableCameraDirector* ActiveDirector = ContextStack->GetActiveDirector())
+		{
+			if (UComposableCameraEvaluationTree* Tree = ActiveDirector->GetEvaluationTree())
+			{
+				const TSharedPtr<FComposableCameraEvaluationTreeNode>& Root = Tree->GetRootNode();
+				if (Root.IsValid() && Root->IsInner())
+				{
+					if (const UComposableCameraTransitionBase* RootTrans = Root->AsInner().Transition.Get())
+					{
+						if (!RootTrans->IsFinished())
+						{
+							Frame.TransitionName = RootTrans->GetClass()->GetFName();
+							Frame.TransitionBlendWeight = RootTrans->GetBlendWeightAt(RootTrans->GetPercentage());
+						}
+					}
+				}
+			}
+		}
 	}
 
 	if (RunningCamera)
@@ -450,6 +479,11 @@ void AComposableCameraPlayerCameraManager::TraceActiveCameraFrame(
 
 void AComposableCameraPlayerCameraManager::BuildModifierDebugString(FDisplayDebugManager& DisplayDebugManager)
 {
+#if !UE_BUILD_SHIPPING
+	if (!ModifierManager || !GEngine)
+	{
+		return;
+	}
 	const auto& ModifierDataStruct = ModifierManager->GetModifierData();
 	const auto& ModifierData = ModifierDataStruct.ModifierData;
 	const auto& EffectiveModifiers = ModifierDataStruct.EffectiveModifiers;
@@ -489,7 +523,7 @@ void AComposableCameraPlayerCameraManager::BuildModifierDebugString(FDisplayDebu
 		const auto& NodeClass = NodeModifiers.Key;
 		const auto& Modifiers = NodeModifiers.Value;
 
-		AddText(ModifierDataString, TEXT("%s[Camera Node] %s:\n"), *GetIndentString(), *NodeClass->GetName());
+		AddText(ModifierDataString, TEXT("%s[Camera Node] %s:\n"), *GetIndentString(), NodeClass ? *NodeClass->GetName() : TEXT("<null>"));
 		++IndentLevel;
 		for (const auto& Modifier : Modifiers)
 		{
@@ -522,7 +556,7 @@ void AComposableCameraPlayerCameraManager::BuildModifierDebugString(FDisplayDebu
 	{
 		const auto& NodeClass = EffectiveModifier.Key;
 		
-		AddText(EffectiveModifiersString, TEXT("%s[Camera Node] %s:\n"), *GetIndentString(), *NodeClass->GetName());
+		AddText(EffectiveModifiersString, TEXT("%s[Camera Node] %s:\n"), *GetIndentString(), NodeClass ? *NodeClass->GetName() : TEXT("<null>"));
 			
 		++IndentLevel;
 		
@@ -548,6 +582,7 @@ void AComposableCameraPlayerCameraManager::BuildModifierDebugString(FDisplayDebu
 	}
 	
 	DisplayDebugManager.DrawString(EffectiveModifiersString.ToString());
+#endif // !UE_BUILD_SHIPPING
 }
 
 void AComposableCameraPlayerCameraManager::GetPoseHistory(TArray<FComposableCameraPoseHistoryEntry>& OutHistory) const

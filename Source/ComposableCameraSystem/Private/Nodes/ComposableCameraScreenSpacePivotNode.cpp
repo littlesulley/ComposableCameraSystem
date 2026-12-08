@@ -162,26 +162,31 @@ void UComposableCameraScreenSpacePivotNode::GetPinDeclarations_Implementation(TA
 	PinDecl.PinType = EComposableCameraPinType::Vector2D;
 	PinDecl.bRequired = false;
 	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = SafeZoneCenter.ToString();
 	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraScreenSpacePivotNode", "SafeZoneCenterTip", "Screen space safe zone center.");
 	OutPins.Add(PinDecl);
 
 	// Input: SafeZoneWidth
+	PinDecl = {};
 	PinDecl.PinName = TEXT("SafeZoneWidth");
 	PinDecl.DisplayName = NSLOCTEXT("UComposableCameraScreenSpacePivotNode", "SafeZoneWidth", "Safe Zone Width");
 	PinDecl.Direction = EComposableCameraPinDirection::Input;
 	PinDecl.PinType = EComposableCameraPinType::Vector2D;
 	PinDecl.bRequired = false;
 	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = SafeZoneWidth.ToString();
 	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraScreenSpacePivotNode", "SafeZoneWidthTip", "Safe zone width bounds.");
 	OutPins.Add(PinDecl);
 
 	// Input: SafeZoneHeight
+	PinDecl = {};
 	PinDecl.PinName = TEXT("SafeZoneHeight");
 	PinDecl.DisplayName = NSLOCTEXT("UComposableCameraScreenSpacePivotNode", "SafeZoneHeight", "Safe Zone Height");
 	PinDecl.Direction = EComposableCameraPinDirection::Input;
 	PinDecl.PinType = EComposableCameraPinType::Vector2D;
 	PinDecl.bRequired = false;
 	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = SafeZoneHeight.ToString();
 	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraScreenSpacePivotNode", "SafeZoneHeightTip", "Safe zone height bounds.");
 	OutPins.Add(PinDecl);
 }
@@ -207,13 +212,18 @@ FVector UComposableCameraScreenSpacePivotNode::GetScreenSpaceTranslateAmount(con
 	// Get aspect ratio and tangent of half horizontal FOV.
 	auto [DegTanHalfHOR, AspectRatio] =
 		GetTanHalfHORAndAspectRatio(OutCameraPose);
-
-	// Get the expected camera distance.
-	CameraDistance = CameraSpacePivotPosition.X - CameraSpaceDampedXOffset;
-
-	if (CameraDistance < 0)
+	if (AspectRatio <= UE_KINDA_SMALL_NUMBER || DegTanHalfHOR <= UE_KINDA_SMALL_NUMBER)
 	{
-		CameraDistance = -CameraDistance;
+		return FVector::ZeroVector;
+	}
+
+	// Get the expected camera distance, clamped strictly into the front hemisphere.
+	constexpr double MinSafeCameraDistance = 1.0;
+	CameraDistance = CameraSpacePivotPosition.X - CameraSpaceDampedXOffset;
+	if (CameraDistance < MinSafeCameraDistance)
+	{
+		CameraDistance = MinSafeCameraDistance;
+		CameraSpaceDampedXOffset = CameraSpacePivotPosition.X - MinSafeCameraDistance;
 	}
 
 	// Calculate camera space damped Y/Z axis (camera distance) offset.
@@ -261,7 +271,8 @@ FRotator UComposableCameraScreenSpacePivotNode::GetScreenSpaceRotateAmount(const
 		AspectRatio,
 		Direction,
 		SafeZoneCenter.X,
-		SafeZoneCenter.Y);
+		SafeZoneCenter.Y,
+		static_cast<float>(CameraRotation.Yaw));
 
 	FRotator DesiredRotation = { Pitch, Yaw, 0.f };
 	FRotator DeltaRotation = UKismetMathLibrary::NormalizedDeltaRotator(DesiredRotation, CameraRotation);
@@ -286,13 +297,20 @@ FRotator UComposableCameraScreenSpacePivotNode::GetScreenSpaceRotateAmount(const
 void UComposableCameraScreenSpacePivotNode::EnsureWithinBoundsTranslation(const FVector& CameraSpacePivotPosition,
                                                                           FVector& CameraSpaceDampedOffset, const float& AspectRatio, const float& TanHalfHOR, const float& CameraDistance)
 {
+	if (AspectRatio <= UE_KINDA_SMALL_NUMBER || TanHalfHOR <= UE_KINDA_SMALL_NUMBER)
+	{
+		return;
+	}
 	FVector DesiredCameraSpacePivotPosition = CameraSpacePivotPosition - CameraSpaceDampedOffset;
 
-	float Width = TanHalfHOR * CameraDistance * 2.0f;
+	const float EffectiveDistance = FMath::Max(CameraDistance, 1.0f);
+	const float Width = TanHalfHOR * EffectiveDistance * 2.0f;
 	float LeftBound = (SafeZoneCenter.X + SafeZoneWidth.X) * Width;
 	float RightBound = (SafeZoneCenter.X + SafeZoneWidth.Y) * Width;
+	if (LeftBound > RightBound) { Swap(LeftBound, RightBound); }
 	float BottomBound = (SafeZoneCenter.Y + SafeZoneHeight.X) * Width / AspectRatio;
 	float TopBound = (SafeZoneCenter.Y + SafeZoneHeight.Y) * Width / AspectRatio;
+	if (BottomBound > TopBound) { Swap(BottomBound, TopBound); }
 	
 	if (DesiredCameraSpacePivotPosition.Y < LeftBound)   CameraSpaceDampedOffset.Y += DesiredCameraSpacePivotPosition.Y - LeftBound;
 	if (DesiredCameraSpacePivotPosition.Y > RightBound)  CameraSpaceDampedOffset.Y += DesiredCameraSpacePivotPosition.Y - RightBound;
@@ -303,20 +321,40 @@ void UComposableCameraScreenSpacePivotNode::EnsureWithinBoundsTranslation(const 
 void UComposableCameraScreenSpacePivotNode::EnsureWithinBoundsRotation(const FRotator& CameraRotation, const FVector& Direction, FRotator& DeltaRotation,
 	float AspectRatio, float DegTanHalfHor)
 {
+	if (AspectRatio <= UE_KINDA_SMALL_NUMBER || DegTanHalfHor <= UE_KINDA_SMALL_NUMBER || Direction.IsNearlyZero())
+	{
+		return;
+	}
 	FRotator DesiredRotation = (CameraRotation + DeltaRotation).GetNormalized();
 
-	FVector CameraSpaceDirection = DesiredRotation.UnrotateVector(Direction);
-	float ScreenPositionX = CameraSpaceDirection.Y / (2.0f * DegTanHalfHor * CameraSpaceDirection.X);
-	float ScreenPositionY = CameraSpaceDirection.Z / (2.0f * DegTanHalfHor / AspectRatio * CameraSpaceDirection.X);
-	ScreenPositionX = FMath::Clamp(ScreenPositionX, SafeZoneCenter.X + SafeZoneWidth.X, SafeZoneCenter.X + SafeZoneWidth.Y);
-	ScreenPositionY = FMath::Clamp(ScreenPositionY, SafeZoneCenter.Y + SafeZoneHeight.X, SafeZoneCenter.Y + SafeZoneHeight.Y);
+	const FVector CameraSpaceDirection = DesiredRotation.UnrotateVector(Direction);
+	float MinX = SafeZoneCenter.X + SafeZoneWidth.X;
+	float MaxX = SafeZoneCenter.X + SafeZoneWidth.Y;
+	if (MinX > MaxX) { Swap(MinX, MaxX); }
+	float MinY = SafeZoneCenter.Y + SafeZoneHeight.X;
+	float MaxY = SafeZoneCenter.Y + SafeZoneHeight.Y;
+	if (MinY > MaxY) { Swap(MinY, MaxY); }
+
+	float ScreenPositionX = SafeZoneCenter.X;
+	float ScreenPositionY = SafeZoneCenter.Y;
+	if (CameraSpaceDirection.X > UE_KINDA_SMALL_NUMBER)
+	{
+		ScreenPositionX = FMath::Clamp(CameraSpaceDirection.Y / (2.0f * DegTanHalfHor * static_cast<float>(CameraSpaceDirection.X)), MinX, MaxX);
+		ScreenPositionY = FMath::Clamp(CameraSpaceDirection.Z / (2.0f * DegTanHalfHor / AspectRatio * static_cast<float>(CameraSpaceDirection.X)), MinY, MaxY);
+	}
+	else
+	{
+		ScreenPositionX = (CameraSpaceDirection.Y >= 0.0) ? MaxX : MinX;
+		ScreenPositionY = (CameraSpaceDirection.Z >= 0.0) ? MaxY : MinY;
+	}
 
 	auto [Pitch, Yaw] = ComposableCameraSystem::SolveCameraRotationForScreenTarget(
 		DegTanHalfHor,
 		AspectRatio,
 		Direction,
 		ScreenPositionX,
-		ScreenPositionY);
+		ScreenPositionY,
+		static_cast<float>(DesiredRotation.Yaw));
 
 	DesiredRotation.Yaw = Yaw;
 	DesiredRotation.Pitch = Pitch;

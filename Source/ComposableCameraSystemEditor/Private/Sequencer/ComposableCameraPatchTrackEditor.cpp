@@ -46,7 +46,8 @@ namespace
 	 */
 	UMovieSceneComposableCameraPatchSection* CreatePatchSectionAtPlayhead(UMovieSceneComposableCameraPatchTrack* Track,
 		const TSharedPtr<ISequencer>& Sequencer,
-		int32 RowIndex)
+		int32 RowIndex,
+		UComposableCameraPatchTypeAsset* InitialPatchAsset = nullptr)
 	{
 		if (!Track || !Sequencer.IsValid())
 		{
@@ -58,6 +59,13 @@ namespace
 		if (!NewSection)
 		{
 			return nullptr;
+		}
+
+		if (InitialPatchAsset)
+		{
+			NewSection->PatchAsset = InitialPatchAsset;
+			NewSection->RebuildBagsFromPatchAsset();
+			NewSection->MarkAsChanged();
 		}
 
 		// Reposition to playhead while preserving the Track-default 5s width
@@ -161,20 +169,21 @@ void FComposableCameraPatchTrackEditor::BuildAddTrackMenu(FMenuBuilder& MenuBuil
 		// Same brush as GetIconBrush() - keeps the menu entry icon, the
 		// outliner row icon, and the asset thumbnail visually unified.
 		FSlateIcon(FComposableCameraEditorStyle::Get()->GetStyleSetName(), "ClassIcon.ComposableCameraPatchTypeAsset"),
-		FUIAction(FExecuteAction::CreateRaw(this, &FComposableCameraPatchTrackEditor::HandleAddPatchTrackMenuEntryExecute)));
+		FUIAction(FExecuteAction::CreateSP(this, &FComposableCameraPatchTrackEditor::HandleAddPatchTrackMenuEntryExecute)));
 }
 
 TSharedPtr<SWidget> FComposableCameraPatchTrackEditor::BuildOutlinerEditWidget(const FGuid& ObjectBinding, UMovieSceneTrack* Track, const FBuildEditWidgetParams& Params)
 {
 	TWeakPtr<ISequencer> WeakSequencer = GetSequencer();
+	TWeakObjectPtr<UMovieSceneTrack> WeakTrack = Track;
 	const int32 RowIndex = Params.TrackInsertRowIndex;
-	auto OnClickedCallback = [Track, WeakSequencer, RowIndex]() -> FReply
+	auto OnClickedCallback = [WeakTrack, WeakSequencer, RowIndex]() -> FReply
 	{
 		// Use our own playhead-positioning helper instead of the engine's
 		// FSequencerUtilities::CreateNewSection - see CreatePatchSectionAtPlayhead
 		// header comment for the InfiniteKeyAreas / no-reposition issues that
 		// motivated the local replacement.
-		if (UMovieSceneComposableCameraPatchTrack* PatchTrack = Cast<UMovieSceneComposableCameraPatchTrack>(Track))
+		if (UMovieSceneComposableCameraPatchTrack* PatchTrack = Cast<UMovieSceneComposableCameraPatchTrack>(WeakTrack.Get()))
 		{
 			FScopedTransaction Transaction(LOCTEXT("AddPatchSection", "Add Composable Camera Patch Section"));
 			CreatePatchSectionAtPlayhead(PatchTrack, WeakSequencer.Pin(), RowIndex);
@@ -235,18 +244,16 @@ bool FComposableCameraPatchTrackEditor::HandleAssetAdded(UObject* Asset, const F
 		Track->SetDisplayName(LOCTEXT("PatchTrackDefaultName", "Composable Camera Patch"));
 	}
 
-	// CreatePatchSectionAtPlayhead handles range positioning + overlap priority +
-	// row index + Track->AddSection + Sequencer notify/select/throb. We just
-	// stamp the dropped PatchAsset onto the returned section.
+	// CreatePatchSectionAtPlayhead assigns InitialPatchAsset + rebuilds bags
+	// BEFORE Track->AddSection and Sequencer->NotifyMovieSceneDataChanged so
+	// ImportEntityImpl sees a non-null PatchAsset immediately.
 	TSharedPtr<ISequencer> SequencerPtr = GetSequencer();
 	UMovieSceneComposableCameraPatchSection* Section =
-		CreatePatchSectionAtPlayhead(Track, SequencerPtr, INDEX_NONE);
+		CreatePatchSectionAtPlayhead(Track, SequencerPtr, INDEX_NONE, PatchAsset);
 	if (!Section)
 	{
 		return false;
 	}
-	Section->Modify();
-	Section->PatchAsset = PatchAsset;
 
 	return true;
 }

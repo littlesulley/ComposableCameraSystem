@@ -77,9 +77,9 @@ private:
 	struct FProfilePreloadState
 	{
 		TWeakObjectPtr<UComposableCameraMeshProfile> Profile;
-		TArray<FSoftObjectPath, TInlineAllocator<2>> AssetPaths;
+		TArray<FSoftObjectPath, TInlineAllocator<3>> AssetPaths;
 		/** Manual GC mirror also covers already-loaded transient test/PIE assets. */
-		TArray<TObjectPtr<UObject>, TInlineAllocator<2>> LoadedAssets;
+		TArray<TObjectPtr<UObject>, TInlineAllocator<3>> LoadedAssets;
 		TSharedPtr<FStreamableHandle> Handle;
 		bool bResolved = false;
 	};
@@ -102,7 +102,7 @@ private:
 	{
 		TWeakObjectPtr<APlayerController> PlayerController;
 		TWeakObjectPtr<AComposableCameraPlayerCameraManager> CameraManager;
-		/** Entry order. Last Camera-bearing entry owns the top temporary Context. */
+		/** Ordered lowest-priority (0) to highest-priority (Last()). Highest Camera-bearing entry owns the top temporary Context. */
 		TArray<FActiveLayerState, TInlineAllocator<16>> ActiveLayers;
 	};
 
@@ -119,13 +119,20 @@ private:
 	void EnterLayer(
 		FPlayerLayerState& State,
 		AComposableCameraPlayerCameraManager* CameraManager,
-		const FComposableCameraMeshLayerQueryResult& Layer);
+		const FComposableCameraMeshLayerQueryResult& Layer,
+		int32 InsertActiveIndex = INDEX_NONE,
+		FName InsertBelowCameraContextName = NAME_None);
 
 	void ExitLayer(
 		FActiveLayerState& LayerState,
 		AComposableCameraPlayerCameraManager* CameraManager);
 
 	void RemoveStateEffects(FPlayerLayerState& State);
+	bool QueryMeshLayersWithHysteresis(
+		const FHitResult& GroundHit,
+		const FComposableCameraMeshGroundQueryParams& QueryParams,
+		const FPlayerLayerState* ExistingState,
+		FComposableCameraMeshLayerQueryResults& OutResults) const;
 	FProfilePreloadState& EnsureProfilePreload(UComposableCameraMeshProfile* Profile);
 	bool AreProfileAssetsReady(UComposableCameraMeshProfile* Profile);
 	void RefreshProfilePreloads();

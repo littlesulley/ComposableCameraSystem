@@ -34,8 +34,13 @@ public:
 
 public:
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
+	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
 public:
+	/** Blend weight in [0, 1] scaling this node's post-process contribution (0 = skipped with zero payload allocation, 1 = full override). */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "PostProcess", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float BlendWeight { 1.0f };
+
 	/**
 	 * Post-process settings to apply. Toggle individual bOverride_* flags
 	 * to control which properties this node contributes. Properties with

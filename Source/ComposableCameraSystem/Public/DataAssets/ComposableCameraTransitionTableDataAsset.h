@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
+#include "GameplayTagContainer.h"
 
 #if WITH_EDITOR
 #include "Misc/DataValidation.h"
@@ -12,34 +13,56 @@
 #include "ComposableCameraTransitionTableDataAsset.generated.h"
 
 class UComposableCameraTransitionBase;
+class UComposableCameraTransitionDataAsset;
 class UComposableCameraTypeAsset;
 
 /**
  * One entry in the transition routing table.
  *
- * Defines which transition to use when switching from a camera built from
- * SourceTypeAsset to one built from TargetTypeAsset. Both fields are
- * required. The table performs exact-match lookups only. Wildcard /
- * fallback behavior is handled by per-camera ExitTransition and
- * EnterTransition fields on UComposableCameraTypeAsset, which sit
- * below the table in the resolution chain.
+ * Supports exact (Source -> Target) pairs, optional bidirectional matching (Source <-> Target),
+ * explicit wildcard opt-ins (bMatchAnySource / bMatchAnyTarget), and reusable TransitionPreset data assets.
+ * Exact matches always take precedence over wildcard matches.
  */
 USTRUCT(BlueprintType)
 struct COMPOSABLECAMERASYSTEM_API FComposableCameraTransitionTableEntry
 {
 	GENERATED_BODY()
 
-	/** Source camera type asset (required). */
+	/** When true, matches any source camera type (including initial activation with null source). */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition Table")
+	bool bMatchAnySource = false;
+
+	/** Source camera type asset (optional when bMatchAnySource is true or SourceTagQuery is authored). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition Table", meta = (EditCondition = "!bMatchAnySource"))
 	TSoftObjectPtr<UComposableCameraTypeAsset> SourceTypeAsset;
 
-	/** Target camera type asset (required). */
+	/** Optional GameplayTag query matching Source->CameraTags (can be used standalone as a tag wildcard or combined with SourceTypeAsset). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition Table", meta = (EditCondition = "!bMatchAnySource"))
+	FGameplayTagQuery SourceTagQuery;
+
+	/** When true, matches any target camera type. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition Table")
+	bool bMatchAnyTarget = false;
+
+	/** Target camera type asset (optional when bMatchAnyTarget is true or TargetTagQuery is authored). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition Table", meta = (EditCondition = "!bMatchAnyTarget"))
 	TSoftObjectPtr<UComposableCameraTypeAsset> TargetTypeAsset;
 
-	/** Transition to use for this (Source->Target) pair. */
+	/** Optional GameplayTag query matching Target->CameraTags (can be used standalone as a tag wildcard or combined with TargetTypeAsset). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition Table", meta = (EditCondition = "!bMatchAnyTarget"))
+	FGameplayTagQuery TargetTagQuery;
+
+	/** When true, this entry also matches the reverse direction (Target -> Source). */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition Table")
+	bool bBidirectional = false;
+
+	/** Inline transition instance to use (takes priority over TransitionPreset when non-null). */
 	UPROPERTY(EditAnywhere, Instanced, Category = "Transition Table")
 	TObjectPtr<UComposableCameraTransitionBase> Transition;
+
+	/** Optional reusable transition preset asset used when inline Transition is null. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Transition Table")
+	TSoftObjectPtr<UComposableCameraTransitionDataAsset> TransitionPreset;
 
 	/** Computed display string for the array header (e.g. "ThirdPerson -> FirstPerson"). */
 	UPROPERTY(VisibleAnywhere, Transient, Category = "Transition Table")
@@ -47,6 +70,9 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraTransitionTableEntry
 
 	/** Rebuild DisplayTitle from current Source/Target. */
 	void UpdateDisplayTitle();
+
+	/** Resolve inline Transition or reusable TransitionPreset->Transition. */
+	UComposableCameraTransitionBase* ResolveEntryTransition() const;
 };
 
 /**

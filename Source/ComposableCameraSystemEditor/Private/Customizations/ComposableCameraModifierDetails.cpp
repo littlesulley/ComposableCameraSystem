@@ -161,23 +161,6 @@ void FComposableCameraModifierDetails::GenerateModifierElement(
 			RefreshDetails(LocalWeakUtilities);
 		}));
 
-	// Repair entries authored through the old default inline layout while this
-	// customization was registered on the nested UObject class. That UI wrote
-	// NodeClass but never created NodeTemplate, so runtime application and the
-	// parameter rows had no data source.
-	if (!Modifier->bUseCustomModifierClass && !Modifier->NodeTemplate && Modifier->NodeClass)
-	{
-		UClass* SelectedClass = Modifier->NodeClass.Get();
-		if (SelectedClass
-			&& SelectedClass->IsChildOf(UComposableCameraCameraNodeBase::StaticClass())
-			&& !SelectedClass->HasAnyClassFlags(CLASS_Abstract))
-		{
-			Modifier->NodeTemplate = NewObject<UComposableCameraCameraNodeBase>(
-				Modifier, SelectedClass, NAME_None, RF_Transactional);
-			Modifier->MarkPackageDirty();
-		}
-	}
-
 	// Keep the array element row for index/insert/delete/reorder controls, but
 	// replace its old polymorphic class picker with a compact mode summary.
 	ElementRow.CustomWidget(/* bShowChildren = */ false)
@@ -234,52 +217,28 @@ UComposableCameraModifierBase* FComposableCameraModifierDetails::EnsureWrapperFo
 	const TSharedRef<IPropertyHandle>& ElementHandle,
 	int32 ArrayIndex) const
 {
-	UComposableCameraNodeModifierDataAsset* Asset = ModifierAsset.Get();
-	if (!Asset || !Asset->Modifiers.IsValidIndex(ArrayIndex))
+	// Strictly read-only during CustomizeDetails: legacy wrapper and NodeTemplate
+	// migrations run in UComposableCameraNodeModifierDataAsset::PostLoad / PostEditChangeProperty
+	// and UComposableCameraModifierBase::PostLoad / PostEditChangeProperty so inspecting an
+	// asset never mutates UObjects or marks packages dirty.
+	if (const UComposableCameraNodeModifierDataAsset* Asset = ModifierAsset.Get();
+		Asset && Asset->Modifiers.IsValidIndex(ArrayIndex))
 	{
-		// Multi-object Details cannot safely mutate one shared array slot. Exact
-		// base entries can still use the custom layout; other values retain UE's
-		// default row until edited as a single asset.
-		UObject* ElementObject = nullptr;
-		if (ElementHandle->GetValue(ElementObject) == FPropertyAccess::Success)
-		{
-			UComposableCameraModifierBase* Existing =
-				Cast<UComposableCameraModifierBase>(ElementObject);
-			return Existing
-				&& Existing->GetClass() == UComposableCameraModifierBase::StaticClass()
-				? Existing
-				: nullptr;
-		}
-		return nullptr;
+		UComposableCameraModifierBase* Existing = Asset->Modifiers[ArrayIndex].Get();
+		return (Existing && Existing->GetClass() == UComposableCameraModifierBase::StaticClass())
+			? Existing
+			: nullptr;
 	}
 
-	UComposableCameraModifierBase* Existing = Asset->Modifiers[ArrayIndex].Get();
-	if (Existing && Existing->GetClass() == UComposableCameraModifierBase::StaticClass())
+	UObject* ElementObject = nullptr;
+	if (ElementHandle->GetValue(ElementObject) == FPropertyAccess::Success)
 	{
-		return Existing;
+		UComposableCameraModifierBase* Existing = Cast<UComposableCameraModifierBase>(ElementObject);
+		return (Existing && Existing->GetClass() == UComposableCameraModifierBase::StaticClass())
+			? Existing
+			: nullptr;
 	}
-
-	// IPropertyHandle::SetValue deliberately fails for EditInlineNew object
-	// nodes in UE5.6. Normalize the authoritative asset slot directly instead.
-	Asset->Modify();
-	UComposableCameraModifierBase* Wrapper = NewObject<UComposableCameraModifierBase>(
-		Asset, UComposableCameraModifierBase::StaticClass(), NAME_None, RF_Transactional);
-	if (Existing)
-	{
-		UComposableCameraModifierBase* CustomModifier = DuplicateObject<UComposableCameraModifierBase>(
-			Existing, Wrapper);
-		if (!CustomModifier)
-		{
-			return nullptr;
-		}
-		CustomModifier->SetFlags(RF_Transactional);
-		Wrapper->bUseCustomModifierClass = true;
-		Wrapper->CustomModifier = CustomModifier;
-	}
-
-	Asset->Modifiers[ArrayIndex] = Wrapper;
-	Asset->MarkPackageDirty();
-	return Wrapper;
+	return nullptr;
 }
 
 FText FComposableCameraModifierDetails::GetModeSummary(

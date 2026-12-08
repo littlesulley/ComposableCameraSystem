@@ -40,7 +40,7 @@
 
 namespace
 {
-	constexpr float MeshActionWidth = 125.0f;
+	constexpr float MeshActionWidth = 86.0f;
 	constexpr float MeshActionHeight = 24.0f;
 	const FButtonStyle& GetMeshSaveButtonStyle()
 	{
@@ -82,6 +82,7 @@ namespace
 			{
 				if (Pinned->GetToolMode() == EComposableCameraMeshToolMode::Select) { Heading = LOCTEXT("SelectOptions", "Select Options"); }
 				else if (Pinned->GetToolMode() == EComposableCameraMeshToolMode::Erase) { Heading = LOCTEXT("EraseOptions", "Erase Options"); }
+				else if (Pinned->GetToolMode() == EComposableCameraMeshToolMode::Probe) { Heading = LOCTEXT("ProbeOptions", "Probe Options"); }
 			}
 			IDetailCategoryBuilder& Category = Builder.EditCategory(TEXT("Drawing"), Heading);
 			if (Settings.IsValid() && Settings->GetToolMode() == EComposableCameraMeshToolMode::Select)
@@ -175,6 +176,20 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 		.Padding(8.0f)
 		[
 			SNew(SVerticalBox)
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(0.0f, 0.0f, 0.0f, 4.0f)
+			[
+				SNew(STextBlock)
+				.Text_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode ? Pinned->Mode->GetTargetLevelDisplayText() : FText::GetEmpty();
+				})
+				.ToolTipText(LOCTEXT("TargetLevelTooltip", "Active Level owning the Mesh Camera Layer document. Switching Current Level in the Levels window automatically switches documents."))
+				.Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+				.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+			]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
 			.Padding(0.0f, 0.0f, 0.0f, 4.0f)
@@ -282,11 +297,20 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 			[
 				SNew(STextBlock)
 				.AutoWrapText(true)
-				.Visibility_Lambda([this]() { return Mode && !Mode->GetStatusText().IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed; })
-				.ToolTipText_Lambda([this]() { return Mode ? Mode->GetDocumentInfoText() : FText::GetEmpty(); })
-				.Text_Lambda([this]()
+				.Visibility_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
 				{
-					return Mode ? Mode->GetStatusText() : FText::GetEmpty();
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode && !Pinned->Mode->GetStatusText().IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
+				})
+				.ToolTipText_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode ? Pinned->Mode->GetDocumentInfoText() : FText::GetEmpty();
+				})
+				.Text_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode ? Pinned->Mode->GetStatusText() : FText::GetEmpty();
 				})
 			]
 			+ SVerticalBox::Slot()
@@ -303,17 +327,41 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 						.ForegroundColor(FLinearColor::White)
 						.HAlign(HAlign_Center).VAlign(VAlign_Center)
 						.ContentPadding(FMargin(4.0f, 0.0f))
-						.Text(LOCTEXT("Save", "Save"))
-						.ToolTipText_Lambda([this]()
+						.Text(LOCTEXT("Apply", "Apply"))
+						.ToolTipText(LOCTEXT("ApplyTooltip", "Apply Mesh Camera Layer working data to the Level's StorageActor and mark packages dirty (automatically invoked before Ctrl+S and Play-In-Editor)."))
+						.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
 						{
-							return FText::Format(LOCTEXT("SaveTooltip", "Save mesh camera Layers and coverage to the current Level.\n\n{0}"),
-								Mode ? Mode->GetDocumentInfoText() : FText::GetEmpty());
+							const auto Pinned = WeakToolkit.Pin();
+							return Pinned && Pinned->Mode && Pinned->Mode->IsDirty() && !Pinned->Mode->IsCreatingShapes();
 						})
-						.IsEnabled_Lambda([this]() { return Mode && Mode->IsDirty() && !Mode->IsCreatingShapes(); })
+						.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleApplyClicked)
+					]
+				]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6.0f, 0.0f, 0.0f, 0.0f)
+				[
+					SNew(SBox).WidthOverride(MeshActionWidth).HeightOverride(MeshActionHeight)
+					[
+						SNew(SButton)
+						.ButtonStyle(&GetMeshSaveButtonStyle())
+						.ForegroundColor(FLinearColor::White)
+						.HAlign(HAlign_Center).VAlign(VAlign_Center)
+						.ContentPadding(FMargin(4.0f, 0.0f))
+						.Text(LOCTEXT("Save", "Save"))
+						.ToolTipText_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+						{
+							const auto Pinned = WeakToolkit.Pin();
+							return FText::Format(LOCTEXT("SaveTooltip", "Apply and save mesh camera Layers and coverage to disk.\n\n{0}"),
+								Pinned && Pinned->Mode ? Pinned->Mode->GetDocumentInfoText() : FText::GetEmpty());
+						})
+						.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+						{
+							const auto Pinned = WeakToolkit.Pin();
+							return Pinned && Pinned->Mode && Pinned->Mode->IsDirty() && !Pinned->Mode->IsCreatingShapes();
+						})
 						.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleSaveClicked)
 					]
 				]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(8.0f, 0.0f, 0.0f, 0.0f)
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6.0f, 0.0f, 0.0f, 0.0f)
 				[
 					SNew(SBox).WidthOverride(MeshActionWidth).HeightOverride(MeshActionHeight)
 					[
@@ -324,7 +372,11 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 						.ContentPadding(FMargin(4.0f, 0.0f))
 						.Text(LOCTEXT("Discard", "Discard"))
 						.ToolTipText(LOCTEXT("DiscardTooltip", "Restore mesh camera Layers and coverage to the last successful Save, or the opening document if never saved. Cancel unfinished drawing. Ctrl+Z undoes Discard."))
-						.IsEnabled_Lambda([this]() { return Mode && Mode->CanDiscardWorkingData(); })
+						.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+						{
+							const auto Pinned = WeakToolkit.Pin();
+							return Pinned && Pinned->Mode && Pinned->Mode->CanDiscardWorkingData();
+						})
 						.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleDiscardClicked)
 					]
 				]
@@ -332,14 +384,15 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 		];
 
 	FModeToolkit::Init(InitToolkitHost);
-	GetToolkitCommands()->MapAction(FGenericCommands::Get().Undo, FExecuteAction::CreateLambda([this]()
+	const TWeakPtr<FComposableCameraMeshLayerModeToolkit> WeakToolkit = SharedThis(this);
+	GetToolkitCommands()->MapAction(FGenericCommands::Get().Undo, FExecuteAction::CreateLambda([WeakToolkit]()
 	{
-		if (Mode) { Mode->CancelInteraction(); }
+		if (const auto Pinned = WeakToolkit.Pin(); Pinned && Pinned->Mode) { Pinned->Mode->CancelInteraction(); }
 		if (GEditor) { GEditor->UndoTransaction(); }
 	}));
-	GetToolkitCommands()->MapAction(FGenericCommands::Get().Redo, FExecuteAction::CreateLambda([this]()
+	GetToolkitCommands()->MapAction(FGenericCommands::Get().Redo, FExecuteAction::CreateLambda([WeakToolkit]()
 	{
-		if (Mode) { Mode->CancelInteraction(); }
+		if (const auto Pinned = WeakToolkit.Pin(); Pinned && Pinned->Mode) { Pinned->Mode->CancelInteraction(); }
 		if (GEditor) { GEditor->RedoTransaction(); }
 	}));
 	RefreshLayerItems();
@@ -425,13 +478,15 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildDrawToolMenu()
 
 TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildToolPanel()
 {
+	const TWeakPtr<FComposableCameraMeshLayerModeToolkit> WeakToolkit = SharedThis(this);
 	return SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight()
 		[
 			SNew(SSegmentedControl<EComposableCameraMeshToolMode>)
-			.Value_Lambda([this]()
+			.Value_Lambda([WeakToolkit]()
 			{
-				return Mode && Mode->GetSettings() ? Mode->GetSettings()->GetToolMode() : EComposableCameraMeshToolMode::Draw;
+				const auto Pinned = WeakToolkit.Pin();
+				return Pinned && Pinned->Mode && Pinned->Mode->GetSettings() ? Pinned->Mode->GetSettings()->GetToolMode() : EComposableCameraMeshToolMode::Draw;
 			})
 			.OnValueChanged(this, &FComposableCameraMeshLayerModeToolkit::HandleToolModeChanged)
 			.UniformPadding(FMargin(12.0f, 6.0f))
@@ -444,13 +499,17 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildToolPanel()
 			+ SSegmentedControl<EComposableCameraMeshToolMode>::Slot(EComposableCameraMeshToolMode::Erase)
 				.Text(LOCTEXT("EraseMode", "Erase"))
 				.ToolTip(FComposableCameraMeshLayerEdMode::GetToolInstructions(EComposableCameraMeshDrawTool::Erase))
+			+ SSegmentedControl<EComposableCameraMeshToolMode>::Slot(EComposableCameraMeshToolMode::Probe)
+				.Text(LOCTEXT("ProbeMode", "Probe"))
+				.ToolTip(FComposableCameraMeshLayerEdMode::GetToolInstructions(EComposableCameraMeshDrawTool::Probe))
 		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
 		[
 			SNew(SHorizontalBox)
-			.Visibility_Lambda([this]()
+			.Visibility_Lambda([WeakToolkit]()
 			{
-				return Mode && Mode->GetSettings() && Mode->GetSettings()->GetToolMode() == EComposableCameraMeshToolMode::Draw
+				const auto Pinned = WeakToolkit.Pin();
+				return Pinned && Pinned->Mode && Pinned->Mode->GetSettings() && Pinned->Mode->GetSettings()->GetToolMode() == EComposableCameraMeshToolMode::Draw
 					? EVisibility::Visible : EVisibility::Collapsed;
 			})
 			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
@@ -461,16 +520,18 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildToolPanel()
 			[
 				SNew(SComboButton)
 				.OnGetMenuContent(this, &FComposableCameraMeshLayerModeToolkit::BuildDrawToolMenu)
-				.ToolTipText_Lambda([this]()
+				.ToolTipText_Lambda([WeakToolkit]()
 				{
-					const auto* Settings = Mode ? Mode->GetSettings() : nullptr;
+					const auto Pinned = WeakToolkit.Pin();
+					const auto* Settings = Pinned && Pinned->Mode ? Pinned->Mode->GetSettings() : nullptr;
 					return FComposableCameraMeshLayerEdMode::GetToolInstructions(Settings ? Settings->GetDrawTool() : EComposableCameraMeshDrawTool::Brush);
 				})
 				.ButtonContent()
 				[
-					SNew(STextBlock).Text_Lambda([this]()
+					SNew(STextBlock).Text_Lambda([WeakToolkit]()
 					{
-						const auto* Settings = Mode ? Mode->GetSettings() : nullptr;
+						const auto Pinned = WeakToolkit.Pin();
+						const auto* Settings = Pinned && Pinned->Mode ? Pinned->Mode->GetSettings() : nullptr;
 						return Settings ? StaticEnum<EComposableCameraMeshDrawTool>()->GetDisplayNameTextByValue(static_cast<int64>(Settings->GetDrawTool())) : FText::GetEmpty();
 					})
 				]
@@ -483,14 +544,59 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildToolPanel()
 		+ SVerticalBox::Slot().AutoHeight()
 		[
 			SNew(SVerticalBox)
-			.Visibility_Lambda([this]()
+			.Visibility_Lambda([WeakToolkit]()
 			{
-				return Mode && Mode->GetSettings() && Mode->GetSettings()->GetToolMode() == EComposableCameraMeshToolMode::Select
+				const auto Pinned = WeakToolkit.Pin();
+				return Pinned && Pinned->Mode && Pinned->Mode->GetSettings() && Pinned->Mode->GetSettings()->GetToolMode() == EComposableCameraMeshToolMode::Select
 					? EVisibility::Visible : EVisibility::Collapsed;
 			})
 			+ SVerticalBox::Slot().AutoHeight()
 			[
 				ShapeDetailsView.ToSharedRef()
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f, 0.0f, 0.0f)
+			[
+				SNew(SButton)
+				.HAlign(HAlign_Center)
+				.Text(LOCTEXT("ClearShapeErasures", "Clear Shape Erasures"))
+				.ToolTipText(LOCTEXT("ClearShapeErasuresTip", "Remove all erased cutouts from the selected Shape and restore its full projected floor outline."))
+				.Visibility_Lambda([WeakToolkit]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode && Pinned->Mode->HasSelectedShapeErasures() ? EVisibility::Visible : EVisibility::Collapsed;
+				})
+				.OnClicked_Lambda([WeakToolkit]()
+				{
+					if (const auto Pinned = WeakToolkit.Pin(); Pinned && Pinned->Mode)
+					{
+						Pinned->Mode->ClearSelectedShapeErasures();
+					}
+					return FReply::Handled();
+				})
+			]
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
+		[
+			SNew(SBorder)
+			.BorderImage(FAppStyle::GetBrush("DetailsView.CategoryTop"))
+			.Padding(8.0f)
+			.Visibility_Lambda([WeakToolkit]()
+			{
+				const auto Pinned = WeakToolkit.Pin();
+				return Pinned && Pinned->Mode && Pinned->Mode->GetSettings()
+					&& Pinned->Mode->GetSettings()->GetToolMode() == EComposableCameraMeshToolMode::Probe
+					? EVisibility::Visible
+					: EVisibility::Collapsed;
+			})
+			[
+				SNew(STextBlock)
+				.AutoWrapText(true)
+				.Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+				.Text_Lambda([WeakToolkit]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode ? Pinned->Mode->GetProbeDiagnosticText() : FText::GetEmpty();
+				})
 			]
 		];
 }
@@ -741,6 +847,15 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleMoveLayerClicked(int32 Direc
 	{
 		Settings->MoveActiveLayer(Direction);
 		RefreshLayerItems();
+	}
+	return FReply::Handled();
+}
+
+FReply FComposableCameraMeshLayerModeToolkit::HandleApplyClicked()
+{
+	if (Mode)
+	{
+		Mode->ApplyWorkingDataToLevel();
 	}
 	return FReply::Handled();
 }

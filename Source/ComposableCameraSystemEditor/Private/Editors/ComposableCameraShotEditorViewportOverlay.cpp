@@ -790,16 +790,17 @@ void FComposableCameraShotEditorViewportClient::DrawHandles(FViewport& InViewpor
 						&& ActiveDragHandleType == HandleType
 						&& ActiveDragZoneIsSoft == bSoft
 						&& ActiveDragZoneEdgeIndex == Edge;
+					FVector2D A, B;
+					switch (Edge)
+					{
+					case 0: A = FVector2D(Rect.Min.X, Rect.Min.Y); B = FVector2D(Rect.Min.X, Rect.Max.Y); break;
+					case 1: A = FVector2D(Rect.Max.X, Rect.Min.Y); B = FVector2D(Rect.Max.X, Rect.Max.Y); break;
+					case 2: A = FVector2D(Rect.Min.X, Rect.Min.Y); B = FVector2D(Rect.Max.X, Rect.Min.Y); break;
+					case 3: A = FVector2D(Rect.Min.X, Rect.Max.Y); B = FVector2D(Rect.Max.X, Rect.Max.Y); break;
+					}
+
 					if (bHoveredHere || bDraggingHere)
 					{
-						FVector2D A, B;
-						switch (Edge)
-						{
-						case 0: A = FVector2D(Rect.Min.X, Rect.Min.Y); B = FVector2D(Rect.Min.X, Rect.Max.Y); break;
-						case 1: A = FVector2D(Rect.Max.X, Rect.Min.Y); B = FVector2D(Rect.Max.X, Rect.Max.Y); break;
-						case 2: A = FVector2D(Rect.Min.X, Rect.Min.Y); B = FVector2D(Rect.Max.X, Rect.Min.Y); break;
-						case 3: A = FVector2D(Rect.Min.X, Rect.Max.Y); B = FVector2D(Rect.Max.X, Rect.Max.Y); break;
-						}
 						FCanvasLineItem Highlight(A, B);
 						Highlight.SetColor(kZoneEdgeHighlightColor);
 						Highlight.LineThickness = kZoneEdgeHighlightThickness;
@@ -845,6 +846,14 @@ void FComposableCameraShotEditorViewportClient::DrawHandles(FViewport& InViewpor
 							Label.EnableShadow(FLinearColor::Black);
 							Canvas.DrawItem(Label);
 						}
+					}
+					else if ((B - A).SizeSquared() > 1.f)
+					{
+						// Subtle 1px resting hairline so grab-targets remain visible even when DeadZone == SoftZone.
+						FCanvasLineItem Hairline(A, B);
+						Hairline.SetColor(FLinearColor(SoftFill.R, SoftFill.G, SoftFill.B, bSoft ? 0.22f : 0.38f));
+						Hairline.LineThickness = 1.0f;
+						Canvas.DrawItem(Hairline);
 					}
 				}
 			};

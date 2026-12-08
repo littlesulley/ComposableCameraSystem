@@ -290,9 +290,10 @@ TSharedRef<SWidget> SComposableCameraGraphNode::BuildRuntimeDebugCard(bool bShow
 				.ButtonStyle(FAppStyle::Get(), TEXT("SimpleButton"))
 				.ContentPadding(3.f)
 				.ToolTipText(LOCTEXT("RuntimeTooltipPinAction", "Pin debug window"))
-				.Visibility_Lambda([this, bShowPinAction]()
+				.Visibility_Lambda([WeakSelf = TWeakPtr<SComposableCameraGraphNode>(SharedThis(this)), bShowPinAction]()
 				{
-					return bShowPinAction && !PinnedRuntimeDebugWindow.IsValid()
+					const TSharedPtr<SComposableCameraGraphNode> Self = WeakSelf.Pin();
+					return Self.IsValid() && bShowPinAction && !Self->PinnedRuntimeDebugWindow.IsValid()
 						? EVisibility::Visible
 						: EVisibility::Collapsed;
 				})

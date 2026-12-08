@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceTypes.h"
 #include "Templates/Function.h"
+#include <atomic>
 
 struct FComposableCameraMeshSurfaceAuthoringData;
 struct FComposableCameraMeshAuthoredShape;
@@ -154,6 +155,12 @@ namespace UE::ComposableCamera::MeshEditor
 		const FComposableCameraMeshEraseStamp& Stamp, bool bRememberForShapes = true,
 		FEraseGeometryStats* OutStats = nullptr, FBox2D* OutChangedBounds = nullptr,
 		FMeshLayerAuthoringIndex* SourceIndex = nullptr);
+
+	/** Replays retained Shape.Erasures onto rebuilt Shape geometry while pruning stamps superseded by a later enclosing stamp or disjoint from the rebuilt Shape. Returns false only if cancelled via AliveFlag. */
+	bool ReplayAndPruneShapeErasures(
+		FComposableCameraMeshAuthoredShape& InOutShape,
+		FComposableCameraMeshSurfaceAuthoringData& InOutGeometry,
+		const std::atomic<bool>* AliveFlag = nullptr);
 
 	/** Authoring work only. Project returns output-frame coordinates; error tolerance uses those units. Failures preserve OutData. */
 	EShapeBuildResult BuildProjectedShape(

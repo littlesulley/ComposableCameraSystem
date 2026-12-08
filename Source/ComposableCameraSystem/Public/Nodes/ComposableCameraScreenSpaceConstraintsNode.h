@@ -20,6 +20,7 @@ public:
 	UComposableCameraScreenSpaceConstraintsNode() { PaletteCategory = TEXT("Framing"); }
 
 public:
+	virtual void OnInitialize_Implementation() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -74,5 +75,7 @@ private:
 	FRotator EnsureWithinBoundsRotation(const FVector& Pivot, const FComposableCameraPose& CurrentPose, float AspectRatio, float DegTanHalfHor);
 	std::pair<float, float> GetTanHalfHORAndAspectRatio(const FComposableCameraPose& OutCameraPose);
 
-	FVector GetCurrentPivot() const;
+	bool TryResolveCurrentPivot(FVector& OutPivot) const;
+	FVector LastValidPivotPosition { FVector::ZeroVector };
+	bool bHasValidPivotPosition { false };
 };

@@ -61,11 +61,9 @@ namespace
 			if (Handle->GetValueData(RawData) == FPropertyAccess::Success && RawData)
 			{
 				FSoftObjectPtr* SoftPtr = static_cast<FSoftObjectPtr*>(RawData);
+				// Never call LoadSynchronous() on level AActor soft references inside CustomizeChildren:
+				// inspecting an asset that references an unloaded .umap would stall the editor loading the level.
 				ResolvedObject = SoftPtr->Get();
-				if (!ResolvedObject && !SoftPtr->IsNull())
-				{
-					ResolvedObject = SoftPtr->LoadSynchronous();
-				}
 				UE_LOG(LogComposableCameraSystemEditor, Verbose,
 					TEXT("[BonePicker] %s soft-ptr fallback: path='%s' resolved=%s"),
 					DebugLabel,

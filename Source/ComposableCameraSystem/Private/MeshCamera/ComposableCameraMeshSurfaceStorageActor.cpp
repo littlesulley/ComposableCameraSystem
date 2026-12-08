@@ -6,6 +6,34 @@
 #include "Engine/World.h"
 #include "MeshCamera/ComposableCameraMeshWorldSubsystem.h"
 
+namespace
+{
+	struct FQuantizedTriKey
+	{
+		int32 LayerIndex = 0;
+		FIntVector C0 = FIntVector::ZeroValue;
+		FIntVector C1 = FIntVector::ZeroValue;
+		FIntVector C2 = FIntVector::ZeroValue;
+
+		bool operator==(const FQuantizedTriKey& Other) const
+		{
+			return LayerIndex == Other.LayerIndex && C0 == Other.C0 && C1 == Other.C1 && C2 == Other.C2;
+		}
+	};
+
+	uint32 GetTypeHash(const FQuantizedTriKey& Key)
+	{
+		auto HashIntVec = [](const FIntVector& V) -> uint32
+		{
+			return HashCombineFast(HashCombineFast(::GetTypeHash(V.X), ::GetTypeHash(V.Y)), ::GetTypeHash(V.Z));
+		};
+		uint32 H = ::GetTypeHash(Key.LayerIndex);
+		H = HashCombineFast(H, HashIntVec(Key.C0));
+		H = HashCombineFast(H, HashIntVec(Key.C1));
+		return HashCombineFast(H, HashIntVec(Key.C2));
+	}
+}
+
 AComposableCameraMeshSurfaceStorageActor::AComposableCameraMeshSurfaceStorageActor()
 {
 	PrimaryActorTick.bCanEverTick = false;
@@ -129,6 +157,7 @@ bool AComposableCameraMeshSurfaceStorageActor::QueryLayers(
 		Result.LayerId = Layer.LayerId;
 		Result.LayerName = Layer.Name;
 		Result.LayerOrder = LayerIndex;
+		Result.Priority = Layer.Priority;
 		Result.Profile = Layer.Profile;
 		Result.SurfacePosition = WorldSurfacePosition;
 		Result.VerticalDistance = FVector::Distance(WorldPosition, WorldSurfacePosition);
@@ -195,6 +224,22 @@ void AComposableCameraMeshSurfaceStorageActor::RebuildRuntimeData()
 	RuntimeData.TriangleLayerIndices.Reserve(TriangleCount);
 	TArray<int32> VertexRemap; VertexRemap.Init(INDEX_NONE, AuthoringData.Vertices.Num());
 
+	auto QuantizeCorner = [](const FVector3f& V) -> FIntVector
+	{
+		return FIntVector(
+			FMath::RoundToInt(V.X * 2.0f),
+			FMath::RoundToInt(V.Y * 2.0f),
+			FMath::RoundToInt(V.Z * 2.0f));
+	};
+	auto LessCorner = [](const FIntVector& A, const FIntVector& B) -> bool
+	{
+		if (A.X != B.X) return A.X < B.X;
+		if (A.Y != B.Y) return A.Y < B.Y;
+		return A.Z < B.Z;
+	};
+	TSet<FQuantizedTriKey> SeenLayerTriangles;
+	SeenLayerTriangles.Reserve(TriangleCount);
+
 	for (int32 TriangleIndex = 0; TriangleIndex < TriangleCount; ++TriangleIndex)
 	{
 		const int32* LayerIndex = LayerIndicesById.Find(AuthoringData.TriangleLayerIds[TriangleIndex]);
@@ -210,6 +255,28 @@ void AComposableCameraMeshSurfaceStorageActor::RebuildRuntimeData()
 		if (!AuthoringData.Vertices.IsValidIndex(SourceIndex0)
 			|| !AuthoringData.Vertices.IsValidIndex(SourceIndex1)
 			|| !AuthoringData.Vertices.IsValidIndex(SourceIndex2))
+		{
+			continue;
+		}
+
+		const FVector3f& V0 = AuthoringData.Vertices[SourceIndex0];
+		const FVector3f& V1 = AuthoringData.Vertices[SourceIndex1];
+		const FVector3f& V2 = AuthoringData.Vertices[SourceIndex2];
+		if (FVector3f::CrossProduct(V1 - V0, V2 - V0).SizeSquared() <= 1e-6f)
+		{
+			continue;
+		}
+
+		// Deduplicate overlapping identical/near-identical triangles within the same Layer
+		// (e.g. repeated brush strokes over the same region) while keeping AuthoringData lossless.
+		FIntVector Corners[3] = { QuantizeCorner(V0), QuantizeCorner(V1), QuantizeCorner(V2) };
+		if (LessCorner(Corners[1], Corners[0])) { Swap(Corners[0], Corners[1]); }
+		if (LessCorner(Corners[2], Corners[1])) { Swap(Corners[1], Corners[2]); }
+		if (LessCorner(Corners[1], Corners[0])) { Swap(Corners[0], Corners[1]); }
+		const FQuantizedTriKey TriKey{ *LayerIndex, Corners[0], Corners[1], Corners[2] };
+		bool bAlreadyInSet = false;
+		SeenLayerTriangles.Add(TriKey, &bAlreadyInSet);
+		if (bAlreadyInSet)
 		{
 			continue;
 		}

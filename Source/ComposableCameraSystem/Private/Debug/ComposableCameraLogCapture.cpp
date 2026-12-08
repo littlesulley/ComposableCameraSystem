@@ -44,30 +44,30 @@ void FComposableCameraLogCapture::Serialize(const TCHAR* V, ELogVerbosity::Type 
 		return;
 	}
 
-	FComposableCameraLogEntry Entry;
-	Entry.CategoryName = Category;
-	Entry.Verbosity    = EffectiveVerbosity;
-	Entry.Message      = V ? FString(V) : FString();
-	Entry.Timestamp    = FPlatformTime::Seconds();
+	const TCHAR* SafeMessage = V ? V : TEXT("");
+	const double NowSeconds  = FPlatformTime::Seconds();
 
 	FScopeLock Lock(&BufferCS);
 
-	// Dedupe: identical (Category, Verbosity, Message) triples collapse
-	// into the existing entry. Refresh its timestamp + bump repeat
-	// counter, keep its position. Linear scan is O(N) with N <= 16;
-	// we only reach here AFTER verbosity + category filters, so the
-	// path is cold in steady state.
+	// Dedupe before FString allocation: identical (Category, Verbosity, Message)
+	// triples collapse into the existing entry with zero heap allocation.
 	for (FComposableCameraLogEntry& Existing : RingBuffer)
 	{
-		if (Existing.Verbosity    == Entry.Verbosity
-		 && Existing.CategoryName == Entry.CategoryName
-		 && Existing.Message      == Entry.Message)
+		if (Existing.Verbosity    == EffectiveVerbosity
+		 && Existing.CategoryName == Category
+		 && Existing.Message.Equals(SafeMessage, ESearchCase::CaseSensitive))
 		{
-			Existing.Timestamp = Entry.Timestamp;
+			Existing.Timestamp = NowSeconds;
 			++Existing.RepeatCount;
 			return;
 		}
 	}
+
+	FComposableCameraLogEntry Entry;
+	Entry.CategoryName = Category;
+	Entry.Verbosity    = EffectiveVerbosity;
+	Entry.Message      = FString(SafeMessage);
+	Entry.Timestamp    = NowSeconds;
 
 	if (RingBuffer.Num() >= MaxCapturedEntries)
 	{

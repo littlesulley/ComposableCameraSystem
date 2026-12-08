@@ -3,10 +3,29 @@
 #include "MeshCamera/ComposableCameraMeshSurfaceTypes.h"
 
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "Serialization/CustomVersion.h"
 #include <algorithm>
 
 namespace
 {
+	struct FComposableCameraMeshPreviewCustomVersion
+	{
+		enum Type
+		{
+			BeforeCustomVersionWasAdded = 0,
+			CompactBinaryPreview = 1,
+			VersionPlusOne,
+			LatestVersion = VersionPlusOne - 1
+		};
+
+		static const FGuid GUID;
+	};
+
+	const FGuid FComposableCameraMeshPreviewCustomVersion::GUID(0x7C9E2A41, 0x5B384F1D, 0x92A0C6E3, 0x18F4D57B);
+	FCustomVersionRegistration GRegisterComposableCameraMeshPreviewCustomVersion(
+		FComposableCameraMeshPreviewCustomVersion::GUID,
+		FComposableCameraMeshPreviewCustomVersion::LatestVersion,
+		TEXT("ComposableCameraMeshPreviewVer"));
 	bool MeshSurfaceRayIntersectsBounds(const FVector& Origin, const FVector& Direction,
 		const FBox& Bounds, double MaxDistance)
 	{
@@ -273,64 +292,226 @@ bool FComposableCameraMeshSurfaceRuntimeData::QueryLocalRayLayers(
 			OutDistance) && OutDistance <= MaxDistance;
 	};
 
-	VisitTriangles([&]() { return BestDistance; }, [&](int32 TriangleIndex)
-	{
-		double Distance = 0.0;
-		if (GetTriangleHit(TriangleIndex, Distance) && (!bFound || Distance < BestDistance))
+	// Single-pass BVH traversal: collect each enabled Layer's nearest hit while
+	// monotonically tightening the pruning bound to Min(MaxDistance, BestDistance + SameSurfaceTolerance).
+	// Since FinalBestDistance <= CurrentBestDistance, no valid hit within SameSurfaceTolerance
+	// of FinalBestDistance can ever exceed CurrentBestDistance + SameSurfaceTolerance.
+	TArray<TPair<int32, double>, TInlineAllocator<16>> LayerHits;
+	VisitTriangles(
+		[&]() { return bFound ? FMath::Min(MaxDistance, BestDistance + SameSurfaceTolerance) : MaxDistance; },
+		[&](int32 TriangleIndex)
 		{
-			bFound = true;
-			BestDistance = Distance;
-		}
-	});
+			const int32 LayerIndex = TriangleLayerIndices[TriangleIndex];
+			double Distance = 0.0;
+			if (!GetTriangleHit(TriangleIndex, Distance))
+			{
+				return;
+			}
+			if (!bFound || Distance < BestDistance)
+			{
+				bFound = true;
+				BestDistance = Distance;
+			}
+			if (auto* Hit = LayerHits.FindByPredicate([LayerIndex](const auto& Candidate)
+				{ return Candidate.Key == LayerIndex; }))
+			{
+				Hit->Value = FMath::Min(Hit->Value, Distance);
+			}
+			else
+			{
+				LayerHits.Emplace(LayerIndex, Distance);
+			}
+		});
 
 	if (!bFound)
 	{
 		return false;
 	}
 
-	TArray<TPair<int32, double>, TInlineAllocator<16>> LayerHits;
-	VisitTriangles([&]() { return FMath::Min(MaxDistance, BestDistance + SameSurfaceTolerance); },
-		[&](int32 TriangleIndex)
+	LayerHits.RemoveAllSwap([&](const TPair<int32, double>& Hit)
 	{
-		const int32 LayerIndex = TriangleLayerIndices[TriangleIndex];
-		if (!Layers.IsValidIndex(LayerIndex) || !Layers[LayerIndex].bEnabled
-			|| (!OutLayerRayDistances && OutLayerIndices.Contains(LayerIndex)))
-		{
-			return;
-		}
-		double Distance = 0.0;
-		if (GetTriangleHit(TriangleIndex, Distance)
-			&& FMath::Abs(Distance - BestDistance) <= SameSurfaceTolerance)
-		{
-			if (OutLayerRayDistances)
-			{
-				// BVH visitation order does not imply the nearest hit within a Layer.
-				if (auto* Hit = LayerHits.FindByPredicate([LayerIndex](const auto& Candidate)
-					{ return Candidate.Key == LayerIndex; }))
-				{
-					Hit->Value = FMath::Min(Hit->Value, Distance);
-				}
-				else LayerHits.Emplace(LayerIndex, Distance);
-			}
-			else OutLayerIndices.Add(LayerIndex);
-		}
-	});
-	if (OutLayerRayDistances)
-	{
-		LayerHits.Sort([](const auto& A, const auto& B) { return A.Key < B.Key; });
-		for (const auto& Hit : LayerHits)
-		{
-			OutLayerIndices.Add(Hit.Key);
-			OutLayerRayDistances->Add(Hit.Value);
-		}
-	}
-	else OutLayerIndices.Sort();
-	if (OutLayerIndices.IsEmpty())
+		return FMath::Abs(Hit.Value - BestDistance) > SameSurfaceTolerance;
+	}, EAllowShrinking::No);
+
+	if (LayerHits.IsEmpty())
 	{
 		return false;
 	}
 
+	LayerHits.Sort([](const auto& A, const auto& B) { return A.Key < B.Key; });
+	for (const auto& Hit : LayerHits)
+	{
+		OutLayerIndices.Add(Hit.Key);
+		if (OutLayerRayDistances)
+		{
+			OutLayerRayDistances->Add(Hit.Value);
+		}
+	}
+
 	OutRayDistance = BestDistance;
 	OutLocalSurfacePosition = LocalOrigin + Direction * BestDistance;
+	return true;
+}
+
+bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
+{
+	Ar.UsingCustomVersion(FComposableCameraMeshPreviewCustomVersion::GUID);
+
+	// Struct carries zero UObject references; short-circuit GC/reference collectors.
+	if (Ar.IsObjectReferenceCollector() || Ar.IsModifyingWeakAndStrongReferences())
+	{
+		return true;
+	}
+
+	// Text formats and legacy persistent .umap packages saved before CompactBinaryPreview
+	// fall back to standard tagged property serialization.
+	if (Ar.IsTextFormat()
+		|| (Ar.IsLoading()
+			&& Ar.IsPersistent()
+			&& Ar.CustomVer(FComposableCameraMeshPreviewCustomVersion::GUID) < FComposableCameraMeshPreviewCustomVersion::CompactBinaryPreview))
+	{
+		return false;
+	}
+
+	constexpr uint32 PreviewBinaryMagic = 0x43435350u; // 'CCSP'
+	constexpr int32 PreviewStreamVersion = 1;
+	constexpr int32 MaxSaneCellCount = 16 * 1024 * 1024;
+	constexpr int32 MaxSanePatchCount = 65536;
+	constexpr int32 MaxSaneVertexCount = 65536;
+
+	uint32 Magic = PreviewBinaryMagic;
+	int32 StreamVersion = PreviewStreamVersion;
+	Ar << Magic;
+	Ar << StreamVersion;
+	if (Ar.IsLoading() && (Magic != PreviewBinaryMagic || StreamVersion != PreviewStreamVersion))
+	{
+		Ar.SetError();
+		return true;
+	}
+
+	Ar << Version;
+	Ar << CellSize;
+	Ar << Bounds.Min;
+	Ar << Bounds.Max;
+	uint8 BoundsValid = Bounds.bIsValid ? 1u : 0u;
+	Ar << BoundsValid;
+	if (Ar.IsLoading())
+	{
+		Bounds.bIsValid = (BoundsValid != 0u);
+	}
+
+	if (Ar.IsSaving())
+	{
+		TArray<FGuid> LayerPalette;
+		TMap<FGuid, int32> PaletteMap;
+		auto InternGuid = [&LayerPalette, &PaletteMap](const FGuid& Id) -> int32
+		{
+			if (!Id.IsValid())
+			{
+				return INDEX_NONE;
+			}
+			if (const int32* Existing = PaletteMap.Find(Id))
+			{
+				return *Existing;
+			}
+			const int32 NewIdx = LayerPalette.Add(Id);
+			PaletteMap.Add(Id, NewIdx);
+			return NewIdx;
+		};
+
+		for (const FComposableCameraMeshPreviewCell& Cell : Cells)
+		{
+			InternGuid(Cell.LayerId);
+			for (const FComposableCameraMeshPreviewPatch& Patch : Cell.Patches)
+			{
+				InternGuid(Patch.LayerId);
+			}
+		}
+
+		Ar << LayerPalette;
+		int32 CellCount = Cells.Num();
+		Ar << CellCount;
+		for (FComposableCameraMeshPreviewCell& Cell : Cells)
+		{
+			Ar << Cell.Position;
+			Ar << Cell.Normal;
+			int32 CellLayerIdx = Cell.LayerId.IsValid() ? PaletteMap.FindChecked(Cell.LayerId) : INDEX_NONE;
+			Ar << CellLayerIdx;
+			uint8 FullCov = Cell.bFullCoverage ? 1u : 0u;
+			Ar << FullCov;
+
+			int32 PatchCount = Cell.Patches.Num();
+			Ar << PatchCount;
+			for (FComposableCameraMeshPreviewPatch& Patch : Cell.Patches)
+			{
+				int32 PatchLayerIdx = Patch.LayerId.IsValid() ? PaletteMap.FindChecked(Patch.LayerId) : INDEX_NONE;
+				Ar << PatchLayerIdx;
+				Ar << Patch.Normal;
+				Ar << Patch.Vertices;
+			}
+		}
+	}
+	else if (Ar.IsLoading())
+	{
+		TArray<FGuid> LayerPalette;
+		Ar << LayerPalette;
+
+		int32 CellCount = 0;
+		Ar << CellCount;
+		if (CellCount < 0 || CellCount > MaxSaneCellCount || Ar.IsError())
+		{
+			Cells.Reset();
+			Ar.SetError();
+			return true;
+		}
+
+		Cells.Reset(CellCount);
+		Cells.SetNum(CellCount);
+		for (int32 CellIdx = 0; CellIdx < CellCount; ++CellIdx)
+		{
+			FComposableCameraMeshPreviewCell& Cell = Cells[CellIdx];
+			Ar << Cell.Position;
+			Ar << Cell.Normal;
+			int32 CellLayerIdx = INDEX_NONE;
+			Ar << CellLayerIdx;
+			Cell.LayerId = LayerPalette.IsValidIndex(CellLayerIdx) ? LayerPalette[CellLayerIdx] : FGuid();
+			uint8 FullCov = 0u;
+			Ar << FullCov;
+			Cell.bFullCoverage = (FullCov != 0u);
+
+			int32 PatchCount = 0;
+			Ar << PatchCount;
+			if (PatchCount < 0 || PatchCount > MaxSanePatchCount || Ar.IsError())
+			{
+				Cells.Reset();
+				Ar.SetError();
+				return true;
+			}
+
+			Cell.Patches.SetNum(PatchCount);
+			for (int32 PatchIdx = 0; PatchIdx < PatchCount; ++PatchIdx)
+			{
+				FComposableCameraMeshPreviewPatch& Patch = Cell.Patches[PatchIdx];
+				int32 PatchLayerIdx = INDEX_NONE;
+				Ar << PatchLayerIdx;
+				Patch.LayerId = LayerPalette.IsValidIndex(PatchLayerIdx) ? LayerPalette[PatchLayerIdx] : FGuid();
+				Ar << Patch.Normal;
+				int32 VertCount = 0;
+				Ar << VertCount;
+				if (VertCount < 0 || VertCount > MaxSaneVertexCount || Ar.IsError())
+				{
+					Cells.Reset();
+					Ar.SetError();
+					return true;
+				}
+				Patch.Vertices.SetNumUninitialized(VertCount);
+				for (int32 VIdx = 0; VIdx < VertCount; ++VIdx)
+				{
+					Ar << Patch.Vertices[VIdx];
+				}
+			}
+		}
+	}
+
 	return true;
 }

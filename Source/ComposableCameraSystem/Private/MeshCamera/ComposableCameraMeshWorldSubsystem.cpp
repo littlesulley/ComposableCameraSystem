@@ -24,6 +24,7 @@
 #include "Patches/ComposableCameraPatchManager.h"
 #include "Actions/ComposableCameraActionBase.h"
 #include "UObject/GCObject.h"
+#include "UObject/Package.h"
 
 #if !UE_BUILD_SHIPPING
 #include "ComposableCameraSystemModule.h"
@@ -72,9 +73,9 @@ namespace
 		for (const auto& Storage : Registered) { if (Storage.IsValid()) ++LiveRegistered; }
 		const UPrimitiveComponent* Component = GroundHit.GetComponent();
 		UE_LOG(LogComposableCameraSystem, Display,
-			TEXT("Mesh Layer Query: Reason=%s World=%s Ground=%s Blocking=%d Penetrating=%d Component=%s Tolerance=%.3f Registered=%d Matches=%d"),
+			TEXT("Mesh Layer Query: Reason=%s World=%s Ground=%s Blocking=%d Penetrating=%d Component=%s Tolerance=%.3f ExitTolerance=%.3f XYMargin=%.3f Registered=%d Matches=%d"),
 			Reason, *GetPathNameSafe(World), *GroundHit.ImpactPoint.ToString(), GroundHit.bBlockingHit,
-			GroundHit.bStartPenetrating, *GetPathNameSafe(Component), Params.SurfaceTolerance, LiveRegistered, Results.Num());
+			GroundHit.bStartPenetrating, *GetPathNameSafe(Component), Params.SurfaceTolerance, Params.ExitSurfaceTolerance, Params.XYHysteresisMargin, LiveRegistered, Results.Num());
 		if (!World || World->bIsTearingDown || GroundHit.ImpactPoint.ContainsNaN()) return;
 		// Debug-only discovery never registers or rebuilds a document. The wide
 		// sample explains rejected heights; it must not change actual membership.
@@ -107,7 +108,7 @@ namespace
 #endif
 
 	void GetMeshProfileAssetPaths(const UComposableCameraMeshProfile* Profile,
-		TArray<const FSoftObjectPath*, TInlineAllocator<2>>& OutPaths)
+		TArray<const FSoftObjectPath*, TInlineAllocator<3>>& OutPaths)
 	{
 		if (!Profile || Profile->NeedsTypeSelection()) return;
 		auto AddPath = [&OutPaths](const FSoftObjectPath& Path)
@@ -120,6 +121,7 @@ namespace
 		case EComposableCameraMeshProfileType::CameraType:
 			AddPath(Profile->Camera.CameraType.ToSoftObjectPath());
 			AddPath(Profile->Camera.TransitionOverride.ToSoftObjectPath());
+			AddPath(Profile->Camera.ExitTransitionOverride.ToSoftObjectPath());
 			break;
 		case EComposableCameraMeshProfileType::Action:
 			AddPath(Profile->Action.ActionAsset.ToSoftObjectPath());
@@ -296,7 +298,7 @@ UComposableCameraMeshWorldSubsystem::EnsureProfilePreload(UComposableCameraMeshP
 	}
 	// Borrow path references while polling, so even a subobject path's FString
 	// is copied only on configuration edges, never on each pending frame.
-	TArray<const FSoftObjectPath*, TInlineAllocator<2>> Paths;
+	TArray<const FSoftObjectPath*, TInlineAllocator<3>> Paths;
 	GetMeshProfileAssetPaths(Profile, Paths);
 	bool bPathsChanged = Preload->AssetPaths.Num() != Paths.Num();
 	for (int32 Index = 0; !bPathsChanged && Index < Paths.Num(); ++Index)
@@ -407,6 +409,15 @@ bool UComposableCameraMeshWorldSubsystem::QueryMeshLayersInline(
 	const FComposableCameraMeshGroundQueryParams& QueryParams,
 	FComposableCameraMeshLayerQueryResults& OutResults) const
 {
+	return QueryMeshLayersWithHysteresis(GroundHit, QueryParams, nullptr, OutResults);
+}
+
+bool UComposableCameraMeshWorldSubsystem::QueryMeshLayersWithHysteresis(
+	const FHitResult& GroundHit,
+	const FComposableCameraMeshGroundQueryParams& QueryParams,
+	const FPlayerLayerState* ExistingState,
+	FComposableCameraMeshLayerQueryResults& OutResults) const
+{
 	OutResults.Reset();
 	UWorld* World = GetWorld();
 #if !UE_BUILD_SHIPPING
@@ -428,14 +439,20 @@ bool UComposableCameraMeshWorldSubsystem::QueryMeshLayersInline(
 		return Finish(TEXT("GroundComponentUnavailable"));
 	if (Component->GetWorld() != World) return Finish(TEXT("GroundWorldMismatch"));
 	if (GroundHit.ImpactPoint.ContainsNaN()
-		|| !FMath::IsFinite(QueryParams.SurfaceTolerance) || QueryParams.SurfaceTolerance < 0.0)
+		|| !FMath::IsFinite(QueryParams.SurfaceTolerance) || QueryParams.SurfaceTolerance < 0.0
+		|| !FMath::IsFinite(QueryParams.ExitSurfaceTolerance) || QueryParams.ExitSurfaceTolerance < 0.0
+		|| !FMath::IsFinite(QueryParams.XYHysteresisMargin) || QueryParams.XYHysteresisMargin < 0.0)
 		return Finish(TEXT("InvalidNumericInput"));
+
+	const double EffectiveExitTolerance = (ExistingState && !ExistingState->ActiveLayers.IsEmpty())
+		? FMath::Max(QueryParams.SurfaceTolerance, QueryParams.ExitSurfaceTolerance)
+		: QueryParams.SurfaceTolerance;
 
 	// The business-provided ground fixes XY and the only admissible height band.
 	// No scene trace, Pawn lookup or search below this band can choose another floor.
-	const double RayLength = 2.0 * QueryParams.SurfaceTolerance;
-	const FVector RayOrigin = GroundHit.ImpactPoint + FVector::UpVector * QueryParams.SurfaceTolerance;
-	const FVector RayEnd = GroundHit.ImpactPoint - FVector::UpVector * QueryParams.SurfaceTolerance;
+	const double RayLength = 2.0 * EffectiveExitTolerance;
+	const FVector RayOrigin = GroundHit.ImpactPoint + FVector::UpVector * EffectiveExitTolerance;
+	const FVector RayEnd = GroundHit.ImpactPoint - FVector::UpVector * EffectiveExitTolerance;
 	if (!FMath::IsFinite(RayLength) || RayOrigin.ContainsNaN() || RayEnd.ContainsNaN())
 		return Finish(TEXT("InvalidNumericInput"));
 	bool bHasStorage = false;
@@ -451,7 +468,14 @@ bool UComposableCameraMeshWorldSubsystem::QueryMeshLayersInline(
 		for (auto& Candidate : Candidates)
 		{
 			const double HeightDelta = Candidate.SurfacePosition.Z - GroundHit.ImpactPoint.Z;
-			if (!FMath::IsFinite(HeightDelta) || FMath::Abs(HeightDelta) > QueryParams.SurfaceTolerance) continue;
+			const bool bAlreadyActiveLayer = ExistingState && ExistingState->ActiveLayers.ContainsByPredicate(
+				[&Candidate](const FActiveLayerState& Active)
+				{
+					return Active.StorageActor.Get() == Candidate.StorageActor.Get()
+						&& Active.LayerId == Candidate.LayerId;
+				});
+			const double AllowedTolerance = bAlreadyActiveLayer ? EffectiveExitTolerance : QueryParams.SurfaceTolerance;
+			if (!FMath::IsFinite(HeightDelta) || FMath::Abs(HeightDelta) > AllowedTolerance) continue;
 			Candidate.VerticalDistance = FMath::Abs(HeightDelta);
 			if (!OutResults.ContainsByPredicate([&Candidate](const auto& Existing)
 			{
@@ -459,10 +483,74 @@ bool UComposableCameraMeshWorldSubsystem::QueryMeshLayersInline(
 			})) OutResults.Add(Candidate);
 		}
 	}
+
+	if (ExistingState && !ExistingState->ActiveLayers.IsEmpty() && QueryParams.XYHysteresisMargin > 0.0)
+	{
+		static constexpr double InvSqrt2 = 0.7071067811865475244;
+		static constexpr double UnitRingDirections[8][2] =
+		{
+			{  1.0,      0.0     },
+			{ -1.0,      0.0     },
+			{  0.0,      1.0     },
+			{  0.0,     -1.0     },
+			{  InvSqrt2,  InvSqrt2 },
+			{  InvSqrt2, -InvSqrt2 },
+			{ -InvSqrt2,  InvSqrt2 },
+			{ -InvSqrt2, -InvSqrt2 },
+		};
+		const double Radii[2] = { QueryParams.XYHysteresisMargin * 0.5, QueryParams.XYHysteresisMargin };
+
+		for (const FActiveLayerState& Active : ExistingState->ActiveLayers)
+		{
+			const AComposableCameraMeshSurfaceStorageActor* ActiveStorage = Active.StorageActor.Get();
+			if (!IsValid(ActiveStorage) || ActiveStorage->IsActorBeingDestroyed()) continue;
+			if (OutResults.ContainsByPredicate([ActiveStorage, &Active](const auto& Existing)
+			{
+				return Existing.StorageActor.Get() == ActiveStorage && Existing.LayerId == Active.LayerId;
+			})) continue;
+
+			bool bRetained = false;
+			for (const double Radius : Radii)
+			{
+				if (Radius <= 0.0 || bRetained) continue;
+				for (const auto& Dir : UnitRingDirections)
+				{
+					const FVector OffsetOrigin = RayOrigin + FVector(Dir[0] * Radius, Dir[1] * Radius, 0.0);
+					if (OffsetOrigin.ContainsNaN()) continue;
+					FComposableCameraMeshLayerQueryResults MarginCandidates;
+					if (!ActiveStorage->QueryLayers(OffsetOrigin, RayLength, RayLength, MarginCandidates)) continue;
+					for (auto& Candidate : MarginCandidates)
+					{
+						if (Candidate.StorageActor.Get() != ActiveStorage || Candidate.LayerId != Active.LayerId) continue;
+						const double HeightDelta = Candidate.SurfacePosition.Z - GroundHit.ImpactPoint.Z;
+						if (!FMath::IsFinite(HeightDelta) || FMath::Abs(HeightDelta) > EffectiveExitTolerance) continue;
+						Candidate.VerticalDistance = FMath::Abs(HeightDelta);
+						OutResults.Add(Candidate);
+						bRetained = true;
+						break;
+					}
+					if (bRetained) break;
+				}
+			}
+		}
+	}
+
 	OutResults.Sort([](const auto& A, const auto& B)
 	{
+		if (A.Priority != B.Priority) return A.Priority > B.Priority;
 		if (A.LayerOrder != B.LayerOrder) return A.LayerOrder < B.LayerOrder;
-		return reinterpret_cast<UPTRINT>(A.StorageActor.Get()) < reinterpret_cast<UPTRINT>(B.StorageActor.Get());
+		const AComposableCameraMeshSurfaceStorageActor* StorageA = A.StorageActor.Get();
+		const AComposableCameraMeshSurfaceStorageActor* StorageB = B.StorageActor.Get();
+		if (StorageA != StorageB)
+		{
+			const FName PkgA = StorageA ? StorageA->GetOutermost()->GetFName() : NAME_None;
+			const FName PkgB = StorageB ? StorageB->GetOutermost()->GetFName() : NAME_None;
+			if (PkgA != PkgB) return PkgA.LexicalLess(PkgB);
+			const FName NameA = StorageA ? StorageA->GetFName() : NAME_None;
+			const FName NameB = StorageB ? StorageB->GetFName() : NAME_None;
+			if (NameA != NameB) return NameA.LexicalLess(NameB);
+		}
+		return A.LayerId < B.LayerId;
 	});
 	return Finish(!OutResults.IsEmpty() ? TEXT("MatchedGround")
 		: bHasStorage ? TEXT("NoLayerOnGround") : TEXT("NoRegisteredDocuments"));
@@ -506,10 +594,10 @@ bool UComposableCameraMeshWorldSubsystem::UpdateMeshLayersInternal(
 		ClearMeshLayersInternal(PlayerController);
 		return false;
 	}
-	FComposableCameraMeshLayerQueryResults CurrentLayers;
-	const bool bFound = QueryMeshLayersInline(GroundHit, QueryParams, CurrentLayers);
 	FPlayerLayerState* State = PlayerStates.FindByPredicate(
 		[PlayerController](const FPlayerLayerState& Candidate) { return Candidate.PlayerController.Get() == PlayerController; });
+	FComposableCameraMeshLayerQueryResults CurrentLayers;
+	const bool bFound = QueryMeshLayersWithHysteresis(GroundHit, QueryParams, State, CurrentLayers);
 	if (!State)
 	{
 		if (!bFound) return false;
@@ -640,8 +728,10 @@ void UComposableCameraMeshWorldSubsystem::UpdatePlayerLayers(
 		}
 	}
 
-	// Multiple Layers can first appear on the same explicit Update.
-	// Enter bottom list rows first so the top row receives the top Context.
+	// Multiple Layers can first appear on the same explicit Update, or a lower-priority
+	// Layer can enter while a higher-priority Layer is already active.
+	// Maintain ActiveLayers and temporary Contexts in strict priority order (bottom-to-top)
+	// so the highest-priority active Camera-bearing Layer always stays at stack top.
 	for (int32 CurrentIndex = CurrentLayers.Num() - 1; CurrentIndex >= 0; --CurrentIndex)
 	{
 		PlayerController = PlayerIdentity.Get();
@@ -660,7 +750,43 @@ void UComposableCameraMeshWorldSubsystem::UpdatePlayerLayers(
 			// Preserve bottom-to-top entry order when overlapping Profiles load
 			// at different speeds. Pending Layers have no owned effects yet.
 			if (!AreProfileAssetsReady(CurrentLayer.Profile.Get())) break;
-			EnterLayer(State, CameraManager, CurrentLayer);
+
+			int32 InsertActiveIndex = State.ActiveLayers.Num();
+			for (int32 ActiveIdx = 0; ActiveIdx < State.ActiveLayers.Num(); ++ActiveIdx)
+			{
+				const FActiveLayerState& Existing = State.ActiveLayers[ActiveIdx];
+				bool bExistingHasHigherPriority = false;
+				for (int32 HigherIdx = 0; HigherIdx < CurrentIndex; ++HigherIdx)
+				{
+					if (CurrentLayers[HigherIdx].StorageActor.Get() == Existing.StorageActor.Get()
+						&& CurrentLayers[HigherIdx].LayerId == Existing.LayerId)
+					{
+						bExistingHasHigherPriority = true;
+						break;
+					}
+				}
+				if (bExistingHasHigherPriority)
+				{
+					InsertActiveIndex = ActiveIdx;
+					break;
+				}
+			}
+
+			FName InsertBelowContextName = NAME_None;
+			if (const UComposableCameraContextStack* Stack = CameraManager->GetContextStack())
+			{
+				for (int32 ActiveIdx = InsertActiveIndex; ActiveIdx < State.ActiveLayers.Num(); ++ActiveIdx)
+				{
+					const FName CandidateContext = State.ActiveLayers[ActiveIdx].OwnedCameraContextName;
+					if (!CandidateContext.IsNone() && Stack->GetDirectorForContext(CandidateContext) != nullptr)
+					{
+						InsertBelowContextName = CandidateContext;
+						break;
+					}
+				}
+			}
+
+			EnterLayer(State, CameraManager, CurrentLayer, InsertActiveIndex, InsertBelowContextName);
 		}
 	}
 }
@@ -668,9 +794,15 @@ void UComposableCameraMeshWorldSubsystem::UpdatePlayerLayers(
 void UComposableCameraMeshWorldSubsystem::EnterLayer(
 	FPlayerLayerState& State,
 	AComposableCameraPlayerCameraManager* CameraManager,
-	const FComposableCameraMeshLayerQueryResult& Layer)
+	const FComposableCameraMeshLayerQueryResult& Layer,
+	int32 InsertActiveIndex,
+	FName InsertBelowCameraContextName)
 {
-	FActiveLayerState& LayerState = State.ActiveLayers.AddDefaulted_GetRef();
+	FActiveLayerState& LayerState = (InsertActiveIndex != INDEX_NONE
+		&& InsertActiveIndex >= 0
+		&& InsertActiveIndex <= State.ActiveLayers.Num())
+		? State.ActiveLayers.InsertDefaulted_GetRef(InsertActiveIndex)
+		: State.ActiveLayers.AddDefaulted_GetRef();
 	LayerState.StorageActor = Layer.StorageActor.Get();
 	LayerState.LayerId = Layer.LayerId;
 	LayerState.LayerName = Layer.LayerName;
@@ -686,6 +818,19 @@ void UComposableCameraMeshWorldSubsystem::EnterLayer(
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT("Mesh Layer '%s' skipped: legacy mixed Profile '%s' needs Type confirmation."),
 			*Layer.LayerName.ToString(), *Profile->GetPathName());
 		return;
+	}
+
+	const FComposableCameraExposedParameterValues* LayerOverrides = nullptr;
+	if (const AComposableCameraMeshSurfaceStorageActor* Storage = Layer.StorageActor.Get())
+	{
+		if (const FComposableCameraMeshLayerDefinition* FoundLayer = Storage->GetLayers().FindByPredicate(
+			[&Layer](const FComposableCameraMeshLayerDefinition& Def) { return Def.LayerId == Layer.LayerId; }))
+		{
+			if (!FoundLayer->ParameterOverrides.IsEmpty())
+			{
+				LayerOverrides = &FoundLayer->ParameterOverrides;
+			}
+		}
 	}
 
 	switch (Profile->Type)
@@ -720,6 +865,10 @@ void UComposableCameraMeshWorldSubsystem::EnterLayer(
 		{
 			FComposableCameraParameterBlock Parameters;
 			Profile->Action.BuildParameterBlock(*Asset, State.PlayerController.Get(), CameraManager, Layer.StorageActor.Get(), Parameters);
+			if (LayerOverrides)
+			{
+				LayerOverrides->ApplyOverridesToActionParameterBlock(*Asset, Parameters);
+			}
 			LayerState.ActionInstance = CameraManager->AddCameraActionFromAsset(Asset, Parameters, Profile->Action.bOnlyForCurrentCamera);
 		}
 		else if (!Profile->Action.ActionAsset.IsNull())
@@ -731,13 +880,28 @@ void UComposableCameraMeshWorldSubsystem::EnterLayer(
 	}
 	case EComposableCameraMeshProfileType::Patch:
 	{
-		const UComposableCameraContextStack* Stack = CameraManager->GetContextStack();
-		UComposableCameraDirector* Director = Stack ? Stack->GetActiveDirector() : nullptr;
-		UComposableCameraPatchManager* Manager = Director ? Director->GetPatchManager() : nullptr;
+		UComposableCameraPatchManager* Manager = nullptr;
+		if (Profile->Patch.bContextScoped)
+		{
+			const UComposableCameraContextStack* Stack = CameraManager->GetContextStack();
+			UComposableCameraDirector* Director = Stack ? Stack->GetActiveDirector() : nullptr;
+			Manager = Director ? Director->GetPatchManager() : nullptr;
+		}
+		else
+		{
+			Manager = CameraManager->GetGlobalPatchManager();
+		}
 		if (UComposableCameraPatchTypeAsset* Asset = Profile->Patch.PatchAsset.Get(); Asset && Manager)
 		{
 			FComposableCameraParameterBlock Parameters;
 			Profile->Patch.BuildParameterBlock(*Asset, Parameters);
+			if (LayerOverrides)
+			{
+				LayerOverrides->ApplyOverridesToTypeParameterBlock(
+					*Asset,
+					Parameters,
+					FString::Printf(TEXT("Mesh Layer '%s'"), *Layer.LayerName.ToString()));
+			}
 			LayerState.PatchHandle = Manager->AddPatch(Asset, Profile->Patch.ActivationParams, Parameters);
 			LayerState.PatchManager = Manager;
 		}
@@ -769,10 +933,15 @@ void UComposableCameraMeshWorldSubsystem::EnterLayer(
 	}
 
 	FComposableCameraParameterBlock CameraParameters;
+	const FString LayerSourceDesc = FString::Printf(TEXT("Mesh Layer '%s'"), *Layer.LayerName.ToString());
 	Profile->Camera.BuildParameterBlock(
 		*CameraType,
 		CameraParameters,
-		FString::Printf(TEXT("Mesh Layer '%s'"), *Layer.LayerName.ToString()));
+		LayerSourceDesc);
+	if (LayerOverrides)
+	{
+		LayerOverrides->ApplyOverridesToTypeParameterBlock(*CameraType, CameraParameters, LayerSourceDesc);
+	}
 	FComposableCameraActivateParams ActivationParams = Profile->Camera.ActivationParams;
 	ActivationParams.bIsTransient = false;
 	ActivationParams.LifeTime = -1.0f;
@@ -799,8 +968,13 @@ void UComposableCameraMeshWorldSubsystem::EnterLayer(
 			ActivationParams,
 			CameraParameters,
 			ContextHint,
-			LayerState.OwnedCameraContextName);
-	if (!ActivatedCamera || ActivatedCamera == PreviousCamera
+			LayerState.OwnedCameraContextName,
+			InsertBelowCameraContextName);
+	const bool bInsertedBelowActive = !InsertBelowCameraContextName.IsNone()
+		&& !LayerState.OwnedCameraContextName.IsNone()
+		&& CameraManager->GetActiveContextName() != LayerState.OwnedCameraContextName;
+	if (!ActivatedCamera
+		|| (!bInsertedBelowActive && ActivatedCamera == PreviousCamera)
 		|| LayerState.OwnedCameraContextName.IsNone())
 	{
 		LayerState.OwnedCameraContextName = NAME_None;
@@ -864,7 +1038,14 @@ void UComposableCameraMeshWorldSubsystem::ExitLayer(
 		{
 			bPoppedActiveCameraContext =
 				CameraManager->GetActiveContextName() == ContextName;
-			CameraManager->PopCameraContext(ContextName);
+			UComposableCameraTransitionDataAsset* ExitTransition = nullptr;
+			if (const UComposableCameraMeshProfile* ActiveProfile = LayerState.Profile.Get())
+			{
+				ExitTransition = ActiveProfile->Camera.ExitTransitionOverride.IsNull()
+					? nullptr
+					: ActiveProfile->Camera.ExitTransitionOverride.Get();
+			}
+			CameraManager->PopCameraContext(ContextName, ExitTransition);
 		}
 	}
 

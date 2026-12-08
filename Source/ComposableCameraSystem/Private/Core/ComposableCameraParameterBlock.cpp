@@ -3,6 +3,7 @@
 #include "Core/ComposableCameraParameterBlock.h"
 
 #include "ComposableCameraSystemModule.h"
+#include "Misc/DefaultValueHelper.h"
 #include "UObject/GCObject.h"
 #include "UObject/SoftObjectPath.h"
 #include "UObject/UObjectGlobals.h"
@@ -19,7 +20,36 @@ namespace ComposableCameraParameterBlockPrivate
 		}
 	}
 
-	/** Shared helper: run ImportText for a core struct type identified by T, then
+	static bool ParseCoreStructFallback(const FString& ValueString, FVector2D& OutValue)
+	{
+		return OutValue.InitFromString(ValueString) || FDefaultValueHelper::ParseVector2D(ValueString, OutValue);
+	}
+
+	static bool ParseCoreStructFallback(const FString& ValueString, FVector& OutValue)
+	{
+		return OutValue.InitFromString(ValueString) || FDefaultValueHelper::ParseVector(ValueString, OutValue);
+	}
+
+	static bool ParseCoreStructFallback(const FString& ValueString, FVector4& OutValue)
+	{
+		if (ValueString.Contains(TEXT("W="), ESearchCase::IgnoreCase) && OutValue.InitFromString(ValueString))
+		{
+			return true;
+		}
+		return FDefaultValueHelper::ParseVector4(ValueString, OutValue);
+	}
+
+	static bool ParseCoreStructFallback(const FString& ValueString, FRotator& OutValue)
+	{
+		return OutValue.InitFromString(ValueString) || FDefaultValueHelper::ParseRotator(ValueString, OutValue);
+	}
+
+	static bool ParseCoreStructFallback(const FString& ValueString, FTransform& OutValue)
+	{
+		return OutValue.InitFromString(ValueString);
+	}
+
+	/** Shared helper: run ImportText (with ToString()/K2 pin literal fallback) for a core struct type T, then
 	 *  Set() the result into the entry under the matching pin type. */
 	template<typename T>
 	bool ImportCoreStructAndSet(
@@ -32,13 +62,11 @@ namespace ComposableCameraParameterBlockPrivate
 	{
 		T Value{};
 		const TCHAR* Buffer = *ValueString;
-		// ImportText expects the raw struct pointer. Use ImportText_Direct so we
-		// don't depend on any containing UObject for the parse.
 		const TCHAR* Result = CoreStructType->ImportText(
 			Buffer, &Value, /*OwnerObject*/ nullptr,
 			PPF_None, /*ErrorText*/ nullptr,
 			CoreStructType->GetName());
-		if (!Result)
+		if (!Result && !ParseCoreStructFallback(ValueString, Value))
 		{
 			WriteError(OutError, FString::Printf(
 				TEXT("Failed to parse '%s' as %s"),
@@ -381,25 +409,44 @@ bool FComposableCameraParameterBlock::ApplyStringValue(
 		//              fulfill for FString / TArray / object refs.
 		if (IsBytewiseSafeStruct(StructType))
 		{
-			FComposableCameraParameterValue Entry;
-			Entry.PinType = PinType;
-			Entry.StructType = StructType;
-			Entry.Data.SetNumZeroed(Size);
-			StructType->InitializeStruct(Entry.Data.GetData());
+			const uint32 Alignment = FMath::Max<uint32>(16u, static_cast<uint32>(StructType->GetMinAlignment()));
+			TAlignedBytes<128, 16> InlineAlignedBuffer;
+			const bool bUseHeap = (Size > 128) || (Alignment > 16u);
+			void* AlignedTemp = bUseHeap
+				? FMemory::Malloc(Size, Alignment)
+				: static_cast<void*>(&InlineAlignedBuffer);
+			FMemory::Memzero(AlignedTemp, Size);
+			StructType->InitializeStruct(AlignedTemp);
 
 			const TCHAR* Buffer = *ValueString;
 			const TCHAR* Result = StructType->ImportText(
-				Buffer, Entry.Data.GetData(), /*OwnerObject*/ nullptr,
+				Buffer, AlignedTemp, /*OwnerObject*/ nullptr,
 				PPF_None, /*ErrorText*/ nullptr,
 				StructType->GetName());
 
 			if (!Result)
 			{
-				StructType->DestroyStruct(Entry.Data.GetData());
+				StructType->DestroyStruct(AlignedTemp);
+				if (bUseHeap)
+				{
+					FMemory::Free(AlignedTemp);
+				}
 				WriteError(OutError, FString::Printf(
 					TEXT("Failed to parse '%s' as struct %s"),
 					*ValueString, *StructType->GetName()));
 				return false;
+			}
+
+			FComposableCameraParameterValue Entry;
+			Entry.PinType = PinType;
+			Entry.StructType = StructType;
+			Entry.Data.SetNumUninitialized(Size);
+			FMemory::Memcpy(Entry.Data.GetData(), AlignedTemp, Size);
+
+			StructType->DestroyStruct(AlignedTemp);
+			if (bUseHeap)
+			{
+				FMemory::Free(AlignedTemp);
 			}
 
 			OutBlock.StoreValue(ParameterName, MoveTemp(Entry));

@@ -13,6 +13,7 @@
 #include "K2Node_ActivateComposableCamera.h"
 #include "K2Node_ActivateComposableCameraFromDataTable.h"
 #include "K2Node_AddCameraAction.h"
+#include "K2Node_CustomEvent.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/AutomationTest.h"
@@ -194,6 +195,64 @@ bool FCCSPhase0DataTableK2OverrideAndEnumTest::RunTest(const FString&)
 
 	FKismetEditorUtilities::CompileBlueprint(Blueprint.Get());
 	TestTrue(TEXT("Blueprint with DataTable Enum override pin compiles cleanly"), Blueprint->Status != BS_Error);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCCSBatch1UnwiredCustomStructK2CompileTest,
+	"ComposableCameraSystem.Batch1.Editor.K2.UnwiredCustomStructDynamicPinCompiles",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FCCSBatch1UnwiredCustomStructK2CompileTest::RunTest(const FString&)
+{
+	TStrongObjectPtr<UComposableCameraTypeAsset> TypeAsset(NewObject<UComposableCameraTypeAsset>(GetTransientPackage()));
+	FComposableCameraExposedParameter CustomStructParam;
+	CustomStructParam.ParameterName = TEXT("CustomPayload");
+	CustomStructParam.PinType = EComposableCameraPinType::Struct;
+	CustomStructParam.StructType = FCCSK2CustomStructTestPayload::StaticStruct();
+	CustomStructParam.bRequired = true;
+	TypeAsset->ExposedParameters.Add(CustomStructParam);
+
+	TStrongObjectPtr<UBlueprint> Blueprint(FKismetEditorUtilities::CreateBlueprint(
+		AActor::StaticClass(), GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UBlueprint::StaticClass(), TEXT("CCSBatch1UnwiredCustomStructK2")),
+		BPTYPE_Normal, UBlueprint::StaticClass(), UBlueprintGeneratedClass::StaticClass()));
+	UEdGraph* Graph = Blueprint->UbergraphPages.Num() > 0 ? Blueprint->UbergraphPages[0] : nullptr;
+	if (!TestNotNull(TEXT("Ubergraph exists"), Graph)) return false;
+
+	auto* EntryEvent = NewObject<UK2Node_CustomEvent>(Graph);
+	Graph->AddNode(EntryEvent);
+	EntryEvent->CustomFunctionName = TEXT("TriggerCameraWithUnwiredStruct");
+	EntryEvent->CreateNewGuid();
+	EntryEvent->AllocateDefaultPins();
+
+	auto* ActivateNode = NewObject<UK2Node_ActivateComposableCamera>(Graph);
+	Graph->AddNode(ActivateNode);
+	ActivateNode->CreateNewGuid();
+	ActivateNode->AllocateDefaultPins();
+	ActivateNode->FindPinChecked(UK2Node_ActivateComposableCamera::PN_CameraTypeAsset)->DefaultObject = TypeAsset.Get();
+	ActivateNode->PinDefaultValueChanged(ActivateNode->FindPinChecked(UK2Node_ActivateComposableCamera::PN_CameraTypeAsset));
+
+	EntryEvent->FindPinChecked(UEdGraphSchema_K2::PN_Then)->MakeLinkTo(
+		ActivateNode->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+
+	UEdGraphPin* StructPin = ActivateNode->FindPin(
+		ComposableCameraK2ParameterPins::PinName(TEXT("CustomPayload")), EGPD_Input);
+	if (!TestNotNull(TEXT("Custom USTRUCT dynamic pin allocated"), StructPin)) return false;
+	TestTrue(TEXT("Custom USTRUCT pin remains unwired"), StructPin->LinkedTo.IsEmpty());
+
+	// Case 1: Unwired with empty/default pin string.
+	FKismetEditorUtilities::CompileBlueprint(Blueprint.Get());
+	TestTrue(TEXT("Reachable K2 node with unwired empty custom USTRUCT pin compiles without wildcard error"),
+		Blueprint->Status != BS_Error);
+
+	// Case 2: Unwired with authored literal text.
+	FCCSK2CustomStructTestPayload Authored;
+	Authored.Weight = 4.5f;
+	FCCSK2CustomStructTestPayload::StaticStruct()->ExportText(
+		StructPin->DefaultValue, &Authored, nullptr, nullptr, PPF_None, nullptr);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint.Get());
+	TestTrue(TEXT("Reachable K2 node with unwired authored custom USTRUCT pin compiles without wildcard error"),
+		Blueprint->Status != BS_Error);
+
 	return true;
 }
 #endif

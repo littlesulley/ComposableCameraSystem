@@ -31,7 +31,10 @@ public:
 	static UMovieSceneComposableCameraInstanceTrack* Find(UMovieScene* Scene, FGuid Binding);
 	static UMovieSceneComposableCameraInstanceTrack* FindForSection(const UMovieSceneSection& Section);
 	static UMovieSceneComposableCameraInstanceSection* FindActiveSection(const UMovieSceneTrack& Track, FFrameTime Time);
+	/** Repairs legacy multi-shot migrations where one consolidated CameraCutSection spanned multiple unmanaged InstanceTracks. */
+	static bool RepairConsolidatedMigratedCameraCuts(UMovieScene& Scene);
 	void EvaluateParameters(FFrameTime Time, TArrayView<const FComposableCameraInstanceField> Fields) const;
+	virtual void PostLoad() override;
 	virtual void AddSection(UMovieSceneSection& Section) override;
 	virtual bool SupportsType(TSubclassOf<UMovieSceneSection> SectionClass) const override;
 	virtual UMovieSceneSection* CreateNewSection() override;

@@ -5,39 +5,31 @@
 void UComposableCameraOrthographicNode::OnTickNode_Implementation(float DeltaTime,
                                                                   const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	// OrthographicWidth, OrthoNearClipPlane, and OrthoFarClipPlane match top-level
-	// UPROPERTY FNames and are auto-resolved by ResolveAllInputPins().
-	// ProjectionMode is declared as an Int32 pin (backing UPROPERTY is TEnumAsByte).
-	const int32 PinProjectionMode = GetInputPinValue<int32>("ProjectionMode");
-
-	if (PinProjectionMode > 0 && PinProjectionMode <= static_cast<int32>(ECameraProjectionMode::Orthographic))
-	{
-		OutCameraPose.ProjectionMode = static_cast<ECameraProjectionMode::Type>(PinProjectionMode);
-	}
-	else
-	{
-		OutCameraPose.ProjectionMode = ProjectionMode;
-	}
-
-	OutCameraPose.OrthographicWidth  = OrthographicWidth;
-	OutCameraPose.OrthoNearClipPlane = OrthoNearClipPlane;
-	OutCameraPose.OrthoFarClipPlane  = OrthoFarClipPlane;
+	// All declared input pins match top-level UPROPERTY FNames and are
+	// auto-resolved by ResolveAllInputPins().
+	OutCameraPose.ProjectionMode     = ProjectionMode;
+	OutCameraPose.OrthographicWidth  = FMath::Max(1.f, OrthographicWidth);
+	OutCameraPose.OrthoNearClipPlane = FMath::Max(0.f, OrthoNearClipPlane);
+	OutCameraPose.OrthoFarClipPlane  = FMath::Max(OutCameraPose.OrthoNearClipPlane + 1.f, OrthoFarClipPlane);
 }
 
 void UComposableCameraOrthographicNode::GetPinDeclarations_Implementation(
 	TArray<FComposableCameraNodePinDeclaration>& OutPins) const
 {
-	// Input: ProjectionMode (as int32. Enum index into ECameraProjectionMode)
+	// Input: ProjectionMode
 	{
 		FComposableCameraNodePinDeclaration Pin;
 		Pin.PinName = "ProjectionMode";
 		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "Ortho_ProjectionIn", "Projection Mode");
 		Pin.Direction = EComposableCameraPinDirection::Input;
-		Pin.PinType = EComposableCameraPinType::Int32;
+		Pin.PinType = EComposableCameraPinType::Enum;
+		Pin.EnumType = StaticEnum<ECameraProjectionMode::Type>();
 		Pin.bRequired = false;
-		Pin.DefaultValueString = FString::FromInt(static_cast<int32>(ProjectionMode.GetValue()));
+		Pin.DefaultValueString = Pin.EnumType
+			? Pin.EnumType->GetNameStringByValue(static_cast<int64>(ProjectionMode.GetValue()))
+			: FString();
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "Ortho_ProjectionTooltip",
-			"Projection mode index (ECameraProjectionMode: 0 = Perspective, 1 = Orthographic). Pin value 0 falls back to UPROPERTY.");
+			"Projection mode (ECameraProjectionMode: Perspective or Orthographic).");
 		OutPins.Add(Pin);
 	}
 

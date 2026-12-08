@@ -92,6 +92,48 @@ void FComposableCameraTypeAssetEditorToolkit::CreateGraphEditorCommands()
 
 	GraphEditorCommands->MapAction(FGraphEditorCommands::Get().CreateComment,
 		FExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::OnCreateComment));
+
+	const TWeakPtr<FComposableCameraTypeAssetEditorToolkit> WeakToolkit = SharedThis(this);
+	auto MapLayoutCommand = [this, WeakToolkit](
+		const TSharedPtr<FUICommandInfo>& Command,
+		void (SGraphEditor::*MemberFn)())
+	{
+		GraphEditorCommands->MapAction(
+			Command,
+			FExecuteAction::CreateLambda([WeakToolkit, MemberFn]()
+			{
+				TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Pin = WeakToolkit.Pin();
+				if (!Pin.IsValid() || !Pin->GraphEditorWidget.IsValid())
+				{
+					return;
+				}
+				(Pin->GraphEditorWidget.Get()->*MemberFn)();
+				if (Pin->NodeGraph)
+				{
+					Pin->NodeGraph->SyncToTypeAsset();
+				}
+				if (Pin->TypeAsset)
+				{
+					Pin->TypeAsset->MarkPackageDirty();
+				}
+			}),
+			FCanExecuteAction::CreateLambda([WeakToolkit]()
+			{
+				TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Pin = WeakToolkit.Pin();
+				return Pin.IsValid() && Pin->GraphEditorWidget.IsValid() && Pin->GraphEditorWidget->GetSelectedNodes().Num() > 0;
+			}));
+	};
+
+	const FGraphEditorCommandsImpl& GraphCmds = FGraphEditorCommands::Get();
+	MapLayoutCommand(GraphCmds.AlignNodesTop, &SGraphEditor::OnAlignTop);
+	MapLayoutCommand(GraphCmds.AlignNodesMiddle, &SGraphEditor::OnAlignMiddle);
+	MapLayoutCommand(GraphCmds.AlignNodesBottom, &SGraphEditor::OnAlignBottom);
+	MapLayoutCommand(GraphCmds.AlignNodesLeft, &SGraphEditor::OnAlignLeft);
+	MapLayoutCommand(GraphCmds.AlignNodesCenter, &SGraphEditor::OnAlignCenter);
+	MapLayoutCommand(GraphCmds.AlignNodesRight, &SGraphEditor::OnAlignRight);
+	MapLayoutCommand(GraphCmds.StraightenConnections, &SGraphEditor::OnStraightenConnections);
+	MapLayoutCommand(GraphCmds.DistributeNodesHorizontally, &SGraphEditor::OnDistributeNodesH);
+	MapLayoutCommand(GraphCmds.DistributeNodesVertically, &SGraphEditor::OnDistributeNodesV);
 }
 
 void FComposableCameraTypeAssetEditorToolkit::DeleteSelectedNodes()
@@ -235,6 +277,10 @@ void FComposableCameraTypeAssetEditorToolkit::PasteNodes()
 
  const FScopedTransaction Transaction(LOCTEXT("PasteNodes", "Paste Camera Nodes"));
  NodeGraph->Modify();
+ if (TypeAsset)
+ {
+  TypeAsset->Modify();
+ }
 
  // Import the serialized graph nodes into the graph. This reconstructs
  // the UEdGraphNode subclass instances (with their non-Transient fields)

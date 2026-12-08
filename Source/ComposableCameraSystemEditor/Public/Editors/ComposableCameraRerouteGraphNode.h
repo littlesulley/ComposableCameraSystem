@@ -20,6 +20,8 @@ class COMPOSABLECAMERASYSTEMEDITOR_API UComposableCameraRerouteGraphNode : publi
 	GENERATED_BODY()
 
 public:
+	UComposableCameraRerouteGraphNode();
+
 	static const FName PN_Input;
 	static const FName PN_Output;
 
@@ -27,10 +29,12 @@ public:
 	virtual void AllocateDefaultPins() override;
 	virtual FText GetTooltipText() const override;
 	virtual FText GetNodeTitle(ENodeTitleType::Type TitleType) const override;
+	virtual void OnRenameNode(const FString& NewName) override;
 	virtual bool ShouldOverridePinNames() const override { return true; }
 	virtual FText GetPinNameOverride(const UEdGraphPin& Pin) const override { return FText::GetEmpty(); }
 	virtual bool CanUserDeleteNode() const override { return true; }
 	virtual bool CanDuplicateNode() const override { return true; }
+	virtual bool CanSplitPin(const UEdGraphPin* Pin) const override { return false; }
 	virtual bool ShouldDrawNodeAsControlPointOnly(int32& OutInputPinIndex, int32& OutOutputPinIndex) const override
 	{
 		OutInputPinIndex = 0;

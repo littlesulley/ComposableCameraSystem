@@ -73,8 +73,14 @@ void UComposableCameraCollisionPushNode::OnInitialize_Implementation()
 	SkeletalMeshComponentForPivotActor.Reset();
 	LastResolvedPivotActor.Reset();
 	bHasOriginalCameraPosition = false;
+	bHasWarnedMissingPivot = false;
+	OriginalCameraPosition = FVector::ZeroVector;
+	LastOutputCameraPosition = FVector::ZeroVector;
 	ElapsedExemptionTime = 0.;
+	ElapsedPullOutDelay = 0.;
 	CurrentDistanceFromCamera = 0.;
+	CollisionCompressionAlpha = 0.f;
+	SelfHitResultsScratch.Reset();
 
 	// Snapshot the ignore-list once at activation. Earlier behavior was a
 	// per-Tick `GetAllActorsOfClass` walk that scaled with the entire
@@ -103,66 +109,72 @@ void UComposableCameraCollisionPushNode::OnInitialize_Implementation()
 	}
 }
 
+void UComposableCameraCollisionPushNode::OnPreTick(
+	float DeltaTime,
+	const FComposableCameraPose& CurrentCameraPose,
+	FComposableCameraPose& OutCameraPose)
+{
+	// Restore ONLY the in-flight pose for relative upstream movement nodes.
+	// Never overwrite Evaluator->CameraPose here so LastFrameCameraPose retains
+	// the true rendered post-collision pose for transition velocity estimation.
+	if (bHasOriginalCameraPosition)
+	{
+		OutCameraPose.Position = OriginalCameraPosition;
+	}
+}
+
 void UComposableCameraCollisionPushNode::OnTickNode_Implementation(float DeltaTime,
                                                                    const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	OriginalCameraPosition = CurrentCameraPose.Position;
-	bHasOriginalCameraPosition = true;
-	FVector PivotPosition = FVector::ZeroVector;
+	// Preserve unobstructed desired position even for static setups where no
+	// upstream node rewrites Position each tick, without mutating Evaluator->CameraPose in OnPreTick.
+	FVector DesiredCameraPosition = CurrentCameraPose.Position;
+	if (bHasOriginalCameraPosition && CurrentCameraPose.Position.Equals(LastOutputCameraPosition, 1e-3))
+	{
+		DesiredCameraPosition = OriginalCameraPosition;
+	}
+	else
+	{
+		OriginalCameraPosition = DesiredCameraPosition;
+		bHasOriginalCameraPosition = true;
+	}
 
-	// PivotActor / bUseBoneForDetection / PivotZOffset / SelfSphereDistanceOffsetFromCenter /
-	// ExtraPushDistance are pin-matched UPROPERTYs. Resolved by the base TickNode
-	// prologue. Refresh the SkelMesh cache against the just-written PivotActor
-	// before reading either branch.
 	AActor* InPivotActor = ComposableCameraSystem::ResolveActorInput(
 		PivotActorSource, PivotActor.Get(), GetOwningPlayerCameraManager(), this);
-	ResolveSkelMeshForPivotActor(InPivotActor, SkeletalMeshComponentForPivotActor, LastResolvedPivotActor);
+	if (!IsValid(InPivotActor))
+	{
+		CollisionCompressionAlpha = 0.f;
+		SetOutputPinValue<float>(TEXT("CollisionCompressionAlpha"), 0.f);
+		if (!bHasWarnedMissingPivot)
+		{
+			bHasWarnedMissingPivot = true;
+			UE_LOG(LogComposableCameraSystem, Warning, TEXT("Cannot find a valid pivot actor for collision push."));
+		}
+		return;
+	}
+	bHasWarnedMissingPivot = false;
 
+	ResolveSkelMeshForPivotActor(InPivotActor, SkeletalMeshComponentForPivotActor, LastResolvedPivotActor);
 	USkeletalMeshComponent* PivotSkelMesh = SkeletalMeshComponentForPivotActor.Get();
-	if (bUseBoneForDetection && IsValid(PivotSkelMesh))
+
+	FVector PivotPosition = FVector::ZeroVector;
+	if (bUseBoneForDetection && IsValid(PivotSkelMesh) && !BoneName.IsNone() && PivotSkelMesh->DoesSocketExist(BoneName))
 	{
 		PivotPosition = PivotSkelMesh->GetSocketLocation(BoneName);
 	}
 	else
 	{
-		if (!IsValid(InPivotActor))
-		{
-			UE_LOG(LogComposableCameraSystem, Warning, TEXT("Cannot find a valid pivot actor for collision push."))
-			return;
-		}
-		PivotPosition = InPivotActor->GetActorLocation() + FVector(0, 0, PivotZOffset);
+		PivotPosition = InPivotActor->GetActorLocation() + FVector(0.0, 0.0, PivotZOffset);
 	}
-	
-	if (UWorld* World = GetWorld())
+
+	if (GetWorld())
 	{
-		FComposableCameraHitResult HitResult = FindCollisionPoint(DeltaTime, PivotPosition, CurrentCameraPose.Position, CurrentCameraPose.Rotation);
-
-		FVector OutCameraPosition;
-		
-		if (HitResult.bHasHit)
-		{
-			OutCameraPosition = StartResolveCollision(DeltaTime, HitResult.HitTargetLocation, CurrentCameraPose.Position);
-		}
-		else
-		{
-			OutCameraPosition = ResumeFromCollision(DeltaTime, PivotPosition, CurrentCameraPose.Position);
-		}
-
-		OutCameraPose.Position = OutCameraPosition;
+		const FComposableCameraHitResult HitResult = FindCollisionPoint(
+			DeltaTime, PivotPosition, DesiredCameraPosition, CurrentCameraPose.Rotation, InPivotActor);
+		OutCameraPose.Position = ResolveArmCompression(DeltaTime, PivotPosition, DesiredCameraPosition, HitResult);
+		LastOutputCameraPosition = OutCameraPose.Position;
 	}
-}
-
-void UComposableCameraCollisionPushNode::OnPreTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
-{
-	Super::OnPreTick(DeltaTime,  CurrentCameraPose, OutCameraPose);
-
-	if (!bHasOriginalCameraPosition)
-	{
-		return;
-	}
-
-	OutCameraPose.Position = OriginalCameraPosition;
-	SetEvaluatedCameraPosePosition(OriginalCameraPosition);
+	SetOutputPinValue<float>(TEXT("CollisionCompressionAlpha"), CollisionCompressionAlpha);
 }
 
 void UComposableCameraCollisionPushNode::GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const
@@ -285,62 +297,136 @@ void UComposableCameraCollisionPushNode::GetPinDeclarations_Implementation(TArra
 		"Collision channel used by the self-collision sphere sweep around the camera.");
 	OutPins.Add(PinDecl);
 
+	// PullOutDelay Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("PullOutDelay");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraCollisionPushNode", "PullOutDelay", "Pull Out Delay");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Double;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(PullOutDelay);
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraCollisionPushNode", "PullOutDelayTip",
+		"Hold time in seconds after an obstacle clears before pulling the camera back out.");
+	OutPins.Add(PinDecl);
+
+	// bEnableWhiskerRays Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("bEnableWhiskerRays");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraCollisionPushNode", "bEnableWhiskerRays", "Enable Whisker Rays");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Bool;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = bEnableWhiskerRays ? TEXT("true") : TEXT("false");
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraCollisionPushNode", "bEnableWhiskerRaysTip",
+		"Enable predictive side whisker rays to soften corner occlusion snaps.");
+	OutPins.Add(PinDecl);
+
+	// WhiskerAngleDegrees Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("WhiskerAngleDegrees");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraCollisionPushNode", "WhiskerAngleDegrees", "Whisker Angle Degrees");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Double;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(WhiskerAngleDegrees);
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraCollisionPushNode", "WhiskerAngleDegreesTip",
+		"Horizontal yaw spread angle in degrees for left and right predictive whisker rays.");
+	OutPins.Add(PinDecl);
+
+	// WhiskerDistanceRatio Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("WhiskerDistanceRatio");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraCollisionPushNode", "WhiskerDistanceRatio", "Whisker Distance Ratio");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Double;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(WhiskerDistanceRatio);
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraCollisionPushNode", "WhiskerDistanceRatioTip",
+		"Fraction of desired arm length probed by predictive whisker rays.");
+	OutPins.Add(PinDecl);
+
+	// WhiskerPullInWeight Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("WhiskerPullInWeight");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraCollisionPushNode", "WhiskerPullInWeight", "Whisker Pull In Weight");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Double;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(WhiskerPullInWeight);
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraCollisionPushNode", "WhiskerPullInWeightTip",
+		"Blend weight [0..1] controlling how strongly a whisker hit pre-compresses the arm.");
+	OutPins.Add(PinDecl);
+
+	// CollisionCompressionAlpha Output
+	PinDecl = {};
+	PinDecl.PinName = TEXT("CollisionCompressionAlpha");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraCollisionPushNode", "CollisionCompressionAlpha", "Collision Compression Alpha");
+	PinDecl.Direction = EComposableCameraPinDirection::Output;
+	PinDecl.PinType = EComposableCameraPinType::Float;
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraCollisionPushNode", "CollisionCompressionAlphaTip",
+		"Normalized arm compression in [0, 1] (0 = unobstructed desired arm length, 1 = pushed all the way to pivot).");
+	OutPins.Add(PinDecl);
+
 	// Subobject pins (e.g. PushInterpolator.Speed) are auto-appended by
 	// GatherAllPinDeclarations in the base class, no manual calls needed.
 }
 
 
-FComposableCameraHitResult UComposableCameraCollisionPushNode::FindCollisionPoint(double DeltaTime,  const FVector& PivotPosition, const FVector& CameraPosition, const FRotator& CameraRotation)
+FComposableCameraHitResult UComposableCameraCollisionPushNode::FindCollisionPoint(
+	double DeltaTime,
+	const FVector& PivotPosition,
+	const FVector& CameraPosition,
+	const FRotator& CameraRotation,
+	AActor* InPivotActor)
 {
-	// Do trace collision point first.
 	const FVector Start = PivotPosition;
 	const FVector End = CameraPosition;
-	FVector Direction = Start - End;
-	Direction.Normalize();
-	
-	// Rebuild the raw ignore-list from the cached weak snapshot taken at
-	// OnInitialize. Reuses `ResolvedActorsToIgnore`'s heap capacity across
-	// frames (Reset preserves it) so steady-state operation is allocation-
-	// free. Actors that have been destroyed since OnInitialize drop out
-	// silently via the TWeakObjectPtr resolve. The previous code called
-	// `GetAllActorsOfClass` every frame, which scaled with the entire
-	// world's actor count.
-	ResolvedActorsToIgnore.Reset(ActorsToIgnoreWeak.Num());
+	const FVector Direction = (Start - End).GetSafeNormal();
+
+	ResolvedActorsToIgnore.Reset(ActorsToIgnoreWeak.Num() + 2);
+	if (IsValid(InPivotActor))
+	{
+		// Always ignore the pivot actor itself so traces starting inside the
+		// player capsule / character mesh never self-collide and snap the camera to the pivot.
+		ResolvedActorsToIgnore.Add(InPivotActor);
+	}
 	for (const TWeakObjectPtr<AActor>& Weak : ActorsToIgnoreWeak)
 	{
 		if (AActor* Live = Weak.Get(); IsValid(Live))
 		{
-			ResolvedActorsToIgnore.Add(Live);
+			ResolvedActorsToIgnore.AddUnique(Live);
 		}
 	}
 
 	FHitResult TraceCollisionHit;
-	// Trace-builtin debug draw is intentionally disabled. Visualisation is
-	// now routed through `UComposableCameraCameraNodeBase::DrawNodeDebug`
-	// (enabled via the `CCS.Debug.Viewport` CVar + F8 eject), using the
-	// cached trace state below. Letting KismetSystemLibrary paint its own
-	// debug here would stack two independent draw paths for the same trace.
 	constexpr EDrawDebugTrace::Type DrawDebugType = EDrawDebugTrace::None;
 
 	if (bTraceUseSphere)
 	{
-		UKismetSystemLibrary::SphereTraceSingle(this, Start, End, TraceSphereRadius, TraceCollisionChannel, true, ResolvedActorsToIgnore, DrawDebugType, TraceCollisionHit, true);
+		UKismetSystemLibrary::SphereTraceSingle(this, Start, End, TraceSphereRadius, TraceCollisionChannel, false, ResolvedActorsToIgnore, DrawDebugType, TraceCollisionHit, true);
 	}
 	else
 	{
-		UKismetSystemLibrary::LineTraceSingle(this, Start, End, TraceCollisionChannel, true, ResolvedActorsToIgnore, DrawDebugType, TraceCollisionHit, true);
+		UKismetSystemLibrary::LineTraceSingle(this, Start, End, TraceCollisionChannel, false, ResolvedActorsToIgnore, DrawDebugType, TraceCollisionHit, true);
 	}
 
-	// Gather trace collision information and do self collision.
 	FVector PendingTargetPosition = CameraPosition;
+	bool bInExemptionWindow = false;
 	if (TraceCollisionHit.bBlockingHit)
 	{
 		ElapsedExemptionTime = FMath::Min(TraceOcclusionExemptionTime, ElapsedExemptionTime + DeltaTime);
-
 		if (ElapsedExemptionTime >= TraceOcclusionExemptionTime)
 		{
-			PendingTargetPosition = TraceCollisionHit.Location;
-			PendingTargetPosition += Direction * ExtraPushDistance;
+			PendingTargetPosition = TraceCollisionHit.Location + Direction * ExtraPushDistance;
+		}
+		else
+		{
+			bInExemptionWindow = true;
 		}
 	}
 	else
@@ -348,46 +434,89 @@ FComposableCameraHitResult UComposableCameraCollisionPushNode::FindCollisionPoin
 		ElapsedExemptionTime = 0.;
 	}
 
-	FVector SelfCollisionStart = PendingTargetPosition + CameraRotation.RotateVector(FVector::ForwardVector) * SelfSphereDistanceOffsetFromCenter;
-	FVector SelfCollisionEnd = PendingTargetPosition + CameraRotation.RotateVector(FVector::ForwardVector + FVector{0.1, 0., 0 }) * SelfSphereDistanceOffsetFromCenter;
-	
+	if (bEnableWhiskerRays && !bInExemptionWindow)
+	{
+		const FVector ArmFromPivot = End - Start;
+		const double ArmLen = ArmFromPivot.Length();
+		const double SafeRatio = FMath::Clamp(WhiskerDistanceRatio, 0.05, 1.0);
+		const double SafeWeight = FMath::Clamp(WhiskerPullInWeight, 0.0, 1.0);
+		const double SafeAngle = FMath::Clamp(WhiskerAngleDegrees, 1.0, 85.0);
+		if (ArmLen > UE_DOUBLE_KINDA_SMALL_NUMBER && SafeWeight > UE_DOUBLE_SMALL_NUMBER)
+		{
+			const FVector ArmDirFromPivot = ArmFromPivot / ArmLen;
+			const double WhiskerLen = ArmLen * SafeRatio;
+			FCollisionQueryParams WhiskerParams(SCENE_QUERY_STAT(ComposableCameraWhiskerRay), false);
+			WhiskerParams.AddIgnoredActors(ResolvedActorsToIgnore);
+			const ECollisionChannel TraceChannel = UEngineTypes::ConvertToCollisionChannel(TraceCollisionChannel);
+
+			double BestWhiskerFraction = 1.0;
+			bool bAnyWhiskerHit = false;
+			for (const double AngleSign : { -1.0, 1.0 })
+			{
+				const FVector WhiskerDir = ArmDirFromPivot.RotateAngleAxis(SafeAngle * AngleSign, FVector::UpVector);
+				FHitResult WhiskerHit;
+				if (GetWorld()->LineTraceSingleByChannel(
+					WhiskerHit,
+					Start,
+					Start + WhiskerDir * WhiskerLen,
+					TraceChannel,
+					WhiskerParams))
+				{
+					bAnyWhiskerHit = true;
+					BestWhiskerFraction = FMath::Min(BestWhiskerFraction, static_cast<double>(WhiskerHit.Time));
+				}
+			}
+
+			if (bAnyWhiskerHit)
+			{
+				const double WhiskerClearArm = FMath::Max(0.0, BestWhiskerFraction * WhiskerLen - ExtraPushDistance);
+				const double PredictiveArm = FMath::Lerp(ArmLen, WhiskerClearArm, SafeWeight);
+				const double CurrentPendingArm = FVector::DotProduct(PendingTargetPosition - Start, ArmDirFromPivot);
+				if (PredictiveArm < CurrentPendingArm)
+				{
+					PendingTargetPosition = Start + ArmDirFromPivot * PredictiveArm;
+				}
+			}
+		}
+	}
+
+	const FVector CamForward = CameraRotation.Vector();
+	FVector SelfCollisionStart = PendingTargetPosition + CamForward * SelfSphereDistanceOffsetFromCenter;
+	const FVector SelfCollisionEnd = SelfCollisionStart + CamForward * 0.1;
+
 	FHitResult SelfCollisionHit;
 	UKismetSystemLibrary::SphereTraceSingle(this, SelfCollisionStart, SelfCollisionEnd, SelfSphereRadius, SelfCollisionChannel, false, ResolvedActorsToIgnore, DrawDebugType, SelfCollisionHit, true);
 
 	if (SelfCollisionHit.bBlockingHit)
 	{
 		AActor* HitActor = SelfCollisionHit.GetActor();
-		
 		SelfCollisionStart = PivotPosition;
-		TArray<FHitResult> SelfHitResults;
+		SelfHitResultsScratch.Reset();
 
-		FCollisionQueryParams QueryParams = FCollisionQueryParams::DefaultQueryParam;
+		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(ComposableCameraSelfCollision), false);
 		QueryParams.AddIgnoredActors(ResolvedActorsToIgnore);
-		QueryParams.bTraceComplex = true;
 
-		FCollisionResponseParams ResponseParams { ECR_Overlap };
-		
 		GetWorld()->SweepMultiByChannel(
-			SelfHitResults,
+			SelfHitResultsScratch,
 			SelfCollisionStart,
 			SelfCollisionEnd,
 			FQuat::Identity,
 			UEngineTypes::ConvertToCollisionChannel(SelfCollisionChannel),
-			FCollisionShape::MakeSphere(SelfSphereRadius),
+			FCollisionShape::MakeSphere(FMath::Max(0.1f, static_cast<float>(SelfSphereRadius))),
 			QueryParams,
-			ResponseParams);
+			FCollisionResponseParams::DefaultResponseParam);
 
-		for (const FHitResult& HitResult : SelfHitResults)
+		for (const FHitResult& HitResult : SelfHitResultsScratch)
 		{
 			if (HitResult.GetActor() == HitActor)
 			{
-				Direction = SelfCollisionStart - SelfCollisionEnd;
-				Direction.Normalize();
-				PendingTargetPosition = HitResult.Location;
-				PendingTargetPosition += Direction * ExtraPushDistance;
+				const FVector SweepPushDir = (SelfCollisionStart - SelfCollisionEnd).GetSafeNormal();
+				PendingTargetPosition = HitResult.Location + SweepPushDir * ExtraPushDistance;
+				bInExemptionWindow = false;
 				break;
 			}
 		}
+		SelfHitResultsScratch.Reset();
 	}
 
 #if !UE_BUILD_SHIPPING
@@ -398,17 +527,11 @@ FComposableCameraHitResult UComposableCameraCollisionPushNode::FindCollisionPoin
 	LastTraceHitLocation = TraceCollisionHit.bBlockingHit ? TraceCollisionHit.Location : End;
 #endif
 
-	// Drop raw AActor* pointers before returning. `ResolvedActorsToIgnore`
-	// is a non-UPROPERTY UObject-pointer container (UCLASS member); GC sweeps
-	// between frames cannot see raw pointers stored here, so a stale pointer
-	// from a since-destroyed actor would dangle invisibly. Reset() preserves
-	// the underlying TArray capacity so the next-frame rebuild stays alloc-
-	// free, while leaving the array empty whenever execution is outside this
-	// function.
 	ResolvedActorsToIgnore.Reset();
 
-	return FComposableCameraHitResult  {
-		.bHasHit = PendingTargetPosition != CameraPosition,
+	return FComposableCameraHitResult{
+		.bHasHit = !PendingTargetPosition.Equals(CameraPosition, 1e-3),
+		.bInExemptionWindow = bInExemptionWindow,
 		.HitTargetLocation = PendingTargetPosition
 	};
 }
@@ -480,41 +603,67 @@ void UComposableCameraCollisionPushNode::DrawNodeDebug(FComposableCameraDebugDra
 }
 #endif
 
-FVector UComposableCameraCollisionPushNode::StartResolveCollision(double DeltaTime, const FVector& TargetLocation,
-	const FVector& CameraPosition)
+FVector UComposableCameraCollisionPushNode::ResolveArmCompression(
+	double DeltaTime,
+	const FVector& PivotPosition,
+	const FVector& DesiredCameraPosition,
+	const FComposableCameraHitResult& HitResult)
 {
-	FVector Direction = TargetLocation - CameraPosition;
-	Direction.Normalize();
-
-	double TargetDistance = (TargetLocation - CameraPosition).Length();
-	double DistanceOffset = TargetDistance - CurrentDistanceFromCamera;
-	
-	if (PushInterpolator_T)
+	const FVector ArmVec = DesiredCameraPosition - PivotPosition;
+	const double DesiredArmLength = ArmVec.Length();
+	if (DesiredArmLength <= UE_DOUBLE_KINDA_SMALL_NUMBER)
 	{
-		PushInterpolator_T->Reset(0, DistanceOffset);
-		DistanceOffset = PushInterpolator_T->Run(DeltaTime);
+		CurrentDistanceFromCamera = 0.0;
+		CollisionCompressionAlpha = 0.f;
+		return DesiredCameraPosition;
 	}
 
-	CurrentDistanceFromCamera += DistanceOffset;
+	const FVector ArmDir = ArmVec / DesiredArmLength;
+	CurrentDistanceFromCamera = FMath::Clamp(CurrentDistanceFromCamera, 0.0, DesiredArmLength);
 
-	return CameraPosition + Direction * CurrentDistanceFromCamera;
-}
-
-FVector UComposableCameraCollisionPushNode::ResumeFromCollision(double DeltaTime, const FVector& PivotPosition,
-	const FVector& CameraPosition)
-{
-	FVector Direction = PivotPosition - CameraPosition;
-	Direction.Normalize();
-
-	double DistanceOffset = -CurrentDistanceFromCamera;
-	
-	if (PullInterpolator_T)
+	if (HitResult.bInExemptionWindow && !HitResult.bHasHit)
 	{
-		PullInterpolator_T->Reset(0, DistanceOffset);
-		DistanceOffset = PullInterpolator_T->Run(DeltaTime);
+		// Exemption window active: hold current compression instead of pulling
+		// backward into the obstacle before the exemption timer expires.
+		CollisionCompressionAlpha = static_cast<float>(FMath::Clamp(CurrentDistanceFromCamera / DesiredArmLength, 0.0, 1.0));
+		return DesiredCameraPosition - ArmDir * CurrentDistanceFromCamera;
 	}
 
-	CurrentDistanceFromCamera += DistanceOffset;
+	double TargetCompression = 0.0;
+	if (HitResult.bHasHit)
+	{
+		const double SafeArmLength = FMath::Clamp(
+			FVector::DotProduct(HitResult.HitTargetLocation - PivotPosition, ArmDir),
+			0.0,
+			DesiredArmLength);
+		TargetCompression = DesiredArmLength - SafeArmLength;
+	}
 
-	return CameraPosition + Direction * CurrentDistanceFromCamera;
+	double CompressionDelta = TargetCompression - CurrentDistanceFromCamera;
+	const bool bPushingInward = (CompressionDelta >= -1e-4);
+	if (bPushingInward)
+	{
+		ElapsedPullOutDelay = 0.0;
+	}
+	else if (PullOutDelay > 0.0)
+	{
+		ElapsedPullOutDelay += FMath::Max(0.0, DeltaTime);
+		if (ElapsedPullOutDelay < PullOutDelay)
+		{
+			CollisionCompressionAlpha = static_cast<float>(FMath::Clamp(CurrentDistanceFromCamera / DesiredArmLength, 0.0, 1.0));
+			return DesiredCameraPosition - ArmDir * CurrentDistanceFromCamera;
+		}
+	}
+
+	TCameraInterpolator<TValueTypeWrapper<double>>* ActiveInterp =
+		bPushingInward ? PushInterpolator_T.Get() : PullInterpolator_T.Get();
+	if (ActiveInterp)
+	{
+		ActiveInterp->Reset(0.0, CompressionDelta);
+		CompressionDelta = ActiveInterp->Run(static_cast<float>(DeltaTime));
+	}
+
+	CurrentDistanceFromCamera = FMath::Clamp(CurrentDistanceFromCamera + CompressionDelta, 0.0, DesiredArmLength);
+	CollisionCompressionAlpha = static_cast<float>(FMath::Clamp(CurrentDistanceFromCamera / DesiredArmLength, 0.0, 1.0));
+	return DesiredCameraPosition - ArmDir * CurrentDistanceFromCamera;
 }

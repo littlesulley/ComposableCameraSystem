@@ -3,6 +3,7 @@
 #include "Widgets/SComposableCameraRuntimePreviewer.h"
 
 #include "Editors/ComposableCameraRuntimePreviewerViewportClient.h"
+#include "Slate/SceneViewport.h"
 #include "Styling/AppStyle.h"
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
@@ -29,6 +30,12 @@ SComposableCameraRuntimePreviewer::~SComposableCameraRuntimePreviewer()
 		ViewportClient->Viewport = nullptr;
 		ViewportClient->ReleaseSceneResources();
 	}
+	// Release SEditorViewport::Client and SceneViewport BEFORE PreviewScene destructs so
+	// ~SEditorViewport never tears down a viewport client with a dangling PreviewScene pointer.
+	ViewportClient.Reset();
+	Client.Reset();
+	SceneViewport.Reset();
+	PreviewScene.Reset();
 }
 
 void SComposableCameraRuntimePreviewer::SetPreviewData(const FComposableCameraRuntimePreviewData& InData)

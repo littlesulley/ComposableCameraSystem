@@ -13,7 +13,8 @@ namespace UE::ComposableCameras::ExposedBag
 		EComposableCameraPinType PinType,
 		const UScriptStruct* StructType,
 		const UEnum* EnumType,
-		TArray<FPropertyBagPropertyDesc>& OutDescs)
+		TArray<FPropertyBagPropertyDesc>& OutDescs,
+		const FInstancedPropertyBag* ExistingBag)
 	{
 		EPropertyBagPropertyType BagType = EPropertyBagPropertyType::None;
 		const UObject* ValueObj = nullptr;
@@ -23,6 +24,16 @@ namespace UE::ComposableCameras::ExposedBag
 		}
 		FPropertyBagPropertyDesc Desc(Name, EPropertyBagContainerType::None, BagType, ValueObj,
 			static_cast<EPropertyFlags>(CPF_Edit | CPF_Interp));
+		if (ExistingBag)
+		{
+			if (const FPropertyBagPropertyDesc* OldDesc = ExistingBag->FindPropertyDescByName(Name))
+			{
+				if (MatchesPinType(*OldDesc, PinType, StructType, EnumType))
+				{
+					Desc.ID = OldDesc->ID;
+				}
+			}
+		}
 		OutDescs.Add(MoveTemp(Desc));
 		return true;
 	}

@@ -29,6 +29,7 @@ void UComposableCameraMixingCameraNode::OnInitialize_Implementation()
 	Super::OnInitialize_Implementation();
 
 	OnTeardown();
+	bHasWarnedWeightCountMismatch = false;
 
 	if (!OwningPlayerCameraManager)
 	{
@@ -92,14 +93,22 @@ void UComposableCameraMixingCameraNode::OnTickNode_Implementation(float DeltaTim
 
 	if (Weights.Num() != ChildEvaluators.Num())
 	{
-		UE_LOG(LogComposableCameraSystem, Error, TEXT("The number of weights (%d) is not equal to the number of cameras (%d), will not proceed."), Weights.Num(), ChildEvaluators.Num())
+		if (!bHasWarnedWeightCountMismatch)
+		{
+			bHasWarnedWeightCountMismatch = true;
+			UE_LOG(LogComposableCameraSystem, Error, TEXT("The number of weights (%d) is not equal to the number of cameras (%d), will not proceed."), Weights.Num(), ChildEvaluators.Num());
+		}
 		return;
 	}
+	bHasWarnedWeightCountMismatch = false;
 	if (PosesScratch.Num() != ChildEvaluators.Num() || RotationsScratch.Num() != ChildEvaluators.Num()) return;
 
 	TArray<FComposableCameraPose>& Poses = PosesScratch;
 	TickCameras(Poses, DeltaTime);
-	NormalizeWeights(Weights);
+	if (!NormalizeWeights(Weights))
+	{
+		return;
+	}
 
 	switch (MixMode)
 	{
@@ -222,6 +231,21 @@ void UComposableCameraMixingCameraNode::OnLiveEditRefresh(FName PropertyName)
 }
 #endif
 
+void UComposableCameraMixingCameraNode::OnEvaluationStopped()
+{
+	if (!IsGarbageCollecting())
+	{
+		for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+		{
+			if (Child.IsValid())
+			{
+				Child->StopEvaluation();
+			}
+		}
+	}
+	Super::OnEvaluationStopped();
+}
+
 void UComposableCameraMixingCameraNode::OnTeardown()
 {
 	if (!IsGarbageCollecting())
@@ -250,11 +274,11 @@ void UComposableCameraMixingCameraNode::SetUpdateWeights(FOnReceiveMixingCameraW
 	OnReceiveMixingCameraWeights = OnUpdateMixingCameraWeights;
 }
 
-void UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
+bool UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 {
 	if (Weights.IsEmpty())
 	{
-		return;
+		return false;
 	}
 
 	float Accumulation = 0.f;
@@ -263,17 +287,18 @@ void UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 	for (uint32 Index = 0; const TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
 	{
 		float CurrentWeight = 0.f;
+		const float RawWeight = FMath::IsFinite(Weights[Index]) ? Weights[Index] : 0.f;
 
 		switch (WeightNormalizationMethod)
 		{
 		case EComposableCameraMixingCameraWeightNormalizationMethod::L1:
-			CurrentWeight = FMath::Abs(Weights[Index]);
+			CurrentWeight = FMath::Abs(RawWeight);
 			break;
 		case EComposableCameraMixingCameraWeightNormalizationMethod::L2:
-			CurrentWeight = Weights[Index] * Weights[Index];
+			CurrentWeight = RawWeight * RawWeight;
 			break;
 		case EComposableCameraMixingCameraWeightNormalizationMethod::SoftMax:
-			CurrentWeight = FMath::Exp(Weights[Index] - MaxWeight);
+			CurrentWeight = FMath::Exp(RawWeight - MaxWeight);
 			break;
 		}
 		
@@ -287,10 +312,16 @@ void UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 		Index++;
 	}
 
+	if (Accumulation <= UE_KINDA_SMALL_NUMBER || !FMath::IsFinite(Accumulation))
+	{
+		return false;
+	}
+
 	for (int32 Index = 0; Index < Weights.Num(); Index++)
 	{
-		Weights[Index] /= (Accumulation + UE_KINDA_SMALL_NUMBER);
+		Weights[Index] /= Accumulation;
 	}
+	return true;
 }
 
 void UComposableCameraMixingCameraNode::TickCameras(TArray<FComposableCameraPose>& Poses, float DeltaTime)

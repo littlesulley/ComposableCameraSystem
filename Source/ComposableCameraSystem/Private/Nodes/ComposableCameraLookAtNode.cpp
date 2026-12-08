@@ -32,6 +32,8 @@ void UComposableCameraLookAtNode::OnInitialize_Implementation()
 	// Tick when the active LookAtActor differs from `LastResolvedLookAtActor`.
 	SkeletalMeshComponentForLookAtActor.Reset();
 	LastResolvedLookAtActor.Reset();
+	LastValidLookAtPosition = FVector::ZeroVector;
+	bHasValidLookAtPosition = false;
 }
 
 namespace
@@ -79,13 +81,25 @@ void UComposableCameraLookAtNode::OnTickNode_Implementation(float DeltaTime,
 		ResolveSkelMeshForLookAtActor(EffectiveLookAtActor, SkeletalMeshComponentForLookAtActor, LastResolvedLookAtActor);
 
 		USkeletalMeshComponent* Comp = SkeletalMeshComponentForLookAtActor.Get();
-		if (IsValid(Comp) && Comp->DoesSocketExist(LookAtSocket))
+		if (IsValid(Comp) && !LookAtSocket.IsNone() && Comp->DoesSocketExist(LookAtSocket))
 		{
 			CurrentLookAtPosition = Comp->GetSocketLocation(LookAtSocket);
+			LastValidLookAtPosition = CurrentLookAtPosition;
+			bHasValidLookAtPosition = true;
 		}
 		else if (IsValid(EffectiveLookAtActor))
 		{
 			CurrentLookAtPosition = EffectiveLookAtActor->GetActorLocation();
+			LastValidLookAtPosition = CurrentLookAtPosition;
+			bHasValidLookAtPosition = true;
+		}
+		else if (bHasValidLookAtPosition)
+		{
+			CurrentLookAtPosition = LastValidLookAtPosition;
+		}
+		else
+		{
+			return;
 		}
 	}
 
@@ -229,6 +243,7 @@ void UComposableCameraLookAtNode::GetPinDeclarations_Implementation(TArray<FComp
 	LookAtPositionPin.PinType = EComposableCameraPinType::Vector3D;
 	LookAtPositionPin.bRequired = false;
 	LookAtPositionPin.bDefaultAsPin = false;
+	LookAtPositionPin.DefaultValueString = LookAtPosition.ToString();
 	LookAtPositionPin.Tooltip = NSLOCTEXT("ComposableCameraLookAtNode", "LookAtPositionTip", "World position to look at (when LookAtType is ByPosition).");
 	OutPins.Add(LookAtPositionPin);
 

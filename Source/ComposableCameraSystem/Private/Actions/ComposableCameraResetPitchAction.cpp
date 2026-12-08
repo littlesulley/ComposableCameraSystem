@@ -4,6 +4,7 @@
 #include "Actions/ComposableCameraResetPitchAction.h"
 
 #include "Cameras/ComposableCameraCameraBase.h"
+#include "Core/ComposableCameraInstance.h"
 
 UComposableCameraResetPitchAction::UComposableCameraResetPitchAction(const FObjectInitializer& ObjectInitializer)
 {
@@ -15,25 +16,49 @@ bool UComposableCameraResetPitchAction::CanExecute_Implementation(float DeltaTim
 	const FComposableCameraPose& CurrentCameraPose)
 {
 	const bool bHasUserInput = HasNonZero2DActionInput(RotateAction.Get());
-	const bool bCompleteRotate = FMath::IsNearlyEqual(CurrentCameraPose.Rotation.Pitch, Pitch, 1e-2);
+	const double DeltaPitch = FMath::FindDeltaAngleDegrees(CurrentCameraPose.Rotation.Pitch, static_cast<double>(Pitch));
+	const bool bCompleteRotate = FMath::Abs(DeltaPitch) <= 1e-2;
 	return !bHasUserInput && !bCompleteRotate;
 }
 
 void UComposableCameraResetPitchAction::OnExecute_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	if (!Interp_T && Interpolator)
+	const double CurrentPitch = CurrentCameraPose.Rotation.Pitch;
+	const double ShortestTargetPitch = CurrentPitch + FMath::FindDeltaAngleDegrees(CurrentPitch, static_cast<double>(Pitch));
+
+	TCameraInterpolator<TValueTypeWrapper<double>>* ActiveInterp = nullptr;
+	if (Interpolator)
 	{
-		Interp_T = Interpolator->BuildDoubleInterpolator();
+		UComposableCameraInstance* ExecCam = GetCurrentExecutingCamera();
+		for (int32 i = CameraInterps.Num() - 1; i >= 0; --i)
+		{
+			if (CameraInterps[i].Camera.Get() == ExecCam)
+			{
+				ActiveInterp = CameraInterps[i].Interp.Get();
+				break;
+			}
+			if (!CameraInterps[i].Camera.IsValid() && CameraInterps[i].Camera.IsStale())
+			{
+				CameraInterps.RemoveAtSwap(i, EAllowShrinking::No);
+			}
+		}
+		if (!ActiveInterp)
+		{
+			FPerCameraInterpState& NewEntry = CameraInterps.AddDefaulted_GetRef();
+			NewEntry.Camera = ExecCam;
+			NewEntry.Interp = Interpolator->BuildDoubleInterpolator();
+			ActiveInterp = NewEntry.Interp.Get();
+		}
 	}
-	
-	if (Interp_T)
+
+	if (ActiveInterp)
 	{
-		Interp_T->Reset(CurrentCameraPose.Rotation.Pitch, Pitch);
-		OutCameraPose.Rotation.Pitch = Interp_T->Run(DeltaTime);
+		ActiveInterp->Reset(CurrentPitch, ShortestTargetPitch);
+		OutCameraPose.Rotation.Pitch = FRotator::NormalizeAxis(ActiveInterp->Run(DeltaTime));
 	}
 	else
 	{
-		OutCameraPose.Rotation.Pitch = FMath::FInterpTo(CurrentCameraPose.Rotation.Pitch, Pitch, DeltaTime, InterpSpeed);
+		OutCameraPose.Rotation.Pitch = FRotator::NormalizeAxis(FMath::FInterpTo(CurrentPitch, ShortestTargetPitch, DeltaTime, InterpSpeed));
 	}
 }

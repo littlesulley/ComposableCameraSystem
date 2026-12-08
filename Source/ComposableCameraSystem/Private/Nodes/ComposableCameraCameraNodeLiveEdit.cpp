@@ -136,13 +136,32 @@ void UComposableCameraCameraNodeBase::SwapLiveEditValues()
 	bLiveEditValuesApplied = !bLiveEditValuesApplied;
 }
 
+void UComposableCameraCameraNodeBase::OnLiveEditRefresh(FName PropertyName)
+{
+	CacheBlueprintDispatchFlags();
+	OnModifierPropertyChanged(PropertyName);
+	if (PropertyName.IsNone())
+	{
+		bHasHadFirstTick = false;
+		OnInitialize();
+		return;
+	}
+	if (const FProperty* Prop = GetClass()->FindPropertyByName(PropertyName))
+	{
+		if (Prop->HasAnyPropertyFlags(CPF_InstancedReference | CPF_ContainsInstancedReference))
+		{
+			bHasHadFirstTick = false;
+			OnInitialize();
+		}
+	}
+}
+
 void UComposableCameraCameraNodeBase::RefreshLiveEditState(FName PropertyName)
 {
 	if (bLiveEditValuesApplied) return;
 	ResolveAllInputPins();
 	SwapLiveEditValues();
 	AutoApplySubobjectPinValues();
-	bHasHadFirstTick = false;
 	OnLiveEditRefresh(PropertyName); // Rebuild only this node's derived state, at editor event time.
 	SwapLiveEditValues();
 }

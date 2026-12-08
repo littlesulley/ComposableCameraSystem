@@ -3,9 +3,12 @@
 #include "DataAssets/ComposableCameraParameterTableRow.h"
 
 #include "ComposableCameraSystemModule.h"
+#include "Actions/ComposableCameraActionBase.h"
 #include "Core/ComposableCameraParameterBlock.h"
+#include "DataAssets/ComposableCameraActionTypeAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "LevelSequence/ComposableCameraExposedBagUtils.h"
+#include "UObject/UnrealType.h"
 
 bool FComposableCameraExposedParameterValues::HasTypedValue(
 	FName Name,
@@ -25,6 +28,128 @@ bool FComposableCameraExposedParameterValues::HasAnyOverride(FName Name) const
 bool FComposableCameraExposedParameterValues::IsEmpty() const
 {
 	return PropertyBag.GetNumPropertiesInBag() == 0 && Values.IsEmpty();
+}
+
+void FComposableCameraExposedParameterValues::ApplyOverridesToTypeParameterBlock(
+	const UComposableCameraTypeAsset& TypeAsset,
+	FComposableCameraParameterBlock& InOutParameters,
+	const FString& SourceDescription) const
+{
+	if (IsEmpty())
+	{
+		return;
+	}
+
+	for (const FComposableCameraExposedParameter& Parameter : TypeAsset.GetExposedParameters())
+	{
+		if (HasTypedValue(Parameter.ParameterName, Parameter.PinType, Parameter.StructType, Parameter.EnumType))
+		{
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+				PropertyBag,
+				Parameter.ParameterName,
+				Parameter.PinType,
+				Parameter.StructType,
+				Parameter.EnumType,
+				InOutParameters);
+			continue;
+		}
+		if (const FString* AuthoredValue = Values.Find(Parameter.ParameterName))
+		{
+			if (!AuthoredValue->IsEmpty())
+			{
+				FString ParseError;
+				if (!FComposableCameraParameterBlock::ApplyStringValue(
+					InOutParameters,
+					Parameter.ParameterName,
+					Parameter.PinType,
+					Parameter.StructType,
+					Parameter.EnumType,
+					*AuthoredValue,
+					&ParseError))
+				{
+					UE_LOG(LogComposableCameraSystem, Warning, TEXT(
+						"Layer parameter override '%s': parameter '%s' parse failed (%s)."),
+						*SourceDescription,
+						*Parameter.ParameterName.ToString(),
+						*ParseError);
+				}
+			}
+		}
+	}
+
+	for (const FComposableCameraInternalVariable& Variable : TypeAsset.ExposedVariables)
+	{
+		if (Variable.VariableName.IsNone())
+		{
+			continue;
+		}
+		if (HasTypedValue(Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType))
+		{
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+				PropertyBag,
+				Variable.VariableName,
+				Variable.VariableType,
+				Variable.StructType,
+				Variable.EnumType,
+				InOutParameters);
+			continue;
+		}
+		if (const FString* AuthoredValue = Values.Find(Variable.VariableName))
+		{
+			if (!AuthoredValue->IsEmpty())
+			{
+				FString ParseError;
+				FComposableCameraParameterBlock::ApplyStringValue(
+					InOutParameters,
+					Variable.VariableName,
+					Variable.VariableType,
+					Variable.StructType,
+					Variable.EnumType,
+					*AuthoredValue,
+					&ParseError);
+			}
+		}
+	}
+}
+
+void FComposableCameraExposedParameterValues::ApplyOverridesToActionParameterBlock(
+	const UComposableCameraActionTypeAsset& ActionAsset,
+	FComposableCameraParameterBlock& InOutParameters) const
+{
+	if (IsEmpty() || !IsValid(ActionAsset.ActionTemplate))
+	{
+		return;
+	}
+
+	for (TFieldIterator<FProperty> It(ActionAsset.ActionTemplate->GetClass()); It; ++It)
+	{
+		const FProperty* Property = *It;
+		if (!UComposableCameraActionTypeAsset::IsExposableProperty(Property))
+		{
+			continue;
+		}
+		EComposableCameraPinType PinType;
+		UScriptStruct* StructType = nullptr;
+		UEnum* EnumType = nullptr;
+		if (!TryMapPropertyToPinType(Property, PinType, StructType, EnumType))
+		{
+			continue;
+		}
+		const FName Name = Property->GetFName();
+		if (HasTypedValue(Name, PinType, StructType, EnumType))
+		{
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+				PropertyBag, Name, PinType, StructType, EnumType, InOutParameters);
+		}
+		else if (const FString* AuthoredValue = Values.Find(Name))
+		{
+			if (!AuthoredValue->IsEmpty())
+			{
+				FComposableCameraParameterBlock::ApplyStringValue(
+					InOutParameters, Name, PinType, StructType, EnumType, *AuthoredValue, nullptr);
+			}
+		}
+	}
 }
 
 void FComposableCameraParameterTableRow::BuildParameterBlock(

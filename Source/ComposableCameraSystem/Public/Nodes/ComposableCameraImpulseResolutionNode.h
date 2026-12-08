@@ -77,6 +77,7 @@ private:
 	// vtable at Tick-time.
 	TArray<TWeakObjectPtr<AActor>> ImpulseShapeActors;
 
+	FVector RawVelocity { FVector::ZeroVector };
 	FVector OldVelocity { FVector::ZeroVector };
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<FVector>>> Interpolator_T;
 };

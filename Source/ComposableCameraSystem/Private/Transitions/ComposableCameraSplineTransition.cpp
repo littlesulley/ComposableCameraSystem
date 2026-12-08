@@ -62,6 +62,27 @@ float UComposableCameraSplineTransition::GetBlendWeightAt(float NormalizedTime) 
 	}
 }
 
+namespace
+{
+	FRotator MakeStableChordRotation(const FVector& Chord)
+	{
+		const FVector XAxis = Chord.GetSafeNormal();
+		if (XAxis.IsNearlyZero())
+		{
+			return FRotator::ZeroRotator;
+		}
+		const double AbsZ = FMath::Abs(XAxis.Z);
+		FVector ReferenceUp = FVector::UpVector;
+		if (AbsZ > 0.98)
+		{
+			const double Alpha = FMath::Clamp((AbsZ - 0.98) / 0.0199, 0.0, 1.0);
+			const FVector AltUp = (XAxis.Z >= 0.0) ? FVector(-1.0, 0.0, 0.0) : FVector(1.0, 0.0, 0.0);
+			ReferenceUp = FMath::Lerp(FVector::UpVector, AltUp, Alpha).GetSafeNormal();
+		}
+		return FRotationMatrix::MakeFromXZ(XAxis, ReferenceUp).Rotator();
+	}
+}
+
 FVector UComposableCameraSplineTransition::EvaluatePositionOnCurve(
 	float t, const FVector& StartPos, const FVector& EndPos) const
 {
@@ -71,7 +92,7 @@ FVector UComposableCameraSplineTransition::EvaluatePositionOnCurve(
 		{
 			const FVector P0 = StartPos;
 			const FVector P1 = EndPos;
-			const FRotator R = UKismetMathLibrary::MakeRotFromX(P1 - P0);
+			const FRotator R = MakeStableChordRotation(P1 - P0);
 			const FVector V0 = R.RotateVector(StartTangent);
 			const FVector V1 = R.RotateVector(EndTangent);
 
@@ -85,7 +106,7 @@ FVector UComposableCameraSplineTransition::EvaluatePositionOnCurve(
 		{
 			const FVector P0 = StartPos;
 			const FVector P3 = EndPos;
-			const FRotator R = UKismetMathLibrary::MakeRotFromX(P3 - P0);
+			const FRotator R = MakeStableChordRotation(P3 - P0);
 			const FVector P1 = R.RotateVector(StartControlPoint) + P0;
 			const FVector P2 = R.RotateVector(EndControlPoint) + P3;
 
@@ -112,7 +133,7 @@ FVector UComposableCameraSplineTransition::EvaluatePositionOnCurve(
 			const float SegmentFloat = t * (NumVirtual - 1);
 			const int32 SegmentIndex = FMath::Clamp(FMath::FloorToInt(SegmentFloat), 0, NumVirtual - 2);
 
-			const FRotator R = UKismetMathLibrary::MakeRotFromX(EndPos - StartPos);
+			const FRotator R = MakeStableChordRotation(EndPos - StartPos);
 			const FVector P0 = StartPos + R.RotateVector(GetVirtual(FMath::Clamp(SegmentIndex - 1, 0, NumVirtual - 1)));
 			const FVector P1 = StartPos + R.RotateVector(GetVirtual(SegmentIndex));
 			const FVector P2 = StartPos + R.RotateVector(GetVirtual(SegmentIndex + 1));
@@ -132,6 +153,10 @@ FVector UComposableCameraSplineTransition::EvaluatePositionOnCurve(
 			const FVector P0 = StartPos;
 			const FVector P1 = EndPos;
 			const float D = FVector::Dist(P0, P1);
+			if (D <= UE_KINDA_SMALL_NUMBER)
+			{
+				return P0;
+			}
 			float EffectiveArcAngle = ArcAngle;
 			if (EffectiveArcAngle <= 180.f && FMath::IsNearlyEqual(EffectiveArcAngle, 180.f, 0.1f))
 			{
@@ -152,7 +177,7 @@ FVector UComposableCameraSplineTransition::EvaluatePositionOnCurve(
 			const FVector V1  = FVector{ D, 0., 0. } - Cpt;
 			FVector       L   = ComposableCameraSystem::Slerp(V0, V1, t);
 			L += Cpt;
-			const FRotator R = (UKismetMathLibrary::MakeRotFromX(P1 - P0).Quaternion() * FRotator{ 0., 0., ArcRoll }.Quaternion()).Rotator();
+			const FRotator R = (MakeStableChordRotation(P1 - P0).Quaternion() * FRotator{ 0., 0., ArcRoll }.Quaternion()).Rotator();
 			return P0 + R.RotateVector(L);
 		}
 	}

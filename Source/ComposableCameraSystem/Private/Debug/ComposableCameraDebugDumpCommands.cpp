@@ -16,14 +16,18 @@
 
 #if !UE_BUILD_SHIPPING
 
+#include "Actions/ComposableCameraActionBase.h"
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraEvaluationTree.h"
 #include "Core/ComposableCameraInstance.h"
+#include "Core/ComposableCameraModifierManager.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
+#include "DataAssets/ComposableCameraModifierDataAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
+#include "Modifiers/ComposableCameraModifierBase.h"
 #include "Debug/ComposableCameraDebugPanelData.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -276,12 +280,33 @@ namespace
 		auto EmitNode = [&](int32 Step, int32 NodeArrayIdx, const UComposableCameraCameraNodeBase* Node)
 		{
 			B.Appendf(TEXT("  [%d] %s\n"), Step, *Node->GetClass()->GetName());
+			if (Node->bDebugWasTickedThisFrame)
+			{
+				TStringBuilder<192> DeltaBuilder;
+				if (ComposableCameraDebug::TryAppendNodePoseDelta(
+					DeltaBuilder, Node->DebugPoseBeforeTick, Node->DebugPoseAfterTick))
+				{
+					B.Appendf(TEXT("         %-20s : %s\n"), TEXT("dPose"), DeltaBuilder.ToString());
+				}
+			}
 			if (!bHasDB) { return; }
 
 			TArray<FComposableCameraNodePinDeclaration> Pins;
 			const_cast<UComposableCameraCameraNodeBase*>(Node)->GatherAllPinDeclarations(Pins);
 			for (const FComposableCameraNodePinDeclaration& Pin : Pins)
 			{
+				if (Pin.Direction == EComposableCameraPinDirection::Input)
+				{
+					TStringBuilder<160> InputValue;
+					const TCHAR* SourceTag = nullptr;
+					if (ComposableCameraDebug::TryAppendInputPinValue(
+						InputValue, *DB, NodeArrayIdx, Pin.PinName, Pin.PinType, Pin.EnumType, SourceTag))
+					{
+						B.Appendf(TEXT("         %-20s <- [%s] %s\n"),
+							*Pin.PinName.ToString(), SourceTag, InputValue.ToString());
+					}
+					continue;
+				}
 				if (Pin.Direction != EComposableCameraPinDirection::Output) { continue; }
 				B.Appendf(TEXT("         %-20s = "), *Pin.PinName.ToString());
 				ComposableCameraDebug::AppendOutputPinValue(
@@ -393,6 +418,83 @@ namespace
 		}
 	}
 
+	static void GatherAllWorldPatches(const AComposableCameraPlayerCameraManager* PCM, TArray<FComposableCameraPatchSnapshot>& OutPatches)
+	{
+		if (!PCM) { return; }
+		const UComposableCameraContextStack* Stack = PCM->GetContextStack();
+		UComposableCameraDirector* Director = Stack ? Stack->GetActiveDirector() : nullptr;
+		if (const UComposableCameraPatchManager* Manager = Director ? Director->GetPatchManager() : nullptr)
+		{
+			Manager->BuildDebugSnapshot(OutPatches);
+		}
+		if (const UComposableCameraPatchManager* GlobalManager = PCM->GetGlobalPatchManager())
+		{
+			GlobalManager->BuildDebugSnapshot(OutPatches);
+		}
+		if (UWorld* CmdWorld = PCM->GetWorld())
+		{
+			for (TObjectIterator<UComposableCameraLevelSequenceComponent> It; It; ++It)
+			{
+				UComposableCameraLevelSequenceComponent* LSComp = *It;
+				if (!LSComp || !IsValid(LSComp) || LSComp->GetWorld() != CmdWorld)
+				{
+					continue;
+				}
+				LSComp->BuildSequencerPatchSnapshot(OutPatches);
+			}
+		}
+	}
+
+	static void AppendModifiersAndActionsDump(FStringBuilderBase& B, const AComposableCameraPlayerCameraManager* PCM)
+	{
+		if (!PCM) { return; }
+
+		if (const UComposableCameraModifierManager* ModMgr = PCM->GetModifierManager())
+		{
+			const auto& ModData = ModMgr->GetModifierData();
+			int32 RegisteredCount = 0;
+			for (const auto& Bucket : ModData.ModifierData)
+			{
+				RegisteredCount += Bucket.Value.Num();
+			}
+			B.Appendf(TEXT("Modifiers (registered: %d, effective node buckets: %d)\n"),
+				RegisteredCount, ModData.EffectiveModifiers.Num());
+			for (const auto& NodePair : ModData.EffectiveModifiers)
+			{
+				const FString NodeName = NodePair.Key ? NodePair.Key->GetName() : TEXT("(null)");
+				for (const auto& PropPair : NodePair.Value)
+				{
+					const FName PropLabel = PropPair.Key.IsNone() ? FName(TEXT("<CustomModifier>")) : PropPair.Key;
+					const FString AssetLabel = PropPair.Value.Asset ? PropPair.Value.Asset->GetName() : TEXT("(inline)");
+					B.Appendf(TEXT("  [%s] %s <- %s (order=%llu)\n"),
+						*NodeName, *PropLabel.ToString(), *AssetLabel, PropPair.Value.RegistrationOrder);
+				}
+			}
+		}
+		else
+		{
+			B.Append(TEXT("Modifiers: (none)\n"));
+		}
+
+		int32 ValidActionCount = 0;
+		for (const TObjectPtr<UComposableCameraActionBase>& Action : PCM->CameraActions)
+		{
+			if (IsValid(Action)) { ++ValidActionCount; }
+		}
+		B.Appendf(TEXT("Actions (%d):\n"), ValidActionCount);
+		for (const TObjectPtr<UComposableCameraActionBase>& Action : PCM->CameraActions)
+		{
+			if (!IsValid(Action)) { continue; }
+			const UEnum* ExecEnum = StaticEnum<EComposableCameraActionExecutionType>();
+			const FString ExecStr = ExecEnum
+				? ExecEnum->GetNameStringByValue(static_cast<int64>(Action->ExecutionType))
+				: FString::FromInt(static_cast<int32>(Action->ExecutionType));
+			const FString TargetNode = Action->TargetNodeClass ? Action->TargetNodeClass->GetName() : TEXT("-");
+			B.Appendf(TEXT("  %s | hook=%s | target=%s | dur=%.2fs\n"),
+				*Action->GetClass()->GetName(), *ExecStr, *TargetNode, Action->Duration);
+		}
+	}
+
 	// --- Command implementations -------------------------------------
 
 	static void CmdDumpStack(const TArray<FString>& /*Args*/, UWorld* World)
@@ -441,34 +543,58 @@ namespace
 			TEXT("CCS.Dump.Patches: no CCS PCM found.")); return; }
 
 		TArray<FComposableCameraPatchSnapshot> Patches;
-
-		// Source 1: PatchManager (BP path).
-		const UComposableCameraContextStack* Stack = PCM->GetContextStack();
-		UComposableCameraDirector* Director = Stack ? Stack->GetActiveDirector() : nullptr;
-		if (const UComposableCameraPatchManager* Manager = Director ? Director->GetPatchManager() : nullptr)
-		{
-			Manager->BuildDebugSnapshot(Patches);
-		}
-
-		// Source 2: LS Component overlays (Sequencer path). Walk every LS Component
-		// in the same world and merge in. Mirrors the panel's BuildPatchesLines
-		// logic so the dump and the on-screen panel always agree on what's active.
-		if (UWorld* CmdWorld = PCM->GetWorld())
-		{
-			for (TObjectIterator<UComposableCameraLevelSequenceComponent> It; It; ++It)
-			{
-				UComposableCameraLevelSequenceComponent* LSComp = *It;
-				if (!LSComp || !IsValid(LSComp) || LSComp->GetWorld() != CmdWorld)
-				{
-					continue;
-				}
-				LSComp->BuildSequencerPatchSnapshot(Patches);
-			}
-		}
+		GatherAllWorldPatches(PCM, Patches);
 
 		TStringBuilder<2048> B;
 		AppendPatchesDump(B, Patches, /*IndentSpaces=*/0);
 		LogAndClipboard(FString(B), TEXT("CCS.Dump.Patches"));
+	}
+
+	static void CmdDumpAll(const TArray<FString>& /*Args*/, UWorld* World)
+	{
+		AComposableCameraPlayerCameraManager* PCM = ResolveDumpCommandPCM(World);
+		if (!PCM)
+		{
+			UE_LOG(LogComposableCameraSystem, Warning,
+				TEXT("CCS.Dump.All: no CCS PCM found (is PIE running?)"));
+			return;
+		}
+
+		TStringBuilder<8192> B;
+		const FComposableCameraPose CurrentPose = PCM->GetCurrentCameraPose();
+		B.Appendf(TEXT("=== ComposableCameraSystem Full Diagnostic Dump ===\n"));
+		B.Appendf(TEXT("World: %s | ActiveContext: %s | ViewTarget: %s\n"),
+			PCM->GetWorld() ? *PCM->GetWorld()->GetName() : TEXT("(null)"),
+			*PCM->GetActiveContextName().ToString(),
+			PCM->GetViewTarget() ? *PCM->GetViewTarget()->GetName() : TEXT("(null)"));
+		B.Appendf(TEXT("Final Pose: pos=%s  rot=%s  fov=%.2f\n\n"),
+			*CurrentPose.Position.ToCompactString(),
+			*CurrentPose.Rotation.ToCompactString(),
+			CurrentPose.GetEffectiveFieldOfView());
+
+		if (const UComposableCameraContextStack* Stack = PCM->GetContextStack())
+		{
+			AppendStackDump(B, Stack);
+			B.AppendChar(TEXT('\n'));
+		}
+
+		if (UComposableCameraInstance* RunningCam = PCM->GetRunningCamera())
+		{
+			B.Append(TEXT("--- Active Running Camera ---\n"));
+			AppendCameraDump(B, RunningCam);
+			B.AppendChar(TEXT('\n'));
+		}
+
+		TArray<FComposableCameraPatchSnapshot> AllPatches;
+		GatherAllWorldPatches(PCM, AllPatches);
+		B.Append(TEXT("--- All Active Patches (Context + Global + Sequencer) ---\n"));
+		AppendPatchesDump(B, AllPatches, /*IndentSpaces=*/0);
+		B.AppendChar(TEXT('\n'));
+
+		B.Append(TEXT("--- Modifiers & Actions ---\n"));
+		AppendModifiersAndActionsDump(B, PCM);
+
+		LogAndClipboard(FString(B), TEXT("CCS.Dump.All"));
 	}
 
 	// `CCS.Dump.Camera [tag]`
@@ -562,6 +688,11 @@ namespace
 		TEXT("CCS.Dump.Patches"),
 		TEXT("Print the active context's PatchManager state (one row per active Camera Patch with layer / phase / alpha / timing / expiration channels) to LogComposableCameraSystem at Display and copy to clipboard. No arguments."),
 		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&CmdDumpPatches));
+
+	static FAutoConsoleCommandWithWorldAndArgs GCmdDumpAll(
+		TEXT("CCS.Dump.All"),
+		TEXT("Print a complete one-shot diagnostic dump (PCM header, Context Stack + Evaluation Trees, Active Running Camera with wired/exposed inputs + dPose + outputs + variables, Global/Context/Sequencer Patches, Modifiers, and Actions) to LogComposableCameraSystem at Display and copy to clipboard."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&CmdDumpAll));
 
 } // namespace
 

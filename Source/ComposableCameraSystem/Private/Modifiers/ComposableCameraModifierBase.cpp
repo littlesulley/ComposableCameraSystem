@@ -6,6 +6,50 @@
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
 
+void UComposableCameraModifierBase::PostLoad()
+{
+	Super::PostLoad();
+
+	if (!HasAnyFlags(RF_ClassDefaultObject)
+		&& GetClass() == UComposableCameraModifierBase::StaticClass()
+		&& !bUseCustomModifierClass
+		&& !NodeTemplate
+		&& NodeClass)
+	{
+		UClass* SelectedClass = NodeClass.Get();
+		if (SelectedClass
+			&& SelectedClass->IsChildOf(UComposableCameraCameraNodeBase::StaticClass())
+			&& !SelectedClass->HasAnyClassFlags(CLASS_Abstract))
+		{
+			NodeTemplate = NewObject<UComposableCameraCameraNodeBase>(
+				this, SelectedClass, NAME_None, RF_Transactional);
+		}
+	}
+}
+
+#if WITH_EDITOR
+void UComposableCameraModifierBase::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+
+	if (!HasAnyFlags(RF_ClassDefaultObject)
+		&& GetClass() == UComposableCameraModifierBase::StaticClass()
+		&& !bUseCustomModifierClass
+		&& !NodeTemplate
+		&& NodeClass)
+	{
+		UClass* SelectedClass = NodeClass.Get();
+		if (SelectedClass
+			&& SelectedClass->IsChildOf(UComposableCameraCameraNodeBase::StaticClass())
+			&& !SelectedClass->HasAnyClassFlags(CLASS_Abstract))
+		{
+			NodeTemplate = NewObject<UComposableCameraCameraNodeBase>(
+				this, SelectedClass, NAME_None, RF_Transactional);
+		}
+	}
+}
+#endif
+
 TSubclassOf<UComposableCameraCameraNodeBase> UComposableCameraModifierBase::GetTargetNodeClass() const
 {
 	if (bUseCustomModifierClass && CustomModifier && CustomModifier != this)

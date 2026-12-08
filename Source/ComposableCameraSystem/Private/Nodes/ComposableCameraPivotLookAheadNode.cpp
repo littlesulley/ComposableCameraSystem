@@ -57,6 +57,12 @@ void UComposableCameraPivotLookAheadNode::OnTickNode_Implementation(float DeltaT
 		ResolvedVelocity = (PivotPosition - LastPivotPosition) / DeltaTime;
 	}
 
+	const double SafeVerticalScale = FMath::Clamp(
+		static_cast<double>(FMath::IsFinite(VerticalVelocityScale) ? VerticalVelocityScale : 0.f),
+		0.0,
+		1.0);
+	ResolvedVelocity.Z *= SafeVerticalScale;
+
 	if (VelocityDampingTime > UE_SMALL_NUMBER)
 	{
 		double TargetVelocity = 0.0;
@@ -81,7 +87,13 @@ void UComposableCameraPivotLookAheadNode::OnTickNode_Implementation(float DeltaT
 		VelocitySmoothingVelocity = FVector::ZeroVector;
 	}
 
-	const FVector PredictedPivot = PivotPosition + SmoothedVelocity * FMath::Max(0.f, LookAheadTime);
+	FVector LookAheadOffset = SmoothedVelocity * FMath::Max(0.f, LookAheadTime);
+	const double SafeMaxDist = FMath::Max(0.0, static_cast<double>(FMath::IsFinite(MaxLookAheadDistance) ? MaxLookAheadDistance : 0.f));
+	if (SafeMaxDist > 0.0)
+	{
+		LookAheadOffset = LookAheadOffset.GetClampedToMaxSize(SafeMaxDist);
+	}
+	const FVector PredictedPivot = PivotPosition + LookAheadOffset;
 	SetOutputPinValue<FVector>(TEXT("PivotPosition"), PredictedPivot);
 
 	LastPivotPosition = PivotPosition;
@@ -175,6 +187,34 @@ void UComposableCameraPivotLookAheadNode::GetPinDeclarations_Implementation(
 		Pin.DefaultValueString = FString::SanitizeFloat(VelocityDampingTime);
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraPivotLookAheadNode", "VelocityDampingTimeTip",
 			"Time used to smooth velocity changes. Zero applies the resolved velocity immediately.");
+		OutPins.Add(Pin);
+	}
+
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("MaxLookAheadDistance");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraPivotLookAheadNode", "MaxLookAheadDistance", "Max Look Ahead Distance");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Float;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = FString::SanitizeFloat(MaxLookAheadDistance);
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraPivotLookAheadNode", "MaxLookAheadDistanceTip",
+			"Maximum look-ahead offset distance in cm (0 = unclamped).");
+		OutPins.Add(Pin);
+	}
+
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("VerticalVelocityScale");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraPivotLookAheadNode", "VerticalVelocityScale", "Vertical Velocity Scale");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Float;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = FString::SanitizeFloat(VerticalVelocityScale);
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraPivotLookAheadNode", "VerticalVelocityScaleTip",
+			"Scale [0..1] applied to vertical Z velocity (0 filters jump impulses).");
 		OutPins.Add(Pin);
 	}
 

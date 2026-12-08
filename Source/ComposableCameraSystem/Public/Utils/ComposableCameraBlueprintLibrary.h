@@ -4,7 +4,6 @@
 
 #include "CoreMinimal.h"
 #include "Kismet/BlueprintFunctionLibrary.h"
-#include "Blueprint/BlueprintExceptionInfo.h"
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Patches/ComposableCameraPatchTypes.h"
@@ -26,8 +25,6 @@ class UDataTable;
 class UComposableCameraPatchTypeAsset;
 class UComposableCameraPatchHandle;
 struct FComposableCameraPatchActivateParams;
-
-#define LOCTEXT_NAMESPACE "ComposableCameraSystemBlueprintLibrary"
 
 /**
  * Blueprint library.
@@ -132,10 +129,10 @@ public:
 	 * @param TransitionOverride Optional transition. If nullptr, falls back to the resume camera's EnterTransition. \n
 	 * @param ActivationParams Optional activation params for the resume camera.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Context", meta = (WorldContext = "WorldContextObject"))
+	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Context", meta = (WorldContext = "WorldContextObject", AdvancedDisplay = "PlayerCameraManager"))
 	static void TerminateCurrentCamera(
 		const UObject* WorldContextObject,
-		AComposableCameraPlayerCameraManager* PlayerCameraManager,
+		AComposableCameraPlayerCameraManager* PlayerCameraManager = nullptr,
 		UComposableCameraTransitionDataAsset* TransitionOverride = nullptr,
 		FComposableCameraActivateParams ActivationParams = FComposableCameraActivateParams());
 
@@ -148,7 +145,7 @@ public:
 	 * @param TransitionOverride Optional transition. If nullptr, falls back to the resume camera's EnterTransition. \n
 	 * @param ActivationParams Optional activation params for the resume camera.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Context", meta = (WorldContext = "WorldContextObject"))
+	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Context", meta = (WorldContext = "WorldContextObject", AdvancedDisplay = "PlayerCameraManager"))
 	static void PopCameraContext(
 		const UObject* WorldContextObject,
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
@@ -161,20 +158,20 @@ public:
 	 * @param PlayerCameraManager The player camera manager, must be a ComposableCameraPlayerCameraManager. \n
 	 * @return The number of contexts on the stack (1 = base context only).
 	 */
-	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Context", meta = (WorldContext = "WorldContextObject"))
+	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Context", meta = (WorldContext = "WorldContextObject", AdvancedDisplay = "PlayerCameraManager"))
 	static int32 GetCameraContextStackDepth(
 		const UObject* WorldContextObject,
-		AComposableCameraPlayerCameraManager* PlayerCameraManager);
+		AComposableCameraPlayerCameraManager* PlayerCameraManager = nullptr);
 
 	/** Get the name of the currently active (top) context.
 	 * @param WorldContextObject World context object. \n
-	 * @param PlayerCameraManager The player camera manager, must be a ComposableCameraPlayerCameraManager. \n
+	 * @param PlayerCameraManager Optional player camera manager (auto-resolves Player 0 when nullptr). \n
 	 * @return The active context's name.
 	 */
-	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Context", meta = (WorldContext = "WorldContextObject"))
+	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Context", meta = (WorldContext = "WorldContextObject", AdvancedDisplay = "PlayerCameraManager"))
 	static FName GetActiveContextName(
 		const UObject* WorldContextObject,
-		AComposableCameraPlayerCameraManager* PlayerCameraManager);
+		AComposableCameraPlayerCameraManager* PlayerCameraManager = nullptr);
 
 	/** Add a modifier data asset. The Add Camera Modifier K2 node is the palette entry;
 	 * this internal function remains available to existing Blueprint nodes and C++.
@@ -190,7 +187,7 @@ public:
 	 * @param PlayerCameraManager The player camera manager, must be a ComposableCameraPlayerCameraManager. \n
 	 * @param ModifierAsset Data asset for modifiers to remove.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Camera", meta = (WorldContext = "WorldContextObject"))
+	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Camera", meta = (WorldContext = "WorldContextObject", AdvancedDisplay = "PlayerCameraManager"))
 	static void RemoveModifier(const UObject* WorldContextObject, AComposableCameraPlayerCameraManager* PlayerCameraManager, UComposableCameraNodeModifierDataAsset* ModifierAsset);
 	
 	/** Add a camera action. Each call creates a separate instance.
@@ -199,7 +196,7 @@ public:
 	 * @param ActionClass The class of action you want to add. \n
 	 * @param bOnlyForCurrentCamera If true, bind only to the current camera; it may keep ticking as a blend source.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Camera", meta = (WorldContext = "WorldContextObject", DeterminesOutputType = "ActionClass"))
+	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Camera", meta = (WorldContext = "WorldContextObject", DeterminesOutputType = "ActionClass", AdvancedDisplay = "PlayerCameraManager"))
 	static UComposableCameraActionBase* AddAction(const UObject* WorldContextObject, AComposableCameraPlayerCameraManager* PlayerCameraManager, TSubclassOf<UComposableCameraActionBase> ActionClass, bool bOnlyForCurrentCamera = false);
 
 	/** Add a duplicated Action template with caller values applied before registration.
@@ -222,14 +219,14 @@ public:
 	 * @param PlayerCameraManager The player camera manager, must be a ComposableCameraPlayerCameraManager. \n
 	 * @param ActionClass The class of action you want to expire.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Camera", meta = (WorldContext = "WorldContextObject"))
+	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Camera", meta = (WorldContext = "WorldContextObject", AdvancedDisplay = "PlayerCameraManager"))
 	static void ExpireAction(const UObject* WorldContextObject, AComposableCameraPlayerCameraManager* PlayerCameraManager, TSubclassOf<UComposableCameraActionBase> ActionClass);
 
 	/** Get player camera manager and cast it to ComposableCameraPlayerCameraManager. Can be null if it's not the type.
 	 * @param Index Player index.
 	 */
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Camera", meta = (WorldContext = "WorldContextObject"))
-	static AComposableCameraPlayerCameraManager* GetComposableCameraPlayerCameraManager(const UObject* WorldContextObject, int Index);
+	static AComposableCameraPlayerCameraManager* GetComposableCameraPlayerCameraManager(const UObject* WorldContextObject, int Index = 0);
 
 	//  Camera Patch 
 	//
@@ -337,290 +334,7 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, CustomThunk, meta = (BlueprintInternalUseOnly = "true", CustomStructureParam = "Value"))
 	static void SetParameterBlockValue(UPARAM(ref) FComposableCameraParameterBlock& ParameterBlock, FName ParameterName, const int32& Value);
-	DECLARE_FUNCTION(execSetParameterBlockValue)
-	{
-		// Read the ParameterBlock reference.
-		P_GET_STRUCT_REF(FComposableCameraParameterBlock, ParameterBlock);
-		P_GET_PROPERTY(FNameProperty, ParameterName);
-
-		// Read the type-erased value.
-		//
-		// CRITICAL: pass nullptr to StepCompiledIn so the bytecode interpreter
-		// only resolves property addresses (variable / temp / member refs) and
-		// is NEVER asked to materialise a literal into a fixed-size scratch.
-		// Earlier revisions used a stack buffer (64 B -> 1024 B); both bumped
-		// the explosion point without fixing it, because `CustomStructureParam`
-		// will accept any user POD USTRUCT, `ValueProperty->GetSize()` is
-		// unbounded, and the literal write happens INSIDE StepCompiledIn before
-		// any post-step size check can run. With nullptr, a literal operand
-		// leaves `MostRecentPropertyAddress == nullptr` (no write attempted)
-		// and we throw a deterministic BP exception telling the author to
-		// rewire the pin. The K2 ExpandNode side guarantees wired operands for
-		// every supported type by spawning typed setters / MakeLiteral nodes;
-		// only arbitrary user struct pins with an authored default fall to
-		// this path, and the exception below is the surface for them.
-		Stack.MostRecentPropertyAddress = nullptr;
-		Stack.MostRecentPropertyContainer = nullptr;
-		Stack.StepCompiledIn<FProperty>(nullptr);
-
-		const FProperty* ValueProperty = Stack.MostRecentProperty;
-		void* ValuePtr = Stack.MostRecentPropertyAddress;
-
-		P_FINISH;
-
-		if (!ValuePtr)
-		{
-			// Literal wildcard rejected - no backing address means the bytecode
-			// emitted a literal expression and there is no safe way to read it
-			// without a sized scratch. The caller's K2 ExpandNode must wire the
-			// pin (Make Struct, typed setter, temp variable) so the operand
-			// arrives as a property reference.
-			FBlueprintExceptionInfo LiteralException(
-				EBlueprintExceptionType::AbortExecution,
-				FText::Format(
-					LOCTEXT("LiteralWildcardSetParameterBlockValue",
-						"SetParameterBlockValue cannot accept a literal wildcard value for parameter '{0}'. Wire this pin via Make Struct, a typed setter, or a temporary variable so the value arrives via property address."),
-					FText::FromName(ParameterName)));
-			FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, LiteralException);
-			return;
-		}
-
-		if (ValueProperty == nullptr || ValuePtr == nullptr)
-		{
-			FBlueprintExceptionInfo ExceptionInfo(
-				EBlueprintExceptionType::AbortExecution,
-				LOCTEXT("InvalidSetParameterBlockValue", "Failed to resolve Value for SetParameterBlockValue")
-			);
-			FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
-		}
-		else
-		{
-			// Delegate properties are routed to the parallel DelegateValues
-			// map - they are not POD and cannot be memcpy'd into the byte
-			// array. ApplyDelegateBindings writes them to the node's
-			// UPROPERTY at activation time via reflection.
-			// Handled before P_NATIVE_BEGIN so the early return doesn't
-			// break the paired P_NATIVE_BEGIN / P_NATIVE_END macros (which
-			// expand to try/catch in editor builds).
-			if (const FDelegateProperty* DelegateProp = CastField<FDelegateProperty>(ValueProperty))
-			{
-				const FScriptDelegate& Delegate = *static_cast<const FScriptDelegate*>(ValuePtr);
-				ParameterBlock.SetDelegate(ParameterName, Delegate);
-				return; // early out - delegate stored, nothing else to do
-			}
-
-			P_NATIVE_BEGIN
-
-			// Enum pin special case: the runtime data block stores enum slots as
-			// normalized int64 (see the EComposableCameraPinType::Enum branch of
-			// GetPinTypeSize and the WriteEnumInt64ToProperty helper in
-			// ComposableCameraCameraNodeBase.cpp). Blueprint enum pins, however,
-			// arrive here as either FEnumProperty (underlying numeric width
-			// uint8/int32/int64) or FByteProperty-with-Enum (always 1 byte). If
-			// we copied the native bytes verbatim the slot would be the wrong
-			// width and the eventual ApplyParameterBlock memcpy would either
-			// truncate or short-write. Instead, read the value as int64 via the
-			// numeric property API and store the canonical 8-byte form so the
-			// downstream copy and the ResolveAllInputPins narrow-cast both find
-			// what they expect.
-
-			FComposableCameraParameterValue Entry;
-			bool bHandled = false;
-
-			//  Enum 
-			// Normalize to int64 regardless of the backing property's
-			// native width (uint8 for FByteProperty, variable for
-			// FEnumProperty). The data block always stores enums as
-			// 8-byte int64 slots.
-			if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(ValueProperty))
-			{
-				if (const FNumericProperty* Underlying = EnumProp->GetUnderlyingProperty())
-				{
-					const int64 Value = Underlying->GetSignedIntPropertyValue(ValuePtr);
-					Entry.Set<int64>(EComposableCameraPinType::Enum, Value);
-					bHandled = true;
-				}
-			}
-			else if (const FByteProperty* ByteProp = CastField<FByteProperty>(ValueProperty))
-			{
-				if (ByteProp->GetIntPropertyEnum() != nullptr)
-				{
-					const int64 Value = ByteProp->GetSignedIntPropertyValue(ValuePtr);
-					Entry.Set<int64>(EComposableCameraPinType::Enum, Value);
-					bHandled = true;
-				}
-			}
-
-			//  Object / Actor 
-			// FObjectProperty / FClassProperty operate on TObjectPtr<T> whose
-			// memory layout may differ from a raw UObject* in some engine
-			// configurations. Extract the resolved pointer via the property
-			// API to guarantee we store a plain UObject*.
-			//
-			// FObjectPropertyBase is the common base for FObjectProperty,
-			// FWeakObjectProperty, FLazyObjectProperty, FSoftObjectProperty
-			// (and their *Class subclasses). Soft / weak / lazy variants store
-			// TSoftObjectPtr / TWeakObjectPtr / TLazyObjectPtr in the property
-			// memory - different layout from raw UObject*. Storing the
-			// resolved-now pointer in our raw-pointer slot would either strip
-			// the soft semantics (defeating soft) or, for unloaded weak/soft
-			// ptrs, write a dangling/null pointer. Reject explicitly so callers
-			// get a clear BP exception rather than silent corruption - mirrors
-			// the same rejection in TryMapPropertyToPinType so authoring-time
-			// pin discovery and runtime CustomThunk dispatch agree.
-			if (!bHandled)
-			{
-				if (const FObjectPropertyBase* ObjectProp = CastField<FObjectPropertyBase>(ValueProperty))
-				{
-					if (!ObjectProp->IsA<FObjectProperty>() && !ObjectProp->IsA<FClassProperty>())
-					{
-						FBlueprintExceptionInfo SoftRefException(
-							EBlueprintExceptionType::AbortExecution,
-							FText::Format(
-								LOCTEXT("UnsupportedSoftObjectProperty",
-									"SetParameterBlockValue does not support TSoftObjectPtr / TWeakObjectPtr / TLazyObjectPtr wildcards (parameter '{0}'). Resolve to a raw UObject* / TObjectPtr at the call site (e.g. via SoftObjectPtr::Get) before activation."),
-								FText::FromName(ParameterName)));
-						FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, SoftRefException);
-						// Skip the empty-Entry StoreValue at the bottom of this
-						// branch - committing a default-initialized FComposableCameraParameterValue
-						// (PinType=Float, empty Data) under ParameterName would clobber
-						// any prior value with broken-shaped data and let downstream
-						// reads pull garbage from a Float-shaped slot with zero bytes.
-						return;
-					}
-					else
-					{
-						UObject* ObjValue = ObjectProp->GetObjectPropertyValue(ValuePtr);
-						const EComposableCameraPinType ObjPinType =
-							(ObjectProp->PropertyClass && ObjectProp->PropertyClass->IsChildOf(AActor::StaticClass()))
-							? EComposableCameraPinType::Actor
-							: EComposableCameraPinType::Object;
-						Entry.Set<UObject*>(ObjPinType, ObjValue);
-						bHandled = true;
-					}
-				}
-			}
-
-			//  Bool 
-			// FBoolProperty may be a bitfield; GetPropertyValue
-			// handles the mask and returns a clean bool.
-			if (!bHandled)
-			{
-				if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(ValueProperty))
-				{
-					const bool Value = BoolProp->GetPropertyValue(ValuePtr);
-					Entry.Set<bool>(EComposableCameraPinType::Bool, Value);
-					bHandled = true;
-				}
-			}
-
-			//  Default (POD) and non-POD struct
-			// Two paths converge here for the value pin's underlying property:
-			//   bMemcpySafe->byte-array Entry.Data (via StoreValue below).
-			//   non-POD struct -> typed FInstancedStruct via SetStruct.
-			//
-			// Non-POD struct must NOT route through StoreValue's byte path:
-			// memcpy of an FString / TArray / object-ref alias the heap-owned
-			// storage and produce use-after-free / GC-blind state. SetStruct
-			// runs the proper per-property copy via FInstancedStruct::InitializeAs
-			// + CopyScriptStruct.
-			if (!bHandled)
-			{
-				bool bMemcpySafe = ValueProperty->IsA<FIntProperty>()
-					|| ValueProperty->IsA<FFloatProperty>()
-					|| ValueProperty->IsA<FDoubleProperty>()
-					|| ValueProperty->IsA<FNameProperty>();
-
-				const FStructProperty* StructProp = CastField<FStructProperty>(ValueProperty);
-				if (StructProp && StructProp->Struct)
-				{
-					UScriptStruct* Struct = StructProp->Struct;
-
-					// Hardcoded fast path for engine math structs and
-					// FFloatInterval. These are guaranteed POD by construction.
-					// Calling them out explicitly defends against any reflection
-					// quirk that would route them through the non-POD
-					// FInstancedStruct path -- whose ::InitializeAs(Struct,
-					// Memory) interprets Memory as Struct, so a mismatch between
-					// what Struct claims and what Memory actually holds will
-					// crash inside CopyScriptStruct (the user-facing symptom is
-					// an access violation reading a TSet inside what was
-					// expected to be an FVector).
-					const bool bIsKnownPodStruct =
-						(Struct == TBaseStructure<FVector>::Get())
-						|| (Struct == TBaseStructure<FVector2D>::Get())
-						|| (Struct == TBaseStructure<FVector4>::Get())
-						|| (Struct == TBaseStructure<FRotator>::Get())
-						|| (Struct == TBaseStructure<FTransform>::Get())
-						|| (Struct == TBaseStructure<FFloatInterval>::Get());
-
-					if (bIsKnownPodStruct)
-					{
-						bMemcpySafe = true;
-					}
-					else
-					{
-						bMemcpySafe = IsBytewiseSafeStruct(Struct);
-					}
-				}
-
-				if (bMemcpySafe)
-				{
-					// Derive PinType from ValueProperty so downstream
-					// consumers see the correct shape. Generic POD structs
-					// also retain their exact type: equal sizes are not enough.
-					EComposableCameraPinType DerivedPinType = EComposableCameraPinType::Float;
-					if (ValueProperty->IsA<FIntProperty>())         { DerivedPinType = EComposableCameraPinType::Int32; }
-					else if (ValueProperty->IsA<FFloatProperty>())  { DerivedPinType = EComposableCameraPinType::Float; }
-					else if (ValueProperty->IsA<FDoubleProperty>()) { DerivedPinType = EComposableCameraPinType::Double; }
-					else if (ValueProperty->IsA<FNameProperty>())   { DerivedPinType = EComposableCameraPinType::Name; }
-					else if (StructProp && StructProp->Struct)
-					{
-						UScriptStruct* Struct = StructProp->Struct;
-						if      (Struct == TBaseStructure<FVector>::Get())    { DerivedPinType = EComposableCameraPinType::Vector3D; }
-						else if (Struct == TBaseStructure<FVector2D>::Get())  { DerivedPinType = EComposableCameraPinType::Vector2D; }
-						else if (Struct == TBaseStructure<FVector4>::Get())   { DerivedPinType = EComposableCameraPinType::Vector4; }
-						else if (Struct == TBaseStructure<FRotator>::Get())   { DerivedPinType = EComposableCameraPinType::Rotator; }
-						else if (Struct == TBaseStructure<FTransform>::Get()) { DerivedPinType = EComposableCameraPinType::Transform; }
-						else                                                   { DerivedPinType = EComposableCameraPinType::Struct; }
-					}
-
-					const int32 Size = ValueProperty->GetSize();
-					Entry.PinType = DerivedPinType;
-					Entry.StructType = DerivedPinType == EComposableCameraPinType::Struct
-						? StructProp->Struct : nullptr;
-					Entry.Data.SetNumUninitialized(Size);
-					ValueProperty->CopyCompleteValue(Entry.Data.GetData(), ValuePtr);
-					ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));
-				}
-				else if (StructProp && StructProp->Struct)
-				{
-					// Non-POD struct: route to SetStruct so the FInstancedStruct
-					// path takes ownership. SetStruct internally clears any
-					// stale byte / actor / object / delegate entry under the
-					// same name.
-					ParameterBlock.SetStruct(ParameterName, StructProp->Struct, ValuePtr);
-				}
-				else
-				{
-					// Unknown / unsupported property type: leave the entry
-					// empty (PinType already defaulted to Float and Data is
-					// empty). StoreValue is still invoked for the side
-					// effects of clearing parallel maps.
-					ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));
-				}
-			}
-			else
-			{
-				// Type-handled branches above (Bool / Vector / Rotator /
-				// Transform / Actor / Object / Enum / Delegate) all populated
-				// Entry; commit it.
-				ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));
-			}
-
-			P_NATIVE_END
-		}
-	}
+	DECLARE_FUNCTION(execSetParameterBlockValue);
 
 	UFUNCTION(BlueprintPure, meta=(BlueprintThreadSafe, BlueprintInternalUseOnly="true"))
 	static FVector MakeLiteralVector(FVector Value);
@@ -701,7 +415,7 @@ public:
 
 	UFUNCTION(BlueprintCallable, meta=(BlueprintInternalUseOnly="true"))
 	static void SetParameterBlockObject(UPARAM(ref) FComposableCameraParameterBlock& ParameterBlock, FName ParameterName, UObject* Value);
+
+	UFUNCTION(BlueprintCallable, meta=(BlueprintInternalUseOnly="true"))
+	static void SetParameterBlockStructFromString(UPARAM(ref) FComposableCameraParameterBlock& ParameterBlock, FName ParameterName, UScriptStruct* StructType, const FString& ValueString);
 };
-
-
-#undef LOCTEXT_NAMESPACE

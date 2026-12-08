@@ -488,16 +488,37 @@ TSharedRef<ISequencerTrackEditor> FComposableCameraInstanceTrackEditor::CreateTr
 FComposableCameraInstanceTrackEditor::FComposableCameraInstanceTrackEditor(TSharedRef<ISequencer> Sequencer) : FMovieSceneTrackEditor(Sequencer)
 {
 	DataChangedHandle = Sequencer->OnMovieSceneDataChanged().AddRaw(this, &FComposableCameraInstanceTrackEditor::OnDataChanged);
-	SequenceActivatedHandle = Sequencer->OnActivateSequence().AddLambda([this](FMovieSceneSequenceIDRef) { CacheManagedCuts(); });
+	SequenceActivatedHandle = Sequencer->OnActivateSequence().AddRaw(this, &FComposableCameraInstanceTrackEditor::OnSequenceActivated);
 	CacheManagedCuts();
 }
 FComposableCameraInstanceTrackEditor::~FComposableCameraInstanceTrackEditor()
 {
+	UnbindSequencerDelegates();
+}
+void FComposableCameraInstanceTrackEditor::OnRelease()
+{
+	UnbindSequencerDelegates();
+	FMovieSceneTrackEditor::OnRelease();
+}
+void FComposableCameraInstanceTrackEditor::UnbindSequencerDelegates()
+{
 	if (const auto Sequencer = GetSequencer())
 	{
-		Sequencer->OnMovieSceneDataChanged().Remove(DataChangedHandle);
-		Sequencer->OnActivateSequence().Remove(SequenceActivatedHandle);
+		if (DataChangedHandle.IsValid())
+		{
+			Sequencer->OnMovieSceneDataChanged().Remove(DataChangedHandle);
+			DataChangedHandle.Reset();
+		}
+		if (SequenceActivatedHandle.IsValid())
+		{
+			Sequencer->OnActivateSequence().Remove(SequenceActivatedHandle);
+			SequenceActivatedHandle.Reset();
+		}
 	}
+}
+void FComposableCameraInstanceTrackEditor::OnSequenceActivated(FMovieSceneSequenceIDRef)
+{
+	CacheManagedCuts();
 }
 bool FComposableCameraInstanceTrackEditor::SupportsType(TSubclassOf<UMovieSceneTrack> Type) const { return Type == UMovieSceneComposableCameraInstanceTrack::StaticClass() || Type == UMovieSceneComposableCameraInstanceParameterTrack::StaticClass(); }
 bool FComposableCameraInstanceTrackEditor::SupportsSequence(UMovieSceneSequence* Sequence) const { return Sequence && Sequence->IsA<ULevelSequence>(); }

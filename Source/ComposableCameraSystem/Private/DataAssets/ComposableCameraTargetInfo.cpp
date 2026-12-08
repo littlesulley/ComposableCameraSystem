@@ -47,7 +47,8 @@ namespace
 	AActor* RemapToPIECounterpartIfNeeded(AActor* InActor)
 	{
 #if WITH_EDITOR
-		if (!GIsEditor || !InActor || !GEngine)
+		const int32 PIEInstanceID = UE::GetPlayInEditorID();
+		if (!GIsEditor || PIEInstanceID == INDEX_NONE || !InActor || !GEngine)
 		{
 			return InActor;
 		}
@@ -58,10 +59,12 @@ namespace
 		}
 
 		const FName InActorName = InActor->GetFName();
+		TCHAR NameBuffer[FName::StringBufferSize];
+		InActorName.ToString(NameBuffer);
 		UClass* InActorClass = InActor->GetClass();
 		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
 		{
-			if (Ctx.WorldType != EWorldType::PIE)
+			if (Ctx.WorldType != EWorldType::PIE || Ctx.PIEInstance != PIEInstanceID)
 			{
 				continue;
 			}
@@ -71,12 +74,10 @@ namespace
 				continue;
 			}
 
-			// Fast path. Same-named actor outered to the PIE world's
-			// PersistentLevel. Covers "drop a level actor into Inline Shot
-			// target" + non-WP levels (UE preserves FName when duplicating
-			// the level into PIE).
+			// Fast path. Same-named actor outered to the matching PIE world's
+			// PersistentLevel without heap FString allocation.
 			if (AActor* PIEActor = Cast<AActor>(StaticFindObject(
-				AActor::StaticClass(), PIEWorld->PersistentLevel, *InActorName.ToString())))
+				AActor::StaticClass(), PIEWorld->PersistentLevel, NameBuffer)))
 			{
 				return PIEActor;
 			}
@@ -200,25 +201,13 @@ bool FComposableCameraTargetInfo::ResolvePivotTransform(FTransform& OutTransform
 
 	if (bUseBoneAsPivot && !BoneName.IsNone())
 	{
-		// Walk Actor's SkeletalMeshComponents looking for the bone /
-		// socket. Multiple skeletal meshes are rare but possible; take
-		// the first match so callers can control selection via component
-		// order. Same pattern the inline FocusPullNode /
-		// OcclusionFadeNode implementations used before consolidation.
-		for (UActorComponent* Component : ResolvedActor->GetComponents())
+		if (SelectedComponent)
 		{
-			USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Component);
-			if (SelectedComponent && Skel != SelectedComponent) continue;
-			if (Skel && Skel->DoesSocketExist(BoneName))
+			if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(SelectedComponent);
+				Skel && Skel->DoesSocketExist(BoneName))
 			{
-				// One transform query (one socket-by-name lookup) instead of
-				// two separate GetSocketLocation + GetSocketQuaternion calls.
 				const FTransform SocketXform = Skel->GetSocketTransform(BoneName, RTS_World);
-				PivotBase = SocketXform.GetLocation();
-				PivotFrameRot = SocketXform.GetRotation();
-
-				OutTransform = FTransform(PivotFrameRot, PivotBase);
-
+				OutTransform = FTransform(SocketXform.GetRotation(), SocketXform.GetLocation());
 				if (OutUsedBone)
 				{
 					*OutUsedBone = true;
@@ -226,7 +215,24 @@ bool FComposableCameraTargetInfo::ResolvePivotTransform(FTransform& OutTransform
 				return true;
 			}
 		}
-		// Bone not resolvable. Fall through to the actor path. OutUsedBone
+		else
+		{
+			for (UActorComponent* Component : ResolvedActor->GetComponents())
+			{
+				USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Component);
+				if (Skel && Skel->DoesSocketExist(BoneName))
+				{
+					const FTransform SocketXform = Skel->GetSocketTransform(BoneName, RTS_World);
+					OutTransform = FTransform(SocketXform.GetRotation(), SocketXform.GetLocation());
+					if (OutUsedBone)
+					{
+						*OutUsedBone = true;
+					}
+					return true;
+				}
+			}
+		}
+		// Bone not resolvable. Fall through to the actor/component path. OutUsedBone
 		// stays false so callers can apply legacy fallback offsets.
 	}
 

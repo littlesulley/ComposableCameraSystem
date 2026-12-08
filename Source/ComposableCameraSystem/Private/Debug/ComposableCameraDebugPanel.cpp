@@ -14,10 +14,13 @@
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
+#include "SceneInterface.h"
+#include "SceneView.h"
 #include "Slate/SceneViewport.h"
 #include "Utils/ComposableCameraDebugFormatUtils.h"
 #include "Widgets/SViewport.h"
@@ -187,7 +190,7 @@ namespace
 	// nullptr on some call paths in UE 5.6 (the World-less `Draw(Flags, Canvas)`
 	// overload, and some editor-PIE timings), so we fall back to scanning world
 	// contexts for a PIE/Game world and grabbing its first local PC.
-	static AComposableCameraPlayerCameraManager* ResolveDebugPanelPCM(APlayerController* DelegatePC)
+	static AComposableCameraPlayerCameraManager* ResolveDebugPanelPCM(UCanvas* Canvas, APlayerController* DelegatePC)
 	{
 		if (DelegatePC)
 		{
@@ -197,6 +200,38 @@ namespace
 			}
 		}
 		if (!GEngine) { return nullptr; }
+
+		// Multi-client PIE / split-screen: resolve the exact UWorld and local player
+		// owning this Canvas->SceneView before falling back to global world iteration.
+		if (Canvas && Canvas->SceneView)
+		{
+			const FSceneView* SV = Canvas->SceneView;
+			UWorld* ViewWorld = (SV->Family && SV->Family->Scene) ? SV->Family->Scene->GetWorld() : nullptr;
+			if (ViewWorld && (ViewWorld->WorldType == EWorldType::PIE || ViewWorld->WorldType == EWorldType::Game))
+			{
+				if (SV->PlayerIndex != INDEX_NONE)
+				{
+					if (ULocalPlayer* LP = GEngine->GetLocalPlayerFromControllerId(ViewWorld, SV->PlayerIndex))
+					{
+						if (LP->PlayerController)
+						{
+							if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(LP->PlayerController->PlayerCameraManager))
+							{
+								return PCM;
+							}
+						}
+					}
+				}
+				if (APlayerController* ViewPC = ViewWorld->GetFirstPlayerController())
+				{
+					if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(ViewPC->PlayerCameraManager))
+					{
+						return PCM;
+					}
+				}
+			}
+		}
+
 		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
 		{
 			UWorld* World = Ctx.World();
@@ -442,11 +477,14 @@ namespace
 	 *   3. Reject positions outside the widget bounds. A cursor that
 	 *      left the viewport shouldn't show as "hovering frame N".
 	 */
-	static bool ResolveMouseCanvasPos(UCanvas* Canvas, float& OutX, float& OutY)
+	static bool ResolveMouseCanvasPos(UCanvas* Canvas, const AComposableCameraPlayerCameraManager* PCM, float& OutX, float& OutY)
 	{
 		if (!Canvas || !FSlateApplication::IsInitialized()) { return false; }
 
-		UGameViewportClient* GVC = GEngine ? GEngine->GameViewport : nullptr;
+		UWorld* PCMWorld = PCM ? PCM->GetWorld() : nullptr;
+		UGameViewportClient* GVC = (PCMWorld && PCMWorld->GetGameViewport())
+			? PCMWorld->GetGameViewport()
+			: (GEngine ? GEngine->GameViewport.Get() : nullptr);
 		if (!GVC) { return false; }
 
 		TSharedPtr<SViewport> ViewportWidget = GVC->GetGameViewportWidget();
@@ -481,7 +519,7 @@ namespace
 		if (CVarPoseHistoryEnabled.GetValueOnGameThread() == 0) { return; }
 		if (!Canvas || Canvas->SizeX <= 0 || Canvas->SizeY <= 0) { return; }
 
-		AComposableCameraPlayerCameraManager* PCM = ResolveDebugPanelPCM(PC);
+		AComposableCameraPlayerCameraManager* PCM = ResolveDebugPanelPCM(Canvas, PC);
 		if (!PCM) { return; }
 
 		TArray<FComposableCameraPoseHistoryEntry> History;
@@ -549,7 +587,7 @@ namespace
 		// mode) and F8-ejected PIE (mouse naturally released).
 		int32 HoverIdx = -1;
 		float MouseX = 0.f, MouseY = 0.f;
-		if (ResolveMouseCanvasPos(Canvas, MouseX, MouseY) && History.Num() >= 2)
+		if (ResolveMouseCanvasPos(Canvas, PCM, MouseX, MouseY) && History.Num() >= 2)
 		{
 			const float RowsBottomY = RowsTopY + KPoseHistoryRowH * KPoseHistoryNumRows;
 			const bool bMouseInPlot =
@@ -667,7 +705,7 @@ namespace
 				PC ? *PC->GetName() : TEXT("nullptr"));
 		}
 
-		AComposableCameraPlayerCameraManager* PCM = ResolveDebugPanelPCM(PC);
+		AComposableCameraPlayerCameraManager* PCM = ResolveDebugPanelPCM(Canvas, PC);
 		if (!PCM)
 		{
 			// In editor-idle (no PIE/Game world) the `"Editor"` channel

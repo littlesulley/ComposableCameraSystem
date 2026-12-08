@@ -30,6 +30,7 @@ public:
 	virtual void Init(const TSharedPtr<IToolkitHost>& InitToolkitHost) override;
 	void RefreshDocument();
 	void RefreshSelectionDetails();
+	void ClearMode() { Mode = nullptr; }
 
 protected:
 	virtual void RequestModeUITabs() override;
@@ -60,6 +61,7 @@ private:
 	FReply HandleAddLayerClicked();
 	FReply HandleDeleteLayerClicked();
 	FReply HandleMoveLayerClicked(int32 Direction);
+	FReply HandleApplyClicked();
 	FReply HandleSaveClicked();
 	FReply HandleDiscardClicked();
 	bool CanDeleteActiveLayer() const;

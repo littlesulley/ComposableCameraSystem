@@ -46,6 +46,10 @@ struct FComposableCameraSequencerPatchOverlay
 	/** Envelope alpha at the current frame, computed by the caller via
 	 *  PatchEnvelope::ComputeStatelessAlpha. 0 = no contribution, 1 = full. */
 	float Alpha = 0.f;
+
+	/** PatchAsset and compiled EvaluationRevision used to build Evaluator. Rebuilt on mismatch. */
+	TWeakObjectPtr<class UComposableCameraPatchTypeAsset> BuiltPatchAsset;
+	uint32 BuiltRevision = 0;
 };
 
 /**
@@ -275,9 +279,9 @@ private:
 	void RebuildInternalCamera();
 
 	/** Project a pose into OutputCineCameraComponent. Position and rotation
-	 *  are the only fields written; physical optics stay on the CineCamera
-	 *  (designer or Sequencer property tracks drive them). */
-	EComposableCameraTraceProjectionStatus ProjectPoseToCineCamera(const FComposableCameraPose& Pose);
+	 *  are written unconditionally unless framing failed; optics are projected
+	 *  for managed CameraInstance outputs or when an active Patch overlay forces FOV. */
+	EComposableCameraTraceProjectionStatus ProjectPoseToCineCamera(const FComposableCameraPose& Pose, bool bForceProjectOptics = false);
 
 #if UE_COMPOSABLE_CAMERA_TRACE
 	void TraceLevelSequenceEvaluationFrame(
@@ -290,12 +294,9 @@ private:
 	void DestroyInternalCamera();
 	void ReleaseInternalEvaluatorOnly();
 
-	/** Apply every active editor-preview patch overlay (sorted by the section's
-	 *  resolved LayerIndex) onto `InOutPose`. Called from TickComponent in
-	 *  editor world only, between InternalCamera->TickCamera and
-	 *  ProjectPoseToCineCamera. Lazy-spawns evaluator actors as needed and
-	 *  prunes stale entries (section GC'd) from the overlay map. */
-	void ApplySequencerPatchOverlays(FComposableCameraPose& InOutPose, float DeltaTime);
+	/** Apply every active patch overlay (sorted by the section's resolved LayerIndex)
+	 *  onto `InOutPose`. Returns true when at least one overlay with Alpha > 0 applied. */
+	bool ApplySequencerPatchOverlays(FComposableCameraPose& InOutPose, float DeltaTime);
 
 	/** Resolve a DeltaTime that follows the owning Level Sequence playback
 	 *  speed. Falls back to world DeltaTime when this component is not owned by

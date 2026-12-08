@@ -22,6 +22,7 @@ class UComposableCameraNodeModifierDataAsset;
 class UComposableCameraModifierManager;
 class UComposableCameraDirector;
 class UComposableCameraContextStack;
+class UComposableCameraPatchManager;
 class UComposableCameraActionTypeAsset;
 class UComposableCameraInstance;
 struct FComposableCameraEvaluator;
@@ -42,6 +43,8 @@ public:
 
 	void RegisterEvaluatorForEvaluation(const TWeakPtr<FComposableCameraEvaluator>& Evaluator);
 	virtual void SetViewTarget(AActor* NewViewTarget, FViewTargetTransitionParams TransitionParams = FViewTargetTransitionParams()) override;
+	void SetExplicitViewTargetDirector(UComposableCameraDirector* InDirector);
+	void ClearExplicitViewTargetDirector(UComposableCameraDirector* InDirector);
 	virtual void ProcessViewRotation(float DeltaTime, FRotator& OutViewRotation, FRotator& OutDeltaRot) override;
 	virtual void DisplayDebug(class UCanvas* Canvas, const class FDebugDisplayInfo& DebugDisplay, float& YL, float& YPos) override;
 
@@ -72,12 +75,13 @@ public:
 		const FComposableCameraActivateParams& ActivationParams,
 		const FComposableCameraParameterBlock& Parameters,
 		FName DebugNameHint,
-		FName& OutTemporaryContextName);
+		FName& OutTemporaryContextName,
+		FName InsertBelowContextName = NAME_None);
 
 	UComposableCameraInstance* ReactivateCurrentCamera(UComposableCameraTransitionBase* Transition);
 
 	// ~~~~ Modifiers.
-	const TSet<UComposableCameraActionBase*>& GetCameraActions();
+	const TSet<TObjectPtr<UComposableCameraActionBase>>& GetCameraActions();
 	void AddModifier(UComposableCameraNodeModifierDataAsset* ModifierAsset);
 	void RemoveModifier(UComposableCameraNodeModifierDataAsset* ModifierAsset);
 	/**
@@ -180,11 +184,17 @@ public:
 	 *  methods. Do not mutate the stack through this pointer. */
 	const UComposableCameraContextStack* GetContextStack() const { return ContextStack; }
 
+	/** Push a unique transient camera context above the current active context and return its generated FName (NAME_None on failure). */
+	FName PushTemporaryCameraContext(FName DebugNameHint = TEXT("Temporary"));
+
 	/** Read-only access to the modifier manager. Intended for debug tooling
 	 *  (FComposableCameraDebugPanel's Modifier region). Gameplay code
 	 *  should go through `AddModifier` / `RemoveModifier` on the PCM,
 	 *  which also triggers reactivation on change. */
 	const UComposableCameraModifierManager* GetModifierManager() const { return ModifierManager; }
+
+	/** Global PCM-level PatchManager applied after ContextStack evaluation across all contexts. */
+	UComposableCameraPatchManager* GetGlobalPatchManager() const { return GlobalPatchManager; }
 
 	/**
 	 * Copy the per-frame pose history ring into `OutHistory`, oldest entry
@@ -315,6 +325,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera Manager")
 	bool bSyncToControlRotation { true };
 
+	/** When true, ControlRotation sync only runs while the base Gameplay context is active (skipping cutscenes / UI overlays). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera Manager", meta = (EditCondition = "bSyncToControlRotation"))
+	bool bSyncControlRotationOnlyInBaseContext { false };
+
+	/** When true, Roll is zeroed when syncing camera rotation back to PlayerController::ControlRotation. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Camera Manager", meta = (EditCondition = "bSyncToControlRotation"))
+	bool bStripRollWhenSyncingControlRotation { true };
+
 	// The currently active context name (debug, read-only).
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Transient, Category = "Camera Manager")
 	FName CurrentContext;
@@ -329,7 +347,7 @@ public:
 
 	// Current camera actions.
 	UPROPERTY(Transient, VisibleAnywhere, BlueprintReadOnly, Category = "Camera Manager")
-	TSet<UComposableCameraActionBase*> CameraActions;
+	TSet<TObjectPtr<UComposableCameraActionBase>> CameraActions;
 
 	/** Per-frame scratch buffer for `UpdateActions`: collects pointers of
 	 *  expired/null actions during the iteration so the actual `Remove`s
@@ -388,11 +406,17 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UComposableCameraModifierManager> ModifierManager;
 
+	UPROPERTY(Transient)
+	TObjectPtr<UComposableCameraPatchManager> GlobalPatchManager;
+
 	FString LastModifierDecision;
 	TWeakObjectPtr<UComposableCameraInstance> LastModifierDecisionCamera;
 
 	UPROPERTY(Transient)
 	FMinimalViewInfo LastDesiredView;
+
+	bool bHasLastDesiredView { false };
+	mutable bool bLastDesiredViewHadPostProcess { true };
 
 	// --- Implicit Camera Activation State --------------------------------
 	/** Guard against re-entrant SetViewTarget calls during implicit activation.
@@ -400,6 +424,14 @@ private:
 	 *  Super::SetViewTarget as part of its bookkeeping. The guard prevents
 	 *  that from recursing back into implicit activation. */
 	bool bIsImplicitlyActivating { false };
+
+	UFUNCTION()
+	void ConstructImplicitViewTargetCamera(UComposableCameraInstance* Camera);
+
+	/** Temporary context owned by standalone SetViewTarget(CameraActor) so switching back to a Pawn cleanly pops and resumes gameplay. */
+	FName ImplicitViewTargetContextName;
+	TWeakObjectPtr<AActor> PendingImplicitViewTarget;
+	TWeakObjectPtr<UComposableCameraDirector> ExplicitViewTargetDirector;
 
 	/** True only inside `UpdateActions`'s range-for over `CameraActions`. The
 	 *  public `RemoveCameraAction` checks this. When set, it performs the

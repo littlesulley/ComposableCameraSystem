@@ -11,7 +11,9 @@
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "GameFramework/Actor.h"
 #include "ISequencer.h"
+#include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "MovieScene.h"
+#include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "MovieSceneCommonHelpers.h"
 #include "MovieSceneSequence.h"
 #include "PropertyCustomizationHelpers.h"
@@ -24,6 +26,22 @@
 #include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "ShotEditorSubjectPicker"
+
+namespace
+{
+	bool IsManagedCameraInstanceActor(const AActor* Candidate)
+	{
+		if (!IsValid(Candidate))
+		{
+			return false;
+		}
+		if (const UComposableCameraLevelSequenceComponent* LSComp = Candidate->FindComponentByClass<UComposableCameraLevelSequenceComponent>())
+		{
+			return LSComp->bCameraInstanceDriven;
+		}
+		return false;
+	}
+}
 
 void SShotEditorSubjectPicker::Construct(const FArguments& Args)
 {
@@ -58,7 +76,23 @@ void SShotEditorSubjectPicker::Construct(const FArguments& Args)
 			.ButtonContent()[SNew(STextBlock).Text(this, &SShotEditorSubjectPicker::GetLabel).OverflowPolicy(ETextOverflowPolicy::Ellipsis)]]]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 5.f)
 		[SNew(STextBlock).AutoWrapText(true).Font(FCoreStyle::GetDefaultFontStyle("Regular", 9))
-			.Visibility(InputPath.IsNone() ? EVisibility::Collapsed : EVisibility::Visible)
+			.Visibility_Lambda([this]()
+			{
+				if (!InputPath.IsNone())
+				{
+					return EVisibility::Visible;
+				}
+				const auto Session = WeakSession.Pin();
+				if (!Session || !Session->GetSequence())
+				{
+					return EVisibility::Collapsed;
+				}
+				const auto Diag = InspectBinding();
+				const bool bHasBindingWarning = Diag.Status != EShotSubjectBindingStatus::Resolved
+					&& Diag.Status != EShotSubjectBindingStatus::Unbound
+					&& !Diag.GetMessage().IsEmpty();
+				return bHasBindingWarning ? EVisibility::Visible : EVisibility::Collapsed;
+			})
 			.Text_Lambda([this]() { return InspectBinding().GetMessage(); })
 			.ColorAndOpacity_Lambda([this]()
 			{
@@ -124,6 +158,10 @@ TSharedRef<SWidget> SShotEditorSubjectPicker::BuildMenu()
 	if (Scene)
 		for (const auto& Binding : Scene->GetBindings())
 		{
+			if (UMovieSceneComposableCameraInstanceTrack::Find(Scene, Binding.GetObjectGuid()) != nullptr)
+			{
+				continue;
+			}
 			const UClass* Class = MovieSceneHelpers::GetBoundObjectClass(Sequence, Binding.GetObjectGuid());
 			if (Class && RequiredClass && Class->IsChildOf(RequiredClass)) Bindings.Add(&Binding);
 		}
@@ -149,7 +187,10 @@ void SShotEditorSubjectPicker::BuildLevelActorMenu(FMenuBuilder& Menu)
 	const UClass* RequiredClass = Session && !InputPath.IsNone() ? Session->GetInputActorClass(InputPath) : AActor::StaticClass();
 	const TWeakObjectPtr<const UClass> WeakClass = RequiredClass;
 	Menu.AddWidget(PropertyCustomizationHelpers::MakeActorPickerWithMenu(Actor, true,
-		FOnShouldFilterActor::CreateLambda([WeakClass](const AActor* Candidate) { return IsValid(Candidate) && WeakClass.IsValid() && Candidate->IsA(WeakClass.Get()); }),
+		FOnShouldFilterActor::CreateLambda([WeakClass](const AActor* Candidate)
+		{
+			return IsValid(Candidate) && !IsManagedCameraInstanceActor(Candidate) && WeakClass.IsValid() && Candidate->IsA(WeakClass.Get());
+		}),
 		FOnActorSelected::CreateSP(this, &SShotEditorSubjectPicker::PickActor),
 		FSimpleDelegate::CreateSP(this, &SShotEditorSubjectPicker::CloseMenu),
 		FSimpleDelegate::CreateSP(this, &SShotEditorSubjectPicker::UseSelectedActor)), FText(), true);

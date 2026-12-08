@@ -8,7 +8,10 @@ void UComposableCameraLensNode::OnTickNode_Implementation(float DeltaTime,
 	// Input pins matching UPROPERTY names have already been resolved onto members
 	// by the base TickNode prologue. Read members directly so a wired value of 0
 	// stays meaningful for blend weights.
-	OutCameraPose.FocalLength = FMath::Max(FocalLength, 1.f);
+	if (bOverrideFieldOfViewFromFocalLength || OutCameraPose.FieldOfView <= 0.0)
+	{
+		OutCameraPose.FocalLength = FMath::Max(FocalLength, 1.f);
+	}
 	OutCameraPose.Aperture = FMath::Max(Aperture, 0.1f);
 	OutCameraPose.DiaphragmBladeCount = FMath::Max(DiaphragmBladeCount, 3);
 	OutCameraPose.FocusDistance = FocusDistance;

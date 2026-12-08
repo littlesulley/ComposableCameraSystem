@@ -921,6 +921,7 @@ void UComposableCameraModifierRuntimeState::StartTransitionToModifier(
 	PropertyState.Transition = bImmediate ? nullptr : Transition;
 	PropertyState.ElapsedTime = 0.f;
 	PropertyState.bSourceUsesLiveLower = bUseLiveLowerSource;
+	PropertyState.bDiscreteSourceApplied = false;
 	PropertyState.bTargetApplied = false;
 	PropertyState.bPendingRemoval = false;
 	PropertyState.Phase = bHasCapturedSource
@@ -943,6 +944,7 @@ void UComposableCameraModifierRuntimeState::StartExitTransition(
 	PropertyState.Transition = bImmediate ? nullptr : Transition;
 	PropertyState.ElapsedTime = 0.f;
 	PropertyState.bSourceUsesLiveLower = false;
+	PropertyState.bDiscreteSourceApplied = false;
 	PropertyState.bTargetApplied = false;
 	PropertyState.bPendingRemoval = false;
 	PropertyState.Phase = EComposableCameraModifierPropertyPhase::Exiting;
@@ -988,6 +990,20 @@ void UComposableCameraModifierRuntimeState::ApplyForNode(
 		if (NodeState->Properties[Index].bPendingRemoval)
 		{
 			NodeState->Properties.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+		}
+	}
+}
+
+void UComposableCameraModifierRuntimeState::ReapplyAfterNodeReset()
+{
+	TGuardValue<bool> Suppress(bSuppressNotifications, true);
+	for (FComposableCameraModifierNodeState& NodeState : NodeStates)
+	{
+		for (FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
+		{
+			PropertyState.bTargetApplied = false;
+			PropertyState.bDiscreteSourceApplied = false;
+			ApplyProperty(NodeState, PropertyState);
 		}
 	}
 }
@@ -1059,7 +1075,7 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 		{
 			ReleaseProperty(NodeState, PropertyState);
 		}
-		else if (PropertyState.SourceValue.bValid)
+		else if (PropertyState.SourceValue.bValid && !PropertyState.bDiscreteSourceApplied)
 		{
 			ApplySnapshotToContainer(
 				PropertyState.Property,
@@ -1067,6 +1083,7 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 				PropertyState.ValueKind,
 				NodeState.Node.Get(),
 				PropertyState.SourceValue);
+			PropertyState.bDiscreteSourceApplied = true;
 		}
 		return;
 	}
@@ -1090,13 +1107,17 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 	}
 	else if (PropertyState.bSourceUsesLiveLower)
 	{
-		ApplyLowerOrBaseline(NodeState, PropertyState);
-		if (!bSuppressNotifications)
+		if (PropertyState.bHasInputPin || !PropertyState.bDiscreteSourceApplied)
 		{
-			NodeState.Node->NotifyModifierPropertyChanged(PropertyState.PropertyName);
+			ApplyLowerOrBaseline(NodeState, PropertyState);
+			PropertyState.bDiscreteSourceApplied = true;
+			if (!bSuppressNotifications)
+			{
+				NodeState.Node->NotifyModifierPropertyChanged(PropertyState.PropertyName);
+			}
 		}
 	}
-	else if (PropertyState.SourceValue.bValid)
+	else if (PropertyState.SourceValue.bValid && !PropertyState.bDiscreteSourceApplied)
 	{
 		ApplySnapshotToContainer(
 			PropertyState.Property,
@@ -1104,6 +1125,7 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 			PropertyState.ValueKind,
 			NodeState.Node.Get(),
 			PropertyState.SourceValue);
+		PropertyState.bDiscreteSourceApplied = true;
 	}
 }
 
@@ -1155,6 +1177,7 @@ bool UComposableCameraModifierRuntimeState::HasBindings() const
 void UComposableCameraModifierRuntimeState::BuildDebugSnapshot(
 	TArray<FComposableCameraModifierPropertyDebugSnapshot>& Out) const
 {
+#if !UE_BUILD_SHIPPING
 	for (const FComposableCameraModifierNodeState& NodeState : NodeStates)
 	{
 		const UComposableCameraCameraNodeBase* Node = NodeState.Node.Get();
@@ -1207,4 +1230,7 @@ void UComposableCameraModifierRuntimeState::BuildDebugSnapshot(
 			}
 		}
 	}
+#else
+	(void)Out;
+#endif
 }

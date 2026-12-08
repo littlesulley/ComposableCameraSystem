@@ -3,6 +3,7 @@
 #include "Nodes/ComposableCameraPivotDampingNode.h"
 
 #include "Kismet/KismetMathLibrary.h"
+#include "Math/ComposableCameraMath.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
@@ -30,6 +31,8 @@ void UComposableCameraPivotDampingNode::OnInitialize_Implementation()
 	RightwardInterpolator_T = IsValid(RightwardInterpolator) ? RightwardInterpolator->BuildDoubleInterpolator() : nullptr;
 	ForwardInterpolator_T   = IsValid(ForwardInterpolator)   ? ForwardInterpolator->BuildDoubleInterpolator()   : nullptr;
 	BackwardInterpolator_T  = IsValid(BackwardInterpolator)  ? BackwardInterpolator->BuildDoubleInterpolator()  : nullptr;
+	RemainingLandingCatchupTime = 0.f;
+	bWasGroundedLastTick = true;
 }
 
 void UComposableCameraPivotDampingNode::OnFirstTickNode_Implementation()
@@ -38,6 +41,8 @@ void UComposableCameraPivotDampingNode::OnFirstTickNode_Implementation()
 	// prologue at this point. Seed LastPivotPosition to the actual runtime
 	// position so the first frame produces zero delta and no damping artifact.
 	LastPivotPosition = PivotPosition;
+	bWasGroundedLastTick = bGrounded;
+	RemainingLandingCatchupTime = 0.f;
 }
 
 void UComposableCameraPivotDampingNode::OnTickNode_Implementation(float DeltaTime,
@@ -111,7 +116,55 @@ void UComposableCameraPivotDampingNode::OnTickNode_Implementation(float DeltaTim
 		CameraSpaceDampedPivotDirection.Y = NewY;
 	}
 
-	if (CameraSpacePivotDirection.Z > 0)
+	if (bUseAirborneZDamping)
+	{
+		if (!bGrounded)
+		{
+			RemainingLandingCatchupTime = 0.f;
+			CameraSpaceDampedPivotDirection.Z = ComposableCameraSystem::SimpleExpDamp(
+				DeltaTime,
+				FMath::Max(0.f, AirborneZDampingTime),
+				CameraSpacePivotDirection.Z);
+		}
+		else
+		{
+			if (!bWasGroundedLastTick)
+			{
+				RemainingLandingCatchupTime = FMath::Max(0.f, LandingCatchupDuration);
+			}
+
+			if (RemainingLandingCatchupTime > 0.f)
+			{
+				RemainingLandingCatchupTime = FMath::Max(0.f, RemainingLandingCatchupTime - FMath::Max(0.f, DeltaTime));
+				CameraSpaceDampedPivotDirection.Z = ComposableCameraSystem::SimpleExpDamp(
+					DeltaTime,
+					FMath::Max(0.f, LandingCatchupDampingTime),
+					CameraSpacePivotDirection.Z);
+			}
+			else if (CameraSpacePivotDirection.Z > 0)
+			{
+				double NewZ = CameraSpacePivotDirection.Z;
+				if (UpwardInterpolator_T)
+				{
+					UpwardInterpolator_T->Reset(0, CameraSpacePivotDirection.Z);
+					NewZ = UpwardInterpolator_T->Run(DeltaTime);
+				}
+				CameraSpaceDampedPivotDirection.Z = NewZ;
+			}
+			else
+			{
+				double NewZ = CameraSpacePivotDirection.Z;
+				if (DownwardInterpolator_T)
+				{
+					DownwardInterpolator_T->Reset(0, CameraSpacePivotDirection.Z);
+					NewZ = DownwardInterpolator_T->Run(DeltaTime);
+				}
+				CameraSpaceDampedPivotDirection.Z = NewZ;
+			}
+		}
+		bWasGroundedLastTick = bGrounded;
+	}
+	else if (CameraSpacePivotDirection.Z > 0)
 	{
 		double NewZ = CameraSpacePivotDirection.Z;
 		if (UpwardInterpolator_T)
@@ -181,6 +234,71 @@ void UComposableCameraPivotDampingNode::GetPinDeclarations_Implementation(TArray
 	PinDecl.DefaultValueString = bMaintainCameraSpacePivotPosition ? TEXT("true") : TEXT("false");
 	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraPivotDampingNode", "MaintainCSPTip",
 		"When true, keeps the pivot's camera-space position stable across camera-rotation changes before damping.");
+	OutPins.Add(PinDecl);
+
+	// bUseAirborneZDamping Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("bUseAirborneZDamping");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraPivotDampingNode", "bUseAirborneZDamping", "Use Airborne Z Damping");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Bool;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = bUseAirborneZDamping ? TEXT("true") : TEXT("false");
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraPivotDampingNode", "bUseAirborneZDampingTip",
+		"Enable separate airborne vs landing catch-up Z damping.");
+	OutPins.Add(PinDecl);
+
+	// bGrounded Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("bGrounded");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraPivotDampingNode", "bGrounded", "Grounded");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Bool;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = bGrounded ? TEXT("true") : TEXT("false");
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraPivotDampingNode", "bGroundedTip",
+		"Whether the target character is currently grounded (true) or airborne (false).");
+	OutPins.Add(PinDecl);
+
+	// AirborneZDampingTime Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("AirborneZDampingTime");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraPivotDampingNode", "AirborneZDampingTime", "Airborne Z Damping Time");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Float;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(AirborneZDampingTime);
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraPivotDampingNode", "AirborneZDampingTimeTip",
+		"Exponential Z damping time in seconds while airborne.");
+	OutPins.Add(PinDecl);
+
+	// LandingCatchupDampingTime Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("LandingCatchupDampingTime");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraPivotDampingNode", "LandingCatchupDampingTime", "Landing Catchup Damping Time");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Float;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(LandingCatchupDampingTime);
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraPivotDampingNode", "LandingCatchupDampingTimeTip",
+		"Exponential Z damping time in seconds during landing catch-up.");
+	OutPins.Add(PinDecl);
+
+	// LandingCatchupDuration Input
+	PinDecl = {};
+	PinDecl.PinName = TEXT("LandingCatchupDuration");
+	PinDecl.DisplayName = NSLOCTEXT("ComposableCameraPivotDampingNode", "LandingCatchupDuration", "Landing Catchup Duration");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Float;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(LandingCatchupDuration);
+	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraPivotDampingNode", "LandingCatchupDurationTip",
+		"Duration in seconds after landing before returning to standard Upward/Downward interpolators.");
 	OutPins.Add(PinDecl);
 
 	// PivotPosition Output

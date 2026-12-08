@@ -70,6 +70,7 @@ public:
 		const FOnCameraFinishConstructed& LegacyOnPreBeginplayEvent = FOnCameraFinishConstructed());
 
 	[[nodiscard]] FComposableCameraPose Evaluate(float DeltaTime);
+	void EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose);
 
 	/** Get the currently running (target) camera in this Director's evaluation tree. */
 	UComposableCameraInstance* GetRunningCamera() const { return RunningCamera; }
@@ -90,8 +91,17 @@ public:
 	/** Get the previous frame's evaluated (blended) pose from this Director. */
 	const FComposableCameraPose& GetPreviousEvaluatedPose() const { return PreviousEvaluatedPose; }
 
+	/** Number of evaluated frames stored in pose history (0, 1, or 2). */
+	uint8 GetValidPoseHistoryCount() const { return ValidPoseHistoryCount; }
+
+	/** Resolve current & previous source poses safely even on Frame 0/1 before 2 ticks have run. */
+	void ResolveTransitionSourcePoses(FComposableCameraPose& OutCurrentPose, FComposableCameraPose& OutPreviousPose) const;
+
 	/** Destroy all cameras in this Director's evaluation tree. Called when a context is popped. */
-	void DestroyAllCameras();
+	void DestroyAllCameras(bool bDestroyPatches = true);
+
+	/** Tear down active patches on this Director after any retired pop snapshot finishes. */
+	void DestroyAllPatches();
 
 	/** Populate the context snapshot's director-owned fields: RunningCameraDisplay,
 	 *  LastPose, and the flattened TreeNodes (via the evaluation tree). The
@@ -119,4 +129,5 @@ private:
 
 	FComposableCameraPose LastEvaluatedPose;
 	FComposableCameraPose PreviousEvaluatedPose;
+	uint8 ValidPoseHistoryCount { 0 };
 };

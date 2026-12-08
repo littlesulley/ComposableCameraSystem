@@ -3,23 +3,86 @@
 #include "Nodes/ComposableCameraViewTargetProxyNode.h"
 
 #include "Camera/CameraComponent.h"
+#include "GameFramework/Actor.h"
 
 void UComposableCameraViewTargetProxyNode::SetViewTargetActor(AActor* InActor)
 {
-	CachedCameraComponent = InActor ? InActor->FindComponentByClass<UCameraComponent>() : nullptr;
+	ViewTargetActor = InActor;
+	CachedCameraComponent = nullptr;
+	if (!InActor)
+	{
+		return;
+	}
+	TInlineComponentArray<UCameraComponent*> CameraComponents;
+	InActor->GetComponents<UCameraComponent>(CameraComponents);
+	for (UCameraComponent* Cam : CameraComponents)
+	{
+		if (Cam && Cam->IsActive())
+		{
+			CachedCameraComponent = Cam;
+			return;
+		}
+	}
+	if (!CameraComponents.IsEmpty())
+	{
+		CachedCameraComponent = CameraComponents[0];
+	}
 }
 
 void UComposableCameraViewTargetProxyNode::OnTickNode_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	UCameraComponent* CameraComp = CachedCameraComponent.Get();
-	if (!CameraComp)
+	AActor* TargetActor = ViewTargetActor.Get();
+	if (!IsValid(TargetActor) && !CachedCameraComponent.IsValid())
 	{
 		return;
 	}
 
 	FMinimalViewInfo ViewInfo;
-	CameraComp->GetCameraView(DeltaTime, ViewInfo);
+	UCameraComponent* ActiveCam = nullptr;
+	if (IsValid(TargetActor) && TargetActor->bFindCameraComponentWhenViewTarget)
+	{
+		if (UCameraComponent* Cached = CachedCameraComponent.Get(); IsValid(Cached) && Cached->IsActive())
+		{
+			ActiveCam = Cached;
+		}
+		else
+		{
+			TInlineComponentArray<UCameraComponent*> CameraComponents;
+			TargetActor->GetComponents<UCameraComponent>(CameraComponents);
+			for (UCameraComponent* Cam : CameraComponents)
+			{
+				if (IsValid(Cam) && Cam->IsActive())
+				{
+					ActiveCam = Cam;
+					CachedCameraComponent = Cam;
+					break;
+				}
+			}
+			if (!ActiveCam && !CameraComponents.IsEmpty())
+			{
+				ActiveCam = CameraComponents[0];
+				CachedCameraComponent = ActiveCam;
+			}
+		}
+	}
+	else if (!IsValid(TargetActor))
+	{
+		ActiveCam = CachedCameraComponent.Get();
+	}
+
+	if (IsValid(ActiveCam))
+	{
+		ActiveCam->GetCameraView(DeltaTime, ViewInfo);
+	}
+	else if (IsValid(TargetActor))
+	{
+		TargetActor->CalcCamera(DeltaTime, ViewInfo);
+	}
+	else
+	{
+		return;
+	}
 
 	// Transform.
 	OutCameraPose.Position = ViewInfo.Location;
