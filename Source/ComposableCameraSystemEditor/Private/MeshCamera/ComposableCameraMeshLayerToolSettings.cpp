@@ -45,6 +45,106 @@ int32 UComposableCameraMeshLayerToolSettings::AddLayer()
 	return ActiveLayerIndex;
 }
 
+int32 UComposableCameraMeshLayerToolSettings::DuplicateActiveLayer()
+{
+	if (!Layers.IsValidIndex(ActiveLayerIndex))
+	{
+		return AddLayer();
+	}
+
+	OnBeforeEdit.ExecuteIfBound();
+	const FScopedTransaction Transaction(NSLOCTEXT("MeshCamera", "DuplicateLayer", "Duplicate Mesh Camera Layer"));
+	Modify();
+	FComposableCameraMeshLayerDefinition Copy = Layers[ActiveLayerIndex];
+	Copy.LayerId = FGuid();
+	const FString BaseName = Copy.Name.IsNone() ? TEXT("Mesh Layer") : Copy.Name.ToString();
+	Copy.Name = *FString::Printf(TEXT("%s Copy"), *BaseName);
+	const int32 InsertIndex = ActiveLayerIndex + 1;
+	Layers.Insert(MoveTemp(Copy), InsertIndex);
+	ActiveLayerIndex = InsertIndex;
+	NormalizeLayers();
+	NotifyLayerDataChanged();
+	return ActiveLayerIndex;
+}
+
+bool UComposableCameraMeshLayerToolSettings::HasActiveLayerGeometry() const
+{
+	const FGuid ActiveId = GetActiveLayerId();
+	if (!ActiveId.IsValid())
+	{
+		return false;
+	}
+	if (WorkingData.Shapes.ContainsByPredicate([&ActiveId](const FComposableCameraMeshAuthoredShape& Shape) { return Shape.LayerId == ActiveId; }))
+	{
+		return true;
+	}
+	return WorkingData.TriangleLayerIds.Contains(ActiveId);
+}
+
+bool UComposableCameraMeshLayerToolSettings::ClearActiveLayerGeometry()
+{
+	const FGuid ActiveId = GetActiveLayerId();
+	if (!ActiveId.IsValid() || !HasActiveLayerGeometry())
+	{
+		return false;
+	}
+
+	OnBeforeEdit.ExecuteIfBound();
+	const FScopedTransaction Transaction(NSLOCTEXT("MeshCamera", "ClearLayer", "Clear Mesh Camera Layer Geometry"));
+	Modify();
+
+	FComposableCameraMeshSurfaceAuthoringData Remaining;
+	Remaining.Shapes = WorkingData.Shapes;
+	Remaining.Shapes.RemoveAll([&ActiveId](const FComposableCameraMeshAuthoredShape& Shape) { return Shape.LayerId == ActiveId; });
+	Remaining.Vertices.Reserve(WorkingData.Vertices.Num());
+	Remaining.Indices.Reserve(WorkingData.Indices.Num());
+	Remaining.TriangleLayerIds.Reserve(WorkingData.TriangleLayerIds.Num());
+	Remaining.TriangleShapeIds.Reserve(WorkingData.TriangleLayerIds.Num());
+
+	TArray<int32> VertexRemap;
+	VertexRemap.Init(INDEX_NONE, WorkingData.Vertices.Num());
+	const int32 TriangleCount = WorkingData.Indices.Num() / 3;
+	for (int32 TriIdx = 0; TriIdx < TriangleCount; ++TriIdx)
+	{
+		if (!WorkingData.TriangleLayerIds.IsValidIndex(TriIdx) || WorkingData.TriangleLayerIds[TriIdx] == ActiveId)
+		{
+			continue;
+		}
+		const int32 Offset = TriIdx * 3;
+		if (!WorkingData.Indices.IsValidIndex(Offset + 2))
+		{
+			continue;
+		}
+		const int32 I0 = WorkingData.Indices[Offset];
+		const int32 I1 = WorkingData.Indices[Offset + 1];
+		const int32 I2 = WorkingData.Indices[Offset + 2];
+		if (!WorkingData.Vertices.IsValidIndex(I0)
+			|| !WorkingData.Vertices.IsValidIndex(I1)
+			|| !WorkingData.Vertices.IsValidIndex(I2))
+		{
+			continue;
+		}
+		for (int32 Corner = 0; Corner < 3; ++Corner)
+		{
+			const int32 SrcV = WorkingData.Indices[Offset + Corner];
+			int32& DstV = VertexRemap[SrcV];
+			if (DstV == INDEX_NONE)
+			{
+				DstV = Remaining.Vertices.Add(WorkingData.Vertices[SrcV]);
+			}
+			Remaining.Indices.Add(DstV);
+		}
+		Remaining.TriangleLayerIds.Add(WorkingData.TriangleLayerIds[TriIdx]);
+		Remaining.TriangleShapeIds.Add(WorkingData.TriangleShapeIds.IsValidIndex(TriIdx)
+			? WorkingData.TriangleShapeIds[TriIdx]
+			: FGuid());
+	}
+
+	WorkingData = MoveTemp(Remaining);
+	NotifyLayerDataChanged();
+	return true;
+}
+
 bool UComposableCameraMeshLayerToolSettings::RemoveActiveLayer()
 {
 	if (Layers.Num() <= 1 || !Layers.IsValidIndex(ActiveLayerIndex))
@@ -205,6 +305,12 @@ bool UComposableCameraMeshLayerToolSettings::IsToolPropertyVisible(FName Propert
 	{
 		return Mode == EComposableCameraMeshToolMode::Probe;
 	}
+	if (PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, PreviewOpacityScale)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, bShowOtherLevels)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, bShowOccludedWireframe))
+	{
+		return true;
+	}
 	// Tool is chosen by the mode buttons and Draw menu, never by a mixed enum row.
 	return false;
 }
@@ -239,7 +345,10 @@ void UComposableCameraMeshLayerToolSettings::PostEditChangeProperty(
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, MinimumFloorNormalZ)
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ProbeSurfaceTolerance)
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ProbeGroundChannel)
-		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, bProbeTraceComplex);
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, bProbeTraceComplex)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, PreviewOpacityScale)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, bShowOtherLevels)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, bShowOccludedWireframe);
 	if (!bToolOnlyProperty)
 	{
 		NotifyLayerDataChanged();

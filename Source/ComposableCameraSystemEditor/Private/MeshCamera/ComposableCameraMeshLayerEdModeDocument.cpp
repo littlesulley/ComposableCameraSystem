@@ -26,7 +26,7 @@
 
 bool FComposableCameraMeshLayerEdMode::InitializeWorkingDocument()
 {
-	UWorld* World = GetWorld();
+	UWorld* World = GetSafeWorld();
 	if (!World)
 	{
 		return false;
@@ -67,9 +67,12 @@ bool FComposableCameraMeshLayerEdMode::InitializeWorkingDocument()
 	bEditPreviewDirty = true;
 	CancelDocumentBuild();
 	AuthoringIndex->Reset();
+	EditPreview->SetOpacityScale(static_cast<float>(Settings->PreviewOpacityScale), Settings->Layers);
+	RebuildShapeOverlays();
+	SyncCachedCoverageLayers();
 	const auto* Actor = StorageActor.Get();
 	DocumentBuild->StartResident(Settings->WorkingData, Settings->Layers, Settings->DocumentRevision,
-		Actor ? &Actor->GetEditorPreview() : nullptr);
+		Actor ? &Actor->GetEditorPreview() : nullptr, nullptr, true, GetViewportFocusLocal2D(), /*bStreamTiles=*/true);
 	return true;
 }
 
@@ -84,8 +87,9 @@ FComposableCameraMeshLayerEdMode::FindStorageActor() const
 
 	for (AActor* Actor : Level->Actors)
 	{
-		if (AComposableCameraMeshSurfaceStorageActor* Storage =
-			Cast<AComposableCameraMeshSurfaceStorageActor>(Actor))
+		AComposableCameraMeshSurfaceStorageActor* Storage =
+			Cast<AComposableCameraMeshSurfaceStorageActor>(Actor);
+		if (IsValid(Storage) && !Storage->IsActorBeingDestroyed())
 		{
 			return Storage;
 		}
@@ -102,7 +106,7 @@ FComposableCameraMeshLayerEdMode::FindOrCreateStorageActor()
 	}
 
 	ULevel* Level = TargetLevel.Get();
-	UWorld* World = GetWorld();
+	UWorld* World = GetSafeWorld();
 	if (!Level || !World || FLevelUtils::IsLevelLocked(Level))
 	{
 		return nullptr;
@@ -138,8 +142,16 @@ FComposableCameraMeshLayerEdMode::FindOrCreateStorageActor()
 bool FComposableCameraMeshLayerEdMode::ApplyWorkingDataToLevel()
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_Apply);
-	if (IsCreatingShapes()) { return false; }
 	if (!Settings || !TargetLevel.IsValid())
+	{
+		return false;
+	}
+	if (bPainting)
+	{
+		AdvancePainting(MAX_int32, 0.0, false);
+		FinishStroke(false, true);
+	}
+	if (!FlushPendingShapes())
 	{
 		return false;
 	}
@@ -175,8 +187,12 @@ bool FComposableCameraMeshLayerEdMode::ApplyWorkingDataToLevel()
 	bPendingSaveNeedsDiscard = true;
 	Actor->Modify();
 	Actor->SetAuthoringData(Settings->Layers, Settings->WorkingData);
+	const auto& CurrentVisualization = GetVisualization();
+	const bool bMissingNonEmptyCoverage = !UE::ComposableCamera::MeshEditor::HasVisualizationPatches(CurrentVisualization)
+		&& UE::ComposableCamera::MeshEditor::HasRenderableAuthoringCoverage(Settings->WorkingData, Settings->Layers);
 	const bool bKeptStoredPreview = !bVisualizationDirty && !StrokeCoverage->HasPending() && !DocumentBuild->HasPending()
-		&& UE::ComposableCamera::MeshEditor::MatchesEditorPreview(Actor->GetEditorPreview(), GetVisualization(), Settings->Layers);
+		&& !bMissingNonEmptyCoverage
+		&& UE::ComposableCamera::MeshEditor::MatchesEditorPreview(Actor->GetEditorPreview(), CurrentVisualization, Settings->Layers);
 	bool bReusedCoverage = bKeptStoredPreview;
 	if (!bKeptStoredPreview) { Actor->SetEditorPreview(PrepareSavePreview(bReusedCoverage)); }
 	Actor->MarkPackageDirty();
@@ -240,14 +256,18 @@ FComposableCameraMeshSurfaceEditorPreview FComposableCameraMeshLayerEdMode::Prep
 {
 	using namespace UE::ComposableCamera::MeshEditor;
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_SavePreview);
+	const auto& CurrentVisualization = GetVisualization();
+	const bool bMissingNonEmptyCoverage = !HasVisualizationPatches(CurrentVisualization)
+		&& HasRenderableAuthoringCoverage(Settings->WorkingData, Settings->Layers);
 	bOutReusedCoverage = Settings->WorkingData.IsConsistent() && !bVisualizationDirty
-		&& !StrokeCoverage->HasPending() && !DocumentBuild->HasPending();
-	if (bOutReusedCoverage) { return SaveEditorPreview(GetVisualization(), Settings->Layers); }
+		&& !StrokeCoverage->HasPending() && !DocumentBuild->HasPending() && !bMissingNonEmptyCoverage;
+	if (bOutReusedCoverage) { return SaveEditorPreview(CurrentVisualization, Settings->Layers); }
 	// History misses/structural invalidation have no reusable exact cache. Resolve once
 	// and retain it for subsequent editing rather than rebuilding again after Save.
 	RetireEditingCheckpoint();
 	AsyncMeshLayerEdit([Retired = MoveTemp(Visualization)]() mutable { Retired.Reset(); });
 	BuildAuthoringVisualization(Settings->WorkingData, Settings->Layers, Visualization);
+	SyncCachedCoverageLayers();
 	bVisualizationDirty = false; bEditPreviewDirty = true; PreviewRevision.Invalidate();
 	return SaveEditorPreview(Visualization, Settings->Layers);
 }
@@ -355,7 +375,7 @@ void FComposableCameraMeshLayerEdMode::CancelDocumentBuild()
 		UE::ComposableCamera::MeshEditor::AsyncMeshLayerEdit([Retired = MoveTemp(OpeningRegionVisualization)]() mutable { Retired.Reset(); });
 		OpeningRegionVisualization.Reset();
 	}
-	OpeningEditedRegions.Reset(); bOpeningIndexInstalled = false;
+	OpeningEditedRegions.Reset(); OpeningPublishedRegions.Reset(); bOpeningIndexInstalled = false;
 }
 
 void FComposableCameraMeshLayerEdMode::QueueOpeningRegion(const FBox2D& DirtyBounds)
@@ -386,7 +406,7 @@ void FComposableCameraMeshLayerEdMode::AdvanceOpeningRegions()
 	OpeningRegionCoverage->Advance(OpeningRegionVisualization, Changed, bFull);
 }
 
-void FComposableCameraMeshLayerEdMode::AdvanceDocumentPreview(const FVector2D& /*LocalFocus*/, bool bWait)
+void FComposableCameraMeshLayerEdMode::AdvanceDocumentPreview(const FVector2D& LocalFocus, bool bWait)
 {
 	using namespace UE::ComposableCamera::MeshEditor;
 	if (!Settings || bExiting || GIsTransacting || !TargetLevel.IsValid() || !TargetLevel->GetWorld()
@@ -398,13 +418,16 @@ void FComposableCameraMeshLayerEdMode::AdvanceDocumentPreview(const FVector2D& /
 		{
 			if (!bHistoricalPreview) { EditPreview->CancelUpdate(); }
 			CancelDocumentBuild();
-			DocumentBuild->StartResident(Settings->WorkingData, Settings->Layers, Settings->DocumentRevision, nullptr, &Visualization, !bHistoricalPreview);
+			const FVector2D EffectiveFocus = LocalFocus.IsZero() ? GetViewportFocusLocal2D() : LocalFocus;
+			DocumentBuild->StartResident(Settings->WorkingData, Settings->Layers, Settings->DocumentRevision,
+				nullptr, &Visualization, !bHistoricalPreview, EffectiveFocus, /*bStreamTiles=*/!bHistoricalPreview);
 			return; // Scheduling never performs a simultaneous whole-scene installation on an input boundary.
 		}
 		if (DocumentBuild->IsResident())
 		{
 			if (bWait) { DocumentBuild->Wait(); }
 			const FGuid BaseRevision = DocumentBuild->GetRevision();
+			const bool bStreaming = DocumentBuild->IsStreaming();
 			FDocumentPreviewIndex Index;
 			if (DocumentBuild->TakeIndex(BaseRevision, Index))
 			{
@@ -413,17 +436,40 @@ void FComposableCameraMeshLayerEdMode::AdvanceDocumentPreview(const FVector2D& /
 				OpeningRegionVisualization.LocalBounds = AuthoringIndex->GetProjectedBounds(Settings->Layers);
 			}
 			AdvanceOpeningRegions();
-			FPreparedEditPreview Document;
-			while (DocumentBuild->TakeTile(BaseRevision, Document))
+			if (bStreaming)
 			{
-				bEditPreviewDirty = !EditPreview->PublishPreparedDocument(*TargetLevel.Get(), AnchorTransform,
-					Settings->Layers, MoveTemp(Document), &OpeningEditedRegions);
+				const double PublishStarted = FPlatformTime::Seconds();
+				int32 PublishedBatches = 0;
+				FPreparedEditPreview TileBatch;
+				while ((bWait || PublishedBatches == 0 || FPlatformTime::Seconds() - PublishStarted < 0.0025)
+					&& DocumentBuild->TakeTile(BaseRevision, TileBatch))
+				{
+					for (const auto& Tile : TileBatch.Tiles) { OpeningPublishedRegions.Add(Tile.Tile); }
+					EditPreview->PublishPreparedRegions(*TargetLevel.Get(), AnchorTransform,
+						Settings->Layers, MoveTemp(TileBatch), &OpeningEditedRegions);
+					++PublishedBatches;
+				}
+			}
+			else
+			{
+				FPreparedEditPreview Document;
+				while (DocumentBuild->TakeTile(BaseRevision, Document))
+				{
+					bEditPreviewDirty = !EditPreview->PublishPreparedDocument(*TargetLevel.Get(), AnchorTransform,
+						Settings->Layers, MoveTemp(Document), &OpeningEditedRegions);
+				}
 			}
 			FDocumentPreviewResult Result;
 			if (!DocumentBuild->Take(BaseRevision, Result)) { return; }
+			if (bStreaming && !bHistoricalPreview)
+			{
+				bEditPreviewDirty = !EditPreview->FinalizeStreamedDocument(
+					*TargetLevel.Get(), Result.Visualization.CellSize, OpeningPublishedRegions, OpeningEditedRegions);
+			}
 			const bool bIndexInstalled = bOpeningIndexInstalled;
 			CancelDocumentBuild(); // Stops regional feedback before later primary deltas can supersede it.
 			RetireEditingCheckpoint(); Visualization = MoveTemp(Result.Visualization);
+			SyncCachedCoverageLayers();
 			if (!bIndexInstalled) { *AuthoringIndex = MoveTemp(Result.Index); }
 			else { AsyncMeshLayerEdit([Retired = MoveTemp(Result.Index)]() mutable { Retired.Reset(); }); }
 			bVisualizationDirty = false;
@@ -523,9 +569,72 @@ void FComposableCameraMeshLayerEdMode::RetireEditingCheckpoint()
 }
 
 
+void FComposableCameraMeshLayerEdMode::SyncCachedCoverageLayers()
+{
+	CachedCoverageLayers.Reset();
+	if (!Settings) { return; }
+	CachedCoverageLayers.Reserve(Settings->Layers.Num());
+	for (const FComposableCameraMeshLayerDefinition& Layer : Settings->Layers)
+	{
+		FCachedCoverageLayer& Entry = CachedCoverageLayers.AddDefaulted_GetRef();
+		Entry.LayerId = Layer.LayerId;
+		Entry.Priority = Layer.Priority;
+		Entry.bEnabled = Layer.bEnabled;
+	}
+}
+
+bool FComposableCameraMeshLayerEdMode::TryRetainCoverageForAppendedEmptyLayers()
+{
+	if (!Settings || CachedCoverageLayers.IsEmpty() || Settings->Layers.Num() < CachedCoverageLayers.Num())
+	{
+		return false;
+	}
+	for (int32 Index = 0; Index < CachedCoverageLayers.Num(); ++Index)
+	{
+		const auto& Current = Settings->Layers[Index];
+		const auto& Previous = CachedCoverageLayers[Index];
+		if (Current.LayerId != Previous.LayerId
+			|| Current.Priority != Previous.Priority
+			|| Current.bEnabled != Previous.bEnabled)
+		{
+			return false;
+		}
+	}
+	for (int32 Index = CachedCoverageLayers.Num(); Index < Settings->Layers.Num(); ++Index)
+	{
+		const FGuid& AddedId = Settings->Layers[Index].LayerId;
+		if (!AddedId.IsValid()
+			|| Settings->WorkingData.TriangleLayerIds.Contains(AddedId)
+			|| Settings->WorkingData.Shapes.ContainsByPredicate([&AddedId](const auto& Shape) { return Shape.LayerId == AddedId; }))
+		{
+			return false;
+		}
+	}
+
+	bDirty = Settings->DocumentRevision != SavedRevision;
+	SyncCachedCoverageLayers();
+	EditPreview->UpdateLayerAppearance(Settings->Layers);
+	DocumentBuild->RetagRevision(Settings->DocumentRevision);
+	if (!bVisualizationDirty && !bEditPreviewDirty && !StrokeCoverage->HasPending() && !EditPreview->HasQueuedUpdates())
+	{
+		PreviewRevision = Settings->DocumentRevision;
+		RememberPreview();
+	}
+	RebuildShapeOverlays();
+	if (GEditor)
+	{
+		GEditor->RedrawLevelEditingViewports(false);
+	}
+	return true;
+}
+
 void FComposableCameraMeshLayerEdMode::MarkLayerDataDirty()
 {
 	CancelInteraction();
+	if (TryRetainCoverageForAppendedEmptyLayers())
+	{
+		return;
+	}
 	RemoveOrphanedTriangles();
 	RefreshDocumentState();
 }
@@ -556,6 +665,7 @@ void FComposableCameraMeshLayerEdMode::RefreshDocumentState()
 			*AuthoringIndex = EditingCheckpoint->Index; bVisualizationDirty = false;
 		}
 	}
+	SyncCachedCoverageLayers();
 	RebuildShapeOverlays();
 	if (GEditor) { GEditor->RedrawLevelEditingViewports(); }
 }
@@ -583,44 +693,159 @@ void FComposableCameraMeshLayerEdMode::PostUndo(bool bSuccess)
 
 void FComposableCameraMeshLayerEdMode::UpdateEditPreview()
 {
-	if (!Settings || !bEditingShape || !bHasHoverHit) { return; }
+	if (!Settings || !bEditingShape) { return; }
 	const FComposableCameraMeshAuthoredShape* Original = Settings->WorkingData.Shapes.FindByPredicate(
 		[this](const auto& Item) { return Item.ShapeId == SelectedShapeId; });
 	if (!Original) { CancelInteraction(); return; }
-	EditShape = *Original;
-	const FVector LocalHit = AnchorTransform.InverseTransformPosition(HoverHit.ImpactPoint);
-	const FVector2D Position = UE::ComposableCamera::MeshEditor::SnapShapePoint(FVector2D(LocalHit.X, LocalHit.Y), Settings->ShapeGridSize);
-	if (EditShape.ControlPoints.IsValidIndex(EditControlIndex))
+
+	FVector LocalHit = FVector::ZeroVector;
+	bool bUsingFloorHit = bHasHoverHit;
+	if (bHasHoverHit)
 	{
-		const FVector2D Delta = Position - EditShape.ControlPoints[EditControlIndex];
-		EditShape.ControlPoints[EditControlIndex] = Position;
-		if (EditShape.Type == EComposableCameraMeshShapeType::Circle && EditControlIndex == 0)
+		LocalHit = AnchorTransform.InverseTransformPosition(HoverHit.ImpactPoint);
+	}
+	else if (bHoverRayCacheValid)
+	{
+		// Fallback to horizontal plane intersection when dragging a handle over a ledge, gap, or pillar.
+		const FVector LocalOrigin = AnchorTransform.InverseTransformPosition(LastHoverRayOrigin);
+		const FVector LocalDir = AnchorTransform.InverseTransformVector(LastHoverRayDirection).GetSafeNormal();
+		if (FMath::Abs(LocalDir.Z) > 1.e-4)
 		{
-			EditShape.ControlPoints[1] += Delta;
-			const double DeltaZ = FMath::Abs(EditShape.PlaneNormal.Z) > 1e-4
-				? -(EditShape.PlaneNormal.X * Delta.X + EditShape.PlaneNormal.Y * Delta.Y) / EditShape.PlaneNormal.Z
-				: 0.0;
-			for (auto& Erasure : EditShape.Erasures)
+			const double RayT = (Original->PlaneOrigin.Z - LocalOrigin.Z) / LocalDir.Z;
+			if (RayT > 0.0 && RayT < 100000.0)
 			{
-				Erasure.Center.X += Delta.X;
-				Erasure.Center.Y += Delta.Y;
-				Erasure.Center.Z += DeltaZ;
+				LocalHit = LocalOrigin + LocalDir * RayT;
 			}
+			else
+			{
+				return;
+			}
+		}
+		else
+		{
+			return;
 		}
 	}
 	else
 	{
-		const FVector2D Delta = UE::ComposableCamera::MeshEditor::SnapShapePoint(Position - EditDragStart, Settings->ShapeGridSize);
-		for (auto& Point : EditShape.ControlPoints) { Point += Delta; }
-		const double DeltaZ = FMath::Abs(EditShape.PlaneNormal.Z) > 1e-4
-			? -(EditShape.PlaneNormal.X * Delta.X + EditShape.PlaneNormal.Y * Delta.Y) / EditShape.PlaneNormal.Z
+		return;
+	}
+
+	EditShape = *Original;
+	const FVector2D RawLocal2D(LocalHit.X, LocalHit.Y);
+	const FVector2D Position = UE::ComposableCamera::MeshEditor::SnapShapePoint(RawLocal2D, Settings->ShapeGridSize);
+
+	auto ShiftErasures = [&](const FVector2D& XYDelta, double ExtraElevationDeltaZ)
+	{
+		const double PlaneSlopeDeltaZ = FMath::Abs(EditShape.PlaneNormal.Z) > 1e-4
+			? -(EditShape.PlaneNormal.X * XYDelta.X + EditShape.PlaneNormal.Y * XYDelta.Y) / EditShape.PlaneNormal.Z
 			: 0.0;
 		for (auto& Erasure : EditShape.Erasures)
 		{
-			Erasure.Center.X += Delta.X;
-			Erasure.Center.Y += Delta.Y;
-			Erasure.Center.Z += DeltaZ;
+			Erasure.Center.X += XYDelta.X;
+			Erasure.Center.Y += XYDelta.Y;
+			Erasure.Center.Z += PlaneSlopeDeltaZ + ExtraElevationDeltaZ;
 		}
+	};
+
+	if (EditShape.Type == EComposableCameraMeshShapeType::Rectangle
+		&& EditShape.ControlPoints.Num() == 2
+		&& EditControlIndex >= 0 && EditControlIndex < 8)
+	{
+		switch (EditControlIndex)
+		{
+		case 0: EditShape.ControlPoints[0] = Position; break;
+		case 1: EditShape.ControlPoints[1] = Position; break;
+		case 2: EditShape.ControlPoints[1].X = Position.X; EditShape.ControlPoints[0].Y = Position.Y; break;
+		case 3: EditShape.ControlPoints[0].X = Position.X; EditShape.ControlPoints[1].Y = Position.Y; break;
+		case 4: EditShape.ControlPoints[0].Y = Position.Y; break;
+		case 5: EditShape.ControlPoints[1].X = Position.X; break;
+		case 6: EditShape.ControlPoints[1].Y = Position.Y; break;
+		case 7: EditShape.ControlPoints[0].X = Position.X; break;
+		default: break;
+		}
+		if (bUsingFloorHit)
+		{
+			EditShape.ProjectionDistance = FMath::Max(
+				Original->ProjectionDistance,
+				FMath::Abs(LocalHit.Z - EditShape.PlaneOrigin.Z) + Settings->ProjectionDistance);
+		}
+	}
+	else if (EditShape.Type == EComposableCameraMeshShapeType::Circle
+		&& EditShape.ControlPoints.Num() == 2
+		&& EditControlIndex >= 0 && EditControlIndex < 5)
+	{
+		if (EditControlIndex == 0)
+		{
+			const FVector2D Delta = Position - EditShape.ControlPoints[0];
+			EditShape.ControlPoints[0] = Position;
+			EditShape.ControlPoints[1] += Delta;
+			double ElevationDeltaZ = 0.0;
+			if (bUsingFloorHit)
+			{
+				ElevationDeltaZ = LocalHit.Z - Original->PlaneOrigin.Z;
+				EditShape.PlaneOrigin.Z = LocalHit.Z;
+			}
+			ShiftErasures(Delta, ElevationDeltaZ);
+		}
+		else
+		{
+			const FVector2D Radial = Position - EditShape.ControlPoints[0];
+			double NewRadius = Radial.Size();
+			if (Settings->ShapeGridSize > 0.0)
+			{
+				NewRadius = FMath::Max(Settings->ShapeGridSize, FMath::GridSnap(NewRadius, Settings->ShapeGridSize));
+			}
+			const FVector2D Dir = NewRadius > UE_DOUBLE_SMALL_NUMBER
+				? Radial.GetSafeNormal()
+				: FVector2D(1.0, 0.0);
+			EditShape.ControlPoints[1] = EditShape.ControlPoints[0] + Dir * NewRadius;
+			if (bUsingFloorHit)
+			{
+				EditShape.ProjectionDistance = FMath::Max(
+					Original->ProjectionDistance,
+					FMath::Abs(LocalHit.Z - EditShape.PlaneOrigin.Z) + Settings->ProjectionDistance);
+			}
+		}
+	}
+	else if (EditShape.Type == EComposableCameraMeshShapeType::Polygon
+		&& EditControlIndex >= Original->ControlPoints.Num()
+		&& EditControlIndex < Original->ControlPoints.Num() * 2
+		&& Original->ControlPoints.Num() < 256)
+	{
+		const int32 EdgeIdx = EditControlIndex - Original->ControlPoints.Num();
+		EditShape.ControlPoints.Insert(Position, EdgeIdx + 1);
+		if (bUsingFloorHit)
+		{
+			EditShape.ProjectionDistance = FMath::Max(
+				Original->ProjectionDistance,
+				FMath::Abs(LocalHit.Z - EditShape.PlaneOrigin.Z) + Settings->ProjectionDistance);
+		}
+	}
+	else if (EditShape.ControlPoints.IsValidIndex(EditControlIndex))
+	{
+		EditShape.ControlPoints[EditControlIndex] = Position;
+		if (bUsingFloorHit)
+		{
+			EditShape.ProjectionDistance = FMath::Max(
+				Original->ProjectionDistance,
+				FMath::Abs(LocalHit.Z - EditShape.PlaneOrigin.Z) + Settings->ProjectionDistance);
+		}
+	}
+	else
+	{
+		const FVector2D RawDelta = RawLocal2D - EditDragStart;
+		const FVector2D Delta = (!Original->ControlPoints.IsEmpty() && Settings->ShapeGridSize > 0.0)
+			? (UE::ComposableCamera::MeshEditor::SnapShapePoint(Original->ControlPoints[0] + RawDelta, Settings->ShapeGridSize) - Original->ControlPoints[0])
+			: UE::ComposableCamera::MeshEditor::SnapShapePoint(RawDelta, Settings->ShapeGridSize);
+		for (auto& Point : EditShape.ControlPoints) { Point += Delta; }
+		double ElevationDeltaZ = 0.0;
+		if (bUsingFloorHit)
+		{
+			ElevationDeltaZ = LocalHit.Z - Original->PlaneOrigin.Z;
+			EditShape.PlaneOrigin.Z = LocalHit.Z;
+		}
+		ShiftErasures(Delta, ElevationDeltaZ);
 	}
 	UE::ComposableCamera::MeshEditor::BuildShapeOutline(EditShape, ShapePreview);
 	bEditHasValidFloorMove = true;

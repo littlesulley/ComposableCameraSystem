@@ -28,6 +28,7 @@
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraViewTargetProxyNode.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 #include "Transitions/ComposableCameraViewTargetTransition.h"
 #include "Utils/ComposableCameraDebugFormatUtils.h"
 
@@ -138,21 +139,22 @@ void AComposableCameraPlayerCameraManager::DisplayDebug(class UCanvas* Canvas,
 		}
 
 		// ---- Camera Nodes ----
+		const int32 NumCameraSlots = Eval.GetNumCameraNodeSlots();
 		const int32 ActiveNodeCount = [&]()
 		{
 			int32 Count = 0;
-			for (const UComposableCameraCameraNodeBase* Node : Eval.CameraNodes)
+			for (int32 i = 0; i < NumCameraSlots; ++i)
 			{
-				if (Node) ++Count;
+				if (Eval.GetCameraNodeTemplate(i)) ++Count;
 			}
 			return Count;
 		}();
 
 		DrawSubHeader(*FString::Printf(TEXT("  Camera Nodes (%d)"), ActiveNodeCount));
 		DisplayDebugManager.SetDrawColor(FColor(222, 100, 5));
-		for (int32 i = 0; i < Eval.CameraNodes.Num(); ++i)
+		for (int32 i = 0; i < NumCameraSlots; ++i)
 		{
-			if (const UComposableCameraCameraNodeBase* Node = Eval.CameraNodes[i])
+			if (const UComposableCameraCameraNodeBase* Node = Eval.GetCameraNodeTemplate(i))
 			{
 				DisplayDebugManager.DrawString(FString::Printf(TEXT("    [%2d] %s"), i,
 					*Node->GetClass()->GetName()));
@@ -160,12 +162,13 @@ void AComposableCameraPlayerCameraManager::DisplayDebug(class UCanvas* Canvas,
 		}
 
 		// ---- Compute Nodes ----
+		const int32 NumComputeSlots = Eval.GetNumComputeNodeSlots();
 		const int32 ActiveComputeCount = [&]()
 		{
 			int32 Count = 0;
-			for (const UComposableCameraComputeNodeBase* Node : Eval.ComputeNodes)
+			for (int32 i = 0; i < NumComputeSlots; ++i)
 			{
-				if (Node) ++Count;
+				if (Eval.GetComputeNodeTemplate(i)) ++Count;
 			}
 			return Count;
 		}();
@@ -174,9 +177,9 @@ void AComposableCameraPlayerCameraManager::DisplayDebug(class UCanvas* Canvas,
 		{
 			DrawSubHeader(*FString::Printf(TEXT("  Compute Nodes (%d)"), ActiveComputeCount));
 			DisplayDebugManager.SetDrawColor(FColor(222, 100, 5));
-			for (int32 i = 0; i < Eval.ComputeNodes.Num(); ++i)
+			for (int32 i = 0; i < NumComputeSlots; ++i)
 			{
-				if (const UComposableCameraComputeNodeBase* Node = Eval.ComputeNodes[i])
+				if (const UComposableCameraComputeNodeBase* Node = Eval.GetComputeNodeTemplate(i))
 				{
 					DisplayDebugManager.DrawString(FString::Printf(TEXT("    [%2d] %s"), i,
 						*Node->GetClass()->GetName()));
@@ -406,7 +409,16 @@ void AComposableCameraPlayerCameraManager::TraceCCSEvaluationFrame(
 				const TSharedPtr<FComposableCameraEvaluationTreeNode>& Root = Tree->GetRootNode();
 				if (Root.IsValid() && Root->IsInner())
 				{
-					if (const UComposableCameraTransitionBase* RootTrans = Root->AsInner().Transition.Get())
+					const auto& RootInner = Root->AsInner();
+					if (const FComposableCameraTransitionEvaluator* RootTransEval = RootInner.TransitionEvaluator.Get())
+					{
+						if (!RootTransEval->IsFinished())
+						{
+							Frame.TransitionName = RootTransEval->GetTransitionClassFName();
+							Frame.TransitionBlendWeight = RootTransEval->GetBlendWeightAt(RootTransEval->GetPercentage());
+						}
+					}
+					else if (const UComposableCameraTransitionBase* RootTrans = RootInner.Transition.Get())
 					{
 						if (!RootTrans->IsFinished())
 						{

@@ -149,9 +149,8 @@ namespace UE::ComposableCameras::ExposedBag
 						FComposableCameraParameterValue Entry;
 						Entry.PinType = EComposableCameraPinType::Struct;
 						Entry.StructType = const_cast<UScriptStruct*>(StructType);
-						Entry.Data.SetNumZeroed(Size);
-						StructType->InitializeStruct(Entry.Data.GetData());
-						StructType->CopyScriptStruct(Entry.Data.GetData(), View.GetMemory());
+						Entry.Data.SetNumUninitialized(Size);
+						FMemory::Memcpy(Entry.Data.GetData(), View.GetMemory(), Size);
 						OutBlock.StoreValue(BlockKey, MoveTemp(Entry));
 					}
 				}

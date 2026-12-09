@@ -7,6 +7,8 @@
 #include "MeshCamera/ComposableCameraMeshLayerDocumentBuild.h"
 #include "MeshCamera/ComposableCameraMeshLayerEditPreview.h"
 #include "MeshCamera/ComposableCameraMeshLayerEditWork.h"
+#include "MeshCamera/ComposableCameraMeshLayerPIEPreview.h"
+#include "MeshCamera/ComposableCameraMeshLayerPreviewBuild.h"
 #include "MeshCamera/ComposableCameraMeshLayerRendering.h"
 #include "MeshCamera/ComposableCameraMeshLayerSavedPreview.h"
 #include "MeshCamera/ComposableCameraMeshLayerShapes.h"
@@ -14,6 +16,24 @@
 #include "MeshCamera/ComposableCameraMeshLayerToolSettings.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceStorageActor.h"
 #include <atomic>
+
+struct FComposableCameraMeshOtherLevelPreviewEntry
+{
+	UE::ComposableCamera::MeshEditor::FPreviewGeometryBuild Build;
+	TArray<UE::ComposableCamera::MeshEditor::FNativePreviewLayerMesh> ReadyMeshes;
+	TWeakObjectPtr<AActor> PreviewActor;
+	int32 NextMesh = 0;
+	uint64 LastSeenFrame = MAX_uint64;
+	uint64 DataRevision = 0;
+};
+
+struct FComposableCameraMeshOtherLevelPreviews
+{
+	TMap<TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor>, FComposableCameraMeshOtherLevelPreviewEntry> Entries;
+	TArray<TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor>> WorkOrder;
+	int32 NextPublicationJob = 0;
+	uint64 LastTickFrame = MAX_uint64;
+};
 
 struct FComposableCameraMeshShapeCreationResult
 {
@@ -55,6 +75,7 @@ struct FComposableCameraMeshLiveShapeBase
 	FComposableCameraMeshSurfaceAuthoringData Source;
 	TSharedPtr<const UE::ComposableCamera::MeshEditor::FEditPreviewCheckpoint, ESPMode::ThreadSafe> Checkpoint;
 	FGuid Revision;
+	bool bAppendOnlyNewShape = false;
 };
 
 struct FComposableCameraMeshLiveShapeTask

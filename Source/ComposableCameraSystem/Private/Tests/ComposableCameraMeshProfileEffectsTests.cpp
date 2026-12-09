@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "Actions/ComposableCameraMoveToAction.h"
+#include "Components/StaticMeshComponent.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraInstance.h"
@@ -23,6 +24,7 @@
 #include "Engine/StreamableManager.h"
 #include "Engine/World.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
@@ -381,6 +383,134 @@ bool FComposableCameraMeshProfileSerializationTest::RunTest(const FString&)
 	TestEqual(TEXT("Action overrides survive serialization"), Restored->Action.Parameters.Values.FindRef(TEXT("MoveSpeed")), FString(TEXT("12")));
 	TestTrue(TEXT("Actor binding source survives serialization"), Restored->Action.Bindings.FindRef(TEXT("TargetActor")).Source == EComposableCameraMeshParameterSource::PlayerController);
 	TestEqual(TEXT("Patch overrides survive while inactive"), Restored->Patch.Parameters.Values.FindRef(TEXT("PatchStrength")), FString(TEXT("0.5")));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraMeshCutsceneStackOrderTest,
+	"ComposableCameraSystem.MeshCamera.CutscenePreservedOverMeshLayerEntry",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraMeshCutsceneStackOrderTest::RunTest(const FString&)
+{
+	TGuardValue<TArray<FName>> Contexts(
+		GetMutableDefault<UComposableCameraProjectSettings>()->ContextNames,
+		TArray<FName>{ TEXT("MeshCutsceneBase"), TEXT("MeshCutsceneExternal") });
+
+	FMeshProfileTestWorld TestWorld;
+	APlayerController* PC = TestWorld.World->SpawnActor<APlayerController>();
+	AComposableCameraPlayerCameraManager* PCM = TestWorld.World->SpawnActor<AComposableCameraPlayerCameraManager>();
+	UComposableCameraMeshWorldSubsystem* Subsystem = TestWorld.World->GetSubsystem<UComposableCameraMeshWorldSubsystem>();
+	if (!TestTrue(TEXT("Player, PCM, and Mesh subsystem exist"), PC && PCM && Subsystem))
+	{
+		return false;
+	}
+	PC->PlayerCameraManager = PCM;
+	PCM->InitializeFor(PC);
+	ON_SCOPE_EXIT
+	{
+		if (PC)
+		{
+			PC->PlayerCameraManager = nullptr;
+		}
+	};
+
+	// 1. Activate Base gameplay camera.
+	UComposableCameraInstance* Gameplay = PCM->ActivateNewCamera(
+		AComposableCameraCameraBase::StaticClass(),
+		static_cast<UComposableCameraTransitionDataAsset*>(nullptr),
+		FComposableCameraActivateParams{},
+		FOnCameraFinishConstructed{},
+		TEXT("MeshCutsceneBase"));
+	if (!TestNotNull(TEXT("Base gameplay camera active"), Gameplay))
+	{
+		return false;
+	}
+
+	// 2. Push an external non-Base Cutscene context on top of Base.
+	UComposableCameraTypeAsset* CutsceneAsset = NewObject<UComposableCameraTypeAsset>();
+	CutsceneAsset->NodeTemplates.Add(NewObject<UComposableCameraModifierTestNode>(CutsceneAsset));
+	FName CutsceneContextName = NAME_None;
+	UComposableCameraInstance* CutsceneCamera = PCM->ActivateNewCameraFromTypeAssetInTemporaryContext(
+		CutsceneAsset,
+		nullptr,
+		FComposableCameraActivateParams{},
+		FComposableCameraParameterBlock{},
+		TEXT("Cutscene"),
+		CutsceneContextName);
+	if (!TestTrue(TEXT("Cutscene context pushed onto stack top"),
+		CutsceneCamera != nullptr && !CutsceneContextName.IsNone() && PCM->GetActiveContextName() == CutsceneContextName))
+	{
+		return false;
+	}
+
+	// 3. Author and register a Mesh CameraType Layer covering Z=0.
+	TStrongObjectPtr<UComposableCameraMeshProfile> MeshProfile(NewObject<UComposableCameraMeshProfile>());
+	MeshProfile->Type = EComposableCameraMeshProfileType::CameraType;
+	UComposableCameraTypeAsset* MeshCameraAsset = NewObject<UComposableCameraTypeAsset>();
+	MeshCameraAsset->NodeTemplates.Add(NewObject<UComposableCameraModifierTestNode>(MeshCameraAsset));
+	MeshProfile->Camera.CameraType = MeshCameraAsset;
+
+	TArray<FComposableCameraMeshLayerDefinition> Layers;
+	Layers.AddDefaulted();
+	Layers[0].LayerId = FGuid::NewGuid();
+	Layers[0].Name = TEXT("ArenaZone");
+	Layers[0].bEnabled = true;
+	Layers[0].Profile = MeshProfile.Get();
+
+	FComposableCameraMeshSurfaceAuthoringData Data;
+	Data.Vertices = { FVector3f(0.f, 0.f, 0.f), FVector3f(300.f, 0.f, 0.f), FVector3f(0.f, 300.f, 0.f) };
+	Data.Indices = { 0, 1, 2 };
+	Data.TriangleLayerIds = { Layers[0].LayerId };
+
+	AComposableCameraMeshSurfaceStorageActor* Storage = TestWorld.World->SpawnActor<AComposableCameraMeshSurfaceStorageActor>();
+	AActor* GroundOwner = TestWorld.World->SpawnActor<AActor>();
+	if (!TestTrue(TEXT("Storage and GroundOwner exist"), Storage && GroundOwner))
+	{
+		return false;
+	}
+	UStaticMeshComponent* GroundComp = NewObject<UStaticMeshComponent>(GroundOwner);
+	GroundOwner->SetRootComponent(GroundComp);
+	GroundOwner->AddInstanceComponent(GroundComp);
+	GroundComp->RegisterComponent();
+
+	Storage->SetAuthoringData(Layers, Data);
+	Storage->DispatchBeginPlay();
+
+	FHitResult GroundHit;
+	GroundHit.bBlockingHit = true;
+	GroundHit.Component = GroundComp;
+	GroundHit.ImpactPoint = FVector(50.0, 50.0, 0.0);
+	GroundHit.Location = GroundHit.ImpactPoint;
+	GroundHit.ImpactNormal = FVector::UpVector;
+
+	FComposableCameraMeshGroundQueryParams QueryParams;
+	QueryParams.SurfaceTolerance = 15.0;
+
+	// 4. Player enters Mesh Layer WHILE Cutscene is active -> Mesh context must insert BELOW Cutscene!
+	TestTrue(TEXT("UpdateMeshLayers matches floor geometry"), Subsystem->UpdateMeshLayers(PC, GroundHit, QueryParams));
+	const UComposableCameraContextStack* Stack = PCM->GetContextStack();
+	if (!TestNotNull(TEXT("ContextStack exists"), Stack))
+	{
+		return false;
+	}
+	TestEqual(TEXT("Stack contains Base + MeshLayer + Cutscene"), Stack->GetStackDepth(), 3);
+	TestEqual(TEXT("Cutscene remains active at stack top (not hijacked by Mesh Layer)"),
+		PCM->GetActiveContextName(), CutsceneContextName);
+	TestTrue(TEXT("Cutscene camera instance continues running uninterrupted"),
+		PCM->GetRunningCamera() == CutsceneCamera);
+
+	// 5. Cutscene finishes and pops -> Mesh Layer camera seamlessly takes over!
+	PCM->PopCameraContext(CutsceneContextName);
+	TestEqual(TEXT("Stack now has Base + MeshLayer"), Stack->GetStackDepth(), 2);
+	TestTrue(TEXT("Mesh Layer camera takes over after Cutscene pops"),
+		PCM->GetRunningCamera() != nullptr
+		&& PCM->GetRunningCamera() != CutsceneCamera
+		&& PCM->GetRunningCamera() != Gameplay);
+
+	// 6. Clearing Mesh Layers restores Base gameplay camera.
+	Subsystem->ClearMeshLayers(PC);
+	TestEqual(TEXT("Stack returns to Base only"), Stack->GetStackDepth(), 1);
+	TestTrue(TEXT("Base gameplay camera resumes"), PCM->GetRunningCamera() == Gameplay);
 	return true;
 }
 

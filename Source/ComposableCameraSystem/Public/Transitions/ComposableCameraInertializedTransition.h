@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "ComposableCameraTransitionBase.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 #include "Curves/CurveFloat.h"
 #include "Math/ComposableCameraMath.h"
 #include <type_traits>
@@ -255,8 +256,15 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraInertializedTransition : publi
 	GENERATED_BODY()
 
 public:
+	virtual bool HasNativeTransitionEvaluator() const override { return GetClass() == StaticClass(); }
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const override;
+
 	virtual void OnBeginPlay_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 	virtual FComposableCameraPose OnEvaluate_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
+	virtual void CopyRuntimeStateTo(UComposableCameraTransitionBase* Target) const override;
 
 #if !UE_BUILD_SHIPPING
 	// Gated on `CCS.Debug.Viewport.Transitions.Inertialized`. Pure standard
@@ -304,5 +312,59 @@ private:
 	// Caching offsets (not full positions) means a moving target pose
 	// during the transition is reflected correctly without re-sampling.
 	TArray<FVector> DebugPathOffsets;
+#endif
+};
+
+/**
+ * Zero-UObject runtime evaluator for UComposableCameraInertializedTransition.
+ * Also embedded directly by value inside FPathGuidedTransitionEvaluator for Enter/Exit rail blends.
+ */
+class COMPOSABLECAMERASYSTEM_API FComposableCameraInertializedTransitionEvaluator final
+	: public FComposableCameraTransitionEvaluator
+{
+public:
+	FComposableCameraInertializedTransitionEvaluator(
+		const UComposableCameraInertializedTransition* InTemplate = nullptr,
+		UObject* InContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* InOwningPCM = nullptr);
+
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> CloneEvaluator() const override;
+	virtual void AddReferencedObjects(FReferenceCollector& Collector) override;
+
+#if !UE_BUILD_SHIPPING
+	virtual void DrawTransitionDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override;
+#endif
+
+protected:
+	virtual void OnBeginPlay(
+		float DeltaTime,
+		const FComposableCameraPose& CurrentSourcePose,
+		const FComposableCameraPose& CurrentTargetPose) override;
+
+	virtual void OnEvaluate(
+		float DeltaTime,
+		const FComposableCameraPose& CurrentSourcePose,
+		const FComposableCameraPose& CurrentTargetPose,
+		FComposableCameraPose& OutPose) override;
+
+private:
+	float ComputeActualBlendTime(
+		float InDeltaTime,
+		const FComposableCameraPose& LastSourceCameraPose,
+		const FComposableCameraPose& ThisSourceCameraPose,
+		const FComposableCameraPose& CurrentTargetPose) const;
+
+private:
+	bool bAutoTransitionTime = false;
+	float MaxAcceleration = 100.f;
+	TObjectPtr<UCurveFloat> AdditiveCurve = nullptr;
+	float AdditiveCurveWeight = 0.5f;
+	float AdditiveCurveShape = 10.f;
+
+	mutable ComposableCameraInitializer<FRotator, ComposableCameraRotationalInertializer> RotationalInertializer;
+	mutable ComposableCameraInitializer<FVector, ComposableCameraIndependentPositionalInertializer> PositionalInertializer;
+
+#if !UE_BUILD_SHIPPING
+	TArray<FVector, TInlineAllocator<33>> DebugPathOffsets;
 #endif
 };

@@ -7,6 +7,7 @@
 #include "LevelSequence/ComposableCameraExposedBagUtils.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
+#include "UObject/LinkerLoad.h"
 #include "UObject/UnrealType.h"
 
 namespace UE::ComposableCameras::InstanceData
@@ -191,7 +192,21 @@ void UComposableCameraInstanceData::PostLoad()
 {
 	Super::PostLoad();
 	EnsureSubjectIdentities();
-	if (Camera.TypeAsset) Camera.TypeAsset->ConditionalPostLoad();
+	if (Camera.TypeAsset)
+	{
+		if (Camera.TypeAsset->HasAnyFlags(RF_NeedLoad))
+		{
+			if (FLinkerLoad* Linker = Camera.TypeAsset->GetLinker())
+			{
+				Linker->Preload(Camera.TypeAsset);
+			}
+		}
+		if (!Camera.TypeAsset->HasAnyFlags(RF_NeedLoad)
+			&& (IsInGameThread() || Camera.TypeAsset->IsPostLoadThreadSafe()))
+		{
+			Camera.TypeAsset->ConditionalPostLoad();
+		}
+	}
 	RefreshTypeInterface();
 	RefreshSubjectSlots();
 }
@@ -261,14 +276,34 @@ bool UComposableCameraInstanceData::IsTypeInterfaceCurrent() const
 
 bool UComposableCameraInstanceData::RefreshTypeInterface()
 {
-	ValidatedType = Camera.TypeAsset;
-	ValidatedRevision = Camera.TypeAsset ? Camera.TypeAsset->GetEvaluationRevision() : 0;
 	TypeInterfaceError.Reset();
 	if (!Camera.TypeAsset)
 	{
+		ValidatedType = nullptr;
+		ValidatedRevision = 0;
 		TypeInterfaceError = TEXT("Camera Type is unavailable. Existing values and bindings were retained.");
 		return false;
 	}
+	if (Camera.TypeAsset->HasAnyFlags(RF_NeedLoad))
+	{
+		if (FLinkerLoad* Linker = Camera.TypeAsset->GetLinker())
+		{
+			Linker->Preload(Camera.TypeAsset);
+		}
+	}
+	if (Camera.TypeAsset->HasAnyFlags(RF_NeedLoad))
+	{
+		// Referenced TypeAsset is still RF_NeedLoad; do not latch ValidatedRevision or wipe serialized bags.
+		ValidatedType = nullptr;
+		ValidatedRevision = 0;
+		return false;
+	}
+	if (IsInGameThread() || Camera.TypeAsset->IsPostLoadThreadSafe())
+	{
+		Camera.TypeAsset->ConditionalPostLoad();
+	}
+	ValidatedType = Camera.TypeAsset;
+	ValidatedRevision = Camera.TypeAsset->GetEvaluationRevision();
 #if WITH_EDITORONLY_DATA
 	if (Camera.TypeAsset->BuildStatus == EComposableCameraBuildStatus::Failed)
 	{

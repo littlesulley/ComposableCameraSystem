@@ -367,7 +367,8 @@ namespace
 		{
 			if (UFont* DiagFont = GEngine ? GEngine->GetSmallFont() : nullptr)
 			{
-				const int32 SetSize = UComposableCameraCompositionFramingNode::GetActiveInstances().Num();
+				const int32 SetSize = UComposableCameraCompositionFramingNode::GetActiveInstances().Num()
+					+ FComposableCameraCompositionFramingNodeEvaluator::GetActiveEvaluators().Num();
 				const FString Diag = FString::Printf(
 					TEXT("ShotZones: Active=%d  PC=%s  Canvas=%dx%d"),
 					SetSize,
@@ -424,6 +425,31 @@ namespace
 		}
 		const float TanHalfHOR = FMath::Tan(FMath::DegreesToRadians(VI.FOV * 0.5f));
 		const AActor* ActiveViewTarget = (PC && PC->PlayerCameraManager) ? PC->GetViewTarget() : nullptr;
+
+		for (const FComposableCameraCompositionFramingNodeEvaluator* Eval
+			: FComposableCameraCompositionFramingNodeEvaluator::GetActiveEvaluators())
+		{
+			if (!Eval)
+			{
+				continue;
+			}
+			if (TargetWorld && Eval->GetWorld() != TargetWorld)
+			{
+				continue;
+			}
+			if (ActiveViewTarget)
+			{
+				if (const UObject* Owner = Eval->GetEvaluationContextOwner())
+				{
+					const AActor* HostActor = Cast<AActor>(Owner) ? Cast<AActor>(Owner) : Owner->GetTypedOuter<AActor>();
+					if (HostActor && HostActor != ActiveViewTarget)
+					{
+						continue;
+					}
+				}
+			}
+			DrawShotOverlay(Canvas, SizeX, SizeY, VI.Location, VI.Rotation, TanHalfHOR, Eval->GetPrimaryShot());
+		}
 
 		for (const TWeakObjectPtr<UComposableCameraCompositionFramingNode>& Weak
 			: UComposableCameraCompositionFramingNode::GetActiveInstances())

@@ -130,4 +130,5 @@ private:
 	FMovieSceneSequencePlaybackSettings CachedPlaybackSettings;
 	FDelegateHandle WorldCleanupHandle;
 	bool bIsActive { false };
+	bool bFinishedNaturally { false };
 };

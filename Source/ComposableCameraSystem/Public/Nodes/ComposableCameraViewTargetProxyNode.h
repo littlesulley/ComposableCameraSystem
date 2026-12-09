@@ -28,6 +28,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraViewTargetProxyNode
 
 public:
 	UComposableCameraViewTargetProxyNode() { PaletteCategory = TEXT("Composition"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
@@ -42,6 +43,8 @@ public:
 
 	/** Set the actor and cache its UCameraComponent. */
 	void SetViewTargetActor(AActor* InActor);
+	AActor* GetViewTargetActor() const { return ViewTargetActor.Get(); }
+	UCameraComponent* GetCachedCameraComponent() const { return CachedCameraComponent.Get(); }
 
 private:
 	/** Target actor whose active UCameraComponent or CalcCamera drives the pose. */

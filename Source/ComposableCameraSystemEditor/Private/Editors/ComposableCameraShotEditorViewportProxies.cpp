@@ -82,11 +82,17 @@ void FComposableCameraShotEditorViewportClient::RebuildProxies()
 
 void FComposableCameraShotEditorViewportClient::DestroyProxies()
 {
-	for (TWeakObjectPtr<AActor>& WeakProxy: ProxyActors)
+	if (!GExitPurge && !IsGarbageCollecting())
 	{
-		if (AActor* Proxy = WeakProxy.Get())
+		for (TWeakObjectPtr<AActor>& WeakProxy: ProxyActors)
 		{
-			Proxy->Destroy();
+			if (AActor* Proxy = WeakProxy.Get(); IsValid(Proxy))
+			{
+				if (UWorld* World = Proxy->GetWorld(); World && !World->IsBeingCleanedUp())
+				{
+					Proxy->Destroy();
+				}
+			}
 		}
 	}
 	ProxyActors.Reset();

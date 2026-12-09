@@ -186,6 +186,53 @@ namespace UE::ComposableCamera::MeshEditor
 		return Position;
 	}
 
+	FVector SampleShapeSurfacePosition(
+		const FComposableCameraMeshSurfaceAuthoringData& Data,
+		const FComposableCameraMeshAuthoredShape& Shape,
+		TConstArrayView<int32> ShapeTriangles,
+		const FVector2D& Point)
+	{
+		double NearestDistSq = UE_DOUBLE_BIG_NUMBER;
+		double NearestZ = 0.0;
+		bool bHasNearest = false;
+		for (int32 Triangle : ShapeTriangles)
+		{
+			if (!HasValidTriangle(Data, Triangle)) { continue; }
+			const int32 Offset = Triangle * 3;
+			const FVector A(Data.Vertices[Data.Indices[Offset]]);
+			const FVector B(Data.Vertices[Data.Indices[Offset + 1]]);
+			const FVector C(Data.Vertices[Data.Indices[Offset + 2]]);
+			const FVector2D A2(A.X, A.Y), B2(B.X, B.Y), C2(C.X, C.Y);
+			const double Denom = Cross2D(B2 - A2, C2 - A2);
+			if (FMath::Abs(Denom) > UE_DOUBLE_SMALL_NUMBER)
+			{
+				const double U = Cross2D(Point - A2, C2 - A2) / Denom;
+				const double V = Cross2D(B2 - A2, Point - A2) / Denom;
+				const double W = 1.0 - U - V;
+				if (U >= -1.e-3 && V >= -1.e-3 && W >= -1.e-3)
+				{
+					return FVector(Point.X, Point.Y, W * A.Z + U * B.Z + V * C.Z);
+				}
+			}
+			for (const FVector& Corner : { A, B, C })
+			{
+				const double DistSq = FVector2D::DistSquared(Point, FVector2D(Corner.X, Corner.Y));
+				if (DistSq < NearestDistSq)
+				{
+					NearestDistSq = DistSq;
+					NearestZ = Corner.Z;
+					bHasNearest = true;
+				}
+			}
+		}
+		const double MaxFallbackDist = FMath::Max(Shape.SampleSpacing * 2.0, 200.0);
+		if (bHasNearest && NearestDistSq <= FMath::Square(MaxFallbackDist))
+		{
+			return FVector(Point.X, Point.Y, NearestZ);
+		}
+		return ShapePlanePosition(Shape, Point);
+	}
+
 	void AppendShapeGeometry(FComposableCameraMeshSurfaceAuthoringData& Data, const FComposableCameraMeshSurfaceAuthoringData& Added, const FGuid& ShapeId)
 	{
 		Data.TriangleShapeIds.SetNum(Data.TriangleLayerIds.Num());
@@ -272,14 +319,170 @@ namespace UE::ComposableCamera::MeshEditor
 		return Result;
 	}
 
+	FGuid FindShapeOnRayAcrossLayers(
+		const FComposableCameraMeshSurfaceAuthoringData& Data,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers,
+		const FVector& Origin,
+		const FVector& Direction,
+		FGuid* OutLayerId)
+	{
+		if (OutLayerId) { OutLayerId->Invalidate(); }
+		if (Layers.IsEmpty()) { return FGuid(); }
+
+		TMap<FGuid, int32> EnabledLayerIndices;
+		EnabledLayerIndices.Reserve(Layers.Num());
+		for (int32 LayerIdx = 0; LayerIdx < Layers.Num(); ++LayerIdx)
+		{
+			if (Layers[LayerIdx].bEnabled && Layers[LayerIdx].LayerId.IsValid())
+			{
+				EnabledLayerIndices.Add(Layers[LayerIdx].LayerId, LayerIdx);
+			}
+		}
+		if (EnabledLayerIndices.IsEmpty()) { return FGuid(); }
+
+		FGuid Result;
+		FGuid ResultLayerId;
+		double ClosestDistance = UE_DOUBLE_BIG_NUMBER;
+		int32 BestLayerIndex = INDEX_NONE;
+		int32 BestLayerPriority = MIN_int32;
+		int32 SelectedShapeOrder = INDEX_NONE;
+		constexpr double SameFloorPickTolerance = 5.0;
+
+		for (int32 Triangle = Data.TriangleLayerIds.Num() - 1; Triangle >= 0; --Triangle)
+		{
+			if (!HasValidTriangle(Data, Triangle)) { continue; }
+			if (!Data.TriangleShapeIds.IsValidIndex(Triangle) || !Data.TriangleShapeIds[Triangle].IsValid()) { continue; }
+			const int32* LayerIdxPtr = EnabledLayerIndices.Find(Data.TriangleLayerIds[Triangle]);
+			if (!LayerIdxPtr) { continue; }
+			const int32 LayerIdx = *LayerIdxPtr;
+			const int32 LayerPriority = Layers[LayerIdx].Priority;
+
+			const int32 Offset = Triangle * 3;
+			FVector Intersection, Normal;
+			if (!FMath::SegmentTriangleIntersection(Origin, Origin + Direction * HALF_WORLD_MAX,
+				FVector(Data.Vertices[Data.Indices[Offset]]),
+				FVector(Data.Vertices[Data.Indices[Offset + 1]]),
+				FVector(Data.Vertices[Data.Indices[Offset + 2]]),
+				Intersection, Normal))
+			{
+				continue;
+			}
+
+			const double Distance = FVector::Distance(Origin, Intersection);
+			const FGuid Owner = Data.TriangleShapeIds[Triangle];
+			const int32 ShapeOrder = Data.Shapes.IndexOfByPredicate([&Owner](const auto& Shape) { return Shape.ShapeId == Owner; });
+			const double EffectiveTol = (LayerIdx == BestLayerIndex) ? PointTolerance : SameFloorPickTolerance;
+
+			bool bWins = false;
+			if (!Result.IsValid() || Distance < ClosestDistance - EffectiveTol)
+			{
+				bWins = true;
+			}
+			else if (FMath::Abs(Distance - ClosestDistance) <= EffectiveTol)
+			{
+				if (LayerPriority != BestLayerPriority)
+				{
+					bWins = LayerPriority > BestLayerPriority;
+				}
+				else if (LayerIdx != BestLayerIndex)
+				{
+					bWins = LayerIdx < BestLayerIndex;
+				}
+				else
+				{
+					bWins = ShapeOrder > SelectedShapeOrder;
+				}
+			}
+
+			if (bWins)
+			{
+				ClosestDistance = FMath::Min(ClosestDistance, Distance);
+				Result = Owner;
+				ResultLayerId = Layers[LayerIdx].LayerId;
+				BestLayerIndex = LayerIdx;
+				BestLayerPriority = LayerPriority;
+				SelectedShapeOrder = ShapeOrder;
+			}
+		}
+
+		if (OutLayerId) { *OutLayerId = ResultLayerId; }
+		return Result;
+	}
+
+	FGuid FindLayerTriangleOnRay(
+		const FComposableCameraMeshSurfaceAuthoringData& Data,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers,
+		const FVector& Origin,
+		const FVector& Direction,
+		bool* bOutIsFreehand)
+	{
+		if (bOutIsFreehand) { *bOutIsFreehand = false; }
+		if (Layers.IsEmpty()) { return FGuid(); }
+
+		TMap<FGuid, int32> EnabledLayerIndices;
+		EnabledLayerIndices.Reserve(Layers.Num());
+		for (int32 LayerIdx = 0; LayerIdx < Layers.Num(); ++LayerIdx)
+		{
+			if (Layers[LayerIdx].bEnabled && Layers[LayerIdx].LayerId.IsValid())
+			{
+				EnabledLayerIndices.Add(Layers[LayerIdx].LayerId, LayerIdx);
+			}
+		}
+		if (EnabledLayerIndices.IsEmpty()) { return FGuid(); }
+
+		FGuid BestLayerId;
+		bool bBestFreehand = false;
+		double ClosestDistance = UE_DOUBLE_BIG_NUMBER;
+		int32 BestLayerIndex = INDEX_NONE;
+		int32 BestPriority = MIN_int32;
+		constexpr double SameFloorPickTolerance = 5.0;
+
+		for (int32 Triangle = Data.TriangleLayerIds.Num() - 1; Triangle >= 0; --Triangle)
+		{
+			if (!HasValidTriangle(Data, Triangle)) { continue; }
+			const int32* LayerIdxPtr = EnabledLayerIndices.Find(Data.TriangleLayerIds[Triangle]);
+			if (!LayerIdxPtr) { continue; }
+			const int32 LayerIdx = *LayerIdxPtr;
+			const int32 Priority = Layers[LayerIdx].Priority;
+			const int32 Offset = Triangle * 3;
+			FVector Intersection, Normal;
+			if (!FMath::SegmentTriangleIntersection(Origin, Origin + Direction * HALF_WORLD_MAX,
+				FVector(Data.Vertices[Data.Indices[Offset]]),
+				FVector(Data.Vertices[Data.Indices[Offset + 1]]),
+				FVector(Data.Vertices[Data.Indices[Offset + 2]]),
+				Intersection, Normal))
+			{
+				continue;
+			}
+			const double Distance = FVector::Distance(Origin, Intersection);
+			const bool bFreehand = !Data.TriangleShapeIds.IsValidIndex(Triangle) || !Data.TriangleShapeIds[Triangle].IsValid();
+			const bool bWins = !BestLayerId.IsValid()
+				|| Distance < ClosestDistance - SameFloorPickTolerance
+				|| (FMath::Abs(Distance - ClosestDistance) <= SameFloorPickTolerance
+					&& (Priority != BestPriority ? Priority > BestPriority : LayerIdx < BestLayerIndex));
+			if (bWins)
+			{
+				ClosestDistance = FMath::Min(ClosestDistance, Distance);
+				BestLayerId = Layers[LayerIdx].LayerId;
+				BestLayerIndex = LayerIdx;
+				BestPriority = Priority;
+				bBestFreehand = bFreehand;
+			}
+		}
+
+		if (bOutIsFreehand) { *bOutIsFreehand = bBestFreehand; }
+		return BestLayerId;
+	}
+
 	bool FEraseGeometryBuild::Begin(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& LayerId,
-		const FComposableCameraMeshEraseStamp& Stamp, bool bRememberForShapes, FMeshLayerAuthoringIndex* SourceIndex)
+		const FComposableCameraMeshEraseStamp& Stamp, bool bRememberForShapes,
+		FMeshLayerAuthoringIndex* SourceIndex, bool bInFreehandOnly)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_EraseBegin);
 		Planes.Reset(); Candidates.Reset(); PendingFragments.Reset(); ErasedShapes.Reset(); AlreadyErasedShapes.Reset(); Stats = {};
 		ChangedBounds = FBox2D(ForceInit); bChanged = false; bFinished = true; WorkIndex = 0;
 		if (!Data.IsConsistent() || Stamp.Radius <= 0.0 || Stamp.Depth <= 0.0) { return false; }
-		EraseStamp = Stamp; EraseLayer = LayerId; bRemember = bRememberForShapes; bIndexed = SourceIndex != nullptr;
+		EraseStamp = Stamp; EraseLayer = LayerId; bRemember = bRememberForShapes && !bInFreehandOnly; bFreehandOnly = bInFreehandOnly; bIndexed = SourceIndex != nullptr;
 		OriginalTriangleCount = Data.TriangleLayerIds.Num();
 		if (SourceIndex)
 		{
@@ -370,7 +573,7 @@ namespace UE::ComposableCamera::MeshEditor
 			const int32 Offset = Triangle * 3;
 			const FVector Original[] = {FVector(Data.Vertices[Data.Indices[Offset]]), FVector(Data.Vertices[Data.Indices[Offset + 1]]), FVector(Data.Vertices[Data.Indices[Offset + 2]])};
 			const FGuid Layer = Data.TriangleLayerIds[Triangle];
-			bool bOutside = Layer != LayerId || AlreadyErasedShapes.Contains(Owner);
+			bool bOutside = Layer != LayerId || (bFreehandOnly && Owner.IsValid()) || AlreadyErasedShapes.Contains(Owner);
 			FVector BrushCorners[] = {FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector};
 			// Cheap brush-space bounds reject distant triangles before polygon allocation.
 			for (int32 AxisIndex = 0; AxisIndex < 3 && !bOutside; ++AxisIndex)
@@ -497,10 +700,10 @@ namespace UE::ComposableCamera::MeshEditor
 
 	bool EraseShapeGeometry(FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& LayerId,
 		const FComposableCameraMeshEraseStamp& Stamp, bool bRememberForShapes, FEraseGeometryStats* OutStats, FBox2D* OutChangedBounds,
-		FMeshLayerAuthoringIndex* SourceIndex)
+		FMeshLayerAuthoringIndex* SourceIndex, bool bFreehandOnly)
 	{
 		FEraseGeometryBuild Build;
-		if (Build.Begin(Data, LayerId, Stamp, bRememberForShapes, SourceIndex)) { Build.Advance(Data, SourceIndex); }
+		if (Build.Begin(Data, LayerId, Stamp, bRememberForShapes, SourceIndex, bFreehandOnly)) { Build.Advance(Data, SourceIndex); }
 		if (OutStats) { *OutStats = Build.GetStats(); }
 		if (OutChangedBounds) { *OutChangedBounds = Build.GetChangedBounds(); }
 		return Build.HasChanged();

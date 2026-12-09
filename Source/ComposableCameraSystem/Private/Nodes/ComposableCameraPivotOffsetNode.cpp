@@ -193,6 +193,111 @@ void UComposableCameraPivotOffsetNode::GetPinDeclarations_Implementation(
 		Pin.PinType = EComposableCameraPinType::Vector3D;
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "PivotPosOutTooltip",
 			"The pivot position after applying the offset.");
-		OutPins.Add(Pin);
+	OutPins.Add(Pin);
 	}
 }
+
+namespace
+{
+	class FPivotOffsetNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraPivotOffsetNode>
+	{
+		TComposableCameraNodeInput<FVector> PivotPositionIn;
+		TComposableCameraNodeEnumInput<ECameraPivotOffset> PivotOffsetTypeIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> ActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> ActorForLocalSpaceIn;
+		TComposableCameraNodeInput<FVector> PivotOffsetIn;
+		TComposableCameraNodeOutput<FVector> PivotPositionOut;
+
+#if !UE_BUILD_SHIPPING
+		FVector LastComputedPivot = FVector::ZeroVector;
+#endif
+
+		void UpdatePivotOffset(const FComposableCameraPose& CurrentCameraPose)
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			FVector Pivot = PivotPositionIn.Get(DB);
+			const FVector Offset = PivotOffsetIn.Get(DB);
+
+			switch (PivotOffsetTypeIn.Get(DB))
+			{
+			case ECameraPivotOffset::ActorLocalSpace:
+				if (AActor* EffectiveActor = ComposableCameraSystem::ResolveActorInput(
+					ActorSourceIn.Get(DB),
+					ActorForLocalSpaceIn.Get(DB),
+					GetOwningPlayerCameraManager(),
+					GetEvaluationContextOwner());
+					IsValid(EffectiveActor))
+				{
+					Pivot += EffectiveActor->GetActorForwardVector() * Offset[0];
+					Pivot += EffectiveActor->GetActorRightVector() * Offset[1];
+					Pivot += EffectiveActor->GetActorUpVector() * Offset[2];
+				}
+				else
+				{
+					Pivot += Offset;
+				}
+				break;
+
+			case ECameraPivotOffset::CameraSpace:
+			{
+				const FRotator CameraRotation = CurrentCameraPose.Rotation;
+				Pivot += UKismetMathLibrary::GetForwardVector(CameraRotation) * Offset[0];
+				Pivot += UKismetMathLibrary::GetRightVector(CameraRotation) * Offset[1];
+				Pivot += UKismetMathLibrary::GetUpVector(CameraRotation) * Offset[2];
+				break;
+			}
+
+			case ECameraPivotOffset::WorldSpace:
+			default:
+				Pivot += Offset;
+				break;
+			}
+
+			PivotPositionOut.Write(DB, Pivot);
+#if !UE_BUILD_SHIPPING
+			LastComputedPivot = Pivot;
+#endif
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("PivotPosition"), PivotPositionIn, T->PivotPosition);
+			Binder.BindEnumInput(TEXT("PivotOffsetType"), PivotOffsetTypeIn, T->PivotOffsetType);
+			Binder.BindEnumInput(TEXT("ActorForLocalSpaceSource"), ActorSourceIn, T->ActorForLocalSpaceSource);
+			Binder.BindActorInput(TEXT("ActorForLocalSpace"), ActorForLocalSpaceIn, T->ActorForLocalSpace.Get());
+			Binder.BindInput(TEXT("PivotOffset"), PivotOffsetIn, T->PivotOffset);
+			Binder.BindOutput(TEXT("PivotPosition"), PivotPositionOut);
+		}
+
+		virtual void OnInitialize() override
+		{
+			const AComposableCameraPlayerCameraManager* PCM = GetOwningPlayerCameraManager();
+			const FComposableCameraPose OutgoingPose = PCM ? PCM->GetCurrentCameraPose() : FComposableCameraPose{};
+			UpdatePivotOffset(OutgoingPose);
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose&) override
+		{
+			UpdatePivotOffset(CurrentCameraPose);
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool) const override
+		{
+			if (CVarShowPivotOffsetGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+			Draw.DrawSphere(LastComputedPivot, /*Radius=*/10.f, FComposableCameraViewportDebugColors::PivotOffset(),
+				/*Alpha=*/100, /*DepthPriority=*/0, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Pivot Offset"));
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraPivotOffsetNode, FPivotOffsetNodeEvaluator)

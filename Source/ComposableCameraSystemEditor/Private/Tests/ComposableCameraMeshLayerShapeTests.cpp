@@ -1528,8 +1528,8 @@ bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 	const FGuid Revision = Mode.Settings->DocumentRevision;
 	const FGuid SelectedId = Mode.SelectedShapeId;
 	const auto Toolkit = MakeShared<FComposableCameraMeshLayerModeToolkit>(&Mode);
-	Toolkit->InitializeDetailsViews();
-	const auto Panel = Toolkit->BuildToolPanel();
+	Toolkit->InitializeDetailsViewsForTesting();
+	const auto Panel = Toolkit->BuildToolPanelForTesting();
 	const auto ContainsProperty = [](const TSharedPtr<IDetailsView>& View, FName Name)
 	{
 		for (const FPropertyPath& Path : View->GetPropertiesInOrderDisplayed())
@@ -1539,40 +1539,62 @@ bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 		}
 		return false;
 	};
-	TestTrue(TEXT("Draw panel exposes grid for the remembered Circle tool"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("ShapeGridSize")));
-	TestFalse(TEXT("Mixed Tool enum is absent from the options"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("Tool")));
-	TestFalse(TEXT("Layer Details does not contain Shape parameters"), ContainsProperty(Toolkit->LayerDetailsView, TEXT("Radius")));
-	TestFalse(TEXT("Shape Details does not contain Layer parameters"), ContainsProperty(Toolkit->ShapeDetailsView, TEXT("Name")));
+	TestTrue(TEXT("Draw panel exposes grid for the remembered Circle tool"), ContainsProperty(Toolkit->GetToolDetailsViewForTesting(), TEXT("ShapeGridSize")));
+	TestFalse(TEXT("Mixed Tool enum is absent from the options"), ContainsProperty(Toolkit->GetToolDetailsViewForTesting(), TEXT("Tool")));
+	TestFalse(TEXT("Layer Details does not contain Shape parameters"), ContainsProperty(Toolkit->GetLayerDetailsViewForTesting(), TEXT("Radius")));
+	TestFalse(TEXT("Shape Details does not contain Layer parameters"), ContainsProperty(Toolkit->GetShapeDetailsViewForTesting(), TEXT("Name")));
 	for (FName Name : { FName(TEXT("ShapeType")), FName(TEXT("Position")), FName(TEXT("Size")), FName(TEXT("Radius")), FName(TEXT("Vertices")) })
 	{
 		const FProperty* Property = FindFProperty<FProperty>(UComposableCameraMeshLayerSelection::StaticClass(), Name);
 		TestTrue(TEXT("Shape selection state never exposes an edit-condition checkbox"), Property && Property->HasMetaData(TEXT("HideEditConditionToggle")));
 	}
+	const auto HasComboButtonInWidget = [](const TSharedPtr<SWidget>& Root)
+	{
+		bool bFound = false;
+		TFunction<void(const TSharedPtr<SWidget>&)> Walk;
+		Walk = [&](const TSharedPtr<SWidget>& Current)
+		{
+			if (!Current.IsValid() || bFound) { return; }
+			if (Current->GetType() == FName(TEXT("SComboButton")) && Current->GetVisibility().IsVisible())
+			{
+				bFound = true;
+				return;
+			}
+			FChildren* Children = Current->GetChildren();
+			for (int32 Idx = 0; Children && Idx < Children->Num(); ++Idx)
+			{
+				Walk(Children->GetChildAt(Idx));
+			}
+		};
+		Walk(Root);
+		return bFound;
+	};
 	Panel->SlatePrepass();
-	TestTrue(TEXT("Draw type selector is visible"), Panel->GetChildren()->GetChildAt(1)->GetVisibility() == EVisibility::Visible);
-	TestTrue(TEXT("Shape panel is hidden outside Select"), Panel->GetChildren()->GetChildAt(3)->GetVisibility() == EVisibility::Collapsed);
+	TestEqual(TEXT("Tool panel uses clean 4-slot layout without extra Draw bar"), Panel->GetChildren()->Num(), 4);
+	TestTrue(TEXT("Draw Options exposes Drawing Type dropdown parameter"), HasComboButtonInWidget(Toolkit->GetToolDetailsViewForTesting()));
+	TestTrue(TEXT("Shape panel is hidden outside Select"), Panel->GetChildren()->GetChildAt(2)->GetVisibility() == EVisibility::Collapsed);
 
 	Mode.bDrawingShape = true;
-	Toolkit->HandleToolModeChanged(EComposableCameraMeshToolMode::Select);
+	Toolkit->HandleToolModeChangedForTesting(EComposableCameraMeshToolMode::Select);
 	TestFalse(TEXT("Mode change cancels an unfinished drawing"), Mode.bDrawingShape);
 	// Rebuild directly outside property callbacks to inspect the actual filtering.
 	// SelectionDetailsRefresh separately exercises the deferred ticker lifecycle.
-	Toolkit->ToolDetailsView->ForceRefresh();
-	Toolkit->ShapeDetailsView->ForceRefresh();
-	TestTrue(TEXT("Select exposes edit snapping"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("ShapeGridSize")));
-	TestFalse(TEXT("Select omits drawing projection options"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("ProjectionDistance")));
-	TestTrue(TEXT("Select shows retained Circle parameters"), ContainsProperty(Toolkit->ShapeDetailsView, TEXT("Radius")));
+	Toolkit->GetToolDetailsViewForTesting()->ForceRefresh();
+	Toolkit->GetShapeDetailsViewForTesting()->ForceRefresh();
+	TestTrue(TEXT("Select exposes edit snapping"), ContainsProperty(Toolkit->GetToolDetailsViewForTesting(), TEXT("ShapeGridSize")));
+	TestFalse(TEXT("Select omits drawing projection options"), ContainsProperty(Toolkit->GetToolDetailsViewForTesting(), TEXT("ProjectionDistance")));
+	TestTrue(TEXT("Select shows retained Circle parameters"), ContainsProperty(Toolkit->GetShapeDetailsViewForTesting(), TEXT("Radius")));
 	Panel->SlatePrepass();
-	TestTrue(TEXT("Draw selector hides in Select"), Panel->GetChildren()->GetChildAt(1)->GetVisibility() == EVisibility::Collapsed);
-	TestTrue(TEXT("Select shows Shape panel"), Panel->GetChildren()->GetChildAt(3)->GetVisibility() == EVisibility::Visible);
+	TestFalse(TEXT("Drawing Type parameter hides in Select"), HasComboButtonInWidget(Toolkit->GetToolDetailsViewForTesting()));
+	TestTrue(TEXT("Select shows Shape panel"), Panel->GetChildren()->GetChildAt(2)->GetVisibility() == EVisibility::Visible);
 
-	Toolkit->HandleToolModeChanged(EComposableCameraMeshToolMode::Erase);
-	Toolkit->ToolDetailsView->ForceRefresh();
-	TestTrue(TEXT("Erase exposes its brush radius"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("BrushRadius")));
-	TestFalse(TEXT("Erase omits Shape snapping"), ContainsProperty(Toolkit->ToolDetailsView, TEXT("ShapeGridSize")));
+	Toolkit->HandleToolModeChangedForTesting(EComposableCameraMeshToolMode::Erase);
+	Toolkit->GetToolDetailsViewForTesting()->ForceRefresh();
+	TestTrue(TEXT("Erase exposes its brush radius"), ContainsProperty(Toolkit->GetToolDetailsViewForTesting(), TEXT("BrushRadius")));
+	TestFalse(TEXT("Erase omits Shape snapping"), ContainsProperty(Toolkit->GetToolDetailsViewForTesting(), TEXT("ShapeGridSize")));
 	Panel->SlatePrepass();
-	TestTrue(TEXT("Erase hides Shape editing panel"), Panel->GetChildren()->GetChildAt(3)->GetVisibility() == EVisibility::Collapsed);
-	Toolkit->HandleToolModeChanged(EComposableCameraMeshToolMode::Draw);
+	TestTrue(TEXT("Erase hides Shape editing panel"), Panel->GetChildren()->GetChildAt(2)->GetVisibility() == EVisibility::Collapsed);
+	Toolkit->HandleToolModeChangedForTesting(EComposableCameraMeshToolMode::Draw);
 	TestTrue(TEXT("Returning to Draw restores Circle instead of Brush"), Mode.Settings->Tool == EComposableCameraMeshDrawTool::Circle);
 	TestTrue(TEXT("Mode changes preserve selected Shape and source revision"), Mode.SelectedShapeId == SelectedId && Mode.Settings->DocumentRevision == Revision && !Mode.IsDirty());
 	Mode.Settings->OnToolSettingsChanged.Unbind();
@@ -1599,7 +1621,7 @@ bool FComposableCameraMeshToolSliderTest::RunTest(const FString&)
 	State->View->SetObject(State->Settings.Get());
 	if (!TestTrue(TEXT("Tool Details builds its initial layout"), State->LayoutBuilds > 0)) { return false; }
 	State->Toolkit = MakeShared<FComposableCameraMeshLayerModeToolkit>(nullptr);
-	State->Toolkit->ToolDetailsView = State->View;
+	State->Toolkit->GetToolDetailsViewForTesting() = State->View;
 	State->Settings->OnToolSettingsChanged.BindLambda([WeakState]()
 	{
 		if (const auto Pinned = WeakState.Pin()) { ++Pinned->Notifications; Pinned->Toolkit->RefreshSelectionDetails(); }
@@ -1628,7 +1650,7 @@ bool FComposableCameraMeshSelectionDetailsRefreshTest::RunTest(const FString&)
 	State->View->SetObject(State->Selection.Get());
 	if (!TestTrue(TEXT("Selection Details builds its initial layout"), State->LayoutBuilds > 0)) { return false; }
 	State->Toolkit = MakeShared<FComposableCameraMeshLayerModeToolkit>(nullptr);
-	State->Toolkit->LayerDetailsView = State->View;
+	State->Toolkit->GetLayerDetailsViewForTesting() = State->View;
 	const int32 PreviousBuilds = State->LayoutBuilds;
 	State->Toolkit->RefreshSelectionDetails();
 	State->Toolkit->RefreshSelectionDetails();

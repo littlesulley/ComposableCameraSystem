@@ -29,6 +29,7 @@
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraViewTargetProxyNode.h"
 #include "Patches/ComposableCameraPatchManager.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 #include "Transitions/ComposableCameraViewTargetTransition.h"
 #include "Utils/ComposableCameraDebugFormatUtils.h"
 
@@ -130,6 +131,10 @@ void AComposableCameraPlayerCameraManager::InitializeFor(APlayerController* Play
 {
 	const UComposableCameraProjectSettings* Settings = GetDefault<UComposableCameraProjectSettings>();
 	LoadedTransitionTable = Settings->TransitionTable.LoadSynchronous();
+	if (LoadedTransitionTable)
+	{
+		LoadedTransitionTable->PreloadPresets();
+	}
 	if (!Settings->TransitionTable.IsNull() && !LoadedTransitionTable)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
@@ -275,19 +280,17 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 			&& ContextStack->GetDirectorForContext(ImplicitViewTargetContextName))
 		{
 			TGuardValue<bool> ReentrancyGuard(bIsImplicitlyActivating, true);
-			UComposableCameraTransitionBase* ReturnTransition = nullptr;
+			TSharedPtr<FComposableCameraTransitionEvaluator> ReturnTransitionEval;
 			if (TransitionParams.BlendTime > 0.f)
 			{
-				UComposableCameraViewTargetTransition* VTTransition =
-					NewObject<UComposableCameraViewTargetTransition>(this);
-				VTTransition->InitFromViewTargetParams(TransitionParams);
-				ReturnTransition = VTTransition;
+				ReturnTransitionEval = UComposableCameraViewTargetTransition::BuildEvaluatorFromViewTargetParams(
+					TransitionParams, this, this);
 			}
 			const FName ContextToPop = ImplicitViewTargetContextName;
 			ImplicitViewTargetContextName = NAME_None;
 			PendingImplicitViewTarget.Reset();
 			UComposableCameraInstance* PreviousCamera = RunningCamera;
-			ContextStack->PopContextWithTransitionInstance(ContextToPop, this, ReturnTransition);
+			ContextStack->PopContextWithTransitionEvaluator(ContextToPop, this, MoveTemp(ReturnTransitionEval));
 			RunningCamera = ContextStack->GetRunningCamera();
 			if (RunningCamera != PreviousCamera)
 			{
@@ -307,14 +310,12 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 
 	FComposableCameraActivateParams ActivationParams;
 
-	// Convert FViewTargetTransitionParams to a CCS transition.
-	UComposableCameraTransitionBase* Transition = nullptr;
+	// Convert FViewTargetTransitionParams to a zero-UObject CCS transition evaluator.
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator;
 	if (TransitionParams.BlendTime > 0.f)
 	{
-		UComposableCameraViewTargetTransition* VTTransition =
-			NewObject<UComposableCameraViewTargetTransition>(this);
-		VTTransition->InitFromViewTargetParams(TransitionParams);
-		Transition = VTTransition;
+		TransitionEvaluator = UComposableCameraViewTargetTransition::BuildEvaluatorFromViewTargetParams(
+			TransitionParams, this, this);
 	}
 
 	PendingImplicitViewTarget = NewViewTarget;
@@ -324,10 +325,10 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 	UComposableCameraInstance* ProxyCamera = nullptr;
 	if (ExplicitViewTargetDirector.IsValid() && ActiveDirector == ExplicitViewTargetDirector.Get())
 	{
-		ProxyCamera = ActiveDirector->ActivateNewCamera(
+		ProxyCamera = ActiveDirector->ActivateNewCameraWithTransitionEvaluator(
 			this,
 			AComposableCameraCameraBase::StaticClass(),
-			Transition,
+			MoveTemp(TransitionEvaluator),
 			ActivationParams,
 			ConstructDelegate);
 	}
@@ -338,10 +339,10 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 			: nullptr;
 		if (ImplicitDirector && ImplicitDirector == ActiveDirector)
 		{
-			ProxyCamera = ImplicitDirector->ActivateNewCamera(
+			ProxyCamera = ImplicitDirector->ActivateNewCameraWithTransitionEvaluator(
 				this,
 				AComposableCameraCameraBase::StaticClass(),
-				Transition,
+				MoveTemp(TransitionEvaluator),
 				ActivationParams,
 				ConstructDelegate);
 		}
@@ -362,10 +363,10 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 				: nullptr;
 			if (NewImplicitDirector && ActiveDirector)
 			{
-				ProxyCamera = NewImplicitDirector->ActivateNewCameraWithReferenceSource(
+				ProxyCamera = NewImplicitDirector->ActivateNewCameraWithReferenceSourceAndEvaluator(
 					this,
 					AComposableCameraCameraBase::StaticClass(),
-					Transition,
+					MoveTemp(TransitionEvaluator),
 					ActivationParams,
 					ConstructDelegate,
 					ActiveDirector);
@@ -380,10 +381,10 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 			}
 			else if (ActiveDirector)
 			{
-				ProxyCamera = ActiveDirector->ActivateNewCamera(
+				ProxyCamera = ActiveDirector->ActivateNewCameraWithTransitionEvaluator(
 					this,
 					AComposableCameraCameraBase::StaticClass(),
-					Transition,
+					MoveTemp(TransitionEvaluator),
 					ActivationParams,
 					ConstructDelegate);
 			}
@@ -517,7 +518,7 @@ UComposableCameraInstance* AComposableCameraPlayerCameraManager::ActivateNewCame
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
 			"Camera class %s is not valid."),
-			*CameraClass->StaticClass()->GetName());
+			*GetNameSafe(CameraClass.Get()));
 		return RunningCamera;
 	}
 
@@ -583,7 +584,7 @@ UComposableCameraInstance* AComposableCameraPlayerCameraManager::ActivateNewCame
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
 			"Activating new camera of class %s failed, returning the currently running camera."),
-			*CameraClass->StaticClass()->GetName());
+			*GetNameSafe(CameraClass.Get()));
 	}
 
 	return RunningCamera;
@@ -846,6 +847,7 @@ void AComposableCameraPlayerCameraManager::PopulateCameraViewFromCameraPose(
 	{
 		const FComposableCameraLensViewConfig& LensConfig = RunningCamera->GetEvaluator().LensViewConfig;
 		DesiredView.AspectRatio = LensConfig.AspectRatio;
+		DesiredView.bConstrainAspectRatio |= LensConfig.bConstrainAspectRatio;
 		if (!OutPose.OverrideAspectRatioAxisConstraint && LensConfig.bOverrideAspectRatioAxisConstraint)
 		{
 			DesiredView.AspectRatioAxisConstraint = LensConfig.AspectRatioAxisConstraint;

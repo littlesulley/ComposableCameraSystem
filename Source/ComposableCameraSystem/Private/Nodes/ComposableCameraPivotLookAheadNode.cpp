@@ -229,3 +229,145 @@ void UComposableCameraPivotLookAheadNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 }
+
+namespace
+{
+	class FPivotLookAheadNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraPivotLookAheadNode>
+	{
+		TComposableCameraNodeInput<FVector> PivotPositionIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> VelocityActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> VelocityActorIn;
+		TComposableCameraNodeInput<float> LookAheadTimeIn;
+		TComposableCameraNodeInput<float> VelocityDampingTimeIn;
+		TComposableCameraNodeInput<float> MaxLookAheadDistanceIn;
+		TComposableCameraNodeInput<float> VerticalVelocityScaleIn;
+		TComposableCameraNodeOutput<FVector> PivotPositionOut;
+
+		FVector LastPivotPosition = FVector::ZeroVector;
+		FVector SmoothedVelocity = FVector::ZeroVector;
+		FVector VelocitySmoothingVelocity = FVector::ZeroVector;
+		bool bHasLastPivotPosition = false;
+#if !UE_BUILD_SHIPPING
+		FVector LastOutputPivotPosition = FVector::ZeroVector;
+#endif
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("PivotPosition"), PivotPositionIn, T->PivotPosition);
+			Binder.BindEnumInput(TEXT("VelocityActorSource"), VelocityActorSourceIn, T->VelocityActorSource);
+			Binder.BindActorInput(TEXT("VelocityActor"), VelocityActorIn, T->VelocityActor.Get());
+			Binder.BindInput(TEXT("LookAheadTime"), LookAheadTimeIn, T->LookAheadTime);
+			Binder.BindInput(TEXT("VelocityDampingTime"), VelocityDampingTimeIn, T->VelocityDampingTime);
+			Binder.BindInput(TEXT("MaxLookAheadDistance"), MaxLookAheadDistanceIn, T->MaxLookAheadDistance);
+			Binder.BindInput(TEXT("VerticalVelocityScale"), VerticalVelocityScaleIn, T->VerticalVelocityScale);
+			Binder.BindOutput(TEXT("PivotPosition"), PivotPositionOut);
+		}
+
+		virtual void OnInitialize() override
+		{
+			LastPivotPosition = FVector::ZeroVector;
+			SmoothedVelocity = FVector::ZeroVector;
+			VelocitySmoothingVelocity = FVector::ZeroVector;
+			bHasLastPivotPosition = false;
+#if !UE_BUILD_SHIPPING
+			LastOutputPivotPosition = FVector::ZeroVector;
+#endif
+		}
+
+		virtual void OnFirstTick() override
+		{
+			LastPivotPosition = PivotPositionIn.Get(GetDataBlock());
+			bHasLastPivotPosition = true;
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose&) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const FVector Pivot = PivotPositionIn.Get(DB);
+			FVector ResolvedVelocity = FVector::ZeroVector;
+			const AActor* EffectiveVelocityActor = ComposableCameraSystem::ResolveActorInput(
+				VelocityActorSourceIn.Get(DB),
+				VelocityActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+
+			if (IsValid(EffectiveVelocityActor))
+			{
+				ResolvedVelocity = EffectiveVelocityActor->GetVelocity();
+			}
+			else if (bHasLastPivotPosition && DeltaTime > UE_SMALL_NUMBER)
+			{
+				ResolvedVelocity = (Pivot - LastPivotPosition) / DeltaTime;
+			}
+
+			const float RawVertScale = VerticalVelocityScaleIn.Get(DB);
+			const double SafeVerticalScale = FMath::Clamp(
+				static_cast<double>(FMath::IsFinite(RawVertScale) ? RawVertScale : 0.f),
+				0.0,
+				1.0);
+			ResolvedVelocity.Z *= SafeVerticalScale;
+
+			const float DampingTime = VelocityDampingTimeIn.Get(DB);
+			if (FMath::IsFinite(DampingTime) && DampingTime > UE_SMALL_NUMBER)
+			{
+				double TargetVelocity = 0.0;
+				FMath::CriticallyDampedSmoothing(
+					SmoothedVelocity.X, VelocitySmoothingVelocity.X,
+					ResolvedVelocity.X, TargetVelocity,
+					DeltaTime, DampingTime);
+				TargetVelocity = 0.0;
+				FMath::CriticallyDampedSmoothing(
+					SmoothedVelocity.Y, VelocitySmoothingVelocity.Y,
+					ResolvedVelocity.Y, TargetVelocity,
+					DeltaTime, DampingTime);
+				TargetVelocity = 0.0;
+				FMath::CriticallyDampedSmoothing(
+					SmoothedVelocity.Z, VelocitySmoothingVelocity.Z,
+					ResolvedVelocity.Z, TargetVelocity,
+					DeltaTime, DampingTime);
+			}
+			else
+			{
+				SmoothedVelocity = ResolvedVelocity;
+				VelocitySmoothingVelocity = FVector::ZeroVector;
+			}
+
+			const float RawLookAheadTime = LookAheadTimeIn.Get(DB);
+			FVector LookAheadOffset = SmoothedVelocity * FMath::Max(0.f, FMath::IsFinite(RawLookAheadTime) ? RawLookAheadTime : 0.f);
+			const float RawMaxDist = MaxLookAheadDistanceIn.Get(DB);
+			const double SafeMaxDist = FMath::Max(0.0, static_cast<double>(FMath::IsFinite(RawMaxDist) ? RawMaxDist : 0.f));
+			if (SafeMaxDist > 0.0)
+			{
+				LookAheadOffset = LookAheadOffset.GetClampedToMaxSize(SafeMaxDist);
+			}
+			const FVector PredictedPivot = Pivot + LookAheadOffset;
+			PivotPositionOut.Write(DB, PredictedPivot);
+
+			LastPivotPosition = Pivot;
+			bHasLastPivotPosition = true;
+#if !UE_BUILD_SHIPPING
+			LastOutputPivotPosition = PredictedPivot;
+#endif
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool) const override
+		{
+			if (CVarShowPivotLookAheadGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+			constexpr uint8 KForeground = 1;
+			Draw.DrawSphere(LastOutputPivotPosition, /*Radius=*/9.f, FComposableCameraViewportDebugColors::PivotLookAhead(),
+				/*Alpha=*/105, KForeground, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Pivot LookAhead"));
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraPivotLookAheadNode, FPivotLookAheadNodeEvaluator)

@@ -2,6 +2,7 @@
 
 #include "Transitions/ComposableCameraSmoothTransition.h"
 #include "Math/ComposableCameraMath.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
@@ -20,27 +21,96 @@ namespace
 }
 #endif
 
+namespace
+{
+	class FSmoothTransitionEvaluator final : public FComposableCameraTransitionEvaluator
+	{
+	public:
+		FSmoothTransitionEvaluator(
+			const UComposableCameraSmoothTransition* InTemplate,
+			UObject* InContextOwner,
+			AComposableCameraPlayerCameraManager* InOwningPCM)
+			: FComposableCameraTransitionEvaluator(InTemplate, InContextOwner, InOwningPCM, UComposableCameraSmoothTransition::StaticClass())
+			, bSmootherStep(InTemplate ? InTemplate->bSmootherStep : false)
+		{
+		}
+
+		virtual TSharedPtr<FComposableCameraTransitionEvaluator> CloneEvaluator() const override
+		{
+			return MakeEvaluator<FSmoothTransitionEvaluator>(*this);
+		}
+
+		virtual float GetBlendWeightAt(float NormalizedTime) const override
+		{
+			const float T = FMath::Clamp(NormalizedTime, 0.f, 1.f);
+			return bSmootherStep
+				? ComposableCameraSystem::SmootherStep(T)
+				: ComposableCameraSystem::SmoothStep(T);
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void DrawTransitionDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (CVarShowSmoothTransitionGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllTransitionGizmos()
+				&& !Draw.ShouldForceDrawAllTransitionGizmos())
+			{
+				return;
+			}
+			const FColor AccentColor = FComposableCameraViewportDebugColors::TransitionSmooth();
+			DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
+			Draw.DrawLine(LastDebugSource.Position, LastDebugTarget.Position, AccentColor,
+				/*Thickness=*/0.f, /*DepthPriority=*/SDPG_Foreground);
+		}
+#endif
+
+	protected:
+		virtual void OnEvaluate(
+			float /*DeltaTime*/,
+			const FComposableCameraPose& CurrentSourcePose,
+			const FComposableCameraPose& CurrentTargetPose,
+			FComposableCameraPose& OutPose) override
+		{
+			const float TotalTime = GetTransitionTime();
+			const float DurationPct = (TotalTime > UE_KINDA_SMALL_NUMBER)
+				? FMath::Clamp((TotalTime - GetRemainingTime()) / TotalTime, 0.f, 1.f)
+				: 1.f;
+			const float BlendWeight = GetBlendWeightAt(DurationPct);
+			Percentage = BlendWeight;
+			BlendPosesByLockedRotationPathInto(CurrentSourcePose, CurrentTargetPose, BlendWeight, OutPose);
+		}
+
+	private:
+		bool bSmootherStep = false;
+	};
+}
+
+TSharedPtr<FComposableCameraTransitionEvaluator> UComposableCameraSmoothTransition::BuildTransitionEvaluator(
+	UObject* ContextOwner,
+	AComposableCameraPlayerCameraManager* OwningPCM,
+	bool bCloneLegacyUObject) const
+{
+	if (!HasNativeTransitionEvaluator())
+	{
+		return Super::BuildTransitionEvaluator(ContextOwner, OwningPCM, bCloneLegacyUObject);
+	}
+	return FComposableCameraTransitionEvaluator::MakeEvaluator<FSmoothTransitionEvaluator>(this, ContextOwner, OwningPCM);
+}
+
 FComposableCameraPose UComposableCameraSmoothTransition::OnEvaluate_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose)
 {
-	float DurationPct = (GetTransitionTime() - GetRemainingTime()) / GetTransitionTime();
-	float BlendWeight = bSmootherStep ? ComposableCameraSystem::SmootherStep(DurationPct) : ComposableCameraSystem::SmoothStep(DurationPct);
+	const float TotalTime = GetTransitionTime();
+	const float DurationPct = (TotalTime > UE_KINDA_SMALL_NUMBER)
+		? FMath::Clamp((TotalTime - GetRemainingTime()) / TotalTime, 0.f, 1.f)
+		: 1.f;
+	const float BlendWeight = bSmootherStep ? ComposableCameraSystem::SmootherStep(DurationPct) : ComposableCameraSystem::SmoothStep(DurationPct);
 	Percentage = BlendWeight;
-
-	FComposableCameraPose CurrentPose = BlendPosesByLockedRotationPath(
-		CurrentSourcePose,
-		CurrentTargetPose,
-		BlendWeight);
-
-	return CurrentPose;
+	return BlendPosesByLockedRotationPath(CurrentSourcePose, CurrentTargetPose, BlendWeight);
 }
 
 float UComposableCameraSmoothTransition::GetBlendWeightAt(float NormalizedTime) const
 {
-	// Mirrors the OnEvaluate branch exactly: SmootherStep vs SmoothStep,
-	// whichever the authored `bSmootherStep` flag picks. Pure math, no
-	// state reads, safe to call many times per frame from the snapshot
-	// sampler.
 	const float T = FMath::Clamp(NormalizedTime, 0.f, 1.f);
 	return bSmootherStep
 		? ComposableCameraSystem::SmootherStep(T)
@@ -54,13 +124,8 @@ void UComposableCameraSmoothTransition::DrawTransitionDebug(FComposableCameraDeb
 		&& !FComposableCameraViewportDebug::ShouldShowAllTransitionGizmos()
 		&& !Draw.ShouldForceDrawAllTransitionGizmos()) { return; }
 
-	// Gold accent. Warm, rich, distinct from Linear's neutral grey.
 	const FColor AccentColor = FComposableCameraViewportDebugColors::TransitionSmooth();
-
 	DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
-
-	// Path is a straight line. Position lerps linearly in space; only the
-	// smooth-step / smoother-step timing curve differs from Linear.
 	Draw.DrawLine(LastDebugSource.Position, LastDebugTarget.Position, AccentColor,
 		/*Thickness=*/0.f, /*DepthPriority=*/SDPG_Foreground);
 }

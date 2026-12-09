@@ -28,6 +28,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraSetRotationNode : public UComp
 
 public:
 	UComposableCameraSetRotationNode() { PaletteCategory = TEXT("Rotation"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;
@@ -88,6 +89,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraBeginPlaySetRotationNode : pub
 
 public:
 	UComposableCameraBeginPlaySetRotationNode() { PaletteCategory = TEXT("Rotation"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void ExecuteBeginPlay() override;

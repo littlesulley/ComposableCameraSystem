@@ -12,6 +12,7 @@
 #include "EntitySystem/MovieSceneEntityBuilder.h"
 #include "LevelSequence/ComposableCameraExposedBagUtils.h"
 #include "MovieScene/MovieSceneComposableCameraPatchTrackInstance.h"
+#include "UObject/LinkerLoad.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MovieSceneComposableCameraPatchSection)
 
@@ -121,6 +122,23 @@ void UMovieSceneComposableCameraPatchSection::RebuildBagsFromPatchAsset()
 		Parameters.Reset();
 		Variables.Reset();
 		return;
+	}
+
+	if (PatchAsset->HasAnyFlags(RF_NeedLoad))
+	{
+		if (FLinkerLoad* Linker = PatchAsset->GetLinker())
+		{
+			Linker->Preload(PatchAsset);
+		}
+	}
+	if (PatchAsset->HasAnyFlags(RF_NeedLoad))
+	{
+		// Referenced PatchAsset has not been serialized yet; preserve authored bags untouched.
+		return;
+	}
+	if (IsInGameThread() || PatchAsset->IsPostLoadThreadSafe())
+	{
+		PatchAsset->ConditionalPostLoad();
 	}
 
 	// Same shape as FComposableCameraTypeAssetReference::RebuildBagsFromTypeAsset

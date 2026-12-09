@@ -92,17 +92,28 @@ namespace ComposableCameraSystem::ShotSolver
 
 		if (!ScreenPosition.IsNearlyZero())
 		{
+			const float SafeAspect = (FMath::IsFinite(AspectRatio) && AspectRatio > 1e-3f) ? AspectRatio : (16.f / 9.f);
 			const FVector Forward_t = -DirWorld;
 			const FVector WorldUp = FVector::UpVector;
 			FVector CamRight = FVector::CrossProduct(WorldUp, Forward_t);
 			if (CamRight.IsNearlyZero())
 			{
-				return CamPos;
+				// Zenith / nadir orbit (+/-90 deg pitch): derive horizontal right directly from the orbit azimuth.
+				const FVector AzimuthRightLocal(-FMath::Sin(YawRad), FMath::Cos(YawRad), 0.f);
+				CamRight = BasisQuat.RotateVector(AzimuthRightLocal);
+				CamRight = (CamRight - FVector::DotProduct(CamRight, Forward_t) * Forward_t).GetSafeNormal();
+				if (CamRight.IsNearlyZero())
+				{
+					return CamPos;
+				}
 			}
-			CamRight = CamRight.GetSafeNormal();
+			else
+			{
+				CamRight = CamRight.GetSafeNormal();
+			}
 			const FVector CamUp = FVector::CrossProduct(Forward_t, CamRight).GetSafeNormal();
 
-			const float TanHalfVOR = TanHalfHOR / AspectRatio;
+			const float TanHalfVOR = TanHalfHOR / SafeAspect;
 			const float DRight = -ScreenPosition.X * Distance * 2.f * TanHalfHOR;
 			const float DUp = -ScreenPosition.Y * Distance * 2.f * TanHalfVOR;
 			CamPos += DRight * CamRight + DUp * CamUp;
@@ -210,7 +221,8 @@ namespace ComposableCameraSystem::ShotSolver
 				ShotSolverScreenClampLimit);
 		}
 
-		const float TanHalfVOR = TanHalfHOR / AspectRatio;
+		const float SafeAspect = (FMath::IsFinite(AspectRatio) && AspectRatio > 1e-3f) ? AspectRatio : (16.f / 9.f);
+		const float TanHalfVOR = TanHalfHOR / SafeAspect;
 		const FVector CamAnchor(
 			Distance,
 			ScreenPos.X * 2.f * TanHalfHOR * Distance,
@@ -225,17 +237,19 @@ namespace ComposableCameraSystem::ShotSolver
 		const FVector2D& AimScreenPosition,
 		float RollRad,
 		float TanHalfHOR,
-		float AspectRatio)
+		float AspectRatio,
+		float FallbackYaw)
 	{
+		const float SafeAspect = (FMath::IsFinite(AspectRatio) && AspectRatio > 1e-3f) ? AspectRatio : (16.f / 9.f);
 		const float CosR = FMath::Cos(RollRad);
 		const float SinR = FMath::Sin(RollRad);
 		const FVector2D PreRotated = PreRotateScreenForRoll(
-			AimScreenPosition, CosR, SinR, AspectRatio);
+			AimScreenPosition, CosR, SinR, SafeAspect);
 
 		const FVector AimDir = AimAnchorPos - CamPos;
 		auto [PitchDeg, YawDeg] = SolveCameraRotationForScreenTarget(
-			TanHalfHOR, AspectRatio, AimDir,
-			PreRotated.X, PreRotated.Y);
+			TanHalfHOR, SafeAspect, AimDir,
+			PreRotated.X, PreRotated.Y, FallbackYaw);
 
 		return FRotator(PitchDeg, YawDeg, 0.f);
 	}
@@ -409,10 +423,21 @@ namespace ComposableCameraSystem::ShotSolver
 		{
 		case EShotAimMode::LookAtAnchor:
 			{
+				float FallbackYaw = 0.f;
+				if (Shot.Placement.Mode == EShotPlacementMode::AnchorOrbit)
+				{
+					const FQuat BasisQuat = ResolvePlacementBasis(Shot, /*bLogWarnings=*/false);
+					const float YawRad = FMath::DegreesToRadians(Shot.Placement.LocalCameraDirection.X);
+					const FVector OrbitInwardWorld = -BasisQuat.RotateVector(FVector(FMath::Cos(YawRad), FMath::Sin(YawRad), 0.f));
+					if (OrbitInwardWorld.SizeSquared2D() > UE_DOUBLE_KINDA_SMALL_NUMBER)
+					{
+						FallbackYaw = FRotator::NormalizeAxis(static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(OrbitInwardWorld.Y, OrbitInwardWorld.X))));
+					}
+				}
 				const float RollRad = FMath::DegreesToRadians(EffectiveRollDeg);
 				OutRot = SolveLookAtAnchorRotation(
 					CamPos, AimAnchorPos, EffectiveAimScreenPos,
-					RollRad, TanHalfHOR, AspectRatio);
+					RollRad, TanHalfHOR, AspectRatio, FallbackYaw);
 				OutRot.Roll = EffectiveRollDeg;
 				return true;
 			}
@@ -431,7 +456,9 @@ namespace ComposableCameraSystem::ShotSolver
 		float AspectRatio,
 		const FFloatInterval& FOVClamp)
 	{
-		const float TanHalfHOR = FMath::Tan(FMath::DegreesToRadians(CurrentFOVDeg * 0.5f));
+		const float SafeCurrentFOV = FMath::Clamp(FMath::IsFinite(CurrentFOVDeg) && CurrentFOVDeg > 0.f ? CurrentFOVDeg : 79.f, 1.f, 179.f);
+		const float SafeAspect = (FMath::IsFinite(AspectRatio) && AspectRatio > 1e-3f) ? AspectRatio : (16.f / 9.f);
+		const float TanHalfHOR = FMath::Tan(FMath::DegreesToRadians(SafeCurrentFOV * 0.5f));
 
 		struct FProj
 		{
@@ -474,7 +501,7 @@ namespace ComposableCameraSystem::ShotSolver
 			{
 				FVector2D Screen;
 				if (!ProjectWorldPointToScreen(Vertices[v], CameraPos, CameraRot,
-					TanHalfHOR, AspectRatio, Screen))
+					TanHalfHOR, SafeAspect, Screen))
 				{
 					bAllOnScreen = false;
 					break;
@@ -500,7 +527,7 @@ namespace ComposableCameraSystem::ShotSolver
 
 		if (TotalWeight < UE_KINDA_SMALL_NUMBER || MaxWeight < UE_KINDA_SMALL_NUMBER)
 		{
-			return CurrentFOVDeg;
+			return SafeCurrentFOV;
 		}
 
 		FVector2D ViewportCentroid = FVector2D::ZeroVector;
@@ -529,14 +556,21 @@ namespace ComposableCameraSystem::ShotSolver
 		const float ApparentSize = FMath::Max(PercSize.X, PercSize.Y);
 		if (ApparentSize < UE_KINDA_SMALL_NUMBER)
 		{
-			return CurrentFOVDeg;
+			return SafeCurrentFOV;
 		}
 
-		const float ScaleFactor = ApparentSize / DesiredViewportFillRatio;
+		const float SafeFill = (FMath::IsFinite(DesiredViewportFillRatio) && DesiredViewportFillRatio > 1e-3f)
+			? DesiredViewportFillRatio
+			: 1e-3f;
+		const float ScaleFactor = ApparentSize / SafeFill;
 		const float NewHalfFOVTan = TanHalfHOR * ScaleFactor;
 		const float NewFOVDeg = FMath::RadiansToDegrees(2.f * FMath::Atan(NewHalfFOVTan));
 
-		return FMath::Clamp(NewFOVDeg, FOVClamp.Min, FOVClamp.Max);
+		const float RawLo = FMath::IsFinite(FOVClamp.Min) ? FOVClamp.Min : 1.f;
+		const float RawHi = FMath::IsFinite(FOVClamp.Max) ? FOVClamp.Max : 179.f;
+		const float SafeLo = FMath::Clamp(FMath::Min(RawLo, RawHi), 1.f, 179.f);
+		const float SafeHi = FMath::Clamp(FMath::Max(RawLo, RawHi), SafeLo, 179.f);
+		return FMath::Clamp(NewFOVDeg, SafeLo, SafeHi);
 	}
 
 	float SolveLens(
@@ -548,7 +582,8 @@ namespace ComposableCameraSystem::ShotSolver
 		const FShotLens& L = Shot.Lens;
 		if (L.FOVMode == EShotFOVMode::Manual)
 		{
-			return L.ManualFOV;
+			const float RawManual = FMath::IsFinite(L.ManualFOV) ? L.ManualFOV : 79.f;
+			return FMath::Clamp(RawManual, 1.f, 179.f);
 		}
 		return SolvePerceptualUnionBoxFOV(
 			CamPos, CamRot, Shot.Targets, L.DesiredViewportFillRatio,
@@ -600,14 +635,23 @@ namespace ComposableCameraSystem::ShotSolver
 		FShotSolveResult R;
 		R.Aperture = Shot.Lens.Aperture;
 
-		const float EffectiveProjFOV = (Shot.Lens.FOVMode == EShotFOVMode::Manual)
+		FShotSolveContext SafeContext = Context;
+		SafeContext.ViewportAspectRatio = (FMath::IsFinite(Context.ViewportAspectRatio) && Context.ViewportAspectRatio > 1e-3f)
+			? Context.ViewportAspectRatio
+			: (16.f / 9.f);
+		SafeContext.PreviousFrameFOV = FMath::Clamp(
+			FMath::IsFinite(Context.PreviousFrameFOV) && Context.PreviousFrameFOV > 0.f ? Context.PreviousFrameFOV : 79.f,
+			1.f, 179.f);
+
+		const float RawProjFOV = (Shot.Lens.FOVMode == EShotFOVMode::Manual)
 			? Shot.Lens.ManualFOV
-			: Context.PreviousFrameFOV;
+			: SafeContext.PreviousFrameFOV;
+		const float EffectiveProjFOV = FMath::Clamp(
+			FMath::IsFinite(RawProjFOV) && RawProjFOV > 0.f ? RawProjFOV : 79.f,
+			1.f, 179.f);
 		const float TanHalfHOR = FMath::Tan(FMath::DegreesToRadians(EffectiveProjFOV * 0.5f));
 
-		R.FieldOfView = (Shot.Lens.FOVMode == EShotFOVMode::Manual)
-			? Shot.Lens.ManualFOV
-			: Context.PreviousFrameFOV;
+		R.FieldOfView = EffectiveProjFOV;
 		R.FocusDistance = Shot.Focus.ManualDistance;
 
 		const float AuthoredDistance = Shot.Placement.Distance;
@@ -636,7 +680,7 @@ namespace ComposableCameraSystem::ShotSolver
 			? ResolveEffectiveScreenTarget(
 				Shot.Aim.AimAnchor, Shot.Targets,
 				Shot.Aim.ScreenPosition, Shot.Aim.AimZones,
-				*PriorPose, TanHalfHOR, Context.ViewportAspectRatio, DeltaTime)
+				*PriorPose, TanHalfHOR, SafeContext.ViewportAspectRatio, DeltaTime)
 			: Shot.Aim.ScreenPosition;
 
 		const FVector2D EffectivePlacementScreen = (PriorPose != nullptr
@@ -644,7 +688,7 @@ namespace ComposableCameraSystem::ShotSolver
 			? ResolveEffectiveScreenTarget(
 				Shot.Placement.PlacementAnchor, Shot.Targets,
 				Shot.Placement.ScreenPosition, Shot.Placement.PlacementZones,
-				*PriorPose, TanHalfHOR, Context.ViewportAspectRatio, DeltaTime)
+				*PriorPose, TanHalfHOR, SafeContext.ViewportAspectRatio, DeltaTime)
 			: Shot.Placement.ScreenPosition;
 
 		if (Shot.Placement.Mode == EShotPlacementMode::AnchorAtScreen)
@@ -705,10 +749,10 @@ namespace ComposableCameraSystem::ShotSolver
 							PlacementAnchorPos, AimAnchorPosForSeed,
 							EffectivePlacementScreen, EffectiveAimScreen,
 							SafeDistance, EffectiveRoll,
-							TanHalfHOR, Context.ViewportAspectRatio,
+							TanHalfHOR, SafeContext.ViewportAspectRatio,
 							AssumedRot,
 							R.CameraPosition, R.CameraRotation,
-							Context.bLogWarnings))
+							SafeContext.bLogWarnings))
 					{
 						return R;
 					}
@@ -720,10 +764,10 @@ namespace ComposableCameraSystem::ShotSolver
 			{
 				if (!SolveAnchorAtScreenPos(
 						PlacementAnchorPos, EffectivePlacementScreen,
-						SafeDistance, TanHalfHOR, Context.ViewportAspectRatio,
+						SafeDistance, TanHalfHOR, SafeContext.ViewportAspectRatio,
 						AssumedRot,
 						R.CameraPosition,
-						Context.bLogWarnings))
+						SafeContext.bLogWarnings))
 				{
 					return R;
 				}
@@ -735,8 +779,8 @@ namespace ComposableCameraSystem::ShotSolver
 				else
 				{
 					if (!SolveAim(Shot, R.CameraPosition, EffectiveAimScreen,
-							EffectiveRoll, TanHalfHOR, Context.ViewportAspectRatio,
-							R.CameraRotation, Context.bLogWarnings))
+							EffectiveRoll, TanHalfHOR, SafeContext.ViewportAspectRatio,
+							R.CameraRotation, SafeContext.bLogWarnings))
 					{
 						return R;
 					}
@@ -746,20 +790,20 @@ namespace ComposableCameraSystem::ShotSolver
 		else
 		{
 			if (!SolvePlacement(Shot, EffectiveDistance,
-					TanHalfHOR, Context.ViewportAspectRatio, R.CameraPosition,
-					Context.bLogWarnings))
+					TanHalfHOR, SafeContext.ViewportAspectRatio, R.CameraPosition,
+					SafeContext.bLogWarnings))
 			{
 				return R;
 			}
 			if (!SolveAim(Shot, R.CameraPosition, EffectiveAimScreen,
-					EffectiveRoll, TanHalfHOR, Context.ViewportAspectRatio,
-					R.CameraRotation, Context.bLogWarnings))
+					EffectiveRoll, TanHalfHOR, SafeContext.ViewportAspectRatio,
+					R.CameraRotation, SafeContext.bLogWarnings))
 			{
 				return R;
 			}
 		}
 
-		R.FieldOfView = SolveLens(Shot, R.CameraPosition, R.CameraRotation, Context);
+		R.FieldOfView = SolveLens(Shot, R.CameraPosition, R.CameraRotation, SafeContext);
 
 		if (PriorPose != nullptr && PriorPose->LastFOV > 0.f
 			&& Shot.Lens.FOVSpeed > 0.f && DeltaTime > 0.f)

@@ -107,3 +107,53 @@ void UComposableCameraPivotRotateNode::GetPinDeclarations_Implementation(
 	// AutoDeclareSubobjectPins automatically surfaces its inner properties as
 	// "Interpolator.<Field>" pins; no manual declaration needed here.
 }
+
+namespace
+{
+	class FPivotRotateNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraPivotRotateNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> PivotActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> PivotActorIn;
+		TComposableCameraNodeInput<FRotator> RotationOffsetIn;
+		TComposableCameraNodeInterpolatorInput<FRotator> InterpolatorIn;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("PivotActorSource"), PivotActorSourceIn, T->PivotActorSource);
+			Binder.BindActorInput(TEXT("PivotActor"), PivotActorIn, T->PivotActor.Get());
+			Binder.BindInput(TEXT("RotationOffset"), RotationOffsetIn, T->RotationOffset);
+			Binder.BindInterpolator(
+				TEXT("Interpolator"),
+				InterpolatorIn,
+				ResolveInterpolatorTemplate(TEXT("Interpolator"), T->Interpolator.Get()));
+		}
+
+		virtual void OnInitialize() override
+		{
+			InterpolatorIn.ResetState();
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			AActor* EffectivePivotActor = ComposableCameraSystem::ResolveActorInput(
+				PivotActorSourceIn.Get(DB),
+				PivotActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+			if (!IsValid(EffectivePivotActor))
+			{
+				return;
+			}
+
+			const FQuat PivotQuat = EffectivePivotActor->GetActorQuat();
+			const FQuat OffsetQuat = RotationOffsetIn.Get(DB).Quaternion();
+			const FRotator TargetRotation = (PivotQuat * OffsetQuat).Rotator();
+			OutCameraPose.Rotation = InterpolatorIn.Run(DB, OutCameraPose.Rotation, TargetRotation, DeltaTime);
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraPivotRotateNode, FPivotRotateNodeEvaluator)

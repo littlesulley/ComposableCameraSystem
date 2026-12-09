@@ -37,7 +37,8 @@ namespace
 	 */
 	void AdvancePatchEnvelope(UComposableCameraPatchInstance* Instance, float DeltaTime)
 	{
-		Instance->ElapsedInPhase += DeltaTime;
+		const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
+		Instance->ElapsedInPhase += SafeDeltaTime;
 
 		switch (Instance->Phase)
 		{
@@ -64,7 +65,7 @@ namespace
 			}
 			case EComposableCameraPatchPhase::Active:
 			{
-				Instance->ElapsedTimeActive += DeltaTime;
+				Instance->ElapsedTimeActive += SafeDeltaTime;
 				Instance->CurrentAlpha = 1.f;
 				break;
 			}
@@ -432,10 +433,11 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 	// GFrameCounter (when OwningDirector && OwningPCM are not driving a frame
 	// evaluation, or when DeltaTime == 0) still run normally; only non-zero
 	// duplicate steps on the same frame clamp EnvelopeDeltaTime to 0.
+	const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
 	const uint64 CurrentFrame = GFrameCounter;
 	const float EnvelopeDeltaTime = (bDeduplicateWithinFrame && LastEnvelopeStepFrame == CurrentFrame)
 		? 0.f
-		: DeltaTime;
+		: SafeDeltaTime;
 	LastEnvelopeStepFrame = CurrentFrame;
 
 	// Iterate sorted ActivePatches (LayerIndex asc, PushSequence asc. See AddPatch).
@@ -473,10 +475,7 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 		{
 			continue;
 		}
-		if (EnvelopeDeltaTime <= 0.f)
-		{
-			Evaluator->InvalidateTickCache();
-		}
+		Evaluator->InvalidateTickCache();
 
 		FComposableCameraPose Evaluated;
 		{
@@ -486,7 +485,7 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE_STR(*Instance->PatchAssetTraceName);
 			}
-			Evaluated = Evaluator->TickWithInputPose(DeltaTime, Result);
+			Evaluated = Evaluator->TickWithInputPose(EnvelopeDeltaTime, Result);
 		}
 		if (Instance->Phase != EComposableCameraPatchPhase::Expired
 			&& Instance->Evaluator == Evaluator)

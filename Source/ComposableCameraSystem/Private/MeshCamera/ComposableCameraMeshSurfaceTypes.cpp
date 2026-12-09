@@ -362,6 +362,19 @@ bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
 	{
 		return true;
 	}
+	if (Ar.IsCountingMemory())
+	{
+		Cells.CountBytes(Ar);
+		for (FComposableCameraMeshPreviewCell& Cell : Cells)
+		{
+			Cell.Patches.CountBytes(Ar);
+			for (FComposableCameraMeshPreviewPatch& Patch : Cell.Patches)
+			{
+				Patch.Vertices.CountBytes(Ar);
+			}
+		}
+		return true;
+	}
 
 	// Text formats and legacy persistent .umap packages saved before CompactBinaryPreview
 	// fall back to standard tagged property serialization.
@@ -453,12 +466,35 @@ bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
 	}
 	else if (Ar.IsLoading())
 	{
+		auto HasRemainingBytes = [&Ar](int64 RequiredBytes) -> bool
+		{
+			if (RequiredBytes <= 0)
+			{
+				return true;
+			}
+			const int64 TotalSize = Ar.TotalSize();
+			if (TotalSize < 0)
+			{
+				return true;
+			}
+			const int64 CurrentPos = Ar.Tell();
+			return CurrentPos >= 0 && CurrentPos <= TotalSize && (TotalSize - CurrentPos) >= RequiredBytes;
+		};
+
 		TArray<FGuid> LayerPalette;
 		Ar << LayerPalette;
+		if (LayerPalette.Num() > MaxSaneCellCount || Ar.IsError())
+		{
+			Cells.Reset();
+			Ar.SetError();
+			return true;
+		}
 
 		int32 CellCount = 0;
 		Ar << CellCount;
-		if (CellCount < 0 || CellCount > MaxSaneCellCount || Ar.IsError())
+		constexpr int64 MinBytesPerCell = sizeof(FVector3f) * 2 + sizeof(int32) + sizeof(uint8) + sizeof(int32);
+		if (CellCount < 0 || CellCount > MaxSaneCellCount || Ar.IsError()
+			|| !HasRemainingBytes(static_cast<int64>(CellCount) * MinBytesPerCell))
 		{
 			Cells.Reset();
 			Ar.SetError();
@@ -469,6 +505,12 @@ bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
 		Cells.SetNum(CellCount);
 		for (int32 CellIdx = 0; CellIdx < CellCount; ++CellIdx)
 		{
+			if (Ar.IsError() || Ar.AtEnd())
+			{
+				Cells.Reset();
+				Ar.SetError();
+				return true;
+			}
 			FComposableCameraMeshPreviewCell& Cell = Cells[CellIdx];
 			Ar << Cell.Position;
 			Ar << Cell.Normal;
@@ -481,7 +523,9 @@ bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
 
 			int32 PatchCount = 0;
 			Ar << PatchCount;
-			if (PatchCount < 0 || PatchCount > MaxSanePatchCount || Ar.IsError())
+			constexpr int64 MinBytesPerPatch = sizeof(int32) + sizeof(FVector3f) + sizeof(int32);
+			if (PatchCount < 0 || PatchCount > MaxSanePatchCount || Ar.IsError()
+				|| !HasRemainingBytes(static_cast<int64>(PatchCount) * MinBytesPerPatch))
 			{
 				Cells.Reset();
 				Ar.SetError();
@@ -491,6 +535,12 @@ bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
 			Cell.Patches.SetNum(PatchCount);
 			for (int32 PatchIdx = 0; PatchIdx < PatchCount; ++PatchIdx)
 			{
+				if (Ar.IsError() || Ar.AtEnd())
+				{
+					Cells.Reset();
+					Ar.SetError();
+					return true;
+				}
 				FComposableCameraMeshPreviewPatch& Patch = Cell.Patches[PatchIdx];
 				int32 PatchLayerIdx = INDEX_NONE;
 				Ar << PatchLayerIdx;
@@ -498,7 +548,8 @@ bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
 				Ar << Patch.Normal;
 				int32 VertCount = 0;
 				Ar << VertCount;
-				if (VertCount < 0 || VertCount > MaxSaneVertexCount || Ar.IsError())
+				if (VertCount < 0 || VertCount > MaxSaneVertexCount || Ar.IsError()
+					|| !HasRemainingBytes(static_cast<int64>(VertCount) * static_cast<int64>(sizeof(FVector2f))))
 				{
 					Cells.Reset();
 					Ar.SetError();
@@ -510,6 +561,11 @@ bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
 					Ar << Patch.Vertices[VIdx];
 				}
 			}
+		}
+		if (Ar.IsError())
+		{
+			Cells.Reset();
+			return true;
 		}
 	}
 

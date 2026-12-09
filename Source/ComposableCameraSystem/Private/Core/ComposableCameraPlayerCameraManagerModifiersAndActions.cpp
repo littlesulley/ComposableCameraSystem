@@ -102,7 +102,7 @@ void AComposableCameraPlayerCameraManager::RefreshEffectiveModifierSelection()
 	LastModifierDecisionCamera.Reset();
 	if (IsValid(RunningCamera))
 	{
-		(void)ModifierManager->GetModifierData().UpdateEffectiveModifiers(RunningCamera);
+		(void)ModifierManager->GetModifierData().UpdateEffectiveModifiers(RunningCamera, /*bCommitToEvaluator=*/false);
 		return;
 	}
 	ModifierManager->GetModifierData().GetEffectiveModifiers().Reset();
@@ -140,7 +140,7 @@ void AComposableCameraPlayerCameraManager::OnModifierChanged()
 	}
 
 	const FComposableCameraModifierUpdateResult UpdateResult =
-		ModifierManager->GetModifierData().UpdateEffectiveModifiers(RunningCamera);
+		ModifierManager->GetModifierData().UpdateEffectiveModifiers(RunningCamera, /*bCommitToEvaluator=*/false);
 	LastModifierDecisionCamera = RunningCamera;
 	LastModifierDecision = UpdateResult.bChanged
 		? TEXT("Effective Modifier Changed")
@@ -157,11 +157,9 @@ void AComposableCameraPlayerCameraManager::OnModifierChanged()
 			return;
 		}
 
-		UComposableCameraTransitionBase* Transition = UpdateResult.CameraTransition;
-		if (!Transition && RunningCamera->GetEnterTransition())
-		{
-			Transition = DuplicateObject(RunningCamera->GetEnterTransition(), this);
-		}
+		UComposableCameraTransitionBase* Transition = UpdateResult.CameraTransition
+			? UpdateResult.CameraTransition
+			: RunningCamera->GetEnterTransition();
 		RunningCamera = ReactivateCurrentCamera(Transition);
 		LastModifierDecisionCamera = RunningCamera;
 		LastModifierDecision = UpdateResult.ReactivationReason.IsEmpty()

@@ -22,6 +22,7 @@ struct FComposableCameraMeshShapeCreationTask;
 struct FComposableCameraMeshStrokeTask;
 struct FComposableCameraMeshLiveShapeTask;
 struct FComposableCameraMeshLiveShapeBase;
+struct FComposableCameraMeshOtherLevelPreviews;
 struct FCollisionQueryParams;
 enum class EComposableCameraMeshDrawTool : uint8;
 
@@ -31,8 +32,12 @@ public:
 	struct FShapeOverlay
 	{
 		FGuid ShapeId;
+		FGuid LayerId;
+		FLinearColor LayerColor = FLinearColor(0.4f, 0.8f, 1.0f, 1.0f);
 		TArray<FVector> Outline;
 		TArray<FVector> Controls;
+		int32 PrimaryControlCount = 0;
+		bool bActiveLayer = true;
 	};
 
 	struct FStrokeStamp
@@ -118,7 +123,9 @@ public:
 	bool DiscardWorkingData();
 	bool IsDirty() const { return bDirty || bPendingSaveNeedsDiscard; }
 	bool IsCreatingShapes() const { return !PendingShapes.IsEmpty(); }
+	bool IsTargetLevelLocked() const;
 	FText GetStatusText() const;
+	FText GetCompactSummaryText() const;
 	FText GetDocumentInfoText() const;
 	FText GetProbeDiagnosticText() const;
 	const FProbeDiagnosticResult& GetLastProbeResult() const { return LastProbeResult; }
@@ -127,6 +134,10 @@ public:
 	void RequestCloseFromToolkit();
 	void CancelInteraction();
 	void ResetInteraction();
+	void UnbindInternalDelegates();
+	void UnbindLifecycleDelegates();
+	void SetViewportRealtimeOverride(bool bEnable);
+	UWorld* GetSafeWorld() const;
 	void RefreshSelectionEditor();
 	void BeforeSelectionEdit();
 	void ApplySelectedLayer();
@@ -134,8 +145,13 @@ public:
 	void HandleToolSettingsChanged();
 
 	// ---- Document & preview pipeline ----
+	FVector2D GetViewportFocusLocal2D(const FEditorViewportClient* PreferredClient = nullptr) const;
+	void SyncCachedCoverageLayers();
+	bool TryRetainCoverageForAppendedEmptyLayers();
 	FComposableCameraMeshSurfaceEditorPreview PrepareSavePreview(bool& bOutReusedCoverage);
 	void AdvanceDocumentPreview(const FVector2D& LocalFocus = FVector2D::ZeroVector, bool bWait = false);
+	void AdvanceOtherLevelPreviews(FEditorViewportClient* ViewportClient);
+	void ResetOtherLevelPreviews();
 	void CancelDocumentBuild();
 	void AdvanceOpeningRegions();
 	void QueueOpeningRegion(const FBox2D& DirtyBounds);
@@ -167,13 +183,28 @@ public:
 	bool UpdateHoverHit(FEditorViewportClient* ViewportClient, bool bForceTrace = false);
 	void InvalidateHoverRayCache() { bHoverRayCacheValid = false; }
 	bool PaintAtHover(FEditorViewportClient* ViewportClient);
-	bool AddProjectedBrushStamp(const FHitResult& CenterHit, const FGuid& LayerId);
+	bool SubtractFreehandBrushOverlap(
+		const FVector& WorldCenter,
+		const FVector& TangentX,
+		const FVector& TangentY,
+		const FVector& WorldNormal,
+		double Radius,
+		int32 Segments,
+		double Depth,
+		const FGuid& LayerId,
+		FBox2D* OutDirtyBounds = nullptr);
+	bool AddProjectedBrushStamp(
+		const FHitResult& CenterHit,
+		const FGuid& LayerId,
+		FBox2D* OutDirtyBounds = nullptr,
+		bool* bOutSubtractedOverlap = nullptr);
 	bool EraseBrushStamp(const FHitResult& CenterHit, const FGuid& LayerId, FBox2D* OutDirtyBounds = nullptr);
 	void RemoveOrphanedTriangles();
 
 	// ---- Authored shape pipeline ----
 	bool QueueShapeCreation(FComposableCameraMeshAuthoredShape Shape, UWorld* World);
-	void AdvanceShapeCreation();
+	void AdvanceShapeCreation(bool bFlush = false);
+	bool FlushPendingShapes();
 	void CancelPendingShapes();
 	void RetirePendingShape(int32 Index);
 	void RequestLiveShapePreview(FComposableCameraMeshAuthoredShape Shape);
@@ -207,8 +238,11 @@ protected:
 	FGuid SelectedShapeId;
 	FComposableCameraMeshAuthoredShape EditShape;
 	FVector2D EditDragStart = FVector2D::ZeroVector;
+	FIntPoint EditPressMousePos = FIntPoint::ZeroValue;
 	int32 EditControlIndex = INDEX_NONE;
 	bool bEditingShape = false;
+	bool bHasEditPressMousePos = false;
+	bool bEditMovedPastDeadzone = false;
 	FComposableCameraMeshAuthoredShape LiveShape;
 	UE::ComposableCamera::MeshEditor::FResolvedSurfaceLayerMesh LiveDraftFill;
 	TUniquePtr<FComposableCameraMeshLiveShapeTask> LiveShapeTask;
@@ -239,6 +273,14 @@ protected:
 	TUniquePtr<UE::ComposableCamera::MeshEditor::FMeshLayerStrokeCoverage> OpeningRegionCoverage;
 	UE::ComposableCamera::MeshEditor::FResolvedSurfaceVisualization OpeningRegionVisualization;
 	TSet<FIntPoint> OpeningEditedRegions;
+	TSet<FIntPoint> OpeningPublishedRegions;
+	struct FCachedCoverageLayer
+	{
+		FGuid LayerId;
+		int32 Priority = 0;
+		bool bEnabled = true;
+	};
+	TArray<FCachedCoverageLayer> CachedCoverageLayers;
 	double OpeningCellSize = 10.0;
 	bool bOpeningIndexInstalled = false;
 	uint64 LastDocumentTickFrame = MAX_uint64;
@@ -261,6 +303,8 @@ protected:
 	TArray<FVector2D> ShapePreview;
 	FVector2D ShapeStart = FVector2D::ZeroVector;
 	FVector2D ShapeEnd = FVector2D::ZeroVector;
+	double ShapeMinLocalZ = 0.0;
+	double ShapeMaxLocalZ = 0.0;
 	FText ShapeFeedback;
 	FText ShapeMeasurement;
 	bool bDrawingShape = false;
@@ -282,4 +326,5 @@ protected:
 	mutable FComposableCameraMeshSurfaceRuntimeData ProbeRuntimeCache;
 	mutable FGuid ProbeCacheRevision;
 	FProbeDiagnosticResult LastProbeResult;
+	TUniquePtr<FComposableCameraMeshOtherLevelPreviews> OtherLevelPreviews;
 };

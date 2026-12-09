@@ -106,7 +106,17 @@ public:
 	 * OnFoo / OnFoo_Implementation pattern used by OnInitialize and
 	 * OnTickNode on the parent class.
 	 */
-	virtual void ExecuteBeginPlay() {}
+	virtual void ExecuteBeginPlay()
+	{
+		if (HasNativeNodeEvaluator())
+		{
+			if (FComposableCameraNodeEvaluator* NativeEval = EnsureStandaloneNodeEvaluator())
+			{
+				NativeEval->BindPins();
+				NativeEval->ExecuteBeginPlay();
+			}
+		}
+	}
 
 	// Compute nodes are never evaluated in the Level Sequence path. LS skips
 	// the entire BeginPlay compute chain because scrubbing a timeline with

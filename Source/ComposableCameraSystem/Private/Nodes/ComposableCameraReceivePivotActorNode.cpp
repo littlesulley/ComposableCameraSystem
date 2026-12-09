@@ -118,7 +118,7 @@ void UComposableCameraReceivePivotActorNode::DrawNodeDebug(FComposableCameraDebu
 	constexpr uint8 KForeground = 1;
 	FVector PivotPos = FVector::ZeroVector;
 	USkeletalMeshComponent* PivotSkelMesh = SkeletalMeshComponentForPivotActor.Get();
-	if (bUseBoneForPivot && IsValid(PivotSkelMesh))
+	if (bUseBoneForPivot && IsValid(PivotSkelMesh) && (BoneName.IsNone() || PivotSkelMesh->DoesSocketExist(BoneName)))
 	{
 		PivotPos = PivotSkelMesh->GetSocketLocation(BoneName);
 	}
@@ -223,3 +223,120 @@ void UComposableCameraReceivePivotActorNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 }
+
+namespace
+{
+	class FReceivePivotActorNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraReceivePivotActorNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> PivotActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> PivotActorIn;
+		TComposableCameraNodeInput<bool> bUseBoneForPivotIn;
+		TComposableCameraNodeInput<FName> BoneNameIn;
+		TComposableCameraNodeOutput<FVector> PivotPositionOut;
+		TComposableCameraNodeOutput<AActor*> PivotActorOut;
+
+		TWeakObjectPtr<USkeletalMeshComponent> SkeletalMeshComponentForPivotActor;
+		TWeakObjectPtr<AActor> LastResolvedPivotActor;
+		TWeakObjectPtr<AActor> LastEffectivePivotActor;
+		FVector LastValidPivotPosition = FVector::ZeroVector;
+		bool bHasValidPivotPosition = false;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("PivotActorSource"), PivotActorSourceIn, T->PivotActorSource);
+			Binder.BindActorInput(TEXT("PivotActor"), PivotActorIn, T->PivotActor.Get());
+			Binder.BindInput(TEXT("bUseBoneForPivot"), bUseBoneForPivotIn, T->bUseBoneForPivot);
+			Binder.BindInput(TEXT("BoneName"), BoneNameIn, T->BoneName);
+			Binder.BindOutput(TEXT("PivotPosition"), PivotPositionOut);
+			Binder.BindOutput(TEXT("PivotActor_Out"), PivotActorOut);
+		}
+
+		virtual void OnInitialize() override
+		{
+			SkeletalMeshComponentForPivotActor.Reset();
+			LastResolvedPivotActor.Reset();
+			LastEffectivePivotActor.Reset();
+			LastValidPivotPosition = FVector::ZeroVector;
+			bHasValidPivotPosition = false;
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose&) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			AActor* InPivotActor = ComposableCameraSystem::ResolveActorInput(
+				PivotActorSourceIn.Get(DB),
+				PivotActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+			LastEffectivePivotActor = InPivotActor;
+			ResolveSkelMeshForReceivePivotActor(InPivotActor, SkeletalMeshComponentForPivotActor, LastResolvedPivotActor);
+
+			const bool bUseBone = bUseBoneForPivotIn.Get(DB);
+			const FName Bone = BoneNameIn.Get(DB);
+			FVector OutPivotPosition = FVector::ZeroVector;
+
+			USkeletalMeshComponent* PivotSkelMesh = SkeletalMeshComponentForPivotActor.Get();
+			if (bUseBone && IsValid(PivotSkelMesh) && (Bone.IsNone() || PivotSkelMesh->DoesSocketExist(Bone)))
+			{
+				OutPivotPosition = PivotSkelMesh->GetSocketLocation(Bone);
+				LastValidPivotPosition = OutPivotPosition;
+				bHasValidPivotPosition = true;
+			}
+			else if (IsValid(InPivotActor))
+			{
+				OutPivotPosition = InPivotActor->GetActorLocation();
+				LastValidPivotPosition = OutPivotPosition;
+				bHasValidPivotPosition = true;
+			}
+			else if (bHasValidPivotPosition)
+			{
+				OutPivotPosition = LastValidPivotPosition;
+			}
+			else
+			{
+				OutPivotPosition = CurrentCameraPose.Position;
+			}
+
+			PivotPositionOut.Write(DB, OutPivotPosition);
+			PivotActorOut.Write(DB, IsValid(InPivotActor) ? InPivotActor : nullptr);
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool) const override
+		{
+			if (CVarShowReceivePivotActorGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const bool bUseBone = bUseBoneForPivotIn.Get(DB);
+			const FName Bone = BoneNameIn.Get(DB);
+			constexpr uint8 KForeground = 1;
+			FVector PivotPos = FVector::ZeroVector;
+			USkeletalMeshComponent* PivotSkelMesh = SkeletalMeshComponentForPivotActor.Get();
+			if (bUseBone && IsValid(PivotSkelMesh) && (Bone.IsNone() || PivotSkelMesh->DoesSocketExist(Bone)))
+			{
+				PivotPos = PivotSkelMesh->GetSocketLocation(Bone);
+			}
+			else if (IsValid(LastEffectivePivotActor.Get()))
+			{
+				PivotPos = LastEffectivePivotActor->GetActorLocation();
+			}
+			else
+			{
+				return;
+			}
+			Draw.DrawSphere(PivotPos, /*Radius=*/9.f, FComposableCameraViewportDebugColors::ReceivePivotActor(),
+				/*Alpha=*/100, KForeground, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Receive Pivot"));
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraReceivePivotActorNode, FReceivePivotActorNodeEvaluator)

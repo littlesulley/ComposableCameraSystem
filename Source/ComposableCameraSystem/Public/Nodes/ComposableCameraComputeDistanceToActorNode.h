@@ -31,6 +31,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraComputeDistanceToActorNode
 
 public:
 	UComposableCameraComputeDistanceToActorNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void ExecuteBeginPlay() override;

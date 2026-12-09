@@ -31,6 +31,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraPivotOffsetNode
 
 public:
 	UComposableCameraPivotOffsetNode() { PaletteCategory = TEXT("Pivot"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

@@ -280,11 +280,15 @@ namespace
 		auto EmitNode = [&](int32 Step, int32 NodeArrayIdx, const UComposableCameraCameraNodeBase* Node)
 		{
 			B.Appendf(TEXT("  [%d] %s\n"), Step, *Node->GetClass()->GetName());
-			if (Node->bDebugWasTickedThisFrame)
+			const FComposableCameraNodeEvaluator* NodeEval = Camera->GetCameraNodeEvaluator(NodeArrayIdx);
+			const bool bWasTicked = NodeEval ? NodeEval->bDebugWasTickedThisFrame : Node->bDebugWasTickedThisFrame;
+			if (bWasTicked)
 			{
+				const FComposableCameraPose& BeforePose = NodeEval ? NodeEval->DebugPoseBeforeTick : Node->DebugPoseBeforeTick;
+				const FComposableCameraPose& AfterPose = NodeEval ? NodeEval->DebugPoseAfterTick : Node->DebugPoseAfterTick;
 				TStringBuilder<192> DeltaBuilder;
 				if (ComposableCameraDebug::TryAppendNodePoseDelta(
-					DeltaBuilder, Node->DebugPoseBeforeTick, Node->DebugPoseAfterTick))
+					DeltaBuilder, BeforePose, AfterPose))
 				{
 					B.Appendf(TEXT("         %-20s : %s\n"), TEXT("dPose"), DeltaBuilder.ToString());
 				}
@@ -326,8 +330,8 @@ namespace
 				{
 				case EComposableCameraExecEntryType::CameraNode:
 				{
-					if (!Camera->CameraNodes.IsValidIndex(Entry.CameraNodeIndex)) { break; }
-					const UComposableCameraCameraNodeBase* Node = Camera->CameraNodes[Entry.CameraNodeIndex];
+					if (Entry.CameraNodeIndex < 0 || Entry.CameraNodeIndex >= Camera->GetNumCameraNodeSlots()) { break; }
+					const UComposableCameraCameraNodeBase* Node = Camera->GetCameraNodeTemplate(Entry.CameraNodeIndex);
 					if (!Node) { break; }
 					EmitNode(++Step, Entry.CameraNodeIndex, Node);
 					break;
@@ -343,9 +347,10 @@ namespace
 		{
 			B.Append(TEXT("  Nodes (array order):\n"));
 			int32 Step = 0;
-			for (int32 i = 0; i < Camera->CameraNodes.Num(); ++i)
+			const int32 NumCameraSlots = Camera->GetNumCameraNodeSlots();
+			for (int32 i = 0; i < NumCameraSlots; ++i)
 			{
-				const UComposableCameraCameraNodeBase* Node = Camera->CameraNodes[i];
+				const UComposableCameraCameraNodeBase* Node = Camera->GetCameraNodeTemplate(i);
 				if (!Node) { continue; }
 				EmitNode(++Step, i, Node);
 			}

@@ -116,25 +116,25 @@ void UComposableCameraLookAtNode::OnTickNode_Implementation(float DeltaTime,
 	}
 	else if (LookAtConstraintType == EComposableCameraLookAtConstraintType::Soft)
 	{
-		FRotator CurrentRotation = OutCameraPose.Rotation;
-		FRotator TargetRotation = UKismetMathLibrary::FindLookAtRotation(OutCameraPose.Position, CurrentLookAtPosition);
-		FRotator LookAtRotation = TargetRotation;
-		FRotator DeltaRotation = (TargetRotation - CurrentRotation).GetNormalized();
-		TargetRotation = (DeltaRotation * SoftLookAtWeight + CurrentRotation).GetNormalized();
-		
+		const float SafeSoftRange = FMath::Max(0.f, FMath::IsFinite(SoftLookAtRange) ? SoftLookAtRange : 0.f);
+		const FRotator CurrentRotation = OutCameraPose.Rotation;
+		const FRotator LookAtRotation = UKismetMathLibrary::FindLookAtRotation(OutCameraPose.Position, CurrentLookAtPosition);
+		FRotator TargetRotation = CurrentRotation;
+
 		if (Interpolator_T)
 		{
-			Interpolator_T->Reset(CurrentRotation, TargetRotation);
+			Interpolator_T->Reset(CurrentRotation, LookAtRotation);
 			TargetRotation = Interpolator_T->Run(DeltaTime);
 		}
 
-		FVector TargetVector = TargetRotation.RotateVector(FVector::ForwardVector);
-		FVector LookAtVector = LookAtRotation.RotateVector(FVector::ForwardVector);
-		float Degree = UKismetMathLibrary::DegAcos(TargetVector.Dot(LookAtVector));
-		
-		if (Degree > SoftLookAtRange)
+		const FVector TargetVector = TargetRotation.RotateVector(FVector::ForwardVector);
+		const FVector LookAtVector = LookAtRotation.RotateVector(FVector::ForwardVector);
+		const float ClampedDot = FMath::Clamp(static_cast<float>(TargetVector.Dot(LookAtVector)), -1.f, 1.f);
+		const float Degree = FMath::RadiansToDegrees(FMath::Acos(ClampedDot));
+
+		if (Degree > SafeSoftRange && Degree > UE_KINDA_SMALL_NUMBER)
 		{
-			float RangeRatio = (Degree - SoftLookAtRange) / Degree;
+			const float RangeRatio = (Degree - SafeSoftRange) / Degree;
 			TargetRotation = ((LookAtRotation - TargetRotation).GetNormalized() * RangeRatio + TargetRotation).GetNormalized();
 		}
 
@@ -172,7 +172,7 @@ void UComposableCameraLookAtNode::DrawNodeDebug(FComposableCameraDebugDrawSink& 
 		AActor* EffectiveLookAtActor = ComposableCameraSystem::ResolveActorInput(
 			LookAtActorSource, LookAtActor.Get(), GetOwningPlayerCameraManager(), this);
 		USkeletalMeshComponent* Comp = SkeletalMeshComponentForLookAtActor.Get();
-		if (LastResolvedLookAtActor.Get() == EffectiveLookAtActor && IsValid(Comp) && Comp->DoesSocketExist(LookAtSocket))
+		if (LastResolvedLookAtActor.Get() == EffectiveLookAtActor && IsValid(Comp) && !LookAtSocket.IsNone() && Comp->DoesSocketExist(LookAtSocket))
 		{
 			TargetPosition = Comp->GetSocketLocation(LookAtSocket);
 		}
@@ -289,7 +289,7 @@ void UComposableCameraLookAtNode::GetPinDeclarations_Implementation(TArray<FComp
 		OutPins.Add(Pin);
 	}
 
-	// SoftLookAtRange - tolerance angle before pulling toward the target.
+	// SoftLookAtRange - tolerance angle before clamping/pulling toward the target.
 	{
 		FComposableCameraNodePinDeclaration Pin;
 		Pin.PinName = TEXT("SoftLookAtRange");
@@ -300,22 +300,187 @@ void UComposableCameraLookAtNode::GetPinDeclarations_Implementation(TArray<FComp
 		Pin.bDefaultAsPin = false;
 		Pin.DefaultValueString = FString::SanitizeFloat(SoftLookAtRange);
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraLookAtNode", "SoftLookAtRangeTip",
-			"Degrees of tolerance around the look-at direction before the camera is pulled back toward it (soft mode).");
-		OutPins.Add(Pin);
-	}
-
-	// SoftLookAtWeight - how strongly the soft look-at pulls toward the target.
-	{
-		FComposableCameraNodePinDeclaration Pin;
-		Pin.PinName = TEXT("SoftLookAtWeight");
-		Pin.DisplayName = NSLOCTEXT("ComposableCameraLookAtNode", "SoftLookAtWeight", "Soft Look At Weight");
-		Pin.Direction = EComposableCameraPinDirection::Input;
-		Pin.PinType = EComposableCameraPinType::Float;
-		Pin.bRequired = false;
-		Pin.bDefaultAsPin = false;
-		Pin.DefaultValueString = FString::SanitizeFloat(SoftLookAtWeight);
-		Pin.Tooltip = NSLOCTEXT("ComposableCameraLookAtNode", "SoftLookAtWeightTip",
-			"The larger it is, the harder the camera will look at the target.");
+			"Degrees of tolerance around the look-at direction (soft mode).");
 		OutPins.Add(Pin);
 	}
 }
+
+namespace
+{
+	class FLookAtNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraLookAtNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraLookAtType> LookAtTypeIn;
+		TComposableCameraNodeInput<FVector> LookAtPositionIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> LookAtActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> LookAtActorIn;
+		TComposableCameraNodeInput<FName> LookAtSocketIn;
+		TComposableCameraNodeEnumInput<EComposableCameraLookAtConstraintType> ConstraintTypeIn;
+		TComposableCameraNodeInput<float> SoftLookAtRangeIn;
+		TComposableCameraNodeInterpolatorInput<FRotator> SoftInterp;
+
+		TWeakObjectPtr<USkeletalMeshComponent> SkeletalMeshComponentForLookAtActor;
+		TWeakObjectPtr<AActor> LastResolvedLookAtActor;
+		FVector LastValidLookAtPosition = FVector::ZeroVector;
+		bool bHasValidLookAtPosition = false;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("LookAtType"), LookAtTypeIn, T->LookAtType);
+			Binder.BindInput(TEXT("LookAtPosition"), LookAtPositionIn, T->LookAtPosition);
+			Binder.BindEnumInput(TEXT("LookAtActorSource"), LookAtActorSourceIn, T->LookAtActorSource);
+			Binder.BindActorInput(TEXT("LookAtActor"), LookAtActorIn, T->LookAtActor.Get());
+			Binder.BindInput(TEXT("LookAtSocket"), LookAtSocketIn, T->LookAtSocket);
+			Binder.BindEnumInput(TEXT("LookAtConstraintType"), ConstraintTypeIn, T->LookAtConstraintType);
+			Binder.BindInput(TEXT("SoftLookAtRange"), SoftLookAtRangeIn, T->SoftLookAtRange);
+			Binder.BindInterpolator(
+				TEXT("SoftLookAtInterpolator"),
+				SoftInterp,
+				ResolveInterpolatorTemplate(TEXT("SoftLookAtInterpolator"), T->SoftLookAtInterpolator.Get()));
+		}
+
+		virtual void OnInitialize() override
+		{
+			SoftInterp.ResetState();
+			SkeletalMeshComponentForLookAtActor.Reset();
+			LastResolvedLookAtActor.Reset();
+			LastValidLookAtPosition = FVector::ZeroVector;
+			bHasValidLookAtPosition = false;
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			FVector CurrentLookAtPosition = FVector::ZeroVector;
+			const EComposableCameraLookAtType ActiveType = LookAtTypeIn.Get(DB);
+
+			if (ActiveType == EComposableCameraLookAtType::ByPosition)
+			{
+				CurrentLookAtPosition = LookAtPositionIn.Get(DB);
+			}
+			else if (ActiveType == EComposableCameraLookAtType::ByActor)
+			{
+				AActor* EffectiveLookAtActor = ComposableCameraSystem::ResolveActorInput(
+					LookAtActorSourceIn.Get(DB),
+					LookAtActorIn.Get(DB),
+					GetOwningPlayerCameraManager(),
+					GetEvaluationContextOwner());
+
+				ResolveSkelMeshForLookAtActor(EffectiveLookAtActor, SkeletalMeshComponentForLookAtActor, LastResolvedLookAtActor);
+
+				const FName SocketName = LookAtSocketIn.Get(DB);
+				USkeletalMeshComponent* Comp = SkeletalMeshComponentForLookAtActor.Get();
+				if (IsValid(Comp) && !SocketName.IsNone() && Comp->DoesSocketExist(SocketName))
+				{
+					CurrentLookAtPosition = Comp->GetSocketLocation(SocketName);
+					LastValidLookAtPosition = CurrentLookAtPosition;
+					bHasValidLookAtPosition = true;
+				}
+				else if (IsValid(EffectiveLookAtActor))
+				{
+					CurrentLookAtPosition = EffectiveLookAtActor->GetActorLocation();
+					LastValidLookAtPosition = CurrentLookAtPosition;
+					bHasValidLookAtPosition = true;
+				}
+				else if (bHasValidLookAtPosition)
+				{
+					CurrentLookAtPosition = LastValidLookAtPosition;
+				}
+				else
+				{
+					return;
+				}
+			}
+
+			if ((CurrentLookAtPosition - OutCameraPose.Position).SizeSquared() <= FMath::Square(KINDA_SMALL_NUMBER))
+			{
+				return;
+			}
+
+			const EComposableCameraLookAtConstraintType Constraint = ConstraintTypeIn.Get(DB);
+			if (Constraint == EComposableCameraLookAtConstraintType::Hard)
+			{
+				OutCameraPose.Rotation = UKismetMathLibrary::FindLookAtRotation(OutCameraPose.Position, CurrentLookAtPosition);
+			}
+			else if (Constraint == EComposableCameraLookAtConstraintType::Soft)
+			{
+				const float RawRange = SoftLookAtRangeIn.Get(DB);
+				const float SafeSoftRange = FMath::Max(0.f, FMath::IsFinite(RawRange) ? RawRange : 0.f);
+				const FRotator CurrentRotation = OutCameraPose.Rotation;
+				const FRotator LookAtRotation = UKismetMathLibrary::FindLookAtRotation(OutCameraPose.Position, CurrentLookAtPosition);
+				FRotator TargetRotation = SoftInterp.IsActive()
+					? SoftInterp.Run(DB, CurrentRotation, LookAtRotation, DeltaTime)
+					: CurrentRotation;
+
+				const FVector TargetVector = TargetRotation.RotateVector(FVector::ForwardVector);
+				const FVector LookAtVector = LookAtRotation.RotateVector(FVector::ForwardVector);
+				const float ClampedDot = FMath::Clamp(static_cast<float>(TargetVector.Dot(LookAtVector)), -1.f, 1.f);
+				const float Degree = FMath::RadiansToDegrees(FMath::Acos(ClampedDot));
+
+				if (Degree > SafeSoftRange && Degree > UE_KINDA_SMALL_NUMBER)
+				{
+					const float RangeRatio = (Degree - SafeSoftRange) / Degree;
+					TargetRotation = ((LookAtRotation - TargetRotation).GetNormalized() * RangeRatio + TargetRotation).GetNormalized();
+				}
+
+				OutCameraPose.Rotation = TargetRotation;
+			}
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (CVarShowLookAtGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			FVector TargetPosition = FVector::ZeroVector;
+			const EComposableCameraLookAtType ActiveType = LookAtTypeIn.Get(DB);
+			if (ActiveType == EComposableCameraLookAtType::ByPosition)
+			{
+				TargetPosition = LookAtPositionIn.Get(DB);
+			}
+			else if (ActiveType == EComposableCameraLookAtType::ByActor)
+			{
+				AActor* EffectiveLookAtActor = ComposableCameraSystem::ResolveActorInput(
+					LookAtActorSourceIn.Get(DB),
+					LookAtActorIn.Get(DB),
+					GetOwningPlayerCameraManager(),
+					GetEvaluationContextOwner());
+				const FName SocketName = LookAtSocketIn.Get(DB);
+				USkeletalMeshComponent* Comp = SkeletalMeshComponentForLookAtActor.Get();
+				if (LastResolvedLookAtActor.Get() == EffectiveLookAtActor && IsValid(Comp) && !SocketName.IsNone() && Comp->DoesSocketExist(SocketName))
+				{
+					TargetPosition = Comp->GetSocketLocation(SocketName);
+				}
+				else if (IsValid(EffectiveLookAtActor))
+				{
+					TargetPosition = EffectiveLookAtActor->GetActorLocation();
+				}
+				else
+				{
+					return;
+				}
+			}
+
+			constexpr uint8 KForeground = 1;
+			const FColor TargetColor = FComposableCameraViewportDebugColors::LookAt();
+			Draw.DrawSphere(TargetPosition, /*Radius=*/7.5f, TargetColor,
+				/*Alpha=*/110, KForeground, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("LookAt Target"));
+
+			if (bViewerIsOutsideCamera && GetOwningEvaluator())
+			{
+				Draw.DrawLine(GetEvaluatedCameraPose().Position, TargetPosition, TargetColor, /*Thickness=*/0.f, KForeground);
+			}
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraLookAtNode, FLookAtNodeEvaluator)

@@ -94,11 +94,14 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraOcclusionFadeNode
 	GENERATED_BODY()
 
 public:
-	UComposableCameraOcclusionFadeNode() { PaletteCategory = TEXT("Collision & Occlusion"); }
+	UComposableCameraOcclusionFadeNode();
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;
 	virtual void OnEvaluationStopped() override;
+	virtual void OnTeardown() override;
+	virtual void BeginDestroy() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -241,6 +244,9 @@ private:
 	/** Async trace handle for the sweep submitted last frame and consumed this
 	 *  frame. Invalidated after each successful read. */
 	FTraceHandle PendingSweepHandle;
+
+	/** Monotonic owner token used to identify this standalone node instance in FComposableCameraFadeMaterialOwnership. */
+	uint64 StandaloneFadeOwnerToken { 0 };
 
 	/** Cached target point resolved this tick. Used both by the sweep submit
 	 *  and by debug draw. */

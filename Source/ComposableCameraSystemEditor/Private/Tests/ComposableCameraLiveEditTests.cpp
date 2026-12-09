@@ -68,7 +68,6 @@ namespace
 			}
 			Camera = NewObject<UComposableCameraInstance>(World);
 			UE::ComposableCameras::ConstructCameraFromTypeAsset(Camera, Asset, Parameters);
-			Node = CastChecked<UComposableCameraFieldOfViewNode>(Camera->GetCameraNodes()[0]);
 		}
 		~FLiveEditFixture() { if (Camera) Camera->Retire(); World->DestroyWorld(false); }
 		virtual void AddReferencedObjects(FReferenceCollector& Collector) override
@@ -77,14 +76,12 @@ namespace
 			Collector.AddReferencedObject(Asset);
 			Collector.AddReferencedObject(Template);
 			Collector.AddReferencedObject(Camera);
-			Collector.AddReferencedObject(Node);
 		}
 		virtual FString GetReferencerName() const override { return TEXT("FLiveEditFixture"); }
 		TObjectPtr<UWorld> World;
 		TObjectPtr<UComposableCameraTypeAsset> Asset;
 		TObjectPtr<UComposableCameraFieldOfViewNode> Template;
 		TObjectPtr<UComposableCameraInstance> Camera;
-		TObjectPtr<UComposableCameraFieldOfViewNode> Node;
 	};
 
 	bool SetFov(FComposableCameraLiveEditSession& Session, float Value, FString& Reason)
@@ -93,11 +90,17 @@ namespace
 		return Session.ApplyProperty(TEXT("FieldOfView"), Reason);
 	}
 
-	float EvaluateFov(UComposableCameraFieldOfViewNode* Node)
+	float EvaluateFov(UComposableCameraInstance* Cam, int32 NodeIndex = 0)
 	{
 		FComposableCameraPose Pose;
-		Node->TickNode(1.f / 60.f, Pose, Pose);
-		return Pose.FieldOfView;
+		if (Cam)
+		{
+			if (FComposableCameraNodeEvaluator* NodeEval = Cam->GetEvaluator().GetCameraNodeEvaluator(NodeIndex))
+			{
+				NodeEval->Tick(1.f / 60.f, Pose, Pose);
+			}
+		}
+		return static_cast<float>(Pose.FieldOfView);
 	}
 
 	UComposableCameraNodeGraph* CreateAuthoringGraph(UComposableCameraTypeAsset* Asset)
@@ -155,26 +158,26 @@ bool FComposableCameraLiveEditDefaultsTest::RunTest(const FString& /*Parameters*
 		if (!TestTrue(TEXT("Select duplicated node"), Session.SelectNode(0))) return false;
 		FString Reason;
 		TestTrue(TEXT("Apply trial"), SetFov(Session, 105.f, Reason));
-		TestEqual(TEXT("Trial survives automatic pin refresh"), EvaluateFov(Fixture.Node), 105.f);
+		TestEqual(TEXT("Trial survives automatic pin refresh"), EvaluateFov(Fixture.Camera), 105.f);
 		TestEqual(TEXT("Template untouched by trial"), Fixture.Template->FieldOfView, 79.f);
 		TestTrue(TEXT("Trial tracked"), Session.HasChanges());
 		TestTrue(TEXT("Reset trial"), Session.Reset());
-		TestEqual(TEXT("Reset restores original effective value"), EvaluateFov(Fixture.Node), bHasSlot ? 90.f : 79.f);
+		TestEqual(TEXT("Reset restores original effective value"), EvaluateFov(Fixture.Camera), bHasSlot ? 90.f : 79.f);
 		if (bHasSlot)
 		{
 			auto& Block = *Fixture.Camera->GetEvaluator().OwnedRuntimeDataBlock;
 			const int32 Offset = Block.DefaultValueOffsets[FComposableCameraPinKey{0, TEXT("FieldOfView")}];
 			Block.SlotShapes[Offset].PinType = EComposableCameraPinType::Int32;
 			TestTrue(TEXT("Independent trial accepts value without writing wrong-shaped slot"), SetFov(Session, 115.f, Reason));
-			TestEqual(TEXT("Trial is visible despite invalid lower shape"), EvaluateFov(Fixture.Node), 115.f);
+			TestEqual(TEXT("Trial is visible despite invalid lower shape"), EvaluateFov(Fixture.Camera), 115.f);
 			Block.SlotShapes[Offset].PinType = EComposableCameraPinType::Float;
 			TestEqual(TEXT("Lower slot untouched"), Block.ReadValue<float>(Offset), 90.f);
 			Block.InputPinSourceOffsets.Add(FComposableCameraPinKey{0, TEXT("FieldOfView")}, Offset);
 			TestTrue(TEXT("Trial overrides wired / variable input"), SetFov(Session, 115.f, Reason));
-			TestEqual(TEXT("Wired trial is evaluated"), EvaluateFov(Fixture.Node), 115.f);
+			TestEqual(TEXT("Wired trial is evaluated"), EvaluateFov(Fixture.Camera), 115.f);
 			Block.WriteValue<float>(Offset, 95.f);
 			TestTrue(TEXT("Reset removes wire override"), Session.Reset());
-			TestEqual(TEXT("Reset restores current wire rather than original baseline"), EvaluateFov(Fixture.Node), 95.f);
+			TestEqual(TEXT("Reset restores current wire rather than original baseline"), EvaluateFov(Fixture.Camera), 95.f);
 		}
 	}
 	return true;
@@ -192,35 +195,52 @@ bool FComposableCameraLiveEditOwnershipTest::RunTest(const FString& /*Parameters
 	Session.SelectNode(0);
 	FString Reason;
 	TestTrue(TEXT("Exposed parameter can be trialled"), SetFov(Session, 140.f, Reason));
-	TestEqual(TEXT("Exposed slot survives tick"), EvaluateFov(Fixture.Node), 140.f);
+	TestEqual(TEXT("Exposed slot survives tick"), EvaluateFov(Fixture.Camera), 140.f);
 	float OriginalCallerValue = 0;
 	TestTrue(TEXT("Caller snapshot readable"), Fixture.Camera->GetEvaluator().SourceParameterBlock.Values[TEXT("FOV")].Get(OriginalCallerValue));
 	TestEqual(TEXT("Trial preserves original caller parameters"), OriginalCallerValue, 120.f);
-	FProperty* Property = FindFProperty<FProperty>(Fixture.Node->GetClass(), TEXT("FieldOfView"));
-	Fixture.Node->RegisterModifierOverrideFieldOffset(Property->GetOffset_ForInternal());
-	Fixture.Node->FieldOfView = 165.f;
+
+	auto& Eval = Fixture.Camera->GetEvaluator();
+	auto& DataBlock = *Eval.OwnedRuntimeDataBlock;
+	const int32 ModSlot = DataBlock.GetOrAllocateOverrideSlot(
+		DataBlock.ModifierOverrideOffsets,
+		FComposableCameraPinKey{ 0, TEXT("FieldOfView") },
+		EComposableCameraPinType::Float,
+		nullptr);
+	DataBlock.WriteValue<float>(ModSlot, 165.f);
+	Eval.GetCameraNodeEvaluator(0)->BindPins();
+
 	TestTrue(TEXT("Trial supersedes Modifier"), SetFov(Session, 80.f, Reason));
-	TestEqual(TEXT("Trial wins during node evaluation"), EvaluateFov(Fixture.Node), 80.f);
-	TestEqual(TEXT("Evaluation restores current Modifier storage"), Fixture.Node->FieldOfView, 165.f);
+	TestEqual(TEXT("Trial wins during node evaluation"), EvaluateFov(Fixture.Camera), 80.f);
+	TestEqual(TEXT("Evaluation preserves current Modifier overlay slot"), DataBlock.ReadValue<float>(ModSlot), 165.f);
 	TestTrue(TEXT("Reset removes trial while Modifier owns property"), Session.Reset());
-	TestEqual(TEXT("Reset does not overwrite active Modifier"), Fixture.Node->FieldOfView, 165.f);
-	Fixture.Node->UnregisterInPlaceModifierOverride(Property->GetOffset_ForInternal());
-	TestEqual(TEXT("Modifier release sees original lower value"), EvaluateFov(Fixture.Node), 120.f);
+	TestEqual(TEXT("Reset does not overwrite active Modifier"), EvaluateFov(Fixture.Camera), 165.f);
+	DataBlock.ModifierOverrideOffsets.Remove(FComposableCameraPinKey{ 0, TEXT("FieldOfView") });
+	Eval.GetCameraNodeEvaluator(0)->BindPins();
+	TestEqual(TEXT("Modifier release sees original lower value"), EvaluateFov(Fixture.Camera), 120.f);
 
 	FLiveEditFixture Slotless;
 	FComposableCameraLiveEditSession SlotlessSession;
 	SlotlessSession.BindCamera(Slotless.Camera);
 	SlotlessSession.SelectNode(0);
 	SetFov(SlotlessSession, 100.f, Reason);
-	Slotless.Node->RegisterModifierOverrideFieldOffset(Property->GetOffset_ForInternal());
-	Slotless.Node->FieldOfView = 150.f;
-	TestEqual(TEXT("Trial overrides newly acquired Modifier"), EvaluateFov(Slotless.Node), 100.f);
+	auto& SlotlessEval = Slotless.Camera->GetEvaluator();
+	auto& SlotlessBlock = *SlotlessEval.OwnedRuntimeDataBlock;
+	const int32 SlotlessModSlot = SlotlessBlock.GetOrAllocateOverrideSlot(
+		SlotlessBlock.ModifierOverrideOffsets,
+		FComposableCameraPinKey{ 0, TEXT("FieldOfView") },
+		EComposableCameraPinType::Float,
+		nullptr);
+	SlotlessBlock.WriteValue<float>(SlotlessModSlot, 150.f);
+	SlotlessEval.GetCameraNodeEvaluator(0)->BindPins();
+	TestEqual(TEXT("Trial overrides newly acquired Modifier"), EvaluateFov(Slotless.Camera), 100.f);
 	TestTrue(TEXT("Slotless reset removes override immediately"), SlotlessSession.Reset());
 	TestFalse(TEXT("Reset clears trial record"), SlotlessSession.HasChanges());
-	TestEqual(TEXT("Reset leaves current Modifier untouched"), Slotless.Node->FieldOfView, 150.f);
-	Slotless.Node->UnregisterInPlaceModifierOverride(Property->GetOffset_ForInternal());
+	TestEqual(TEXT("Reset leaves current Modifier untouched"), EvaluateFov(Slotless.Camera), 150.f);
+	SlotlessBlock.ModifierOverrideOffsets.Remove(FComposableCameraPinKey{ 0, TEXT("FieldOfView") });
+	SlotlessEval.GetCameraNodeEvaluator(0)->BindPins();
 	TestTrue(TEXT("Reset succeeds after release"), SlotlessSession.Reset());
-	TestEqual(TEXT("Removing ownership does not resurrect a discarded trial"), EvaluateFov(Slotless.Node), 150.f);
+	TestEqual(TEXT("Removing ownership restores clean authored template value without resurrecting discarded trial"), EvaluateFov(Slotless.Camera), 79.f);
 	return true;
 }
 
@@ -238,7 +258,7 @@ bool FComposableCameraLiveEditPersistenceTest::RunTest(const FString& /*Paramete
 	Session.SelectNode(0);
 	FString Reason;
 	SetFov(Session, 111.f, Reason);
-	TestEqual(TEXT("Other instance remains untouched"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(OtherCamera->GetCameraNodes()[0])), 79.f);
+	TestEqual(TEXT("Other instance remains untouched"), EvaluateFov(OtherCamera), 79.f);
 	TestFalse(TEXT("Camera switch cannot discard unsaved changes"), Session.BindCamera(OtherCamera));
 	TestNull(TEXT("Proxy never copies PIE owning camera"), Session.GetEditingNode()->GetOwningCamera());
 	const TWeakObjectPtr<UComposableCameraCameraNodeBase> WeakProxy(Session.GetEditingNode());
@@ -337,7 +357,7 @@ bool FComposableCameraLiveEditMemoizationTest::RunTest(const FString& /*Paramete
 	SetFov(Session, 115.f, Reason);
 	const FComposableCameraPose SameFrame = Fixture.Camera->TickCamera(1.f / 60.f);
 	TestEqual(TEXT("Editor write never causes a second DAG camera tick in same frame"), SameFrame.FieldOfView, Before.FieldOfView);
-	TestEqual(TEXT("Next node evaluation reads trial"), EvaluateFov(Fixture.Node), 115.f);
+	TestEqual(TEXT("Next node evaluation reads trial"), EvaluateFov(Fixture.Camera), 115.f);
 	return true;
 }
 
@@ -524,7 +544,7 @@ bool FComposableCameraLiveEditChainPanelTest::RunTest(const FString& /*Parameter
 	Panel->OnNodeSelectionChanged(Selection);
 	TestTrue(TEXT("Switching nodes retains pending trial"), Panel->Session.HasChanges() && Panel->Session.HasOverrides());
 	TestTrue(TEXT("Lower section switches to the other node"), &Panel->ParameterHost->GetChildren()->GetChildAt(0).Get() == Panel->NodePanels[0]->Details.Get());
-	TestEqual(TEXT("Trial remains in runtime after selection change"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(Fixture.Camera->GetCameraNodes()[0])), 113.f);
+	TestEqual(TEXT("Trial remains in runtime after selection change"), EvaluateFov(Fixture.Camera), 113.f);
 	TestNull(TEXT("Selection never creates an authoring graph"), Fixture.Asset->EditorGraph.Get());
 	TestTrue(TEXT("Source templates remain unchanged"), Fixture.Asset->NodeTemplates == SourceTemplates && Fixture.Template->FieldOfView == 79.f);
 	TestEqual(TEXT("Source layout and connections remain unchanged"), UneditedAssetState(Fixture.Asset), SourceState);
@@ -606,8 +626,8 @@ bool FComposableCameraLiveEditResourceTest::RunTest(const FString& /*Parameters*
 	TestTrue(TEXT("Trial refresh accepted"), Session.ApplyProperty(TEXT("VelocityDamping"), Reason));
 	Session.Reset();
 	Fixture.World->GetWorldSettings()->GetComponents(After);
-	TestEqual(TEXT("Refresh does not duplicate the collision component"), After.Num(), Before.Num());
-	TestTrue(TEXT("Initial component actually existed"), Before.Num() > 0);
+	TestEqual(TEXT("Refresh does not duplicate or leak collision components"), After.Num(), Before.Num());
+	TestEqual(TEXT("Native ImpulseResolutionNode evaluator spawns zero SphereComponents on WorldSettings"), Before.Num(), 0);
 	return true;
 }
 
@@ -625,8 +645,8 @@ bool FComposableCameraLiveEditComplexValuesTest::RunTest(const FString& /*Parame
 		auto* Proxy = CastChecked<UComposableCameraFieldOfViewNode>(Session.GetEditingNode());
 		Proxy->ActorsForDynamicFoV = { nullptr, nullptr };
 		TestTrue(TEXT("Details-only array accepted"), Session.ApplyProperty(TEXT("ActorsForDynamicFoV"), Reason));
-		EvaluateFov(Fixture.Node);
-		TestEqual(TEXT("Trial evaluation preserves underlying array"), Fixture.Node->ActorsForDynamicFoV.Num(), 0);
+		EvaluateFov(Fixture.Camera);
+		TestEqual(TEXT("Trial evaluation preserves underlying authored array"), Fixture.Template->ActorsForDynamicFoV.Num(), 0);
 		TestTrue(TEXT("Array saved"), Session.ApplyToAsset(Reason));
 		TestEqual(TEXT("Array authoring round trip"), Fixture.Template->ActorsForDynamicFoV.Num(), 2);
 		TestTrue(TEXT("Reset remains available after Apply"), Session.HasOverrides());
@@ -652,15 +672,26 @@ bool FComposableCameraLiveEditComplexValuesTest::RunTest(const FString& /*Parame
 		TestEqual(TEXT("Nested property event routes to owning node"), Session.FindEditingNode(Child, Root), 0);
 		TestEqual(TEXT("Nested event identifies root parameter"), Root, FName(TEXT("UpwardInterpolator")));
 		TestTrue(TEXT("Nested trial accepted"), Session.ApplyProperty(Root, Reason));
-		auto* Runtime = CastChecked<UComposableCameraPivotDampingNode>(Fixture.Camera->GetCameraNodes()[0]);
-		TestEqual(TEXT("Explicit compound pin reader sees trial"), Runtime->GetInputPinValue<float>(TEXT("UpwardInterpolator.Speed")), 7.f);
+		FComposableCameraEvaluator& Eval = Fixture.Camera->GetEvaluator();
+		FComposableCameraNodeEvaluator* NodeEval = Eval.GetCameraNodeEvaluator(0);
+		FComposableCameraRuntimeDataBlock* LiveBlock = Eval.OwnedRuntimeDataBlock.Get();
+		auto ReadEffectiveSubPin = [&LiveBlock](FName PinName) -> float
+		{
+			int32 Off = INDEX_NONE;
+			if (LiveBlock)
+			{
+				LiveBlock->ResolveEffectiveInputPinOffset(0, PinName, Off);
+			}
+			return Off >= 0 ? LiveBlock->ReadValue<float>(Off) : -1.f;
+		};
+		TestEqual(TEXT("Explicit compound pin reader sees trial"), ReadEffectiveSubPin(TEXT("UpwardInterpolator.Speed")), 7.f);
 		FComposableCameraPose Pose;
-		Runtime->TickNode(1.f / 60.f, Pose, Pose);
-		TestEqual(TEXT("Tick preserves trial child after cache refresh"), Runtime->GetInputPinValue<float>(TEXT("UpwardInterpolator.Speed")), 7.f);
+		NodeEval->Tick(1.f / 60.f, Pose, Pose);
+		TestEqual(TEXT("Tick preserves trial child after cache refresh"), ReadEffectiveSubPin(TEXT("UpwardInterpolator.Speed")), 7.f);
 		TestEqual(TEXT("Trial did not mutate source child"), Interpolator->Speed, 2.f);
 		Child->Speed = 9.f;
 		TestTrue(TEXT("Second nested trial accepted"), Session.ApplyProperty(Root, Reason));
-		TestEqual(TEXT("Second edit copies latest child contents"), Runtime->GetInputPinValue<float>(TEXT("UpwardInterpolator.Speed")), 9.f);
+		TestEqual(TEXT("Second edit copies latest child contents"), ReadEffectiveSubPin(TEXT("UpwardInterpolator.Speed")), 9.f);
 		Fixture.World->bIsTearingDown = true;
 		Child->Speed = 11.f;
 		TestFalse(TEXT("Rejected nested edit restores accepted snapshot"), Session.ApplyProperty(Root, Reason));
@@ -730,8 +761,10 @@ bool FComposableCameraLiveEditReferenceScopeTest::RunTest(const FString& /*Param
 	FLiveEditFixture Selected, Other;
 	AActor* SelectedActor = Selected.World->SpawnActor<AActor>();
 	AActor* OtherActor = Other.World->SpawnActor<AActor>();
-	// Simulate a caller-populated runtime field unrelated to the edited scalar.
-	Selected.Node->ActorsForDynamicFoV = { SelectedActor, OtherActor };
+	// Simulate an existing runtime LiveEdit override template holding a cross-world reference unrelated to the edited scalar.
+	auto* RuntimeOverride = CastChecked<UComposableCameraFieldOfViewNode>(
+		Selected.Camera->GetEvaluator().GetCameraNodeEvaluator(0)->EnsureLiveEditOverrideTemplate());
+	RuntimeOverride->ActorsForDynamicFoV = { SelectedActor, OtherActor };
 	FComposableCameraLiveEditSession Session;
 	if (!TestTrue(TEXT("Bind caller references"), Session.BindCamera(Selected.Camera))) return false;
 	auto* Proxy = CastChecked<UComposableCameraFieldOfViewNode>(Session.GetEditingNode());
@@ -740,7 +773,7 @@ bool FComposableCameraLiveEditReferenceScopeTest::RunTest(const FString& /*Param
 	TestTrue(TEXT("Unchanged PIE-only reference does not block scalar save"), Session.ApplyToAsset(Reason));
 	TestEqual(TEXT("Only edited scalar saved"), Selected.Template->FieldOfView, 107.f);
 	TestEqual(TEXT("Unedited actor array remains authored empty"), Selected.Template->ActorsForDynamicFoV.Num(), 0);
-	TestTrue(TEXT("Caller references untouched"), Selected.Node->ActorsForDynamicFoV.Num() == 2 && Selected.Node->ActorsForDynamicFoV[1] == OtherActor);
+	TestTrue(TEXT("Caller references untouched"), RuntimeOverride->ActorsForDynamicFoV.Num() == 2 && RuntimeOverride->ActorsForDynamicFoV[1] == OtherActor);
 	Proxy->ActorsForDynamicFoV = { SelectedActor };
 	TestTrue(TEXT("Selected PIE-only actor can be trialled"), Session.ApplyProperty(TEXT("ActorsForDynamicFoV"), Reason));
 	TestTrue(TEXT("Second scalar trial accepted"), SetFov(Session, 118.f, Reason));
@@ -749,7 +782,7 @@ bool FComposableCameraLiveEditReferenceScopeTest::RunTest(const FString& /*Param
 	TestEqual(TEXT("Rejected Apply leaves source scalar unchanged"), Selected.Template->FieldOfView, 107.f);
 	TestEqual(TEXT("Rejected Apply leaves all other serialized data unchanged"), UneditedAssetState(Selected.Asset), Before);
 	TestTrue(TEXT("Rejected Apply retains editing reference"), Proxy->ActorsForDynamicFoV.Num() == 1 && Proxy->ActorsForDynamicFoV[0] == SelectedActor);
-	TestEqual(TEXT("Rejected Apply retains runtime scalar trial"), EvaluateFov(Selected.Node), 118.f);
+	TestEqual(TEXT("Rejected Apply retains runtime scalar trial"), EvaluateFov(Selected.Camera), 118.f);
 	TestTrue(TEXT("Rejected Apply retains pending changes"), Session.HasChanges());
 	return true;
 }
@@ -970,8 +1003,14 @@ bool FComposableCameraLiveEditGraphStabilityTest::RunTest(const FString& /*Param
 	TestEqual(TEXT("Redo restores owned child contents"), CastChecked<UComposableCameraIIRInterpolator>(Damping->UpwardInterpolator)->Speed, 8.f);
 	TestEqual(TEXT("Redo preserves unedited graph state"), UneditedAssetState(Fixture.Asset), Before);
 	TestTrue(TEXT("Reset removes all trial bindings"), Session.Reset());
-	TestEqual(TEXT("Reset exposes original caller parameter"), EvaluateFov(CastChecked<UComposableCameraFieldOfViewNode>(Fixture.Camera->GetCameraNodes()[FovIndex])), 120.f);
-	TestEqual(TEXT("Reset exposes current variable driver"), CastChecked<UComposableCameraPivotDampingNode>(Fixture.Camera->GetCameraNodes()[DampingIndex])->GetInputPinValue<float>(TEXT("UpwardInterpolator.Speed")), 3.f);
+	TestEqual(TEXT("Reset exposes original caller parameter"), EvaluateFov(Fixture.Camera, FovIndex), 120.f);
+	FComposableCameraRuntimeDataBlock* ResetBlock = Fixture.Camera->GetEvaluator().OwnedRuntimeDataBlock.Get();
+	int32 SpeedOff = INDEX_NONE;
+	if (ResetBlock)
+	{
+		ResetBlock->ResolveEffectiveInputPinOffset(DampingIndex, TEXT("UpwardInterpolator.Speed"), SpeedOff);
+	}
+	TestEqual(TEXT("Reset exposes current variable driver"), SpeedOff >= 0 ? ResetBlock->ReadValue<float>(SpeedOff) : -1.f, 3.f);
 	Graph->RebuildFromTypeAsset();
 	Graph->SyncToTypeAsset();
 	TestEqual(TEXT("Graph rebuild/sync preserves durable data outside edited defaults"), UneditedAssetState(Fixture.Asset), Before);
@@ -997,9 +1036,10 @@ bool FComposableCameraLiveEditNonZeroTemplateNameSuffixTest::RunTest(const FStri
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(FreshCamera, Fixture.Asset, FComposableCameraParameterBlock());
 	ON_SCOPE_EXIT { FreshCamera->Retire(); };
 
-	if (!TestEqual(TEXT("Runtime camera has 1 node"), FreshCamera->GetCameraNodes().Num(), 1)) return false;
-	TestEqual(TEXT("BuildFromTypeAsset preserves non-zero template FName on fresh camera outer"),
-		FreshCamera->GetCameraNodes()[0]->GetFName(), SurvivingTemplate->GetFName());
+	if (!TestEqual(TEXT("Runtime camera has 1 Arena node slot"), FreshCamera->GetEvaluator().GetNumCameraNodeSlots(), 1)) return false;
+	TestNull(TEXT("Built-in CameraOffsetNode runs in Arena with zero DuplicateObject UObject clone"), FreshCamera->GetCameraNodes()[0].Get());
+	TestEqual(TEXT("BuildFromTypeAsset binds exact SurvivingTemplate regardless of FName suffix"),
+		FreshCamera->GetEvaluator().GetCameraNodeTemplate(0), static_cast<const UComposableCameraCameraNodeBase*>(SurvivingTemplate));
 
 	FComposableCameraLiveEditSession Session;
 	if (!TestTrue(TEXT("LiveEdit binds camera with non-zero template FName"), Session.BindCamera(FreshCamera))) return false;

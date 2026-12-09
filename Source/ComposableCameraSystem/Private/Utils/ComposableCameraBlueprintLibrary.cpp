@@ -687,8 +687,13 @@ DEFINE_FUNCTION(UComposableCameraBlueprintLibrary::execSetParameterBlockValue)
 		{
 			const int64 Value = ByteProp->GetSignedIntPropertyValue(ValuePtr);
 			Entry.Set<int64>(EComposableCameraPinType::Enum, Value);
-			bHandled = true;
 		}
+		else
+		{
+			const int32 Value = static_cast<int32>(ByteProp->GetUnsignedIntPropertyValue(ValuePtr));
+			Entry.Set<int32>(EComposableCameraPinType::Int32, Value);
+		}
+		bHandled = true;
 	}
 
 	if (!bHandled)
@@ -772,7 +777,10 @@ DEFINE_FUNCTION(UComposableCameraBlueprintLibrary::execSetParameterBlockValue)
 		}
 		else
 		{
-			ParameterBlock.StoreValue(ParameterName, MoveTemp(Entry));
+			UE_LOG(LogComposableCameraSystem, Warning,
+				TEXT("SetParameterBlockValue: unsupported wildcard property type '%s' for parameter '%s'; entry skipped."),
+				*ValueProperty->GetClass()->GetName(),
+				*ParameterName.ToString());
 		}
 	}
 	else

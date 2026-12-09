@@ -8,12 +8,24 @@
 
 namespace
 {
+	struct FQuantizedCorner64
+	{
+		int64 X = 0;
+		int64 Y = 0;
+		int64 Z = 0;
+
+		bool operator==(const FQuantizedCorner64& Other) const
+		{
+			return X == Other.X && Y == Other.Y && Z == Other.Z;
+		}
+	};
+
 	struct FQuantizedTriKey
 	{
 		int32 LayerIndex = 0;
-		FIntVector C0 = FIntVector::ZeroValue;
-		FIntVector C1 = FIntVector::ZeroValue;
-		FIntVector C2 = FIntVector::ZeroValue;
+		FQuantizedCorner64 C0;
+		FQuantizedCorner64 C1;
+		FQuantizedCorner64 C2;
 
 		bool operator==(const FQuantizedTriKey& Other) const
 		{
@@ -23,14 +35,14 @@ namespace
 
 	uint32 GetTypeHash(const FQuantizedTriKey& Key)
 	{
-		auto HashIntVec = [](const FIntVector& V) -> uint32
+		auto HashCorner = [](const FQuantizedCorner64& V) -> uint32
 		{
 			return HashCombineFast(HashCombineFast(::GetTypeHash(V.X), ::GetTypeHash(V.Y)), ::GetTypeHash(V.Z));
 		};
 		uint32 H = ::GetTypeHash(Key.LayerIndex);
-		H = HashCombineFast(H, HashIntVec(Key.C0));
-		H = HashCombineFast(H, HashIntVec(Key.C1));
-		return HashCombineFast(H, HashIntVec(Key.C2));
+		H = HashCombineFast(H, HashCorner(Key.C0));
+		H = HashCombineFast(H, HashCorner(Key.C1));
+		return HashCombineFast(H, HashCorner(Key.C2));
 	}
 }
 
@@ -178,7 +190,9 @@ void AComposableCameraMeshSurfaceStorageActor::SetAuthoringData(
 	for (int32 Index = 0; bSameRows && Index < InLayers.Num(); ++Index)
 	{
 		bSameRows = LayerDefinitions[Index].LayerId == InLayers[Index].LayerId;
-		bSameCoveragePolicy &= bSameRows && LayerDefinitions[Index].bEnabled == InLayers[Index].bEnabled;
+		bSameCoveragePolicy &= bSameRows
+			&& LayerDefinitions[Index].bEnabled == InLayers[Index].bEnabled
+			&& LayerDefinitions[Index].Priority == InLayers[Index].Priority;
 	}
 	const bool bReuseQuery = InAuthoringData.IsConsistent() && bSameGeometry && bSameRows && (RuntimeData.HasSpatialIndex()
 		|| (AuthoringData.Indices.IsEmpty() && RuntimeData.Indices.IsEmpty() && RuntimeData.TriangleLayerIndices.IsEmpty()));
@@ -224,14 +238,16 @@ void AComposableCameraMeshSurfaceStorageActor::RebuildRuntimeData()
 	RuntimeData.TriangleLayerIndices.Reserve(TriangleCount);
 	TArray<int32> VertexRemap; VertexRemap.Init(INDEX_NONE, AuthoringData.Vertices.Num());
 
-	auto QuantizeCorner = [](const FVector3f& V) -> FIntVector
+	auto QuantizeCorner = [](const FVector3f& V) -> FQuantizedCorner64
 	{
-		return FIntVector(
-			FMath::RoundToInt(V.X * 2.0f),
-			FMath::RoundToInt(V.Y * 2.0f),
-			FMath::RoundToInt(V.Z * 2.0f));
+		// 0.01 cm (0.1 mm) grid in int64 avoids int32 overflow on large worlds while keeping fan slivers distinct.
+		return FQuantizedCorner64{
+			FMath::RoundToInt64(static_cast<double>(V.X) * 100.0),
+			FMath::RoundToInt64(static_cast<double>(V.Y) * 100.0),
+			FMath::RoundToInt64(static_cast<double>(V.Z) * 100.0)
+		};
 	};
-	auto LessCorner = [](const FIntVector& A, const FIntVector& B) -> bool
+	auto LessCorner = [](const FQuantizedCorner64& A, const FQuantizedCorner64& B) -> bool
 	{
 		if (A.X != B.X) return A.X < B.X;
 		if (A.Y != B.Y) return A.Y < B.Y;
@@ -269,16 +285,21 @@ void AComposableCameraMeshSurfaceStorageActor::RebuildRuntimeData()
 
 		// Deduplicate overlapping identical/near-identical triangles within the same Layer
 		// (e.g. repeated brush strokes over the same region) while keeping AuthoringData lossless.
-		FIntVector Corners[3] = { QuantizeCorner(V0), QuantizeCorner(V1), QuantizeCorner(V2) };
+		// Never deduplicate ultra-thin fan slivers whose two base vertices fall into the same bucket,
+		// otherwise adjacent non-overlapping slivers collapse onto the same key and open raycast seams.
+		FQuantizedCorner64 Corners[3] = { QuantizeCorner(V0), QuantizeCorner(V1), QuantizeCorner(V2) };
 		if (LessCorner(Corners[1], Corners[0])) { Swap(Corners[0], Corners[1]); }
 		if (LessCorner(Corners[2], Corners[1])) { Swap(Corners[1], Corners[2]); }
 		if (LessCorner(Corners[1], Corners[0])) { Swap(Corners[0], Corners[1]); }
-		const FQuantizedTriKey TriKey{ *LayerIndex, Corners[0], Corners[1], Corners[2] };
-		bool bAlreadyInSet = false;
-		SeenLayerTriangles.Add(TriKey, &bAlreadyInSet);
-		if (bAlreadyInSet)
+		if (!(Corners[0] == Corners[1] || Corners[1] == Corners[2]))
 		{
-			continue;
+			const FQuantizedTriKey TriKey{ *LayerIndex, Corners[0], Corners[1], Corners[2] };
+			bool bAlreadyInSet = false;
+			SeenLayerTriangles.Add(TriKey, &bAlreadyInSet);
+			if (bAlreadyInSet)
+			{
+				continue;
+			}
 		}
 
 		// Keep source sharing. Expanding every corner tripled dense indexed meshes in saved/cooked packages.

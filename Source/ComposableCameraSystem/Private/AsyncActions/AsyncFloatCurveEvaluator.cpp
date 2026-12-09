@@ -5,12 +5,46 @@
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 
+void UAsyncFloatCurveEvaluator::StopAndCleanup()
+{
+	bShouldTick = false;
+	if (WorldCleanupHandle.IsValid())
+	{
+		FWorldDelegates::OnWorldCleanup.Remove(WorldCleanupHandle);
+		WorldCleanupHandle.Reset();
+	}
+	Curve = nullptr;
+	SetReadyToDestroy();
+}
+
+void UAsyncFloatCurveEvaluator::HandleWorldCleanup(UWorld* World, bool /*bSessionEnded*/, bool /*bCleanupResources*/)
+{
+	if (!CachedWorld.IsValid() || CachedWorld.Get() == World)
+	{
+		OnTick.Clear();
+		OnComplete.Clear();
+		StopAndCleanup();
+	}
+}
+
+void UAsyncFloatCurveEvaluator::BeginDestroy()
+{
+	bShouldTick = false;
+	if (WorldCleanupHandle.IsValid())
+	{
+		FWorldDelegates::OnWorldCleanup.Remove(WorldCleanupHandle);
+		WorldCleanupHandle.Reset();
+	}
+	Super::BeginDestroy();
+}
+
 void UAsyncFloatCurveEvaluator::Tick(float DeltaTime)
 {
-	if (bHadWorldContext && (!CachedWorld.IsValid() || CachedWorld->bIsTearingDown))
+	if (!CachedWorld.IsValid() || CachedWorld->bIsTearingDown)
 	{
-		bShouldTick = false;
-		SetReadyToDestroy();
+		OnTick.Clear();
+		OnComplete.Clear();
+		StopAndCleanup();
 		return;
 	}
 	if (!Curve || !FMath::IsFinite(Duration) || Duration <= 0.f)
@@ -21,10 +55,10 @@ void UAsyncFloatCurveEvaluator::Tick(float DeltaTime)
 		}
 		bShouldTick = false;
 		OnComplete.Broadcast();
-		SetReadyToDestroy();
+		StopAndCleanup();
 		return;
 	}
-	
+
 	const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(DeltaTime, 0.f) : 0.f;
 	ElapsedTime = FMath::Clamp(ElapsedTime + SafeDeltaTime, 0.f, Duration);
 	const float Value = Curve->GetFloatValue(ElapsedTime);
@@ -34,7 +68,7 @@ void UAsyncFloatCurveEvaluator::Tick(float DeltaTime)
 	{
 		bShouldTick = false;
 		OnComplete.Broadcast();
-		SetReadyToDestroy();
+		StopAndCleanup();
 	}
 }
 
@@ -49,20 +83,34 @@ bool UAsyncFloatCurveEvaluator::IsTickable() const
 		&& !IsTemplate()
 		&& !HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed)
 		&& !IsUnreachable()
-		&& (!bHadWorldContext || (CachedWorld.IsValid() && !CachedWorld->IsPaused() && !CachedWorld->bIsTearingDown));
+		&& CachedWorld.IsValid()
+		&& !CachedWorld->IsPaused()
+		&& !CachedWorld->bIsTearingDown;
 }
 
-UAsyncFloatCurveEvaluator* UAsyncFloatCurveEvaluator::AsyncFloatCurveEvaluator(UObject* WorldContextObject,
-                                                                               UCurveFloat* Curve, float Duration)
+UAsyncFloatCurveEvaluator* UAsyncFloatCurveEvaluator::AsyncFloatCurveEvaluator(
+	UObject* WorldContextObject,
+	UCurveFloat* Curve,
+	float Duration)
 {
 	UAsyncFloatCurveEvaluator* Action = NewObject<UAsyncFloatCurveEvaluator>();
-
-	Action->CachedWorld = GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr;
+	UWorld* ResolvedWorld = GEngine
+		? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull)
+		: nullptr;
+	Action->CachedWorld = ResolvedWorld;
 	Action->bHadWorldContext = Action->CachedWorld.IsValid();
+	if (!ResolvedWorld || ResolvedWorld->bIsTearingDown)
+	{
+		Action->bShouldTick = false;
+		Action->SetReadyToDestroy();
+		return Action;
+	}
+
+	Action->WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddUObject(
+		Action, &UAsyncFloatCurveEvaluator::HandleWorldCleanup);
 	Action->RegisterWithGameInstance(WorldContextObject);
 	Action->Curve = Curve;
 	Action->Duration = Duration;
-	// Flip last so IsTickable cannot return true on a half-constructed action.
 	Action->bShouldTick = true;
 	return Action;
 }

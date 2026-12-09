@@ -75,3 +75,35 @@ void UComposableCameraOrthographicNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 }
+
+namespace
+{
+	class FOrthographicNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraOrthographicNode>
+	{
+		TComposableCameraNodeEnumInput<ECameraProjectionMode::Type> ProjectionModeIn;
+		TComposableCameraNodeInput<float> OrthographicWidthIn;
+		TComposableCameraNodeInput<float> OrthoNearClipPlaneIn;
+		TComposableCameraNodeInput<float> OrthoFarClipPlaneIn;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("ProjectionMode"), ProjectionModeIn, T->ProjectionMode.GetValue());
+			Binder.BindInput(TEXT("OrthographicWidth"), OrthographicWidthIn, T->OrthographicWidth);
+			Binder.BindInput(TEXT("OrthoNearClipPlane"), OrthoNearClipPlaneIn, T->OrthoNearClipPlane);
+			Binder.BindInput(TEXT("OrthoFarClipPlane"), OrthoFarClipPlaneIn, T->OrthoFarClipPlane);
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			OutCameraPose.ProjectionMode     = ProjectionModeIn.Get(DB);
+			OutCameraPose.OrthographicWidth  = FMath::Max(1.f, OrthographicWidthIn.Get(DB));
+			OutCameraPose.OrthoNearClipPlane = FMath::Max(0.f, OrthoNearClipPlaneIn.Get(DB));
+			OutCameraPose.OrthoFarClipPlane  = FMath::Max(OutCameraPose.OrthoNearClipPlane + 1.f, OrthoFarClipPlaneIn.Get(DB));
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraOrthographicNode, FOrthographicNodeEvaluator)

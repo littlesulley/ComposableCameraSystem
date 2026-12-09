@@ -125,6 +125,13 @@ struct FComposableCameraModifierPropertyState
 	UPROPERTY(Transient)
 	FComposableCameraModifierPropertyValue SourceValue;
 
+	/** Latest applied snapshot for native non-UObject Node Evaluators (used by Replace/Exit capture & Debug snapshots). */
+	UPROPERTY(Transient)
+	FComposableCameraModifierPropertyValue CurrentValue;
+
+	/** Offset inside DataBlock (`ModifierOverrideOffsets`) when targeting a native FComposableCameraNodeEvaluator. */
+	int32 ModifierDataSlotOffset = INDEX_NONE;
+
 	UPROPERTY(Transient)
 	TObjectPtr<UComposableCameraCameraNodeBase> TargetTemplate;
 
@@ -144,8 +151,17 @@ struct FComposableCameraModifierNodeState
 {
 	GENERATED_BODY()
 
+	int32 RuntimeNodeIndex = INDEX_NONE;
+
+	/** Non-null ONLY when the target node runs via FLegacyUObjectCameraNodeEvaluator. */
 	UPROPERTY(Transient)
 	TObjectPtr<UComposableCameraCameraNodeBase> Node;
+
+	/** Read-only authored node template (always valid for both native Node Evaluators and legacy UObject nodes). */
+	UPROPERTY(Transient)
+	TObjectPtr<const UComposableCameraCameraNodeBase> TemplateNode;
+
+	FComposableCameraEvaluator* OwningEvaluator = nullptr;
 
 	UPROPERTY(Transient)
 	TArray<FComposableCameraModifierPropertyState> Properties;
@@ -183,10 +199,13 @@ public:
 
 	void BeginCameraTick(float DeltaTime);
 	void ApplyForNode(UComposableCameraCameraNodeBase* Node);
+	void ApplyForNodeIndex(FComposableCameraEvaluator& Evaluator, int32 RuntimeNodeIndex);
 	void EndCameraTick();
+	void ReapplyAfterNodeReset(FComposableCameraEvaluator& Evaluator);
 	void ReapplyAfterNodeReset();
 
 	bool HasBindings() const;
+	bool HasBindingsForNodeIndex(int32 RuntimeNodeIndex) const;
 
 	/** Read-only, on-demand view of live per-property bindings. */
 	void BuildDebugSnapshot(
@@ -207,6 +226,8 @@ private:
 
 	FComposableCameraModifierNodeState* FindNodeState(
 		UComposableCameraCameraNodeBase* Node);
+	FComposableCameraModifierNodeState* FindNodeStateByIndex(
+		int32 RuntimeNodeIndex);
 
 	void ReconcileNode(
 		FComposableCameraModifierNodeState& NodeState,

@@ -13,4 +13,9 @@ namespace UE::ComposableCamera::MeshEditor
 		const FResolvedSurfaceVisualization& Visualization, TConstArrayView<FComposableCameraMeshLayerDefinition> Layers);
 	bool LoadEditorPreview(const FComposableCameraMeshSurfaceEditorPreview& Saved,
 		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers, FResolvedSurfaceVisualization& Out);
+	bool HasVisualizationPatches(const FResolvedSurfaceVisualization& Visualization);
+	bool HasRenderableAuthoringCoverage(const FComposableCameraMeshSurfaceAuthoringData& Data,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers);
+	bool HasRenderableRuntimeCoverage(const FComposableCameraMeshSurfaceRuntimeData& Data,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers);
 }

@@ -30,12 +30,201 @@ namespace
 template struct ComposableCameraInitializer<FVector, ComposableCameraIndependentPositionalInertializer>;
 template struct ComposableCameraInitializer<FRotator, ComposableCameraRotationalInertializer>;
 
-void UComposableCameraInertializedTransition::OnBeginPlay_Implementation(float DeltaTime,
-                                                                         const FComposableCameraPose& CurrentSourcePose,
-                                                                         const FComposableCameraPose& CurrentTargetPose)
+namespace
 {
-	// Use the previous and current source poses from InitParams for velocity estimation.
-	// These are the Director's blended output poses from the previous and current frames.
+	float ComputeInertializedAutoBlendTime(
+		bool bAutoTransitionTime,
+		float MaxAcceleration,
+		float ConfiguredTransitionTime,
+		float InDeltaTime,
+		const FComposableCameraPose& LastSourceCameraPose,
+		const FComposableCameraPose& ThisSourceCameraPose,
+		const FComposableCameraPose& CurrentTargetPose)
+	{
+		if (!bAutoTransitionTime)
+		{
+			return ConfiguredTransitionTime;
+		}
+		if (MaxAcceleration <= UE_KINDA_SMALL_NUMBER)
+		{
+			return FMath::Max(ConfiguredTransitionTime, UE_KINDA_SMALL_NUMBER);
+		}
+
+		const FVector LastCameraLocation = LastSourceCameraPose.Position;
+		const FVector ThisCameraLocation = ThisSourceCameraPose.Position;
+		FVector InitialDirection = ThisCameraLocation - CurrentTargetPose.Position;
+		const FVector PreviousDirection = LastCameraLocation - CurrentTargetPose.Position;
+		const float InitialMagnitude = InitialDirection.Length();
+		InitialDirection.Normalize();
+		const float PreviousMagnitude = PreviousDirection.Dot(InitialDirection);
+		const float Velocity = (InDeltaTime > UE_KINDA_SMALL_NUMBER)
+			? ((InitialMagnitude - PreviousMagnitude) / InDeltaTime)
+			: 0.f;
+
+		float AutoBlendTime = 1.f;
+		const float VelocitySqTerm = 64.f * Velocity * Velocity;
+		float Discriminant = VelocitySqTerm + 80.f * MaxAcceleration * InitialMagnitude;
+		if (Discriminant >= 0.f)
+		{
+			AutoBlendTime = FMath::Max(AutoBlendTime, (8.f * Velocity + FMath::Sqrt(Discriminant)) / (2.f * MaxAcceleration));
+		}
+		Discriminant = VelocitySqTerm - 80.f * MaxAcceleration * InitialMagnitude;
+		if (Discriminant >= 0.f)
+		{
+			AutoBlendTime = FMath::Max(AutoBlendTime, (-8.f * Velocity + FMath::Sqrt(Discriminant)) / (2.f * MaxAcceleration));
+		}
+		return AutoBlendTime;
+	}
+}
+
+FComposableCameraInertializedTransitionEvaluator::FComposableCameraInertializedTransitionEvaluator(
+	const UComposableCameraInertializedTransition* InTemplate,
+	UObject* InContextOwner,
+	AComposableCameraPlayerCameraManager* InOwningPCM)
+	: FComposableCameraTransitionEvaluator(InTemplate, InContextOwner, InOwningPCM, UComposableCameraInertializedTransition::StaticClass())
+	, bAutoTransitionTime(InTemplate ? InTemplate->bAutoTransitionTime : false)
+	, MaxAcceleration(InTemplate ? InTemplate->MaxAcceleration : 100.f)
+	, AdditiveCurve(InTemplate ? InTemplate->AdditiveCurve.Get() : nullptr)
+	, AdditiveCurveWeight(InTemplate ? InTemplate->AdditiveCurveWeight : 0.5f)
+	, AdditiveCurveShape(InTemplate ? InTemplate->AdditiveCurveShape : 10.f)
+{
+}
+
+TSharedPtr<FComposableCameraTransitionEvaluator> FComposableCameraInertializedTransitionEvaluator::CloneEvaluator() const
+{
+	return MakeEvaluator<FComposableCameraInertializedTransitionEvaluator>(*this);
+}
+
+void FComposableCameraInertializedTransitionEvaluator::AddReferencedObjects(FReferenceCollector& Collector)
+{
+	FComposableCameraTransitionEvaluator::AddReferencedObjects(Collector);
+	Collector.AddReferencedObject(AdditiveCurve);
+}
+
+float FComposableCameraInertializedTransitionEvaluator::ComputeActualBlendTime(
+	float InDeltaTime,
+	const FComposableCameraPose& LastSourceCameraPose,
+	const FComposableCameraPose& ThisSourceCameraPose,
+	const FComposableCameraPose& CurrentTargetPose) const
+{
+	return ComputeInertializedAutoBlendTime(
+		bAutoTransitionTime,
+		MaxAcceleration,
+		TransitionTime,
+		InDeltaTime,
+		LastSourceCameraPose,
+		ThisSourceCameraPose,
+		CurrentTargetPose);
+}
+
+void FComposableCameraInertializedTransitionEvaluator::OnBeginPlay(
+	float /*DeltaTime*/,
+	const FComposableCameraPose& /*CurrentSourcePose*/,
+	const FComposableCameraPose& CurrentTargetPose)
+{
+	const FComposableCameraPose& LastSourceCameraPose = InitParams.PreviousSourcePose;
+	const FComposableCameraPose& ThisSourceCameraPose = InitParams.CurrentSourcePose;
+	const float InitDeltaTime = InitParams.DeltaTime;
+
+	TransitionTime = ComputeActualBlendTime(InitDeltaTime, LastSourceCameraPose, ThisSourceCameraPose, CurrentTargetPose);
+	RemainingTime = TransitionTime;
+
+	PositionalInertializer = ComposableCameraInitializer<FVector, ComposableCameraIndependentPositionalInertializer>{
+		LastSourceCameraPose, ThisSourceCameraPose, CurrentTargetPose, TransitionTime, InitDeltaTime
+	};
+	RotationalInertializer = ComposableCameraInitializer<FRotator, ComposableCameraRotationalInertializer>{
+		LastSourceCameraPose, ThisSourceCameraPose, CurrentTargetPose, TransitionTime, InitDeltaTime
+	};
+
+#if !UE_BUILD_SHIPPING
+	DebugPathOffsets.Reset(InertializedDebugSampleCount + 1);
+	for (int32 i = 0; i <= InertializedDebugSampleCount; ++i)
+	{
+		const float t = static_cast<float>(i) / static_cast<float>(InertializedDebugSampleCount);
+		const float BlendDuration = t * TransitionTime;
+		DebugPathOffsets.Add(PositionalInertializer.Evaluate(BlendDuration, FVector::ZeroVector));
+	}
+#endif
+}
+
+void FComposableCameraInertializedTransitionEvaluator::OnEvaluate(
+	float /*DeltaTime*/,
+	const FComposableCameraPose& CurrentSourcePose,
+	const FComposableCameraPose& CurrentTargetPose,
+	FComposableCameraPose& OutPose)
+{
+	const float BlendDuration = TransitionTime - RemainingTime;
+	const float BlendPct = (TransitionTime > UE_KINDA_SMALL_NUMBER)
+		? FMath::Clamp(BlendDuration / TransitionTime, 0.f, 1.f)
+		: 1.f;
+	Percentage = BlendPct;
+
+	BlendPosesByLockedRotationPathInto(CurrentSourcePose, CurrentTargetPose, BlendPct, OutPose);
+
+	if (AdditiveCurve)
+	{
+		OutPose.Position = PositionalInertializer.Evaluate(
+			BlendDuration, CurrentTargetPose.Position, BlendPct, AdditiveCurve, AdditiveCurveWeight, AdditiveCurveShape);
+		const FRotator BaseRotation = RotationalInertializer.Evaluate(
+			BlendDuration, GetInitialTargetRotation(), BlendPct, AdditiveCurve, AdditiveCurveWeight, AdditiveCurveShape);
+		OutPose.Rotation = ApplyLiveRotationOffsetsToBaseRotation(BaseRotation, BlendPct);
+	}
+	else
+	{
+		OutPose.Position = PositionalInertializer.Evaluate(BlendDuration, CurrentTargetPose.Position);
+		const FRotator BaseRotation = RotationalInertializer.Evaluate(BlendDuration, GetInitialTargetRotation());
+		OutPose.Rotation = ApplyLiveRotationOffsetsToBaseRotation(BaseRotation, BlendPct);
+	}
+}
+
+#if !UE_BUILD_SHIPPING
+void FComposableCameraInertializedTransitionEvaluator::DrawTransitionDebug(
+	FComposableCameraDebugDrawSink& Draw,
+	bool bViewerIsOutsideCamera) const
+{
+	if (CVarShowInertializedTransitionGizmo.GetValueOnGameThread() == 0
+		&& !FComposableCameraViewportDebug::ShouldShowAllTransitionGizmos()
+		&& !Draw.ShouldForceDrawAllTransitionGizmos())
+	{
+		return;
+	}
+
+	const FColor AccentColor = FComposableCameraViewportDebugColors::TransitionInertialized();
+	DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
+
+	if (DebugPathOffsets.Num() < 2)
+	{
+		return;
+	}
+
+	const FVector TgtPos = LastDebugTarget.Position;
+	FVector PrevPoint = DebugPathOffsets[0] + TgtPos;
+	for (int32 i = 1; i < DebugPathOffsets.Num(); ++i)
+	{
+		const FVector NextPoint = DebugPathOffsets[i] + TgtPos;
+		Draw.DrawLine(PrevPoint, NextPoint, AccentColor, /*Thickness=*/1.f, /*DepthPriority=*/SDPG_Foreground);
+		PrevPoint = NextPoint;
+	}
+}
+#endif
+
+TSharedPtr<FComposableCameraTransitionEvaluator> UComposableCameraInertializedTransition::BuildTransitionEvaluator(
+	UObject* ContextOwner,
+	AComposableCameraPlayerCameraManager* OwningPCM,
+	bool bCloneLegacyUObject) const
+{
+	if (!HasNativeTransitionEvaluator())
+	{
+		return Super::BuildTransitionEvaluator(ContextOwner, OwningPCM, bCloneLegacyUObject);
+	}
+	return FComposableCameraTransitionEvaluator::MakeEvaluator<FComposableCameraInertializedTransitionEvaluator>(
+		this, ContextOwner, OwningPCM);
+}
+
+void UComposableCameraInertializedTransition::OnBeginPlay_Implementation(float DeltaTime,
+	const FComposableCameraPose& CurrentSourcePose,
+	const FComposableCameraPose& CurrentTargetPose)
+{
 	const FComposableCameraPose& LastSourceCameraPose = InitParams.PreviousSourcePose;
 	const FComposableCameraPose& ThisSourceCameraPose = InitParams.CurrentSourcePose;
 	const float InitDeltaTime = InitParams.DeltaTime;
@@ -43,120 +232,77 @@ void UComposableCameraInertializedTransition::OnBeginPlay_Implementation(float D
 	TransitionTime = GetActualBlendTime(InitDeltaTime, LastSourceCameraPose, ThisSourceCameraPose, CurrentTargetPose);
 	RemainingTime = TransitionTime;
 
-	PositionalInertializer = ComposableCameraInitializer<FVector, ComposableCameraIndependentPositionalInertializer>{ LastSourceCameraPose, ThisSourceCameraPose, CurrentTargetPose, TransitionTime, InitDeltaTime };
-	RotationalInertializer = ComposableCameraInitializer<FRotator, ComposableCameraRotationalInertializer>{ LastSourceCameraPose, ThisSourceCameraPose, CurrentTargetPose, TransitionTime, InitDeltaTime };
+	PositionalInertializer = ComposableCameraInitializer<FVector, ComposableCameraIndependentPositionalInertializer>{
+		LastSourceCameraPose, ThisSourceCameraPose, CurrentTargetPose, TransitionTime, InitDeltaTime
+	};
+	RotationalInertializer = ComposableCameraInitializer<FRotator, ComposableCameraRotationalInertializer>{
+		LastSourceCameraPose, ThisSourceCameraPose, CurrentTargetPose, TransitionTime, InitDeltaTime
+	};
 
 #if !UE_BUILD_SHIPPING
-	// Pre-sample the positional polynomial into target-independent offsets.
-	// The runtime formula `Evaluate(blendDuration, Target) = Poly(blendDuration) + Target`
-	// means passing a zero Target recovers the pure polynomial offset; adding
-	// the live target position at draw time reproduces the real camera path.
-	// Sampling now (once) keeps the draw path O(NumSamples) line writes per
-	// frame with zero math. Critical because the hot-path gizmo walker
-	// visits every active transition every tick.
 	DebugPathOffsets.Reset();
 	DebugPathOffsets.Reserve(InertializedDebugSampleCount + 1);
 	for (int32 i = 0; i <= InertializedDebugSampleCount; ++i)
 	{
 		const float t = static_cast<float>(i) / static_cast<float>(InertializedDebugSampleCount);
 		const float BlendDuration = t * TransitionTime;
-		// Direct copy of OnEvaluate's `AdditiveCurve ? ... : PositionalInertializer.Evaluate(bd, target)`
-		// path for the no-curve branch. For the curve-driven branch the
-		// exact path is only defined at evaluation time (depends on target
-		// at that tick), so we deliberately show the non-additive baseline
-		// curve. Users who care about the additive shape read the debug
-		// panel instead.
 		DebugPathOffsets.Add(PositionalInertializer.Evaluate(BlendDuration, FVector::ZeroVector));
 	}
 #endif
 }
 
 FComposableCameraPose UComposableCameraInertializedTransition::OnEvaluate_Implementation(float DeltaTime,
-                                                                                         const FComposableCameraPose& CurrentSourcePose,
-                                                                                         const FComposableCameraPose& CurrentTargetPose)
+	const FComposableCameraPose& CurrentSourcePose,
+	const FComposableCameraPose& CurrentTargetPose)
 {
 	const float BlendDuration = TransitionTime - RemainingTime;
-	const float BlendPct = (TransitionTime > UE_KINDA_SMALL_NUMBER) ? (BlendDuration / TransitionTime) : 1.f;
+	const float BlendPct = (TransitionTime > UE_KINDA_SMALL_NUMBER) ? FMath::Clamp(BlendDuration / TransitionTime, 0.f, 1.f) : 1.f;
 	Percentage = BlendPct;
 
-	// Blend ALL pose fields (FOV, physical camera, projection, etc.) using the shared rule.
-	// Position/Rotation are then overwritten below with inertialized values; rotation still
-	// receives the base transition's live endpoint offsets so control input cannot re-path it.
-	FComposableCameraPose OutPose = BlendPosesByLockedRotationPath(
-		CurrentSourcePose,
-		CurrentTargetPose,
-		BlendPct);
-
+	FComposableCameraPose OutPose = BlendPosesByLockedRotationPath(CurrentSourcePose, CurrentTargetPose, BlendPct);
 	if (AdditiveCurve)
 	{
 		OutPose.Position = PositionalInertializer.Evaluate(BlendDuration, CurrentTargetPose.Position, BlendPct, AdditiveCurve, AdditiveCurveWeight, AdditiveCurveShape);
-		const FRotator BaseRotation = RotationalInertializer.Evaluate(
-			BlendDuration,
-			GetInitialTargetRotation(),
-			BlendPct,
-			AdditiveCurve,
-			AdditiveCurveWeight,
-			AdditiveCurveShape);
+		const FRotator BaseRotation = RotationalInertializer.Evaluate(BlendDuration, GetInitialTargetRotation(), BlendPct, AdditiveCurve, AdditiveCurveWeight, AdditiveCurveShape);
 		OutPose.Rotation = ApplyLiveRotationOffsetsToBaseRotation(BaseRotation, BlendPct);
 	}
 	else
 	{
 		OutPose.Position = PositionalInertializer.Evaluate(BlendDuration, CurrentTargetPose.Position);
-		const FRotator BaseRotation = RotationalInertializer.Evaluate(
-			BlendDuration,
-			GetInitialTargetRotation());
+		const FRotator BaseRotation = RotationalInertializer.Evaluate(BlendDuration, GetInitialTargetRotation());
 		OutPose.Rotation = ApplyLiveRotationOffsetsToBaseRotation(BaseRotation, BlendPct);
 	}
-
 	return OutPose;
 }
 
-float UComposableCameraInertializedTransition::GetActualBlendTime(float InDeltaTime,
-                                                                  const FComposableCameraPose& LastSourceCameraPose,
-                                                                  const FComposableCameraPose& ThisSourceCameraPose,
-                                                                  const FComposableCameraPose& CurrentTargetPose)
+void UComposableCameraInertializedTransition::CopyRuntimeStateTo(UComposableCameraTransitionBase* Target) const
 {
-	if (bAutoTransitionTime)
+	Super::CopyRuntimeStateTo(Target);
+	auto* TypedTarget = Cast<UComposableCameraInertializedTransition>(Target);
+	if (!TypedTarget)
 	{
-		if (MaxAcceleration <= UE_KINDA_SMALL_NUMBER)
-		{
-			return FMath::Max(TransitionTime, UE_KINDA_SMALL_NUMBER);
-		}
-
-		auto [Velocity, Length] = [&]() -> auto
-		{
-			const FVector LastCameraLocation = LastSourceCameraPose.Position;
-			const FVector ThisCameraLocation = ThisSourceCameraPose.Position;
-			FVector InitialDirection = ThisCameraLocation - CurrentTargetPose.Position;
-			const FVector PreviousDirection = LastCameraLocation - CurrentTargetPose.Position;
-			const float InitialMagnitude = InitialDirection.Length();
-			InitialDirection.Normalize();
-			const float PreviousMagnitude = PreviousDirection.Dot(InitialDirection);
-			const float InitialVelocity = (InDeltaTime > UE_KINDA_SMALL_NUMBER)
-				? ((InitialMagnitude - PreviousMagnitude) / InDeltaTime)
-				: 0.f;
-			return std::pair{ InitialVelocity, InitialMagnitude };
-		}();
-
-		float AutoBlendTime = 1.f;
-		const float VelocitySqTerm = 64.f * Velocity * Velocity;
-		float Discriminant = VelocitySqTerm + 80.f * MaxAcceleration * Length;
-		if (Discriminant >= 0.f)
-		{
-			AutoBlendTime = FMath::Max(AutoBlendTime, (8.f * Velocity + FMath::Sqrt(Discriminant)) / (2.f * MaxAcceleration));
-		}
-		Discriminant = VelocitySqTerm - 80.f * MaxAcceleration * Length;
-		if (Discriminant >= 0.f)
-		{
-			AutoBlendTime = FMath::Max(AutoBlendTime, (-8.f * Velocity + FMath::Sqrt(Discriminant)) / (2.f * MaxAcceleration));
-		}
-
-		return AutoBlendTime;
+		return;
 	}
-	else
-	{
-		return TransitionTime;
-	}
+	TypedTarget->RotationalInertializer = RotationalInertializer;
+	TypedTarget->PositionalInertializer = PositionalInertializer;
+#if !UE_BUILD_SHIPPING
+	TypedTarget->DebugPathOffsets = DebugPathOffsets;
+#endif
+}
+
+float UComposableCameraInertializedTransition::GetActualBlendTime(float InDeltaTime,
+	const FComposableCameraPose& LastSourceCameraPose,
+	const FComposableCameraPose& ThisSourceCameraPose,
+	const FComposableCameraPose& CurrentTargetPose)
+{
+	return ComputeInertializedAutoBlendTime(
+		bAutoTransitionTime,
+		MaxAcceleration,
+		TransitionTime,
+		InDeltaTime,
+		LastSourceCameraPose,
+		ThisSourceCameraPose,
+		CurrentTargetPose);
 }
 
 #if !UE_BUILD_SHIPPING
@@ -166,24 +312,14 @@ void UComposableCameraInertializedTransition::DrawTransitionDebug(FComposableCam
 		&& !FComposableCameraViewportDebug::ShouldShowAllTransitionGizmos()
 		&& !Draw.ShouldForceDrawAllTransitionGizmos()) { return; }
 
-	// Hot pink. Strongly distinct accent because inertialization's overshoot
-	// is the most visually interesting thing the debug draw reveals.
 	const FColor AccentColor = FComposableCameraViewportDebugColors::TransitionInertialized();
-
 	DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
 
-	// DebugPathOffsets is populated by OnBeginPlay; if for some reason it
-	// is empty (pre-OnBeginPlay frame, or a sub-transition hasn't been
-	// initialized yet), skip the polyline rather than drawing garbage.
 	if (DebugPathOffsets.Num() < 2)
 	{
 		return;
 	}
 
-	// Reconstitute the world-space path by adding this frame's target
-	// position to every cached offset. A moving target during the blend
-	// still produces a visually consistent path because offsets are
-	// target-relative by construction.
 	const FVector TgtPos = LastDebugTarget.Position;
 	FVector PrevPoint = DebugPathOffsets[0] + TgtPos;
 	for (int32 i = 1; i < DebugPathOffsets.Num(); ++i)

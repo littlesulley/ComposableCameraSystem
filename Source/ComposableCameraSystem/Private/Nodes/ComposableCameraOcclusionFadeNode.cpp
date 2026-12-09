@@ -13,16 +13,25 @@
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
-#include "Materials/MaterialInterface.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialInterface.h"
 #include "UObject/GCObject.h"
 #include "UObject/UObjectGlobals.h"
 
+#include <atomic>
+
 namespace
 {
+	static uint64 AllocateOcclusionFadeOwnerToken()
+	{
+		static std::atomic<uint64> GNextOwnerToken{ 1 };
+		return GNextOwnerToken.fetch_add(1, std::memory_order_relaxed);
+	}
+
 	struct FComposableCameraFadeSlotOwner
 	{
-		TWeakObjectPtr<UComposableCameraOcclusionFadeNode> Node;
+		uint64 OwnerToken = 0;
+		TWeakObjectPtr<const UObject> GCAnchor;
 		TObjectPtr<UMaterialInterface> Material;
 	};
 
@@ -35,10 +44,9 @@ namespace
 	};
 
 	/** One original per component slot, regardless of acquisition/release order.
-	 *  Nodes/components stay weak; material references are explicitly GC-traced.
-	 *  Registry/owner growth is limited to first acquisition of a component/owner,
-	 *  matching the existing first-hit MID allocation. Stable membership does not
-	 *  enter this registry. No frame callbacks or per-frame registry buffers. */
+	 *  Supports both Arena-allocated FOcclusionFadeNodeEvaluator (via monotonic
+	 *  OwnerToken + explicit RegisterOwner/UnregisterOwner) and standalone
+	 *  UComposableCameraOcclusionFadeNode (with PostGarbageCollect fallback via GCAnchor). */
 	class FComposableCameraFadeMaterialOwnership final : public FGCObject
 	{
 	public:
@@ -61,6 +69,40 @@ namespace
 		{
 			static FComposableCameraFadeMaterialOwnership Instance;
 			return Instance;
+		}
+
+		void RegisterOwner(uint64 OwnerToken)
+		{
+			if (OwnerToken != 0)
+			{
+				LiveOwnerTokens.Add(OwnerToken);
+			}
+		}
+
+		void UnregisterOwner(uint64 OwnerToken)
+		{
+			if (OwnerToken == 0)
+			{
+				return;
+			}
+			LiveOwnerTokens.Remove(OwnerToken);
+			if (!IsGarbageCollecting())
+			{
+				PruneInvalidOwners();
+			}
+		}
+
+		bool IsOwnerAlive(const FComposableCameraFadeSlotOwner& Owner) const
+		{
+			if (Owner.OwnerToken == 0 || !LiveOwnerTokens.Contains(Owner.OwnerToken))
+			{
+				return false;
+			}
+			if (Owner.GCAnchor.IsExplicitlyNull())
+			{
+				return true;
+			}
+			return Owner.GCAnchor.IsValid();
 		}
 
 		void PruneInvalidOwners()
@@ -97,11 +139,11 @@ namespace
 						Slot.bOwnsInstalledMaterial = false;
 					}
 
-					const bool bTopOwnerDied = !Slot.Owners.Last().Node.IsValid();
+					const bool bTopOwnerDied = !IsOwnerAlive(Slot.Owners.Last());
 					Slot.Owners.RemoveAll(
-						[](const FComposableCameraFadeSlotOwner& Owner)
+						[this](const FComposableCameraFadeSlotOwner& Owner)
 						{
-							return !Owner.Node.IsValid();
+							return !IsOwnerAlive(Owner);
 						});
 
 					if (bTopOwnerDied && Slot.bOwnsInstalledMaterial && bValidSlot)
@@ -132,9 +174,14 @@ namespace
 			}
 		}
 
-		UMaterialInterface* Acquire(UComposableCameraOcclusionFadeNode* Node,
-			UPrimitiveComponent* Component, int32 SlotIndex, UMaterialInterface* SourceMaterial)
+		UMaterialInterface* Acquire(
+			uint64 OwnerToken,
+			const UObject* GCAnchor,
+			UPrimitiveComponent* Component,
+			int32 SlotIndex,
+			UMaterialInterface* SourceMaterial)
 		{
+			RegisterOwner(OwnerToken);
 			if (!IsGarbageCollecting())
 			{
 				PruneInvalidOwners();
@@ -149,10 +196,6 @@ namespace
 			if (Slot.Owners.IsEmpty() || !Slot.bOwnsInstalledMaterial
 				|| CurrentMaterial != Slot.InstalledMaterial)
 			{
-				// An external material write starts a new baseline. A new explicit
-				// acquisition may fade it. Earlier owners lost their claim and must
-				// never be resurrected when the new owner releases; their remaining
-				// node-local records will release harmlessly as no-ops.
 				Slot.Owners.Reset();
 				Slot.OriginalMaterial = CurrentMaterial;
 				Slot.InstalledMaterial = nullptr;
@@ -162,8 +205,6 @@ namespace
 			UMaterialInstanceDynamic* Override = Component->CreateDynamicMaterialInstance(SlotIndex, SourceMaterial);
 			if (!Override)
 			{
-				// A failed MID creation must not leave the source material written
-				// by CreateDynamicMaterialInstance or retain an ownerless GC root.
 				if (Component->GetMaterial(SlotIndex) == SourceMaterial)
 				{
 					Component->SetMaterial(SlotIndex, CurrentMaterial);
@@ -181,15 +222,18 @@ namespace
 			}
 
 			FComposableCameraFadeSlotOwner& Owner = Slot.Owners.AddDefaulted_GetRef();
-			Owner.Node = Node;
+			Owner.OwnerToken = OwnerToken;
+			Owner.GCAnchor = GCAnchor;
 			Owner.Material = Override;
 			Slot.InstalledMaterial = Override;
 			Slot.bOwnsInstalledMaterial = true;
 			return Override;
 		}
 
-		void Release(UComposableCameraOcclusionFadeNode* Node,
-			const TWeakObjectPtr<UPrimitiveComponent>& Component, int32 SlotIndex)
+		void Release(
+			uint64 OwnerToken,
+			const TWeakObjectPtr<UPrimitiveComponent>& Component,
+			int32 SlotIndex)
 		{
 			if (!IsGarbageCollecting())
 			{
@@ -201,9 +245,8 @@ namespace
 				return;
 			}
 			FComposableCameraFadeSlotOwnership& Slot = (*Slots)[SlotIndex];
-			const TWeakObjectPtr<UComposableCameraOcclusionFadeNode> OwnerKey(Node);
 			const int32 OwnerIndex = Slot.Owners.IndexOfByPredicate(
-				[&OwnerKey](const FComposableCameraFadeSlotOwner& Owner) { return Owner.Node == OwnerKey; });
+				[OwnerToken](const FComposableCameraFadeSlotOwner& Owner) { return Owner.OwnerToken == OwnerToken; });
 			if (OwnerIndex == INDEX_NONE)
 			{
 				return;
@@ -213,8 +256,6 @@ namespace
 			const bool bValidSlot = Primitive && SlotIndex < Primitive->GetNumMaterials();
 			if (!bValidSlot || Primitive->GetMaterial(SlotIndex) != Slot.InstalledMaterial)
 			{
-				// Once another system replaces our material, no surviving owner
-				// may write during release. A later acquisition can reclaim it.
 				Slot.bOwnsInstalledMaterial = false;
 			}
 
@@ -265,8 +306,33 @@ namespace
 
 	private:
 		TMap<TWeakObjectPtr<UPrimitiveComponent>, TArray<FComposableCameraFadeSlotOwnership>> Components;
+		TSet<uint64> LiveOwnerTokens;
 		FDelegateHandle PostGCHandle;
 	};
+
+	/** Queries an already-installed MID on `Component` so a camera transition inherits active fade alpha instead of snapping opaque. */
+	static float SampleExistingFadeAlphaBeforeAcquire(UPrimitiveComponent* Component, FName FadeParam)
+	{
+		if (!Component || FadeParam.IsNone())
+		{
+			return 0.f;
+		}
+		float SeedAlpha = 0.f;
+		const int32 NumSlots = Component->GetNumMaterials();
+		const FMaterialParameterInfo ParamInfo(FadeParam);
+		for (int32 SlotIdx = 0; SlotIdx < NumSlots; ++SlotIdx)
+		{
+			if (const UMaterialInstanceDynamic* PreExistingMID = Cast<UMaterialInstanceDynamic>(Component->GetMaterial(SlotIdx)))
+			{
+				float ExistingVal = 0.f;
+				if (PreExistingMID->GetScalarParameterValue(ParamInfo, ExistingVal) && FMath::IsFinite(ExistingVal))
+				{
+					SeedAlpha = FMath::Max(SeedAlpha, FMath::Clamp(ExistingVal, 0.f, 1.f));
+				}
+			}
+		}
+		return SeedAlpha;
+	}
 }
 
 #if !UE_BUILD_SHIPPING
@@ -276,7 +342,6 @@ namespace
 
 namespace
 {
-	// Per-node opt-in toggle. Gated by master `CCS.Debug.Viewport`.
 	static TAutoConsoleVariable<int32> CVarShowOcclusionFadeGizmo(
 		TEXT("CCS.Debug.Viewport.OcclusionFade"),
 		0,
@@ -286,20 +351,19 @@ namespace
 }
 #endif
 
+UComposableCameraOcclusionFadeNode::UComposableCameraOcclusionFadeNode()
+	: StandaloneFadeOwnerToken(AllocateOcclusionFadeOwnerToken())
+{
+	PaletteCategory = TEXT("Collision & Occlusion");
+}
+
 void UComposableCameraOcclusionFadeNode::OnInitialize_Implementation()
 {
 	Super::OnInitialize_Implementation();
 
-	// Clear anything left over from a previous activation. A re-used node
-	// UObject could still hold records to destroyed components, and we want
-	// every activation to start from a clean slate.
 	OnEvaluationStopped();
-	// Register the GC referencer during initialization, outside node evaluation.
-	(void)FComposableCameraFadeMaterialOwnership::Get();
+	FComposableCameraFadeMaterialOwnership::Get().RegisterOwner(StandaloneFadeOwnerToken);
 
-	// One-shot misconfiguration warning: a node without an OcclusionMaterial
-	// silently does nothing at runtime; make the root cause visible to the
-	// asset author instead of leaving them chasing "why isn't anything fading".
 	if (!OcclusionMaterial)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
@@ -321,12 +385,22 @@ void UComposableCameraOcclusionFadeNode::OnEvaluationStopped()
 	Super::OnEvaluationStopped();
 }
 
-void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
-	float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
+void UComposableCameraOcclusionFadeNode::OnTeardown()
 {
-	// World resolves through UComposableCameraCameraNodeBase::GetWorld(), which
-	// checks OwningEvaluator, OwningCamera, and OwningPlayerCameraManager (working
-	// both with and without an Actor wrapper or PCM).
+	OnEvaluationStopped();
+	FComposableCameraFadeMaterialOwnership::Get().UnregisterOwner(StandaloneFadeOwnerToken);
+	Super::OnTeardown();
+}
+
+void UComposableCameraOcclusionFadeNode::BeginDestroy()
+{
+	FComposableCameraFadeMaterialOwnership::Get().UnregisterOwner(StandaloneFadeOwnerToken);
+	Super::BeginDestroy();
+}
+
+void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
+	float DeltaTime, const FComposableCameraPose& /*CurrentCameraPose*/, FComposableCameraPose& OutCameraPose)
+{
 	UWorld* World = GetWorld();
 	if (!World || !IsValid(OcclusionMaterial))
 	{
@@ -336,28 +410,20 @@ void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 	if (AppliedOcclusionMaterial != OcclusionMaterial)
 	{
 		OnEvaluationStopped();
+		FComposableCameraFadeMaterialOwnership::Get().RegisterOwner(StandaloneFadeOwnerToken);
 		AppliedOcclusionMaterial = OcclusionMaterial;
 	}
 
-	// -- This is a position-agnostic node; OutCameraPose is passed through
-	// untouched. Read camera position from the upstream pose. --
 	const FVector CameraPos = OutCameraPose.Position;
 	LastCameraPosition = CameraPos;
 
-	FVector TargetPos = CameraPos;  // fallback if target resolve fails
+	FVector TargetPos = CameraPos;
 	const bool bHasTarget = ResolveTargetPoint(TargetPos);
 	LastResolvedTargetPoint = TargetPos;
 
-	// -- Gather this frame's desired-to-fade set from both detection paths.
-	// DesiredFadedScratch is a member-scoped TSet. Reset on entry clears
-	// any leftover from a (defensive: shouldn't happen) prior abnormal
-	// exit, then Reserve to the empirical >=6 steady-state size so the
-	// internal bucket array sits at full capacity from frame two onward.
-	// Reset (NOT Empty) keeps the existing allocation. --
 	DesiredFadedScratch.Reset();
 	DesiredFadedScratch.Reserve(16);
 
-	// Scenario A: consume last frame's sweep and submit a fresh one.
 	if (bFadeOccluders && bHasTarget)
 	{
 		ConsumePendingSweep(World, DesiredFadedScratch);
@@ -365,20 +431,14 @@ void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 	}
 	else
 	{
-		// Detection disabled or target missing. Drop any in-flight sweep
-		// handle so we don't consume a stale result on the next enabled frame.
 		PendingSweepHandle = FTraceHandle{};
 	}
 
-	// Scenario B: synchronous overlap at the camera position.
 	if (bFadeNearbyActors)
 	{
 		RunProximityQuery(World, CameraPos, DesiredFadedScratch);
 	}
 
-	// -- Delta against AppliedMaterialOverrides: restore (or fade out) components that left
-	// the set, then apply (and fade in) components in the set. Iterate backwards
-	// because RestoreAndRemoveOverrideAt does a RemoveAtSwap. --
 	const bool bUseSmoothScalarFade = !FadeParameterName.IsNone();
 	const float SafeDeltaTime = FMath::Max(0.f, DeltaTime);
 
@@ -447,32 +507,17 @@ void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 		}
 	}
 
-	// -- End-of-tick clear. See lifetime contract on DesiredFadedScratch.
-	// Raw UPrimitiveComponent* entries must NOT live across a GC sweep;
-	// Reset() drops them while keeping the bucket-array allocation hot
-	// for the next tick.
 	DesiredFadedScratch.Reset();
 }
 
 bool UComposableCameraOcclusionFadeNode::ResolveTargetPoint(FVector& OutTargetPoint) const
 {
-	// Shared target-info resolution keeps bone / offset fallback semantics
-	// consistent with other camera nodes. Three cases:
-	//   1. Bone mode + valid bone   -> socket location only, no Z offset.
-	//   2. Bone mode + invalid bone ->fall back to ActorLocation + Z offset.
-	//   3. Actor mode->ActorLocation + Z offset.
-	// The struct's Offset is set to ZeroVector and the legacy Z offset is
-	// added by THIS call site only when ResolveWorldPoint reports it did
-	// NOT use the bone path (OutUsedBone == false). This preserves the
-	// original "Z offset applies only on the actor branch" semantic exactly.
 	FComposableCameraTargetInfo Info;
-	// Explicit `.Get()` makes the TObjectPtr -> AActor* -> TSoftObjectPtr
-	// conversion chain unambiguous.
-	Info.Actor               = ComposableCameraSystem::ResolveActorInput(
+	Info.Actor = ComposableCameraSystem::ResolveActorInput(
 		PivotActorSource, PivotActor.Get(), GetOwningPlayerCameraManager(), this);
-	Info.bUseBoneAsPivot     = bUseBoneForDetection;
-	Info.BoneName            = BoneName;
-	Info.Offset              = FVector::ZeroVector;
+	Info.bUseBoneAsPivot = bUseBoneForDetection;
+	Info.BoneName = BoneName;
+	Info.Offset = FVector::ZeroVector;
 	Info.bOffsetInLocalSpace = false;
 
 	bool bUsedBone = false;
@@ -499,8 +544,6 @@ void UComposableCameraOcclusionFadeNode::ConsumePendingSweep(
 	FTraceDatum Datum;
 	if (!World->QueryTraceData(PendingSweepHandle, Datum))
 	{
-		// Result not ready yet. Single-frame stall. We'll pick it up next
-		// tick. Don't invalidate the handle.
 		return;
 	}
 
@@ -526,9 +569,6 @@ void UComposableCameraOcclusionFadeNode::SubmitOcclusionSweep(
 	Params.TraceTag = OcclusionTraceTag;
 	Params.OwnerTag = OcclusionTraceOwnerTag;
 
-	// Auto-ignore the PivotActor. The sweep terminates at its location, and
-	// if we didn't ignore it, the target itself would light up as the first
-	// "occluder" every frame.
 	AActor* EffectivePivotActor = ComposableCameraSystem::ResolveActorInput(
 		PivotActorSource, PivotActor.Get(), GetOwningPlayerCameraManager(), this);
 	if (EffectivePivotActor)
@@ -563,22 +603,11 @@ void UComposableCameraOcclusionFadeNode::SubmitOcclusionSweep(
 void UComposableCameraOcclusionFadeNode::RunProximityQuery(
 	UWorld* World, const FVector& CameraPos, TSet<UPrimitiveComponent*>& OutFadableComponents)
 {
-	// Default to APawn when the class is unset. Matches the common
-	// "characters and NPCs" intent without requiring configuration.
 	const UClass* EffectiveClass = ProximityActorClass ? *ProximityActorClass : APawn::StaticClass();
 
-	// Member-scoped scratch. Reset (not Empty) keeps the array allocation
-	// hot across ticks. OverlapMultiByObjectType appends to OutOverlaps so
-	// we must clear before the call. FOverlapResult uses TWeakObjectPtr
-	// internally->GC-safe even if entries linger transiently.
 	ProximityOverlapsScratch.Reset();
 	const FCollisionShape Shape = FCollisionShape::MakeSphere(FMath::Max(ProximityRadius, 0.f));
 
-	// Use an object-type query on ECC_Pawn. That's what Pawn-derived actors
-	// register on in stock project settings, and it's the cheapest way to
-	// avoid paging in every static prop near the camera. Non-pawn proximity
-	// targets are rare; if ever needed, widen the query to an additional
-	// channel and filter by class below.
 	FCollisionObjectQueryParams ObjParams = EffectiveClass->IsChildOf(APawn::StaticClass())
 		? FCollisionObjectQueryParams(ECC_Pawn)
 		: FCollisionObjectQueryParams(FCollisionObjectQueryParams::AllObjects);
@@ -619,19 +648,11 @@ bool UComposableCameraOcclusionFadeNode::PassesFadeFilters(
 		return false;
 	}
 
-	// Mesh-type gates (per-switch).
 	const bool bIsSkeletal = Component->IsA<USkeletalMeshComponent>();
-	const bool bIsStatic   = Component->IsA<UStaticMeshComponent>();
+	const bool bIsStatic = Component->IsA<UStaticMeshComponent>();
 	if (bIsSkeletal && !bAffectSkeletalMeshes) { return false; }
-	if (bIsStatic   && !bAffectStaticMeshes)   { return false; }
-	if (!bIsSkeletal && !bIsStatic)
-	{
-		// Other primitive kinds (instanced, geometry collection) pass through
-		// both toggles. There's no separate switch today. If a project wants
-		// to gate those, split the switches when the need actually appears.
-	}
+	if (bIsStatic && !bAffectStaticMeshes) { return false; }
 
-	// Component-tag filter. Sweep-only, proximity skips it.
 	if (bApplyOccluderTagFilter && !OccluderComponentTag.IsNone())
 	{
 		if (!Component->ComponentHasTag(OccluderComponentTag))
@@ -648,10 +669,6 @@ void UComposableCameraOcclusionFadeNode::CollectFadableComponentsOnActor(
 {
 	if (!Actor) { return; }
 
-	// TInlineAllocator<8> stores the first 8 elements inline on the stack.
-	// Most pawns carry a handful of mesh components, so the heap is never
-	// touched in the common case. AActor::GetComponents<T> accepts an
-	// allocator-templated TArray since UE 4.18.
 	TArray<UPrimitiveComponent*, TInlineAllocator<8>> PrimComps;
 	Actor->GetComponents<UPrimitiveComponent>(PrimComps);
 	for (UPrimitiveComponent* Comp : PrimComps)
@@ -670,7 +687,6 @@ void UComposableCameraOcclusionFadeNode::ApplyOcclusionMaterial(UPrimitiveCompon
 		return;
 	}
 
-	// Skip if this component is already recorded.
 	for (const FComposableCameraOcclusionMaterialOverride& Existing : AppliedMaterialOverrides)
 	{
 		if (Existing.Component.Get() == Component)
@@ -679,9 +695,13 @@ void UComposableCameraOcclusionFadeNode::ApplyOcclusionMaterial(UPrimitiveCompon
 		}
 	}
 
+	const float SeededFadeAlpha = FadeParameterName.IsNone()
+		? 1.f
+		: SampleExistingFadeAlphaBeforeAcquire(Component, FadeParameterName);
+
 	FComposableCameraOcclusionMaterialOverride Record;
 	Record.Component = Component;
-	Record.CurrentFadeAlpha = FadeParameterName.IsNone() ? 1.f : 0.f;
+	Record.CurrentFadeAlpha = SeededFadeAlpha;
 	Record.bFadingOut = false;
 
 	const int32 NumSlots = Component->GetNumMaterials();
@@ -689,15 +709,13 @@ void UComposableCameraOcclusionFadeNode::ApplyOcclusionMaterial(UPrimitiveCompon
 
 	for (int32 SlotIdx = 0; SlotIdx < NumSlots; ++SlotIdx)
 	{
-		// Explicit owner identity also covers an OcclusionMaterial that is
-		// already a MID: UE returns that shared MID rather than creating one.
 		UMaterialInterface* Acquired = FComposableCameraFadeMaterialOwnership::Get().Acquire(
-			this, Component, SlotIdx, OcclusionMaterial);
+			StandaloneFadeOwnerToken, this, Component, SlotIdx, OcclusionMaterial);
 		if (!FadeParameterName.IsNone())
 		{
 			if (UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(Acquired))
 			{
-				MID->SetScalarParameterValue(FadeParameterName, 0.f);
+				MID->SetScalarParameterValue(FadeParameterName, SeededFadeAlpha);
 			}
 		}
 		Record.OverrideMaterials.Add(Acquired);
@@ -716,9 +734,7 @@ void UComposableCameraOcclusionFadeNode::RestoreAndRemoveOverrideAt(int32 Index)
 	FComposableCameraOcclusionMaterialOverride& Record = AppliedMaterialOverrides[Index];
 	for (int32 SlotIdx = 0; SlotIdx < Record.OverrideMaterials.Num(); ++SlotIdx)
 	{
-		// Release by weak identity even after component destruction. This also
-		// drops the registry's strong material references for dead primitives.
-		FComposableCameraFadeMaterialOwnership::Get().Release(this, Record.Component, SlotIdx);
+		FComposableCameraFadeMaterialOwnership::Get().Release(StandaloneFadeOwnerToken, Record.Component, SlotIdx);
 	}
 
 	AppliedMaterialOverrides.RemoveAtSwap(Index, EAllowShrinking::No);
@@ -738,7 +754,7 @@ void UComposableCameraOcclusionFadeNode::GetPinDeclarations_Implementation(
 	// Input: pivot actor source.
 	{
 		FComposableCameraNodePinDeclaration Pin;
-		Pin.PinName = "PivotActorSource";
+		Pin.PinName = TEXT("PivotActorSource");
 		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_PivotActorSource", "Pivot Actor Source");
 		Pin.Direction = EComposableCameraPinDirection::Input;
 		Pin.PinType = EComposableCameraPinType::Enum;
@@ -751,10 +767,10 @@ void UComposableCameraOcclusionFadeNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 
-	// Input: pivot actor (the line-of-sight target and proximity centre).
+	// Input: pivot actor.
 	{
 		FComposableCameraNodePinDeclaration Pin;
-		Pin.PinName = "PivotActor";
+		Pin.PinName = TEXT("PivotActor");
 		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_PivotActor", "Pivot Actor");
 		Pin.Direction = EComposableCameraPinDirection::Input;
 		Pin.PinType = EComposableCameraPinType::Actor;
@@ -765,10 +781,55 @@ void UComposableCameraOcclusionFadeNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 
-	// Input: occlusion material (often driven by a game-logic source).
+	// Input: PivotZOffset.
 	{
 		FComposableCameraNodePinDeclaration Pin;
-		Pin.PinName = "OcclusionMaterial";
+		Pin.PinName = TEXT("PivotZOffset");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_PivotZOffset", "Pivot Z Offset");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Float;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = FString::SanitizeFloat(PivotZOffset);
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_PivotZOffset_Tip",
+			"World-Z offset added on top of the actor location when bUseBoneForDetection is false.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: bUseBoneForDetection.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("bUseBoneForDetection");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_UseBone", "Use Bone For Detection");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Bool;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = bUseBoneForDetection ? TEXT("true") : TEXT("false");
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_UseBone_Tip",
+			"When true, the target point is sampled at BoneName on PivotActor's skeletal mesh.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: BoneName.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("BoneName");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_BoneName", "Bone Name");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Name;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = BoneName.ToString();
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_BoneName_Tip",
+			"Bone / socket name sampled on PivotActor's skeletal mesh when bUseBoneForDetection is true.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: occlusion material.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("OcclusionMaterial");
 		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_Material", "Occlusion Material");
 		Pin.Direction = EComposableCameraPinDirection::Input;
 		Pin.PinType = EComposableCameraPinType::Object;
@@ -779,10 +840,116 @@ void UComposableCameraOcclusionFadeNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 
-	// Input: sphere radius for the sweep (often tuned live by gameplay).
+	// Input: FadeParameterName.
 	{
 		FComposableCameraNodePinDeclaration Pin;
-		Pin.PinName = "OcclusionSphereRadius";
+		Pin.PinName = TEXT("FadeParameterName");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeParam", "Fade Parameter Name");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Name;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = FadeParameterName.ToString();
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeParam_Tip",
+			"Optional scalar parameter name on OcclusionMaterial MIDs driven smoothly 0 -> 1 on fade-in and 1 -> 0 on fade-out.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: FadeInSpeed.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("FadeInSpeed");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeInSpeed", "Fade In Speed");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Float;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = FString::SanitizeFloat(FadeInSpeed);
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeInSpeed_Tip",
+			"Scalar fade-in rate (alpha units per second) when FadeParameterName is set.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: FadeOutSpeed.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("FadeOutSpeed");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeOutSpeed", "Fade Out Speed");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Float;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = FString::SanitizeFloat(FadeOutSpeed);
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeOutSpeed_Tip",
+			"Scalar fade-out rate (alpha units per second) before restoring original material when FadeParameterName is set.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: bAffectStaticMeshes.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("bAffectStaticMeshes");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_AffectStatic", "Affect Static Meshes");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Bool;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = bAffectStaticMeshes ? TEXT("true") : TEXT("false");
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_AffectStatic_Tip",
+			"Whether static mesh components are eligible for fade.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: bAffectSkeletalMeshes.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("bAffectSkeletalMeshes");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_AffectSkel", "Affect Skeletal Meshes");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Bool;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = bAffectSkeletalMeshes ? TEXT("true") : TEXT("false");
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_AffectSkel_Tip",
+			"Whether skeletal mesh components are eligible for fade.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: bFadeOccluders.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("bFadeOccluders");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeOccluders", "Fade Occluders");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Bool;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = bFadeOccluders ? TEXT("true") : TEXT("false");
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeOccluders_Tip",
+			"Master switch for line-of-sight occlusion detection.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: OcclusionChannel.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("OcclusionChannel");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_Channel", "Occlusion Channel");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Enum;
+		Pin.EnumType = StaticEnum<ECollisionChannel>();
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = Pin.EnumType ? Pin.EnumType->GetNameStringByValue(static_cast<int64>(OcclusionChannel.GetValue())) : FString();
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_Channel_Tip",
+			"Collision channel used by the async sphere sweep from camera to target.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: OcclusionSphereRadius.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("OcclusionSphereRadius");
 		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_Radius", "Occlusion Sphere Radius");
 		Pin.Direction = EComposableCameraPinDirection::Input;
 		Pin.PinType = EComposableCameraPinType::Float;
@@ -794,10 +961,40 @@ void UComposableCameraOcclusionFadeNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 
-	// Input: proximity radius (commonly gameplay-driven, e.g. zoom level).
+	// Input: OccluderComponentTag.
 	{
 		FComposableCameraNodePinDeclaration Pin;
-		Pin.PinName = "ProximityRadius";
+		Pin.PinName = TEXT("OccluderComponentTag");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_OccluderTag", "Occluder Component Tag");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Name;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = OccluderComponentTag.ToString();
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_OccluderTag_Tip",
+			"Optional component-tag filter applied to line-of-sight occluders.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: bFadeNearbyActors.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("bFadeNearbyActors");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeNearby", "Fade Nearby Actors");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Bool;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = bFadeNearbyActors ? TEXT("true") : TEXT("false");
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_FadeNearby_Tip",
+			"Master switch for proximity-based fade.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: ProximityRadius.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("ProximityRadius");
 		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_ProxRadius", "Proximity Radius");
 		Pin.Direction = EComposableCameraPinDirection::Input;
 		Pin.PinType = EComposableCameraPinType::Float;
@@ -806,6 +1003,21 @@ void UComposableCameraOcclusionFadeNode::GetPinDeclarations_Implementation(
 		Pin.DefaultValueString = FString::SanitizeFloat(ProximityRadius);
 		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_ProxRadius_Tip",
 			"Radius of the sphere-overlap around the camera for proximity fade.");
+		OutPins.Add(Pin);
+	}
+
+	// Input: bIgnorePivotActorInProximity.
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = TEXT("bIgnorePivotActorInProximity");
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "OccFade_IgnorePivotProx", "Ignore Pivot Actor In Proximity");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Bool;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = bIgnorePivotActorInProximity ? TEXT("true") : TEXT("false");
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "OccFade_IgnorePivotProx_Tip",
+			"When true, PivotActor is excluded from proximity fade even if it lies within ProximityRadius.");
 		OutPins.Add(Pin);
 	}
 }
@@ -817,16 +1029,6 @@ void UComposableCameraOcclusionFadeNode::DrawNodeDebug(FComposableCameraDebugDra
 		&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
 		&& !Draw.ShouldForceDrawAllNodeGizmos()) { return; }
 
-	// Sweep visualisation, split into two pieces that gate independently.
-	// Same pattern as CollisionPushNode's pivot-sphere + trace-line split:
-	//
-	//  * Endpoint sphere at the target (on the character's head, if
-	//    bUseBoneForDetection). Always drawn. This is the "target sphere"
-	//    that answers "where exactly is the protected point?" and reads
-	//    fine in both possessed play and F8 since it sits out in the world.
-	//  * Line from camera to target: F8 / SIE only. The line axis matches
-	//    the view axis in possessed play, projecting to near-zero screen
-	//    length; see TechDoc Section 3.20.2 "view-aligned lines".
 	if (bFadeOccluders && bDebugSweepSubmittedThisTick)
 	{
 		const FColor SweepColor = FComposableCameraViewportDebugColors::OcclusionFadeSweep();
@@ -842,9 +1044,6 @@ void UComposableCameraOcclusionFadeNode::DrawNodeDebug(FComposableCameraDebugDra
 		}
 	}
 
-	// Proximity sphere: cyan translucent wireframe centred on the camera.
-	// Stays visible in both possessed play and F8. The sphere is a volume
-	// around the camera, not a line, so it reads from either viewpoint.
 	if (bFadeNearbyActors)
 	{
 		const FColor ProximityColor = FComposableCameraViewportDebugColors::OcclusionFadeProximity();
@@ -855,3 +1054,519 @@ void UComposableCameraOcclusionFadeNode::DrawNodeDebug(FComposableCameraDebugDra
 	}
 }
 #endif
+
+namespace
+{
+	class FOcclusionFadeNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraOcclusionFadeNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> PivotActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> PivotActorIn;
+		TComposableCameraNodeInput<float> PivotZOffsetIn;
+		TComposableCameraNodeInput<bool> bUseBoneForDetectionIn;
+		TComposableCameraNodeInput<FName> BoneNameIn;
+		TComposableCameraNodeObjectInput<UMaterialInterface> OcclusionMaterialIn;
+		TComposableCameraNodeInput<FName> FadeParameterNameIn;
+		TComposableCameraNodeInput<float> FadeInSpeedIn;
+		TComposableCameraNodeInput<float> FadeOutSpeedIn;
+		TComposableCameraNodeInput<bool> bAffectStaticMeshesIn;
+		TComposableCameraNodeInput<bool> bAffectSkeletalMeshesIn;
+		TComposableCameraNodeInput<bool> bFadeOccludersIn;
+		TComposableCameraNodeEnumInput<ECollisionChannel> OcclusionChannelIn;
+		TComposableCameraNodeInput<float> OcclusionSphereRadiusIn;
+		TComposableCameraNodeInput<FName> OccluderComponentTagIn;
+		TComposableCameraNodeInput<bool> bFadeNearbyActorsIn;
+		TComposableCameraNodeInput<float> ProximityRadiusIn;
+		TComposableCameraNodeInput<bool> bIgnorePivotActorInProximityIn;
+
+		uint64 OwnerToken = 0;
+		TArray<FComposableCameraOcclusionMaterialOverride> AppliedMaterialOverrides;
+		TObjectPtr<UMaterialInterface> AppliedOcclusionMaterial = nullptr;
+		FTraceHandle PendingSweepHandle;
+		FVector LastResolvedTargetPoint = FVector::ZeroVector;
+		FVector LastCameraPosition = FVector::ZeroVector;
+		TSet<UPrimitiveComponent*> DesiredFadedScratch;
+		TArray<FOverlapResult> ProximityOverlapsScratch;
+
+#if !UE_BUILD_SHIPPING
+		FVector DebugSweepStart = FVector::ZeroVector;
+		FVector DebugSweepEnd = FVector::ZeroVector;
+		float LastOcclusionSphereRadius = 10.f;
+		float LastProximityRadius = 100.f;
+		bool bLastFadeOccluders = false;
+		bool bLastFadeNearbyActors = false;
+		bool bDebugSweepSubmittedThisTick = false;
+#endif
+
+	public:
+		FOcclusionFadeNodeEvaluator()
+			: OwnerToken(AllocateOcclusionFadeOwnerToken())
+		{
+			SetEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects);
+		}
+
+		virtual ~FOcclusionFadeNodeEvaluator() override
+		{
+			FComposableCameraFadeMaterialOwnership::Get().UnregisterOwner(OwnerToken);
+		}
+
+	private:
+		bool PassesFilters(
+			UPrimitiveComponent* Component,
+			bool bAffectStatic,
+			bool bAffectSkeletal,
+			bool bApplyTagFilter,
+			FName OccluderTag) const
+		{
+			if (!Component)
+			{
+				return false;
+			}
+			const bool bIsSkeletal = Component->IsA<USkeletalMeshComponent>();
+			const bool bIsStatic = Component->IsA<UStaticMeshComponent>();
+			if (bIsSkeletal && !bAffectSkeletal) { return false; }
+			if (bIsStatic && !bAffectStatic) { return false; }
+			if (bApplyTagFilter && !OccluderTag.IsNone() && !Component->ComponentHasTag(OccluderTag))
+			{
+				return false;
+			}
+			return true;
+		}
+
+		bool ResolveTarget(const FComposableCameraRuntimeDataBlock* DB, AActor* EffectivePivot, FVector& OutTargetPoint) const
+		{
+			FComposableCameraTargetInfo Info;
+			Info.Actor = EffectivePivot;
+			Info.bUseBoneAsPivot = bUseBoneForDetectionIn.Get(DB);
+			Info.BoneName = BoneNameIn.Get(DB);
+			Info.Offset = FVector::ZeroVector;
+			Info.bOffsetInLocalSpace = false;
+
+			bool bUsedBone = false;
+			if (!Info.ResolveWorldPoint(OutTargetPoint, &bUsedBone))
+			{
+				return false;
+			}
+			if (!bUsedBone)
+			{
+				OutTargetPoint += FVector(0.f, 0.f, PivotZOffsetIn.Get(DB));
+			}
+			return true;
+		}
+
+		void RestoreAndRemoveAt(int32 Index)
+		{
+			if (!AppliedMaterialOverrides.IsValidIndex(Index))
+			{
+				return;
+			}
+			FComposableCameraOcclusionMaterialOverride& Record = AppliedMaterialOverrides[Index];
+			for (int32 SlotIdx = 0; SlotIdx < Record.OverrideMaterials.Num(); ++SlotIdx)
+			{
+				FComposableCameraFadeMaterialOwnership::Get().Release(OwnerToken, Record.Component, SlotIdx);
+			}
+			AppliedMaterialOverrides.RemoveAtSwap(Index, EAllowShrinking::No);
+		}
+
+		void RestoreAll()
+		{
+			for (int32 i = AppliedMaterialOverrides.Num() - 1; i >= 0; --i)
+			{
+				RestoreAndRemoveAt(i);
+			}
+		}
+
+		void ApplyMaterialToComponent(
+			UPrimitiveComponent* Component,
+			UMaterialInterface* SourceMaterial,
+			FName FadeParam)
+		{
+			if (!Component || !SourceMaterial)
+			{
+				return;
+			}
+			for (const FComposableCameraOcclusionMaterialOverride& Existing : AppliedMaterialOverrides)
+			{
+				if (Existing.Component.Get() == Component)
+				{
+					return;
+				}
+			}
+
+			const float SeededFadeAlpha = FadeParam.IsNone()
+				? 1.f
+				: SampleExistingFadeAlphaBeforeAcquire(Component, FadeParam);
+
+			FComposableCameraOcclusionMaterialOverride Record;
+			Record.Component = Component;
+			Record.CurrentFadeAlpha = SeededFadeAlpha;
+			Record.bFadingOut = false;
+
+			const UObject* Anchor = GetEvaluationContextOwner();
+			if (!Anchor)
+			{
+				Anchor = GetNodeTemplate();
+			}
+
+			const int32 NumSlots = Component->GetNumMaterials();
+			Record.OverrideMaterials.Reserve(NumSlots);
+			for (int32 SlotIdx = 0; SlotIdx < NumSlots; ++SlotIdx)
+			{
+				UMaterialInterface* Acquired = FComposableCameraFadeMaterialOwnership::Get().Acquire(
+					OwnerToken, Anchor, Component, SlotIdx, SourceMaterial);
+				if (!FadeParam.IsNone())
+				{
+					if (UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(Acquired))
+					{
+						MID->SetScalarParameterValue(FadeParam, SeededFadeAlpha);
+					}
+				}
+				Record.OverrideMaterials.Add(Acquired);
+			}
+
+			AppliedMaterialOverrides.Add(MoveTemp(Record));
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("PivotActorSource"), PivotActorSourceIn, T->PivotActorSource);
+			Binder.BindActorInput(TEXT("PivotActor"), PivotActorIn, T->PivotActor.Get());
+			Binder.BindInput(TEXT("PivotZOffset"), PivotZOffsetIn, T->PivotZOffset);
+			Binder.BindInput(TEXT("bUseBoneForDetection"), bUseBoneForDetectionIn, T->bUseBoneForDetection);
+			Binder.BindInput(TEXT("BoneName"), BoneNameIn, T->BoneName);
+			Binder.BindObjectInput(TEXT("OcclusionMaterial"), OcclusionMaterialIn, T->OcclusionMaterial.Get());
+			Binder.BindInput(TEXT("FadeParameterName"), FadeParameterNameIn, T->FadeParameterName);
+			Binder.BindInput(TEXT("FadeInSpeed"), FadeInSpeedIn, T->FadeInSpeed);
+			Binder.BindInput(TEXT("FadeOutSpeed"), FadeOutSpeedIn, T->FadeOutSpeed);
+			Binder.BindInput(TEXT("bAffectStaticMeshes"), bAffectStaticMeshesIn, T->bAffectStaticMeshes);
+			Binder.BindInput(TEXT("bAffectSkeletalMeshes"), bAffectSkeletalMeshesIn, T->bAffectSkeletalMeshes);
+			Binder.BindInput(TEXT("bFadeOccluders"), bFadeOccludersIn, T->bFadeOccluders);
+			Binder.BindEnumInput(TEXT("OcclusionChannel"), OcclusionChannelIn, static_cast<ECollisionChannel>(T->OcclusionChannel.GetValue()));
+			Binder.BindInput(TEXT("OcclusionSphereRadius"), OcclusionSphereRadiusIn, T->OcclusionSphereRadius);
+			Binder.BindInput(TEXT("OccluderComponentTag"), OccluderComponentTagIn, T->OccluderComponentTag);
+			Binder.BindInput(TEXT("bFadeNearbyActors"), bFadeNearbyActorsIn, T->bFadeNearbyActors);
+			Binder.BindInput(TEXT("ProximityRadius"), ProximityRadiusIn, T->ProximityRadius);
+			Binder.BindInput(TEXT("bIgnorePivotActorInProximity"), bIgnorePivotActorInProximityIn, T->bIgnorePivotActorInProximity);
+		}
+
+		virtual void OnInitialize() override
+		{
+			OnEvaluationStopped();
+			FComposableCameraFadeMaterialOwnership::Get().RegisterOwner(OwnerToken);
+
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			if (!OcclusionMaterialIn.Get(DB))
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("OcclusionFadeNode: OcclusionMaterial is null on '%s'; node will no-op until one is assigned."),
+					*GetNameSafe(GetNodeTemplate()));
+			}
+		}
+
+		virtual void OnEvaluationStopped() override
+		{
+			RestoreAll();
+			AppliedOcclusionMaterial = nullptr;
+			PendingSweepHandle = FTraceHandle{};
+			DesiredFadedScratch.Reset();
+			ProximityOverlapsScratch.Reset();
+#if !UE_BUILD_SHIPPING
+			bDebugSweepSubmittedThisTick = false;
+#endif
+		}
+
+		virtual void OnTeardown() override
+		{
+			OnEvaluationStopped();
+			FComposableCameraFadeMaterialOwnership::Get().UnregisterOwner(OwnerToken);
+		}
+
+		virtual void OnAddReferencedObjects(FReferenceCollector& Collector) override
+		{
+			Collector.AddReferencedObject(AppliedOcclusionMaterial);
+			for (FComposableCameraOcclusionMaterialOverride& Record : AppliedMaterialOverrides)
+			{
+				Collector.AddReferencedObjects(Record.OverrideMaterials);
+			}
+		}
+
+		virtual void OnTick(
+			float DeltaTime,
+			const FComposableCameraPose& /*CurrentCameraPose*/,
+			FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const auto* T = GetNodeTemplate();
+			UWorld* World = GetWorld();
+			UMaterialInterface* SourceMaterial = OcclusionMaterialIn.Get(DB);
+			if (!World || !IsValid(SourceMaterial))
+			{
+				OnEvaluationStopped();
+				return;
+			}
+			if (AppliedOcclusionMaterial != SourceMaterial)
+			{
+				OnEvaluationStopped();
+				FComposableCameraFadeMaterialOwnership::Get().RegisterOwner(OwnerToken);
+				AppliedOcclusionMaterial = SourceMaterial;
+			}
+
+			const FVector CameraPos = OutCameraPose.Position;
+			LastCameraPosition = CameraPos;
+
+			AActor* EffectivePivot = ComposableCameraSystem::ResolveActorInput(
+				PivotActorSourceIn.Get(DB),
+				PivotActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+
+			FVector TargetPos = CameraPos;
+			const bool bHasTarget = ResolveTarget(DB, EffectivePivot, TargetPos);
+			LastResolvedTargetPoint = TargetPos;
+
+			const bool bAffectStatic = bAffectStaticMeshesIn.Get(DB);
+			const bool bAffectSkeletal = bAffectSkeletalMeshesIn.Get(DB);
+			const bool bDoFadeOccluders = bFadeOccludersIn.Get(DB);
+			const bool bDoFadeNearby = bFadeNearbyActorsIn.Get(DB);
+			const float SphereRadius = OcclusionSphereRadiusIn.Get(DB);
+			const float ProxRadius = ProximityRadiusIn.Get(DB);
+			const FName OccluderTag = OccluderComponentTagIn.Get(DB);
+			const FName FadeParam = FadeParameterNameIn.Get(DB);
+
+#if !UE_BUILD_SHIPPING
+			LastOcclusionSphereRadius = SphereRadius;
+			LastProximityRadius = ProxRadius;
+			bLastFadeOccluders = bDoFadeOccluders;
+			bLastFadeNearbyActors = bDoFadeNearby;
+			bDebugSweepSubmittedThisTick = false;
+#endif
+
+			DesiredFadedScratch.Reset();
+			DesiredFadedScratch.Reserve(16);
+
+			if (bDoFadeOccluders && bHasTarget)
+			{
+				if (PendingSweepHandle.IsValid())
+				{
+					FTraceDatum Datum;
+					if (World->QueryTraceData(PendingSweepHandle, Datum))
+					{
+						for (const FHitResult& Hit : Datum.OutHits)
+						{
+							UPrimitiveComponent* Comp = Hit.GetComponent();
+							if (PassesFilters(Comp, bAffectStatic, bAffectSkeletal, /*bApplyTagFilter=*/true, OccluderTag))
+							{
+								DesiredFadedScratch.Add(Comp);
+							}
+						}
+						PendingSweepHandle = FTraceHandle{};
+					}
+				}
+
+				static const FName OcclusionTraceTag(TEXT("ComposableCameraOcclusion"));
+				static const FName OcclusionTraceOwnerTag(TEXT("OcclusionFadeNode"));
+
+				FCollisionQueryParams Params(SCENE_QUERY_STAT(ComposableCameraOcclusionFadeSweep), false);
+				Params.TraceTag = OcclusionTraceTag;
+				Params.OwnerTag = OcclusionTraceOwnerTag;
+				if (EffectivePivot)
+				{
+					Params.AddIgnoredActor(EffectivePivot);
+				}
+				for (const TObjectPtr<AActor>& Extra : T->ExtraIgnoredActors)
+				{
+					if (Extra)
+					{
+						Params.AddIgnoredActor(Extra.Get());
+					}
+				}
+
+				const FCollisionShape SweepShape = FCollisionShape::MakeSphere(FMath::Max(SphereRadius, 0.f));
+				PendingSweepHandle = World->AsyncSweepByChannel(
+					EAsyncTraceType::Multi,
+					CameraPos,
+					TargetPos,
+					FQuat::Identity,
+					OcclusionChannelIn.Get(DB),
+					SweepShape,
+					Params,
+					FCollisionResponseParams::DefaultResponseParam);
+
+#if !UE_BUILD_SHIPPING
+				DebugSweepStart = CameraPos;
+				DebugSweepEnd = TargetPos;
+				bDebugSweepSubmittedThisTick = true;
+#endif
+			}
+			else
+			{
+				PendingSweepHandle = FTraceHandle{};
+			}
+
+			if (bDoFadeNearby)
+			{
+				const UClass* EffectiveClass = T->ProximityActorClass ? *T->ProximityActorClass : APawn::StaticClass();
+				ProximityOverlapsScratch.Reset();
+				const FCollisionShape Shape = FCollisionShape::MakeSphere(FMath::Max(ProxRadius, 0.f));
+				FCollisionObjectQueryParams ObjParams = EffectiveClass->IsChildOf(APawn::StaticClass())
+					? FCollisionObjectQueryParams(ECC_Pawn)
+					: FCollisionObjectQueryParams(FCollisionObjectQueryParams::AllObjects);
+
+				FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(ComposableCameraOcclusionFadeProximity), false);
+				if (EffectivePivot && bIgnorePivotActorInProximityIn.Get(DB))
+				{
+					QueryParams.AddIgnoredActor(EffectivePivot);
+				}
+				for (const TObjectPtr<AActor>& Extra : T->ExtraIgnoredActors)
+				{
+					if (Extra)
+					{
+						QueryParams.AddIgnoredActor(Extra.Get());
+					}
+				}
+
+				World->OverlapMultiByObjectType(ProximityOverlapsScratch, CameraPos, FQuat::Identity, ObjParams, Shape, QueryParams);
+
+				for (const FOverlapResult& Overlap : ProximityOverlapsScratch)
+				{
+					AActor* HitActor = Overlap.GetActor();
+					if (!HitActor || !HitActor->IsA(EffectiveClass))
+					{
+						continue;
+					}
+					TArray<UPrimitiveComponent*, TInlineAllocator<8>> PrimComps;
+					HitActor->GetComponents<UPrimitiveComponent>(PrimComps);
+					for (UPrimitiveComponent* Comp : PrimComps)
+					{
+						if (PassesFilters(Comp, bAffectStatic, bAffectSkeletal, /*bApplyTagFilter=*/false, NAME_None))
+						{
+							DesiredFadedScratch.Add(Comp);
+						}
+					}
+				}
+			}
+
+			const bool bUseSmoothScalarFade = !FadeParam.IsNone();
+			const float SafeDeltaTime = FMath::Max(0.f, DeltaTime);
+			const float InSpeed = FMath::Max(0.01f, FadeInSpeedIn.Get(DB));
+			const float OutSpeed = FMath::Max(0.01f, FadeOutSpeedIn.Get(DB));
+
+			for (UPrimitiveComponent* Comp : DesiredFadedScratch)
+			{
+				ApplyMaterialToComponent(Comp, SourceMaterial, FadeParam);
+			}
+
+			auto WriteFadeScalar = [&FadeParam](FComposableCameraOcclusionMaterialOverride& Record, float Alpha)
+			{
+				if (FadeParam.IsNone())
+				{
+					return;
+				}
+				for (UMaterialInterface* Mat : Record.OverrideMaterials)
+				{
+					if (UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(Mat))
+					{
+						MID->SetScalarParameterValue(FadeParam, Alpha);
+					}
+				}
+			};
+
+			for (int32 i = AppliedMaterialOverrides.Num() - 1; i >= 0; --i)
+			{
+				FComposableCameraOcclusionMaterialOverride& Record = AppliedMaterialOverrides[i];
+				UPrimitiveComponent* Comp = Record.Component.Get();
+				if (!IsValid(Comp))
+				{
+					RestoreAndRemoveAt(i);
+					continue;
+				}
+
+				const bool bStillDesired = DesiredFadedScratch.Contains(Comp);
+				if (!bStillDesired)
+				{
+					if (!bUseSmoothScalarFade)
+					{
+						RestoreAndRemoveAt(i);
+						continue;
+					}
+					Record.bFadingOut = true;
+					const float NewAlpha = FMath::Max(0.f, Record.CurrentFadeAlpha - SafeDeltaTime * OutSpeed);
+					if (!FMath::IsNearlyEqual(NewAlpha, Record.CurrentFadeAlpha, 1e-4f))
+					{
+						Record.CurrentFadeAlpha = NewAlpha;
+						WriteFadeScalar(Record, NewAlpha);
+					}
+					if (Record.CurrentFadeAlpha <= UE_KINDA_SMALL_NUMBER)
+					{
+						RestoreAndRemoveAt(i);
+					}
+				}
+				else
+				{
+					Record.bFadingOut = false;
+					if (bUseSmoothScalarFade && Record.CurrentFadeAlpha < 1.f)
+					{
+						const float NewAlpha = FMath::Min(1.f, Record.CurrentFadeAlpha + SafeDeltaTime * InSpeed);
+						if (!FMath::IsNearlyEqual(NewAlpha, Record.CurrentFadeAlpha, 1e-4f))
+						{
+							Record.CurrentFadeAlpha = NewAlpha;
+							WriteFadeScalar(Record, NewAlpha);
+						}
+					}
+				}
+			}
+
+			DesiredFadedScratch.Reset();
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (CVarShowOcclusionFadeGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+
+			if (bLastFadeOccluders && bDebugSweepSubmittedThisTick)
+			{
+				const FColor SweepColor = FComposableCameraViewportDebugColors::OcclusionFadeSweep();
+				Draw.DrawSphere(
+					DebugSweepEnd,
+					FMath::Max(LastOcclusionSphereRadius, 4.f),
+					SweepColor,
+					/*Alpha=*/80,
+					/*DepthPriority=*/0,
+					/*bSolid=*/true,
+					/*Segments=*/12,
+					/*Thickness=*/0.0f,
+					TEXT("Occlusion Target"));
+
+				if (bViewerIsOutsideCamera)
+				{
+					Draw.DrawLine(DebugSweepStart, DebugSweepEnd, SweepColor, /*Thickness=*/1.0f, /*DepthPriority=*/0);
+				}
+			}
+
+			if (bLastFadeNearbyActors)
+			{
+				const FColor ProximityColor = FComposableCameraViewportDebugColors::OcclusionFadeProximity();
+				Draw.DrawSphere(
+					LastCameraPosition,
+					FMath::Max(LastProximityRadius, 4.f),
+					ProximityColor,
+					/*Alpha=*/50,
+					/*DepthPriority=*/0,
+					/*bSolid=*/true,
+					/*Segments=*/16,
+					/*Thickness=*/0.0f,
+					TEXT("Occlusion Proximity"));
+			}
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraOcclusionFadeNode, FOcclusionFadeNodeEvaluator)

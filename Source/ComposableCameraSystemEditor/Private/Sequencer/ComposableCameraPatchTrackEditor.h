@@ -146,9 +146,8 @@ private:
 	void PromoteParameterToChannel(FParameterMenuEntry Entry);
 	bool CanPromoteParameter(FParameterMenuEntry Entry) const;
 
-	/** The section we paint and key against. Held by raw ref because ISequencerSection
-	 * conventionally owns its section by reference (matches stock interfaces). */
-	UMovieSceneSection& Section;
+	/** The section we paint and key against. Held weakly so Undo/Delete+GC while a menu is open never dangles. */
+	TWeakObjectPtr<UMovieSceneSection> WeakSection;
 	TWeakPtr<ISequencer> WeakSequencer;
 
 	/** Per-channel key snapshot captured in BeginResizeSection. Each ResizeSection

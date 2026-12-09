@@ -147,6 +147,12 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraCylindricalTransition : public
 	GENERATED_BODY()
 
 public:
+	virtual bool HasNativeTransitionEvaluator() const override { return GetClass() == StaticClass(); }
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const override;
+
 	virtual FComposableCameraPose OnEvaluate_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 
 	// Cylindrical uses SmootherStep on its timing axis (the arc path

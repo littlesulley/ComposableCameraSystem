@@ -16,7 +16,13 @@ FComposableCameraInstanceDraftPreview::~FComposableCameraInstanceDraftPreview() 
 
 void FComposableCameraInstanceDraftPreview::Release()
 {
-	if (IsValid(PreviewActor)) PreviewActor->Destroy();
+	if (!GExitPurge && !IsGarbageCollecting() && IsValid(PreviewActor))
+	{
+		if (UWorld* World = PreviewActor->GetWorld(); World && !World->IsBeingCleanedUp())
+		{
+			PreviewActor->Destroy();
+		}
+	}
 	PreviewActor = nullptr;
 	Values = nullptr;
 	Fields.Reset(); Subjects.Reset(); Clock.Reset();

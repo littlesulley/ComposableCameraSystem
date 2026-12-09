@@ -10,6 +10,9 @@
 #include "EdGraphSchema_K2.h"
 #include "ToolMenus.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Misc/App.h"
+#include "UObject/UObjectGlobals.h"
+#include "UObject/UnrealType.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SWindow.h"
 #include "Widgets/Input/SButton.h"
@@ -257,8 +260,9 @@ void UComposableCameraVariableGraphNode::PostPasteNode()
 
 	// Neither GUID nor name+type matched. If there is a same-name variable with
 	// a different type, show the conflict resolution dialog so the user can
-	// choose how to handle it.
-	HandleVariableTypeConflictIfAny();
+	// choose how to handle it. Defer SyncToTypeAsset so outer PasteNodesHere
+	// finishes pasting all sibling nodes first.
+	HandleVariableTypeConflictIfAny(/*bDeferGraphSync=*/true);
 }
 
 void UComposableCameraVariableGraphNode::ReconstructPins()
@@ -296,7 +300,7 @@ void UComposableCameraVariableGraphNode::ReconstructPins()
 	{
 		if (OldPin)
 		{
-			OldPin->BreakAllPinLinks();
+			OldPin->BreakAllPinLinks(/*bNotifyNodes=*/true);
 			OldPin->MarkAsGarbage();
 		}
 	}
@@ -346,7 +350,56 @@ bool UComposableCameraVariableGraphNode::TryAutoAssociateWithExistingVariable()
 	return false;
 }
 
-void UComposableCameraVariableGraphNode::CreateVariableFromCachedInfo()
+namespace
+{
+	bool IsCameraIdentifierTaken(FName Candidate, const UComposableCameraTypeAsset* TypeAsset)
+	{
+		if (!TypeAsset || Candidate.IsNone())
+		{
+			return false;
+		}
+		for (const FComposableCameraInternalVariable& Var : TypeAsset->InternalVariables)
+		{
+			if (Var.VariableName == Candidate) return true;
+		}
+		for (const FComposableCameraInternalVariable& Var : TypeAsset->ExposedVariables)
+		{
+			if (Var.VariableName == Candidate) return true;
+		}
+		for (const FComposableCameraExposedParameter& Param : TypeAsset->ExposedParameters)
+		{
+			if (Param.ParameterName == Candidate) return true;
+		}
+		return false;
+	}
+
+	FName GenerateUniqueVariableName(FName BaseName, const UComposableCameraTypeAsset* TypeAsset)
+	{
+		const FString BaseStr = BaseName.IsNone() ? TEXT("Variable") : BaseName.ToString();
+		int32 Suffix = 1;
+		FName Candidate;
+		do
+		{
+			Candidate = FName(*FString::Printf(TEXT("%s_%d"), *BaseStr, Suffix++));
+		} while (IsCameraIdentifierTaken(Candidate, TypeAsset));
+		return Candidate;
+	}
+
+	void BroadcastExposedVariablesChanged(UComposableCameraTypeAsset* TypeAsset)
+	{
+		if (!TypeAsset)
+		{
+			return;
+		}
+		FProperty* Prop = FindFProperty<FProperty>(
+			UComposableCameraTypeAsset::StaticClass(),
+			GET_MEMBER_NAME_CHECKED(UComposableCameraTypeAsset, ExposedVariables));
+		FPropertyChangedEvent PropEvent(Prop);
+		FCoreUObjectDelegates::OnObjectPropertyChanged.Broadcast(TypeAsset, PropEvent);
+	}
+}
+
+void UComposableCameraVariableGraphNode::CreateVariableFromCachedInfo(bool bDeferGraphSync)
 {
 	UComposableCameraTypeAsset* TypeAsset = GetOwningTypeAsset();
 	if (!TypeAsset)
@@ -354,10 +407,16 @@ void UComposableCameraVariableGraphNode::CreateVariableFromCachedInfo()
 		return;
 	}
 
+	FName EffectiveName = VariableName;
+	if (EffectiveName.IsNone() || IsCameraIdentifierTaken(EffectiveName, TypeAsset))
+	{
+		EffectiveName = GenerateUniqueVariableName(EffectiveName, TypeAsset);
+	}
+
 	// Build the new variable from cached metadata.
 	FComposableCameraInternalVariable NewVariable;
 	NewVariable.VariableGuid = FGuid::NewGuid();
-	NewVariable.VariableName = VariableName;
+	NewVariable.VariableName = EffectiveName;
 	NewVariable.VariableType = CachedVariableType;
 	NewVariable.StructType = CachedStructType;
 	NewVariable.EnumType = CachedEnumType;
@@ -375,14 +434,21 @@ void UComposableCameraVariableGraphNode::CreateVariableFromCachedInfo()
 
 	// Rebind this node to the freshly created variable.
 	Modify();
+	VariableName = EffectiveName;
 	VariableGuid = NewVariable.VariableGuid;
 	ReconstructPins();
 
-	// Sync the graph so the new variable is persisted and other editors see it.
-	if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(GetGraph()))
+	if (!bDeferGraphSync)
 	{
-		NodeGraph->SyncToTypeAsset();
-		NodeGraph->NotifyGraphChanged();
+		if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(GetGraph()))
+		{
+			NodeGraph->SyncToTypeAsset();
+			NodeGraph->NotifyGraphChanged();
+		}
+	}
+	if (bCachedIsExposed)
+	{
+		BroadcastExposedVariablesChanged(TypeAsset);
 	}
 }
 
@@ -415,44 +481,16 @@ namespace
 			return LOCTEXT("UnknownType", "Unknown");
 		}
 	}
-
-	/**
-	 * Generate a variable name that does not collide with any existing variable
-	 * on the type asset. Appends _1, _2, until a unique name is found.
-	 */
-	FName GenerateUniqueVariableName(FName BaseName,
-		const UComposableCameraTypeAsset* TypeAsset)
-	{
-		const FString BaseStr = BaseName.ToString();
-		int32 Suffix = 1;
-
-		auto NameExists = [TypeAsset](FName Candidate) -> bool
-		{
-			for (const FComposableCameraInternalVariable& Var: TypeAsset->InternalVariables)
-			{
-				if (Var.VariableName == Candidate) return true;
-			}
-			for (const FComposableCameraInternalVariable& Var: TypeAsset->ExposedVariables)
-			{
-				if (Var.VariableName == Candidate) return true;
-			}
-			return false;
-		};
-
-		FName Candidate;
-		do
-		{
-			Candidate = FName(*FString::Printf(TEXT("%s_%d"), *BaseStr, Suffix++));
-		} while (NameExists(Candidate));
-
-		return Candidate;
-	}
 } // anonymous namespace
 
-void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny()
+void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny(bool bDeferGraphSync)
 {
 	UComposableCameraTypeAsset* TypeAsset = GetOwningTypeAsset();
 	if (!TypeAsset || VariableName.IsNone())
+	{
+		return;
+	}
+	if (FApp::IsUnattended() || GIsAutomationTesting || !FSlateApplication::IsInitialized())
 	{
 		return;
 	}
@@ -630,11 +668,13 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny()
 		if (!VarToChange) VarToChange = FindByGuid(TypeAsset->ExposedVariables);
 		if (!VarToChange) break; // Should never happen.
 
-		// Change the variable's type to match the pasted node's cached type.
+		// Change the variable's type to match the pasted node's cached type and drop stale typed initial values.
 		TypeAsset->Modify();
 		VarToChange->VariableType = CachedVariableType;
 		VarToChange->StructType = CachedStructType;
 		VarToChange->EnumType = CachedEnumType;
+		VarToChange->InitialValueBag.Reset();
+		VarToChange->InitialValueString.Reset();
 
 		// Rebind this node to the (now type-matched) variable.
 		Modify();
@@ -658,11 +698,17 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny()
 			}
 		}
 
-		// Sync so the type change is persisted and the Details panel refreshes.
-		if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(GetGraph()))
+		if (!bDeferGraphSync)
 		{
-			NodeGraph->SyncToTypeAsset();
-			NodeGraph->NotifyGraphChanged();
+			if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(GetGraph()))
+			{
+				NodeGraph->SyncToTypeAsset();
+				NodeGraph->NotifyGraphChanged();
+			}
+		}
+		if (bConflictIsExposed)
+		{
+			BroadcastExposedVariablesChanged(TypeAsset);
 		}
 		break;
 	}
@@ -670,7 +716,7 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny()
 	{
 		Modify();
 		VariableName = UniqueName;
-		CreateVariableFromCachedInfo();
+		CreateVariableFromCachedInfo(bDeferGraphSync);
 		break;
 	}
 	default:
@@ -698,8 +744,8 @@ void UComposableCameraVariableGraphNode::GetNodeContextMenuActions(UToolMenu* Me
 	FToolMenuSection& Section = Menu->AddSection("ComposableCameraVariableActions",
 		LOCTEXT("VariableActionsSectionLabel", "Variable"));
 
-	UComposableCameraVariableGraphNode* MutableSelf =
-		const_cast<UComposableCameraVariableGraphNode*>(this);
+	TWeakObjectPtr<UComposableCameraVariableGraphNode> WeakSelf(
+		const_cast<UComposableCameraVariableGraphNode*>(this));
 
 	Section.AddMenuEntry(
 		"CreateVariable",
@@ -712,10 +758,13 @@ void UComposableCameraVariableGraphNode::GetNodeContextMenuActions(UToolMenu* Me
 				: LOCTEXT("InternalLabel", "internal"),
 			FText::FromName(VariableName)),
 		FSlateIcon(),
-		FUIAction(FExecuteAction::CreateLambda([MutableSelf]()
+		FUIAction(FExecuteAction::CreateLambda([WeakSelf]()
 			{
-				const FScopedTransaction Transaction(LOCTEXT("CreateVariableTransaction", "Create Variable from Pasted Node"));
-				MutableSelf->CreateVariableFromCachedInfo();
+				if (UComposableCameraVariableGraphNode* Self = WeakSelf.Get(); IsValid(Self))
+				{
+					const FScopedTransaction Transaction(LOCTEXT("CreateVariableTransaction", "Create Variable from Pasted Node"));
+					Self->CreateVariableFromCachedInfo();
+				}
 			})
 		)
 	);

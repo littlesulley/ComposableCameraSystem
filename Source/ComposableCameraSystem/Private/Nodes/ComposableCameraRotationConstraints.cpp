@@ -14,14 +14,56 @@ namespace
 			? UKismetMathLibrary::MakeRotFromX(Actor->GetActorForwardVector())
 			: FRotator::ZeroRotator;
 	}
+
+	double SolveConstrainedYaw(
+		double WorldCurrentYaw,
+		double WorldPivotYaw,
+		const FVector2D& PivotSpaceYawRange)
+	{
+		const double RangeLow = FMath::Min(PivotSpaceYawRange.X, PivotSpaceYawRange.Y);
+		const double RangeHigh = FMath::Max(PivotSpaceYawRange.X, PivotSpaceYawRange.Y);
+		const double NormalizedCurrentYaw = ComposableCameraSystem::NormalizeYaw(WorldCurrentYaw);
+		if (RangeHigh - RangeLow >= 360.0 - UE_DOUBLE_KINDA_SMALL_NUMBER)
+		{
+			return NormalizedCurrentYaw;
+		}
+
+		const double PivotSpaceCurrentYaw = FMath::FindDeltaAngleDegrees(WorldPivotYaw, NormalizedCurrentYaw);
+		auto IsWithinRange = [&](double Candidate) -> bool
+		{
+			return Candidate >= RangeLow - UE_DOUBLE_KINDA_SMALL_NUMBER
+				&& Candidate <= RangeHigh + UE_DOUBLE_KINDA_SMALL_NUMBER;
+		};
+		if (IsWithinRange(PivotSpaceCurrentYaw)
+			|| IsWithinRange(PivotSpaceCurrentYaw + 360.0)
+			|| IsWithinRange(PivotSpaceCurrentYaw - 360.0))
+		{
+			return NormalizedCurrentYaw;
+		}
+
+		return ComposableCameraSystem::GetClosestAngleDegree(
+			static_cast<float>(NormalizedCurrentYaw),
+			static_cast<float>(WorldPivotYaw + RangeLow),
+			static_cast<float>(WorldPivotYaw + RangeHigh));
+	}
+
+	double SolveConstrainedPitch(
+		double WorldCurrentPitch,
+		const FVector2D& WorldTargetPitchRange)
+	{
+		const double NormalizedPitch = FRotator::NormalizeAxis(WorldCurrentPitch);
+		const double RangeLow = FMath::Clamp(FMath::Min(WorldTargetPitchRange.X, WorldTargetPitchRange.Y), -89.9, 89.9);
+		const double RangeHigh = FMath::Clamp(FMath::Max(WorldTargetPitchRange.X, WorldTargetPitchRange.Y), -89.9, 89.9);
+		return FMath::Clamp(NormalizedPitch, RangeLow, RangeHigh);
+	}
 }
 
 void UComposableCameraRotationConstraints::OnTickNode_Implementation(float DeltaTime,
                                                                      const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	FRotator CurrentCameraRotation = CurrentCameraPose.Rotation;
+	const FRotator CurrentCameraRotation = CurrentCameraPose.Rotation;
 	double WorldPivotYaw = 0.;
-	FVector2D WorldTargetPitchRange { -90, 90 };
+	FVector2D WorldTargetPitchRange { -89.9, 89.9 };
 	
 	if (bConstrainYaw)
 	{
@@ -38,9 +80,11 @@ void UComposableCameraRotationConstraints::OnTickNode_Implementation(float Delta
 				this)).Yaw;
 			break;
 		case EComposableCameraRotationConstrainType::VectorSpace:
-			FRotator VectorSpaceRotation = UKismetMathLibrary::MakeRotFromX(VectorForYawConstrain);
+		{
+			const FRotator VectorSpaceRotation = UKismetMathLibrary::MakeRotFromX(VectorForYawConstrain);
 			WorldPivotYaw = VectorSpaceRotation.Yaw;
 			break;
+		}
 		}
 	}
 
@@ -61,23 +105,29 @@ void UComposableCameraRotationConstraints::OnTickNode_Implementation(float Delta
 				this)).Pitch;
 			break;
 		case EComposableCameraRotationConstrainType::VectorSpace:
-			FRotator VectorSpaceRotation = UKismetMathLibrary::MakeRotFromX(VectorForPitchConstrain);
+		{
+			const FRotator VectorSpaceRotation = UKismetMathLibrary::MakeRotFromX(VectorForPitchConstrain);
 			WorldPivotPitch = VectorSpaceRotation.Pitch;
 			break;
 		}
+		}
 
-		double WorldSpacePitchLow =  WorldPivotPitch + PitchRange[0];
-		double WorldSpacePitchHigh =  WorldPivotPitch + PitchRange[1];
-		WorldTargetPitchRange = { WorldSpacePitchLow, WorldSpacePitchHigh };
+		WorldPivotPitch = FRotator::NormalizeAxis(WorldPivotPitch);
+		const double PitchLo = FMath::Min(PitchRange.X, PitchRange.Y);
+		const double PitchHi = FMath::Max(PitchRange.X, PitchRange.Y);
+		WorldTargetPitchRange = {
+			FMath::Clamp(WorldPivotPitch + PitchLo, -89.9, 89.9),
+			FMath::Clamp(WorldPivotPitch + PitchHi, -89.9, 89.9)
+		};
 	}
 
-	double WorldCurrentYaw = CurrentCameraRotation.Yaw;
-	double WorldCurrentPitch = CurrentCameraRotation.Pitch;
+	const double WorldCurrentYaw = FRotator::NormalizeAxis(CurrentCameraRotation.Yaw);
+	const double WorldCurrentPitch = FRotator::NormalizeAxis(CurrentCameraRotation.Pitch);
 
-	double WorldTargetYaw = bConstrainYaw
+	const double WorldTargetYaw = bConstrainYaw
 		? FindTargetYawInRange(WorldCurrentYaw, WorldPivotYaw, YawRange)
 		: WorldCurrentYaw;
-	double WorldTargetPitch = bConstrainPitch
+	const double WorldTargetPitch = bConstrainPitch
 		? FindTargetPitchInRange(WorldCurrentPitch, WorldTargetPitchRange)
 		: WorldCurrentPitch;
 
@@ -244,33 +294,123 @@ double UComposableCameraRotationConstraints::FindTargetYawInRange(const double W
                                                                   const double WorldPivotYaw,
                                                                   const FVector2D& PivotSpaceYawRange)
 {
-	const double RangeLow = PivotSpaceYawRange[0];
-	const double RangeHigh = PivotSpaceYawRange[1];
-	if (RangeHigh - RangeLow >= 360. - UE_DOUBLE_KINDA_SMALL_NUMBER)
-	{
-		return ComposableCameraSystem::NormalizeYaw(WorldCurrentYaw);
-	}
-
-	const double PivotSpaceCurrentYaw = FMath::FindDeltaAngleDegrees(WorldPivotYaw, WorldCurrentYaw);
-	if (UKismetMathLibrary::InRange_FloatFloat(PivotSpaceCurrentYaw, RangeLow, RangeHigh))
-	{
-		return ComposableCameraSystem::NormalizeYaw(WorldCurrentYaw);
-	}
-
-	return ComposableCameraSystem::GetClosestAngleDegree(
-		static_cast<float>(WorldCurrentYaw),
-		static_cast<float>(WorldPivotYaw + RangeLow),
-		static_cast<float>(WorldPivotYaw + RangeHigh));
+	return SolveConstrainedYaw(WorldCurrentYaw, WorldPivotYaw, PivotSpaceYawRange);
 }
 
 double UComposableCameraRotationConstraints::FindTargetPitchInRange(const double WorldCurrentPitch,
 	const FVector2D& WorldTargetPitchRange)
 {
-	if (UKismetMathLibrary::InRange_FloatFloat(
-		WorldCurrentPitch, WorldTargetPitchRange[0], WorldTargetPitchRange[1]))
-	{
-		return WorldCurrentPitch;
-	}
-
-	return WorldCurrentPitch > WorldTargetPitchRange[1] ?  WorldTargetPitchRange[1] : WorldTargetPitchRange[0];
+	return SolveConstrainedPitch(WorldCurrentPitch, WorldTargetPitchRange);
 }
+
+namespace
+{
+	class FRotationConstraintsNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraRotationConstraints>
+	{
+		TComposableCameraNodeInput<bool> bConstrainYawIn;
+		TComposableCameraNodeEnumInput<EComposableCameraRotationConstrainType> ConstrainYawTypeIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> ActorForYawSourceIn;
+		TComposableCameraNodeActorInput<AActor> ActorForYawIn;
+		TComposableCameraNodeInput<FVector> VectorForYawIn;
+		TComposableCameraNodeInput<FVector2D> YawRangeIn;
+
+		TComposableCameraNodeInput<bool> bConstrainPitchIn;
+		TComposableCameraNodeEnumInput<EComposableCameraRotationConstrainType> ConstrainPitchTypeIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> ActorForPitchSourceIn;
+		TComposableCameraNodeActorInput<AActor> ActorForPitchIn;
+		TComposableCameraNodeInput<FVector> VectorForPitchIn;
+		TComposableCameraNodeInput<FVector2D> PitchRangeIn;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("bConstrainYaw"), bConstrainYawIn, T->bConstrainYaw);
+			Binder.BindEnumInput(TEXT("ConstrainYawType"), ConstrainYawTypeIn, T->ConstrainYawType);
+			Binder.BindEnumInput(TEXT("ActorForYawConstrainSource"), ActorForYawSourceIn, T->ActorForYawConstrainSource);
+			Binder.BindActorInput(TEXT("ActorForYawConstrain"), ActorForYawIn, T->ActorForYawConstrain.Get());
+			Binder.BindInput(TEXT("VectorForYawConstrain"), VectorForYawIn, T->VectorForYawConstrain);
+			Binder.BindInput(TEXT("YawRange"), YawRangeIn, T->YawRange);
+
+			Binder.BindInput(TEXT("bConstrainPitch"), bConstrainPitchIn, T->bConstrainPitch);
+			Binder.BindEnumInput(TEXT("ConstrainPitchType"), ConstrainPitchTypeIn, T->ConstrainPitchType);
+			Binder.BindEnumInput(TEXT("ActorForPitchConstrainSource"), ActorForPitchSourceIn, T->ActorForPitchConstrainSource);
+			Binder.BindActorInput(TEXT("ActorForPitchConstrain"), ActorForPitchIn, T->ActorForPitchConstrain.Get());
+			Binder.BindInput(TEXT("VectorForPitchConstrain"), VectorForPitchIn, T->VectorForPitchConstrain);
+			Binder.BindInput(TEXT("PitchRange"), PitchRangeIn, T->PitchRange);
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const FRotator CurrentCameraRotation = CurrentCameraPose.Rotation;
+			const bool bYaw = bConstrainYawIn.Get(DB);
+			const bool bPitch = bConstrainPitchIn.Get(DB);
+
+			double WorldPivotYaw = 0.0;
+			if (bYaw)
+			{
+				switch (ConstrainYawTypeIn.Get(DB))
+				{
+				case EComposableCameraRotationConstrainType::WorldSpace:
+					WorldPivotYaw = 0.0;
+					break;
+				case EComposableCameraRotationConstrainType::ActorSpace:
+					WorldPivotYaw = ReferenceRotationFromActor(ComposableCameraSystem::ResolveActorInput(
+						ActorForYawSourceIn.Get(DB),
+						ActorForYawIn.Get(DB),
+						GetOwningPlayerCameraManager(),
+						GetEvaluationContextOwner())).Yaw;
+					break;
+				case EComposableCameraRotationConstrainType::VectorSpace:
+					WorldPivotYaw = UKismetMathLibrary::MakeRotFromX(VectorForYawIn.Get(DB)).Yaw;
+					break;
+				}
+			}
+
+			FVector2D WorldTargetPitchRange{ -89.9, 89.9 };
+			if (bPitch)
+			{
+				double WorldPivotPitch = 0.0;
+				switch (ConstrainPitchTypeIn.Get(DB))
+				{
+				case EComposableCameraRotationConstrainType::WorldSpace:
+					WorldPivotPitch = 0.0;
+					break;
+				case EComposableCameraRotationConstrainType::ActorSpace:
+					WorldPivotPitch = ReferenceRotationFromActor(ComposableCameraSystem::ResolveActorInput(
+						ActorForPitchSourceIn.Get(DB),
+						ActorForPitchIn.Get(DB),
+						GetOwningPlayerCameraManager(),
+						GetEvaluationContextOwner())).Pitch;
+					break;
+				case EComposableCameraRotationConstrainType::VectorSpace:
+					WorldPivotPitch = UKismetMathLibrary::MakeRotFromX(VectorForPitchIn.Get(DB)).Pitch;
+					break;
+				}
+				WorldPivotPitch = FRotator::NormalizeAxis(WorldPivotPitch);
+				const FVector2D PitchRange = PitchRangeIn.Get(DB);
+				const double PitchLo = FMath::Min(PitchRange.X, PitchRange.Y);
+				const double PitchHi = FMath::Max(PitchRange.X, PitchRange.Y);
+				WorldTargetPitchRange = {
+					FMath::Clamp(WorldPivotPitch + PitchLo, -89.9, 89.9),
+					FMath::Clamp(WorldPivotPitch + PitchHi, -89.9, 89.9)
+				};
+			}
+
+			const double WorldCurrentYaw = FRotator::NormalizeAxis(CurrentCameraRotation.Yaw);
+			const double WorldCurrentPitch = FRotator::NormalizeAxis(CurrentCameraRotation.Pitch);
+
+			const double WorldTargetYaw = bYaw
+				? SolveConstrainedYaw(WorldCurrentYaw, WorldPivotYaw, YawRangeIn.Get(DB))
+				: WorldCurrentYaw;
+			const double WorldTargetPitch = bPitch
+				? SolveConstrainedPitch(WorldCurrentPitch, WorldTargetPitchRange)
+				: WorldCurrentPitch;
+
+			OutCameraPose.Rotation = FRotator(WorldTargetPitch, WorldTargetYaw, CurrentCameraRotation.Roll);
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraRotationConstraints, FRotationConstraintsNodeEvaluator)

@@ -16,6 +16,12 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraCubicTransition
 	GENERATED_BODY()
 
 public:
+	virtual bool HasNativeTransitionEvaluator() const override { return GetClass() == StaticClass(); }
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const override;
+
 	virtual FComposableCameraPose OnEvaluate_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 
 	// `FMath::CubicInterp(0, 0, 1, 0, t)`. Matches OnEvaluate's curve

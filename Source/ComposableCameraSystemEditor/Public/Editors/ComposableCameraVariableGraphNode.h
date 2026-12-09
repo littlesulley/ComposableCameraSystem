@@ -138,7 +138,7 @@ public:
 	 * Create a new variable on the owning type asset from the cached metadata,
 	 * then rebind this node to the newly created variable and reconstruct pins.
 	 */
-	void CreateVariableFromCachedInfo();
+	void CreateVariableFromCachedInfo(bool bDeferGraphSync = false);
 
 	/**
 	 * Called from PostPasteNode when a name match with type mismatch is detected
@@ -149,7 +149,7 @@ public:
 	 * (3) Rename - create a new variable with a unique suffix (e.g. "Speed_1")
 	 * Does nothing if no name conflict exists.
 	 */
-	void HandleVariableTypeConflictIfAny();
+	void HandleVariableTypeConflictIfAny(bool bDeferGraphSync = false);
 
 	// Runtime Debug State 
 

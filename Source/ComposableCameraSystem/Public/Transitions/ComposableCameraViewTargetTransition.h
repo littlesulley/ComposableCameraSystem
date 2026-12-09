@@ -27,8 +27,22 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraViewTargetTransition
 	GENERATED_BODY()
 
 public:
+	virtual bool HasNativeTransitionEvaluator() const override { return GetClass() == StaticClass(); }
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const override;
+
+	/** Build a zero-UObject ViewTarget transition evaluator directly from engine FViewTargetTransitionParams. */
+	static TSharedPtr<FComposableCameraTransitionEvaluator> BuildEvaluatorFromViewTargetParams(
+		const FViewTargetTransitionParams& InParams,
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr);
+
 	/** Initialize from engine transition params. Sets TransitionTime from BlendTime. */
 	void InitFromViewTargetParams(const FViewTargetTransitionParams& InParams);
+	virtual float GetBlendWeightAt(float NormalizedTime) const override;
+	virtual void CopyRuntimeStateTo(UComposableCameraTransitionBase* Target) const override;
 
 protected:
 	virtual FComposableCameraPose OnEvaluate_Implementation(

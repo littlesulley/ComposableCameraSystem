@@ -9,6 +9,7 @@
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraTransitionDataAsset.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 #include "Utils/ComposableCameraProjectSettings.h"
 
 UComposableCameraContextStack::UComposableCameraContextStack(const FObjectInitializer& ObjectInitializer)
@@ -125,7 +126,7 @@ FName UComposableCameraContextStack::PushTemporaryContext(
 	if (!InsertBelowContextName.IsNone())
 	{
 		const int32 ExistingAboveIdx = FindContextIndex(InsertBelowContextName);
-		if (ExistingAboveIdx > 0 && !Entries[ExistingAboveIdx].bIsBase)
+		if (ExistingAboveIdx != INDEX_NONE && !Entries[ExistingAboveIdx].bIsBase)
 		{
 			InsertIndex = ExistingAboveIdx;
 		}
@@ -143,6 +144,45 @@ FName UComposableCameraContextStack::PushTemporaryContext(
 		*ContextName.ToString(),
 		Entries.Num());
 	return ContextName;
+}
+
+FName UComposableCameraContextStack::FindLowestExternalContextAbove(TConstArrayView<FName> OwnedContexts) const
+{
+	if (Entries.Num() <= 1)
+	{
+		return NAME_None;
+	}
+
+	int32 LowerBoundIndex = INDEX_NONE;
+	for (int32 Index = 0; Index < Entries.Num(); ++Index)
+	{
+		if (Entries[Index].bIsBase)
+		{
+			LowerBoundIndex = Index;
+		}
+		else
+		{
+			const FName Candidate = Entries[Index].ContextName;
+			if (!Candidate.IsNone() && OwnedContexts.Contains(Candidate))
+			{
+				LowerBoundIndex = Index;
+			}
+		}
+	}
+
+	for (int32 Index = FMath::Max(0, LowerBoundIndex + 1); Index < Entries.Num(); ++Index)
+	{
+		if (Entries[Index].bIsBase)
+		{
+			continue;
+		}
+		const FName Candidate = Entries[Index].ContextName;
+		if (!Candidate.IsNone() && !OwnedContexts.Contains(Candidate))
+		{
+			return Candidate;
+		}
+	}
+	return NAME_None;
 }
 
 void UComposableCameraContextStack::PopContext(
@@ -208,6 +248,31 @@ void UComposableCameraContextStack::PopContextWithTransitionInstance(
 	RetireContext(MoveTemp(Entry));
 }
 
+void UComposableCameraContextStack::PopContextWithTransitionEvaluator(
+	FName ContextName,
+	AComposableCameraPlayerCameraManager* PlayerCameraManager,
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
+	const FComposableCameraActivateParams& ActivationParams)
+{
+	const int32 Index = FindContextIndex(ContextName);
+	if (Index == INDEX_NONE)
+	{
+		return;
+	}
+	if (Entries.Num() <= 1 || Entries[Index].bIsBase)
+	{
+		return;
+	}
+	if (Index == Entries.Num() - 1)
+	{
+		PopActiveContextInternal(PlayerCameraManager, nullptr, ActivationParams, nullptr, MoveTemp(TransitionEvaluator));
+		return;
+	}
+	FComposableCameraContextEntry Entry = MoveTemp(Entries[Index]);
+	Entries.RemoveAt(Index, 1, EAllowShrinking::No);
+	RetireContext(MoveTemp(Entry));
+}
+
 void UComposableCameraContextStack::PopActiveContext(
 	AComposableCameraPlayerCameraManager* PlayerCameraManager,
 	UComposableCameraTransitionDataAsset* TransitionOverride,
@@ -226,7 +291,8 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 	AComposableCameraPlayerCameraManager* PlayerCameraManager,
 	UComposableCameraTransitionDataAsset* TransitionOverride,
 	const FComposableCameraActivateParams& ActivationParams,
-	UComposableCameraTransitionBase* DirectTransitionInstance)
+	UComposableCameraTransitionBase* DirectTransitionInstance,
+	TSharedPtr<FComposableCameraTransitionEvaluator> DirectTransitionEvaluator)
 {
 	check(Entries.Num() > 1);
 
@@ -261,6 +327,16 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 		ResumingCamera->ForcePoses(ForcedTransform);
 	}
 
+	if (DirectTransitionEvaluator)
+	{
+		ResumeEntry.Director->ResumeCurrentCameraWithReferenceSourceEvaluator(
+			MoveTemp(DirectTransitionEvaluator),
+			PoppedEntry.Director,
+			ActivationParams.bFreezeSourceCamera);
+		RetireContext(MoveTemp(PoppedEntry));
+		return;
+	}
+
 	// Resolve transition through the five-tier chain unless an explicit runtime instance was supplied.
 	UComposableCameraInstance* PoppedCamera = PoppedEntry.Director->GetRunningCamera();
 	const UComposableCameraTypeAsset* SourceTypeAsset =
@@ -279,10 +355,11 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 		return;
 	}
 
-	UComposableCameraTransitionBase* PopTransition = DuplicateObject(ResolvedTransition, PlayerCameraManager);
+	TSharedPtr<FComposableCameraTransitionEvaluator> PopTransitionEval =
+		ResolvedTransition->BuildTransitionEvaluator(ResumeEntry.Director, PlayerCameraManager, /*bCloneLegacyUObject=*/true);
 
-	ResumeEntry.Director->ResumeCurrentCameraWithReferenceSource(
-		PopTransition,
+	ResumeEntry.Director->ResumeCurrentCameraWithReferenceSourceEvaluator(
+		MoveTemp(PopTransitionEval),
 		PoppedEntry.Director,
 		ActivationParams.bFreezeSourceCamera);
 

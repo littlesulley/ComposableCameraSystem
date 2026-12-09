@@ -142,6 +142,14 @@ FComposableCameraTypeAssetEditorToolkit::~FComposableCameraTypeAssetEditorToolki
 		FEditorDelegates::PrePIEEnded.Remove(PIEEndedHandle);
 		PIEEndedHandle.Reset();
 	}
+	if (BlueprintCompiledHandle.IsValid())
+	{
+		if (GEditor)
+		{
+			GEditor->OnBlueprintCompiled().Remove(BlueprintCompiledHandle);
+		}
+		BlueprintCompiledHandle.Reset();
+	}
 	ClearRuntimePreviewer(ERuntimePreviewerStatus::NoPIE);
 	RuntimePreviewerWidget.Reset();
 	RuntimeDebugWidget.Reset();
@@ -502,6 +510,10 @@ void FComposableCameraTypeAssetEditorToolkit::PostInitAssetEditor()
 	// Subscribe to PIE lifecycle for runtime debug monitoring 
 	PIEStartedHandle = FEditorDelegates::PostPIEStarted.AddRaw(this, &FComposableCameraTypeAssetEditorToolkit::OnPIEStarted);
 	PIEEndedHandle = FEditorDelegates::PrePIEEnded.AddRaw(this, &FComposableCameraTypeAssetEditorToolkit::OnPIEEnded);
+	if (GEditor)
+	{
+		BlueprintCompiledHandle = GEditor->OnBlueprintCompiled().AddRaw(this, &FComposableCameraTypeAssetEditorToolkit::OnBlueprintCompiled);
+	}
 
 	// If PIE is already running when this editor opens, catch up immediately
 	// so the debug ticker starts and the instance picker works.
@@ -607,7 +619,7 @@ void FComposableCameraTypeAssetEditorToolkit::EnsureEditorGraph()
 	// actually changed. Snapshot the package's dirty state and restore it
 	// after the transient graph is set up.
 	UPackage* Package = TypeAsset->GetOutermost();
-	const bool bWasDirty = Package && Package->IsDirty();
+	bool bKeepDirty = Package && Package->IsDirty();
 
 	bool bNeedsRebuild = false;
 	if (!TypeAsset->EditorGraph)
@@ -630,9 +642,61 @@ void FComposableCameraTypeAssetEditorToolkit::EnsureEditorGraph()
 		{
 			NodeGraph->RebuildFromTypeAsset();
 		}
+		else
+		{
+			// Reconcile persisted Blueprint node pins in case the Blueprint gained/lost/retoggled
+			// Instance Editable variables while this TypeAsset was closed.
+			bool bAnyBlueprintPinLayoutChanged = false;
+			for (UEdGraphNode* EdNode : NodeGraph->Nodes)
+			{
+				UComposableCameraNodeGraphNode* GraphNode = Cast<UComposableCameraNodeGraphNode>(EdNode);
+				if (!GraphNode || !GraphNode->NodeTemplate
+					|| GraphNode->NodeTemplate->GetClass()->HasAnyClassFlags(CLASS_Native))
+				{
+					continue;
+				}
+
+				struct FPinShapeSnapshot
+				{
+					FName Name;
+					EEdGraphPinDirection Direction = EGPD_Input;
+					FEdGraphPinType Type;
+					bool operator==(const FPinShapeSnapshot& Other) const
+					{
+						return Name == Other.Name && Direction == Other.Direction && Type == Other.Type;
+					}
+				};
+				auto CapturePinShapes = [](const UComposableCameraNodeGraphNode* InNode)
+				{
+					TArray<FPinShapeSnapshot> Out;
+					Out.Reserve(InNode->Pins.Num());
+					for (const UEdGraphPin* P : InNode->Pins)
+					{
+						if (P)
+						{
+							Out.Add({ P->PinName, P->Direction, P->PinType });
+						}
+					}
+					return Out;
+				};
+
+				const TArray<FPinShapeSnapshot> BeforePins = CapturePinShapes(GraphNode);
+				GraphNode->ReconstructPins(/*bPreservePinDefaults=*/true);
+				if (CapturePinShapes(GraphNode) != BeforePins)
+				{
+					bAnyBlueprintPinLayoutChanged = true;
+				}
+			}
+
+			if (bAnyBlueprintPinLayoutChanged)
+			{
+				NodeGraph->SyncToTypeAsset(/*bLogBuildResult=*/false);
+				bKeepDirty = true;
+			}
+		}
 	}
 
-	if (Package && !bWasDirty)
+	if (Package && !bKeepDirty)
 	{
 		Package->SetDirtyFlag(false);
 	}
@@ -1078,5 +1142,83 @@ TSharedRef<SWidget> FComposableCameraTypeAssetEditorToolkit::BuildBuildMessagesW
 
 // Runtime Debug Monitoring 
 
+void FComposableCameraTypeAssetEditorToolkit::OnBlueprintCompiled()
+{
+	if (!NodeGraph || !TypeAsset)
+	{
+		return;
+	}
+
+	bool bHasBlueprintNode = false;
+	for (UEdGraphNode* EdNode : NodeGraph->Nodes)
+	{
+		const UComposableCameraNodeGraphNode* GraphNode = Cast<UComposableCameraNodeGraphNode>(EdNode);
+		if (!GraphNode)
+		{
+			continue;
+		}
+		if (GraphNode->NodeTemplate && !GraphNode->NodeTemplate->GetClass()->HasAnyClassFlags(CLASS_Native))
+		{
+			bHasBlueprintNode = true;
+			break;
+		}
+	}
+	if (!bHasBlueprintNode)
+	{
+		for (const TObjectPtr<UComposableCameraCameraNodeBase>& Tmpl : TypeAsset->NodeTemplates)
+		{
+			if (Tmpl && !Tmpl->GetClass()->HasAnyClassFlags(CLASS_Native))
+			{
+				bHasBlueprintNode = true;
+				break;
+			}
+		}
+		if (!bHasBlueprintNode)
+		{
+			for (const TObjectPtr<UComposableCameraComputeNodeBase>& Tmpl : TypeAsset->ComputeNodeTemplates)
+			{
+				if (Tmpl && !Tmpl->GetClass()->HasAnyClassFlags(CLASS_Native))
+				{
+					bHasBlueprintNode = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!bHasBlueprintNode)
+	{
+		return;
+	}
+
+	// Re-hydrate Transient GraphNode->NodeTemplate pointers from freshly reinstanced TypeAsset arrays,
+	// reconstruct visual pins for Blueprint nodes, re-sync to TypeAsset, and refresh Details As-Pin rows.
+	NodeGraph->HydrateFromTypeAsset();
+	{
+		FComposableCameraDetailsRebuildScope RebuildScope(NodeGraph);
+		for (UEdGraphNode* EdNode : NodeGraph->Nodes)
+		{
+			UComposableCameraNodeGraphNode* GraphNode = Cast<UComposableCameraNodeGraphNode>(EdNode);
+			if (GraphNode && GraphNode->NodeTemplate
+				&& !GraphNode->NodeTemplate->GetClass()->HasAnyClassFlags(CLASS_Native))
+			{
+				GraphNode->ReconstructPins(/*bPreservePinDefaults=*/true);
+			}
+		}
+	}
+
+	NodeGraph->SyncToTypeAsset();
+	NodeGraph->NotifyGraphChanged();
+	if (TabManager.IsValid())
+	{
+		if (TSharedPtr<SDockTab> BuildTab = TabManager->FindExistingLiveTab(BuildMessagesTabId))
+		{
+			BuildTab->SetContent(BuildBuildMessagesWidget());
+		}
+	}
+	if (NodeDetailsView.IsValid())
+	{
+		NodeDetailsView->ForceRefresh();
+	}
+}
 
 #undef LOCTEXT_NAMESPACE

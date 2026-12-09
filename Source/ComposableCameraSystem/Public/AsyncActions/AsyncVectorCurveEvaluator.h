@@ -26,6 +26,7 @@ public:
 	virtual TStatId GetStatId() const override;
 	virtual bool IsTickable() const override;
 	virtual UWorld* GetTickableGameObjectWorld() const override { return CachedWorld.Get(); }
+	virtual void BeginDestroy() override;
 
 	UFUNCTION(BlueprintCallable, DisplayName = "Async Vector Curve Evaluator", meta = (BlueprintInternalUseOnly="true", Category = "AsyncActions", WorldContext = "WorldContextObject"))
 	static UAsyncVectorCurveEvaluator* AsyncVectorCurveEvaluator(UObject* WorldContextObject, UCurveVector* Curve, float Duration);
@@ -37,10 +38,14 @@ public:
 	FOnCompleteVectorCurve OnComplete;
 
 protected:
+	void StopAndCleanup();
+	void HandleWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources);
+
 	UPROPERTY(Transient)
 	TObjectPtr<UCurveVector> Curve { nullptr };
 
 	TWeakObjectPtr<UWorld> CachedWorld;
+	FDelegateHandle WorldCleanupHandle;
 	bool bHadWorldContext { false };
 
 	float Duration { 0.f };

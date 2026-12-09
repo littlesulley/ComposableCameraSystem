@@ -8,6 +8,7 @@
 AComposableCameraImpulseSphere::AComposableCameraImpulseSphere()
 {
 	SphereComponent = CreateDefaultSubobject<USphereComponent>(TEXT("SphereComponent"));
+	RootComponent = SphereComponent;
 	SphereComponent->InitSphereRadius(Radius);
 	SphereComponent->SetSphereRadius(Radius);
 	SphereComponent->SetGenerateOverlapEvents(true);

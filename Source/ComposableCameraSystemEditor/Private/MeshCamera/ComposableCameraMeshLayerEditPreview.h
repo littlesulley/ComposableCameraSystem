@@ -111,10 +111,15 @@ namespace UE::ComposableCamera::MeshEditor
 		bool PublishPreparedDocument(ULevel& Level, const FTransform& Anchor,
 			TConstArrayView<FComposableCameraMeshLayerDefinition> Layers, FPreparedEditPreview&& Prepared,
 			const TSet<FIntPoint>* PreservedRegions = nullptr);
-		/** Immediate already-prepared local feedback while a resident document loads. */
+		/** Immediate already-prepared local feedback or streamed focus tiles while a resident document loads. */
 		bool PublishPreparedRegions(ULevel& Level, const FTransform& Anchor,
-			TConstArrayView<FComposableCameraMeshLayerDefinition> Layers, FPreparedEditPreview&& Prepared);
+			TConstArrayView<FComposableCameraMeshLayerDefinition> Layers, FPreparedEditPreview&& Prepared,
+			const TSet<FIntPoint>* PreservedRegions = nullptr);
+		/** Finalize a progressive resident tile stream once all queued batches have been published. */
+		bool FinalizeStreamedDocument(ULevel& Level, double InCellSize,
+			const TSet<FIntPoint>& PublishedRegions, const TSet<FIntPoint>& PreservedRegions);
 		void UpdateLayerAppearance(TConstArrayView<FComposableCameraMeshLayerDefinition> Layers);
+		void SetOpacityScale(float InOpacityScale, TConstArrayView<FComposableCameraMeshLayerDefinition> Layers);
 		/** Dispatch up to four nearest owned tiles together, without publication or any worker wait. */
 		void LaunchQueuedTileWork(TConstArrayView<FComposableCameraMeshLayerDefinition> Layers);
 		/** Assemble plain snapshots on a worker; finite calls only consume ready results. Zero explicitly flushes. */
@@ -150,6 +155,7 @@ namespace UE::ComposableCamera::MeshEditor
 		TWeakObjectPtr<AActor> Actor;
 		TWeakObjectPtr<ULevel> OwnerLevel;
 		double CellSize = 0.0;
+		float OpacityScale = 1.0f;
 		int32 ComponentLayerCount = 0;
 		bool bInitialized = false;
 	};

@@ -421,12 +421,12 @@ UClass* UK2Node_ActivateComposableCameraFromDataTable::GetExpectedReturnValueCla
 
 void UK2Node_ActivateComposableCameraFromDataTable::ExpandNode(FKismetCompilerContext& CompilerContext, UEdGraph* SourceGraph)
 {
-	Super::ExpandNode(CompilerContext, SourceGraph);
-
 	UEdGraphPin* TempBlockVarPin = nullptr;
 	UEdGraphPin* FirstSetterExec = nullptr;
 	UEdGraphPin* LastSetterThen = nullptr;
 	ExpandParameterBlockSetters(CompilerContext, SourceGraph, TempBlockVarPin, FirstSetterExec, LastSetterThen);
+
+	Super::ExpandNode(CompilerContext, SourceGraph);
 
 	UK2Node_CallFunction* ActivateNode =
 		CompilerContext.SpawnIntermediateNode<UK2Node_CallFunction>(this, SourceGraph);

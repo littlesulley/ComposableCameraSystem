@@ -102,7 +102,14 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraTypeAssetReference
 	 * FComposableCameraParameterBlock's existing typed setters so the block
 	 * is indistinguishable from one produced by the K2Node activation path.
 	 *
+	 * When InOutLastVariablesSnapshot is non-null, persistent (`!bResetEveryFrame`)
+	 * exposed variables are emitted ONLY when their bag value differs from the
+	 * snapshot, preserving runtime graph `SetVariable` mutations across ticks while
+	 * still propagating Sequencer property-track animations on `Variables`.
+	 *
 	 * Safe to call with a null TypeAsset. Writes nothing in that case.
 	 */
-	void BuildParameterBlock(FComposableCameraParameterBlock& OutBlock) const;
+	void BuildParameterBlock(
+		FComposableCameraParameterBlock& OutBlock,
+		FComposableCameraParameterBlock* InOutLastVariablesSnapshot = nullptr) const;
 };

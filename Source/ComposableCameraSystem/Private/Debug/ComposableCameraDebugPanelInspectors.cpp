@@ -4,1327 +4,1098 @@
 
 #if !UE_BUILD_SHIPPING
 
-#include "CanvasItem.h"
+#include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraModifierManager.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraModifierDataAsset.h"
-#include "Engine/Canvas.h"
+#include "Debug/ComposableCameraLogCapture.h"
+#include "HAL/PlatformTime.h"
 #include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
-#include "Modifiers/ComposableCameraModifierTransition.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Patches/ComposableCameraPatchManager.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
-#include "UObject/UObjectIterator.h"
-#include "Utils/ComposableCameraDebugFormatUtils.h"
+#include "Misc/PackageName.h"
+#include "UObject/UObjectHash.h"
+#include "UObject/UnrealType.h"
 
 using namespace ComposableCameraModifier;
 
 namespace ComposableCameraDebugPanelPrivate
 {
-	// ---- Region: Actions ----------------------------------------------
-	//
-	// One action = one compact two-line card:
-	//
-	//   Identity [Scope | Target]                         EXECUTION PHASE
-	//   Expire   Duration 0.20/1.00s | Manual
-	//
-	// Camera-scoped phases omit Target. Node-scoped phases show the target
-	// node directly in the identity so missing targets are immediately
-	// visible. CameraActions is a TSet, so the snapshot is sorted before
-	// drawing to prevent rows jumping between frames.
-	static const FLinearColor CActionPreCamera (0.55f, 0.85f, 0.95f, 1.00f);
-	static const FLinearColor CActionPreNode   (0.48f, 0.95f, 0.62f, 1.00f);
-	static const FLinearColor CActionPostNode  (1.00f, 0.82f, 0.35f, 1.00f);
-	static const FLinearColor CActionPostCamera(0.80f, 0.66f, 1.00f, 1.00f);
-	static const FLinearColor CActionMissing   (1.00f, 0.40f, 0.35f, 1.00f);
-	static const FLinearColor CActionCardBG    (0.12f, 0.22f, 0.34f, 0.16f);
-	static const FLinearColor CActionProblemBG (0.42f, 0.08f, 0.08f, 0.14f);
-
-	static constexpr float KActionCardH = KLineH * 2.f + 2.f;
-	static constexpr float KActionCardGap = 4.f;
-	static constexpr float KActionRightInset = 12.f;
-
-	static const TCHAR* ActionExecToStr(EComposableCameraActionExecutionType Exec)
+	namespace
 	{
-		switch (Exec)
+		constexpr int32 KMaxVisibleWarnings = 4;
+
+		FString MakeShortActionClassName(const UClass* Class)
 		{
-			case EComposableCameraActionExecutionType::PreCameraTick:  return TEXT("PRE CAMERA");
+			if (!Class)
+			{
+				return TEXT("(NullAction)");
+			}
+			FString Result = FName::NameToDisplayString(Class->GetName(), false);
+			Result.RemoveFromStart(TEXT("Composable Camera "));
+			Result.RemoveFromEnd(TEXT(" Action"));
+			Result.TrimStartAndEndInline();
+			return Result;
+		}
+
+		const TCHAR* ActionPhaseLabel(EComposableCameraActionExecutionType Exec)
+		{
+			switch (Exec)
+			{
+			case EComposableCameraActionExecutionType::PreCameraTick:  return TEXT("PRE CAM");
 			case EComposableCameraActionExecutionType::PreNodeTick:    return TEXT("PRE NODE");
 			case EComposableCameraActionExecutionType::PostNodeTick:   return TEXT("POST NODE");
-			case EComposableCameraActionExecutionType::PostCameraTick: return TEXT("POST CAMERA");
-		}
-		return TEXT("?");
-	}
-
-	static FLinearColor ActionExecColor(EComposableCameraActionExecutionType Exec)
-	{
-		switch (Exec)
-		{
-			case EComposableCameraActionExecutionType::PreCameraTick:  return CActionPreCamera;
-			case EComposableCameraActionExecutionType::PreNodeTick:    return CActionPreNode;
-			case EComposableCameraActionExecutionType::PostNodeTick:   return CActionPostNode;
-			case EComposableCameraActionExecutionType::PostCameraTick: return CActionPostCamera;
-		}
-		return CValue;
-	}
-
-	static FString MakeActionFriendlyClassName(const UClass* Class)
-	{
-		FString Result = Class
-			? FName::NameToDisplayString(Class->GetName(), false)
-			: FString(TEXT("(Null Action)"));
-		Result.RemoveFromStart(TEXT("Composable Camera "));
-		Result.RemoveFromEnd(TEXT(" Action"));
-		return Result;
-	}
-
-	static FString MakeActionFriendlyTargetName(const UClass* Class)
-	{
-		FString Result = Class
-			? FName::NameToDisplayString(Class->GetName(), false)
-			: FString(TEXT("No Target"));
-		Result.RemoveFromStart(TEXT("Composable Camera "));
-		Result.RemoveFromEnd(TEXT(" Node"));
-		return Result;
-	}
-
-	/** Format the ExpirationType bitmask as a pipe-separated list, with
-	 *  per-bit extras (Duration shows ElapsedTime/Duration). Ordering
-	 *  matches the enum declaration so unrelated actions read the same
-	 *  left-to-right even when they have different active bits. */
-	static FString FormatActionExpiration(const UComposableCameraActionBase* Action)
-	{
-		if (!Action) { return FString(); }
-		const uint8 Bits = Action->ExpirationType;
-
-		TArray<FString, TInlineAllocator<4>> Parts;
-		if (Bits & static_cast<uint8>(EComposableCameraActionExpirationType::Instant))
-		{
-			Parts.Add(TEXT("Instant"));
-		}
-		if (Bits & static_cast<uint8>(EComposableCameraActionExpirationType::Duration))
-		{
-			Parts.Add(FString::Printf(TEXT("Duration %.2f/%.2fs"),
-				Action->GetElapsedTime(), Action->Duration));
-		}
-		if (Bits & static_cast<uint8>(EComposableCameraActionExpirationType::Manual))
-		{
-			Parts.Add(TEXT("Manual"));
-		}
-		if (Bits & static_cast<uint8>(EComposableCameraActionExpirationType::Condition))
-		{
-			Parts.Add(TEXT("Condition"));
-		}
-
-		if (Parts.Num() == 0) { return TEXT("(No Expiration Rules)"); }
-		return FString::Join(Parts, TEXT(" | "));
-	}
-
-	static float ComputeActionsBodyHeight(const FActionDebugSnapshot& Snapshot)
-	{
-		if (Snapshot.Entries.IsEmpty())
-		{
-			return KLineH;
-		}
-		return Snapshot.Entries.Num() * KActionCardH
-			+ (Snapshot.Entries.Num() - 1) * KActionCardGap;
-	}
-
-	void BuildActionsLines(const FPanelCtx& Ctx, FRegionLines& Out)
-	{
-		Out.bIsActions = true;
-		const TSet<TObjectPtr<UComposableCameraActionBase>>& Actions = Ctx.PCM->CameraActions;
-
-		for (const UComposableCameraActionBase* Action : Actions)
-		{
-			if (!Action) { continue; }
-
-			FActionDebugEntrySnapshot& Entry =
-				Out.ActionSnapshot.Entries.AddDefaulted_GetRef();
-			Entry.ExecutionType = Action->ExecutionType;
-			Entry.Expiration = FormatActionExpiration(Action);
-			Entry.StableKey = Action->GetPathName();
-
-			const FString ActionName =
-				MakeActionFriendlyClassName(Action->GetClass());
-			const TCHAR* Scope = Action->bOnlyForCurrentCamera
-				? TEXT("Current Camera")
-				: TEXT("Persistent");
-			const EComposableCameraActionExecutionType Exec = Action->ExecutionType;
-			const bool bNeedsTarget =
-				Exec == EComposableCameraActionExecutionType::PreNodeTick ||
-				Exec == EComposableCameraActionExecutionType::PostNodeTick;
-			if (bNeedsTarget)
-			{
-				Entry.bMissingTarget = !Action->TargetNodeClass;
-				const FString TargetName =
-					MakeActionFriendlyTargetName(Action->TargetNodeClass.Get());
-				Entry.Identity = FString::Printf(
-					TEXT("%s  [%s | %s]"),
-					*ActionName,
-					Scope,
-					*TargetName);
+			case EComposableCameraActionExecutionType::PostCameraTick: return TEXT("POST CAM");
 			}
-			else
+			return TEXT("ACTION");
+		}
+
+		FLinearColor ActionPhaseAccent(EComposableCameraActionExecutionType Exec)
+		{
+			switch (Exec)
 			{
-				Entry.Identity = FString::Printf(
-					TEXT("%s  [%s]"),
-					*ActionName,
-					Scope);
+			case EComposableCameraActionExecutionType::PreCameraTick:  return CAccentSkyText;
+			case EComposableCameraActionExecutionType::PreNodeTick:    return CAccentLiveText;
+			case EComposableCameraActionExecutionType::PostNodeTick:   return CAccentBlendText;
+			case EComposableCameraActionExecutionType::PostCameraTick: return CAccentRefText;
 			}
+			return CTextSecondary;
 		}
 
-		Out.ActionSnapshot.Entries.Sort(
-			[](const FActionDebugEntrySnapshot& A,
-				const FActionDebugEntrySnapshot& B)
-			{
-				if (A.ExecutionType != B.ExecutionType)
-				{
-					return static_cast<uint8>(A.ExecutionType)
-						< static_cast<uint8>(B.ExecutionType);
-				}
-				if (A.Identity != B.Identity)
-				{
-					return A.Identity < B.Identity;
-				}
-				return A.StableKey < B.StableKey;
-			});
-
-		Out.Title = FString::Printf(
-			TEXT("Actions  [%d Registered]"),
-			Actions.Num());
-		Out.ActionsBodyHeight =
-			ComputeActionsBodyHeight(Out.ActionSnapshot);
-	}
-
-	void DrawActionsStructured(
-		const FPanelCtx& Ctx,
-		const FActionDebugSnapshot& Snapshot,
-		const FVector2D& BodyPos,
-		const FVector2D& BodySize)
-	{
-		UCanvas* Canvas = Ctx.Canvas;
-		UFont* Font = Ctx.BodyFont;
-		const float RightX = BodyPos.X + BodySize.X;
-		const float ContentRightX =
-			FMath::Max(BodyPos.X, RightX - KActionRightInset);
-		const float MaxY = BodyPos.Y + BodySize.Y;
-
-		if (Snapshot.Entries.IsEmpty())
+		bool DoesModifierTargetExistOnCamera(const UComposableCameraInstance* Camera, const UClass* TargetClass)
 		{
-			DrawTextLineClipped(Canvas, Font, TEXT("(None Registered)"),
-				BodyPos.X, BodyPos.Y, ContentRightX, CNeutral);
-			return;
-		}
-
-		float CursorY = BodyPos.Y;
-		const float ExpireLabelW =
-			MeasureTextWidth(Canvas, Font, TEXT("Expire"));
-		const float ExpireValueGap = 10.f;
-
-		for (int32 EntryIndex = 0;
-			EntryIndex < Snapshot.Entries.Num();
-			++EntryIndex)
-		{
-			if (CursorY + KActionCardH > MaxY)
+			if (!Camera || !TargetClass || !TargetClass->IsChildOf(UComposableCameraCameraNodeBase::StaticClass()))
 			{
-				return;
+				return false;
 			}
+			return Camera->GetEvaluator().HasCameraNodeOfClass(
+				TSubclassOf<UComposableCameraCameraNodeBase>(const_cast<UClass*>(TargetClass)));
+		}
 
-			const FActionDebugEntrySnapshot& Entry =
-				Snapshot.Entries[EntryIndex];
-			const FLinearColor PhaseColor =
-				ActionExecColor(Entry.ExecutionType);
-
-			DrawFilledRect(Canvas,
-				FVector2D(BodyPos.X, CursorY),
-				FVector2D(BodySize.X, KActionCardH),
-				Entry.bMissingTarget ? CActionProblemBG : CActionCardBG);
-			DrawFilledRect(Canvas,
-				FVector2D(BodyPos.X, CursorY + 1.f),
-				FVector2D(3.f, KActionCardH - 2.f),
-				Entry.bMissingTarget ? CActionMissing : PhaseColor);
-
-			const float ContentX =
-				FMath::Min(BodyPos.X + 8.f, ContentRightX);
-			const FString ExecutionText =
-				ActionExecToStr(Entry.ExecutionType);
-			const float ExecutionWidth =
-				MeasureTextWidth(Canvas, Font, ExecutionText);
-			const float ExecutionX = FMath::Clamp(
-				ContentRightX - ExecutionWidth,
-				ContentX,
-				ContentRightX);
-			DrawTextLineClipped(Canvas, Font, Entry.Identity,
-				ContentX, CursorY, ExecutionX - 6.f,
-				Entry.bMissingTarget ? CActionMissing : CValue);
-			DrawTextLineClipped(Canvas, Font, ExecutionText,
-				ExecutionX, CursorY, ContentRightX, PhaseColor);
-
-			const float ExpireValueX = FMath::Min(
-				ContentX + ExpireLabelW + ExpireValueGap,
-				ContentRightX);
-			DrawTextLineClipped(Canvas, Font, TEXT("Expire"),
-				ContentX, CursorY + KLineH,
-				ExpireValueX - 3.f, CLabel);
-			DrawTextLineClipped(Canvas, Font, Entry.Expiration,
-				ExpireValueX, CursorY + KLineH,
-				ContentRightX, CNeutral);
-
-			CursorY += KActionCardH;
-			if (EntryIndex + 1 < Snapshot.Entries.Num())
+		const TCHAR* ModifierPropertyPhaseShort(EComposableCameraModifierPropertyPhase Phase)
+		{
+			switch (Phase)
 			{
-				CursorY += KActionCardGap;
-			}
-		}
-	}
-
-	// ---- Region: Modifiers --------------------------------------------
-	//
-	// One target node class = one visual group. Each registered candidate is
-	// shown once, with a status that explains the selection result:
-	//
-	//   ACTIVE       selected and applied to the running camera.
-	//   PARTIAL      selected for some, but not all, authored properties.
-	//   UNSUPPORTED  selected Custom callback in In-Place mode; runtime skips it.
-	//   SHADOWED     query matched, but another candidate won.
-	//   FILTERED     camera tag query did not match.
-	//   NO NODE      running camera has no exact target node class.
-	//   DESTROYED    stale/null entry.
-	//
-	// Every candidate has two fixed rows: identity (including scope) and blend.
-	// This removes the old duplicated Effective + All lists and
-	// makes selection reasons readable without decoding a long text line.
-	static const FLinearColor CModifierInactive(0.70f, 0.88f, 1.00f, 1.00f);
-	static const FLinearColor CModifierFiltered(0.62f, 0.62f, 0.68f, 1.00f);
-	static const FLinearColor CModifierMissing(1.00f, 0.68f, 0.28f, 1.00f);
-	static const FLinearColor CModifierUnsupported(1.00f, 0.40f, 0.35f, 1.00f);
-	static const FLinearColor CModifierInPlace(0.48f, 0.95f, 0.62f, 1.00f);
-	static const FLinearColor CModifierReactivate(1.00f, 0.80f, 0.35f, 1.00f);
-	static const FLinearColor CModifierGroupBG(0.22f, 0.20f, 0.34f, 0.48f);
-	static const FLinearColor CModifierActiveBG(0.08f, 0.38f, 0.42f, 0.18f);
-	static const FLinearColor CModifierProblemBG(0.42f, 0.08f, 0.08f, 0.14f);
-
-	static constexpr float KModifierGroupHeaderH = 17.f;
-	static constexpr float KModifierCandidateH = KLineH * 2.f + 2.f;
-	static constexpr float KModifierPropertyH = KLineH * 2.f + 2.f;
-	static constexpr float KModifierCandidateGap = 2.f;
-	static constexpr float KModifierGroupGap = 5.f;
-	static constexpr float KModifierRightInset = 12.f;
-
-	static FString MakeModifierFriendlyClassName(const UClass* Class)
-	{
-		return Class
-			? FName::NameToDisplayString(Class->GetName(), false)
-			: FString(TEXT("(Null Class)"));
-	}
-
-	static FString MakeModifierCompactTransitionName(const UClass* Class)
-	{
-		FString Result = MakeModifierFriendlyClassName(Class);
-		Result.RemoveFromStart(TEXT("Composable Camera "));
-		Result.RemoveFromEnd(TEXT(" Transition"));
-		return Result;
-	}
-
-	static const TCHAR* ModifierStatusLabel(EModifierDebugEntryStatus Status)
-	{
-		switch (Status)
-		{
-			case EModifierDebugEntryStatus::Active:       return TEXT("ACTIVE");
-			case EModifierDebugEntryStatus::Partial:      return TEXT("PARTIAL");
-			case EModifierDebugEntryStatus::Unsupported:  return TEXT("UNSUPPORTED");
-			case EModifierDebugEntryStatus::Shadowed:     return TEXT("SHADOWED");
-			case EModifierDebugEntryStatus::Filtered:     return TEXT("FILTERED");
-			case EModifierDebugEntryStatus::NoTargetNode: return TEXT("NO NODE");
-			case EModifierDebugEntryStatus::Destroyed:    return TEXT("DESTROYED");
-		}
-		return TEXT("?");
-	}
-
-	static const TCHAR* ModifierPropertyPhaseLabel(
-		EComposableCameraModifierPropertyPhase Phase)
-	{
-		switch (Phase)
-		{
 			case EComposableCameraModifierPropertyPhase::Entering:  return TEXT("ENTER");
 			case EComposableCameraModifierPropertyPhase::Replacing: return TEXT("REPLACE");
 			case EComposableCameraModifierPropertyPhase::Active:    return TEXT("ACTIVE");
 			case EComposableCameraModifierPropertyPhase::Exiting:   return TEXT("EXIT");
-		}
-		return TEXT("?");
-	}
-
-	static FLinearColor ModifierStatusColor(EModifierDebugEntryStatus Status)
-	{
-		switch (Status)
-		{
-			case EModifierDebugEntryStatus::Active:       return CActiveMarker;
-			case EModifierDebugEntryStatus::Partial:      return CActiveMarker;
-			case EModifierDebugEntryStatus::Unsupported:  return CModifierUnsupported;
-			case EModifierDebugEntryStatus::Shadowed:     return CModifierInactive;
-			case EModifierDebugEntryStatus::Filtered:     return CModifierFiltered;
-			case EModifierDebugEntryStatus::NoTargetNode: return CModifierMissing;
-			case EModifierDebugEntryStatus::Destroyed:    return CDestroyed;
-		}
-		return CNeutral;
-	}
-
-	static int32 ModifierStatusSortRank(EModifierDebugEntryStatus Status)
-	{
-		switch (Status)
-		{
-			case EModifierDebugEntryStatus::Active:       return 0;
-			case EModifierDebugEntryStatus::Partial:      return 1;
-			case EModifierDebugEntryStatus::Unsupported:  return 2;
-			case EModifierDebugEntryStatus::Shadowed:     return 3;
-			case EModifierDebugEntryStatus::Filtered:     return 4;
-			case EModifierDebugEntryStatus::NoTargetNode: return 5;
-			case EModifierDebugEntryStatus::Destroyed:    return 6;
-		}
-		return 7;
-	}
-
-	static const TCHAR* ModifierBlendFunctionLabel(
-		EComposableCameraModifierBlendFunction BlendFunction)
-	{
-		switch (BlendFunction)
-		{
-			case EComposableCameraModifierBlendFunction::Linear:       return TEXT("Linear");
-			case EComposableCameraModifierBlendFunction::SmoothStep:   return TEXT("Smooth");
-			case EComposableCameraModifierBlendFunction::SmootherStep: return TEXT("Smoother");
-			case EComposableCameraModifierBlendFunction::EaseIn:       return TEXT("Ease In");
-			case EComposableCameraModifierBlendFunction::EaseOut:      return TEXT("Ease Out");
-			case EComposableCameraModifierBlendFunction::EaseInOut:    return TEXT("Ease In/Out");
-			case EComposableCameraModifierBlendFunction::CustomCurve:  return TEXT("Curve");
-		}
-		return TEXT("?");
-	}
-
-	static FString FormatModifierValueTransition(
-		const UComposableCameraModifierTransitionBase* Transition)
-	{
-		if (!Transition || Transition->Duration <= 0.f)
-		{
-			return TEXT("Immediate");
-		}
-		return FString::Printf(TEXT("%s %.2fs"),
-			ModifierBlendFunctionLabel(Transition->BlendFunction),
-			Transition->Duration);
-	}
-
-	static FString FormatModifierCameraTransition(
-		const UComposableCameraTransitionBase* Transition)
-	{
-		return Transition
-			? MakeModifierCompactTransitionName(Transition->GetClass())
-			: FString(TEXT("Camera Default"));
-	}
-
-	static FString FormatModifierBlend(
-		const UComposableCameraNodeModifierDataAsset* Asset)
-	{
-		if (!Asset)
-		{
-			return TEXT("(Invalid)");
-		}
-
-		if (Asset->ApplyMode == EComposableCameraModifierApplyMode::ModifyExistingInstance)
-		{
-			const UComposableCameraModifierTransitionBase* ReplaceTransition =
-				Asset->OverrideReplaceValueTransition
-					? Asset->OverrideReplaceValueTransition.Get()
-					: nullptr;
-			const FString EnterSummary = FormatModifierValueTransition(
-				Asset->OverrideEnterValueTransition.Get());
-			const FString ReplaceSummary = ReplaceTransition
-				? FormatModifierValueTransition(ReplaceTransition)
-				: FString(TEXT("Legacy"));
-			const FString ExitSummary = FormatModifierValueTransition(
-				Asset->OverrideExitValueTransition.Get());
-			return FString::Printf(
-				TEXT("Enter: %s  Replace: %s  Exit: %s"),
-				*EnterSummary,
-				*ReplaceSummary,
-				*ExitSummary);
-		}
-
-		return FString::Printf(TEXT("Enter: %s  Exit: %s"),
-			*FormatModifierCameraTransition(Asset->OverrideEnterTransition.Get()),
-			*FormatModifierCameraTransition(Asset->OverrideExitTransition.Get()));
-	}
-
-	static bool ModifierTargetExistsOnCamera(
-		const UComposableCameraInstance* Camera,
-		const UClass* TargetClass)
-	{
-		if (!Camera || !TargetClass)
-		{
-			return false;
-		}
-
-		for (const UComposableCameraCameraNodeBase* Node : Camera->GetCameraNodes())
-		{
-			if (Node && Node->GetClass() == TargetClass)
-			{
-				return true;
 			}
+			return TEXT("?");
 		}
-		return false;
+
+		FString FormatCompactScalar(double Num)
+		{
+			if (FMath::IsNearlyEqual(Num, FMath::RoundToDouble(Num), 1e-4))
+			{
+				return FString::Printf(TEXT("%.1f"), Num);
+			}
+			FString S = FString::Printf(TEXT("%.2f"), Num);
+			if (S.EndsWith(TEXT("0")) && !S.EndsWith(TEXT(".0")))
+			{
+				S.LeftChopInline(1, EAllowShrinking::No);
+			}
+			return S;
+		}
+
+		FString CompactModifierPropertyValue(const FString& InRaw)
+		{
+			FString Val = SanitizeDebugDisplayValue(InRaw);
+			Val.TrimStartAndEndInline();
+			if (Val.IsEmpty())
+			{
+				return Val;
+			}
+
+			// Pure scalar literal (e.g. "120.000000" -> "120.0", "0.250000" -> "0.25")
+			bool bNumericCharsOnly = true;
+			for (TCHAR Ch : Val)
+			{
+				if (!FChar::IsDigit(Ch) && Ch != TEXT('.') && Ch != TEXT('-') && Ch != TEXT('+') && Ch != TEXT('e') && Ch != TEXT('E'))
+				{
+					bNumericCharsOnly = false;
+					break;
+				}
+			}
+			if (bNumericCharsOnly)
+			{
+				double Parsed = 0.0;
+				if (LexTryParseString(Parsed, *Val))
+				{
+					return FormatCompactScalar(Parsed);
+				}
+			}
+
+			// ExportText math structs
+			if (Val.StartsWith(TEXT("(")) && Val.EndsWith(TEXT(")")))
+			{
+				if (Val.StartsWith(TEXT("(X=")))
+				{
+					if (Val.Contains(TEXT("W=")))
+					{
+						FVector4 V4;
+						if (V4.InitFromString(Val))
+						{
+							return FString::Printf(TEXT("(%.1f, %.1f, %.1f, %.1f)"), V4.X, V4.Y, V4.Z, V4.W);
+						}
+					}
+					else if (Val.Contains(TEXT("Z=")))
+					{
+						FVector V3;
+						if (V3.InitFromString(Val))
+						{
+							const double MaxAbs = FMath::Max3(FMath::Abs(V3.X), FMath::Abs(V3.Y), FMath::Abs(V3.Z));
+							return MaxAbs >= 100.0
+								? FString::Printf(TEXT("(%.0f, %.0f, %.0f)"), V3.X, V3.Y, V3.Z)
+								: FString::Printf(TEXT("(%.1f, %.1f, %.1f)"), V3.X, V3.Y, V3.Z);
+						}
+					}
+					else if (Val.Contains(TEXT("Y=")))
+					{
+						FVector2D V2;
+						if (V2.InitFromString(Val))
+						{
+							return FString::Printf(TEXT("(%.1f, %.1f)"), V2.X, V2.Y);
+						}
+					}
+				}
+				else if (Val.StartsWith(TEXT("(Pitch=")))
+				{
+					FRotator R;
+					if (R.InitFromString(Val))
+					{
+						return FString::Printf(TEXT("(%.1f°, %.1f°, %.1f°)"), R.Pitch, R.Yaw, R.Roll);
+					}
+				}
+			}
+
+			// Object / Class ExportText paths (e.g. "/Script/Engine.CurveFloat'/Game/Curves/CF_Aim.CF_Aim'")
+			if (Val.Contains(TEXT("/")))
+			{
+				FString Trimmed = Val;
+				if (Trimmed.EndsWith(TEXT("'")))
+				{
+					int32 QuoteIdx = INDEX_NONE;
+					if (Trimmed.FindChar(TEXT('\''), QuoteIdx) && QuoteIdx + 1 < Trimmed.Len() - 1)
+					{
+						Trimmed = Trimmed.Mid(QuoteIdx + 1, Trimmed.Len() - QuoteIdx - 2);
+					}
+				}
+				const FString ObjName = FPackageName::ObjectPathToObjectName(Trimmed);
+				if (!ObjName.IsEmpty())
+				{
+					return SanitizeDebugDisplayValue(ObjName);
+				}
+			}
+
+			return Val;
+		}
+
+		const TCHAR* PatchPhaseShortLabel(EComposableCameraPatchPhase Phase)
+		{
+			switch (Phase)
+			{
+			case EComposableCameraPatchPhase::Entering: return TEXT("ENTER");
+			case EComposableCameraPatchPhase::Active:   return TEXT("ACTIVE");
+			case EComposableCameraPatchPhase::Exiting:  return TEXT("EXIT");
+			case EComposableCameraPatchPhase::Expired:  return TEXT("EXPIRED");
+			}
+			return TEXT("PATCH");
+		}
+
+		FLinearColor PatchPhaseAccent(EComposableCameraPatchPhase Phase)
+		{
+			switch (Phase)
+			{
+			case EComposableCameraPatchPhase::Entering: return CAccentSky;
+			case EComposableCameraPatchPhase::Active:   return CAccentLive;
+			case EComposableCameraPatchPhase::Exiting:  return CAccentBlend;
+			case EComposableCameraPatchPhase::Expired:  return CAccentError;
+			}
+			return CAccentSky;
+		}
+
+		FLinearColor PatchPhaseTextAccent(EComposableCameraPatchPhase Phase)
+		{
+			switch (Phase)
+			{
+			case EComposableCameraPatchPhase::Entering: return CAccentSkyText;
+			case EComposableCameraPatchPhase::Active:   return CAccentLiveText;
+			case EComposableCameraPatchPhase::Exiting:  return CAccentBlendText;
+			case EComposableCameraPatchPhase::Expired:  return CAccentError;
+			}
+			return CAccentSkyText;
+		}
+
+		FString FormatPatchExpirationChannels(const FComposableCameraPatchSnapshot& P)
+		{
+			TArray<FString, TInlineAllocator<4>> Parts;
+			if (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Duration))  { Parts.Add(TEXT("Dur")); }
+			if (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Manual))    { Parts.Add(TEXT("Manual")); }
+			if (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Condition)) { Parts.Add(TEXT("Cond")); }
+			if (P.bExpireOnCameraChange)                                                                { Parts.Add(TEXT("CamChg")); }
+			return FString::Join(Parts, TEXT("|"));
+		}
 	}
 
-	static float ComputeModifiersBodyHeight(
-		const FModifierDebugSnapshot& Snapshot)
+	// =====================================================================
+	// Dedicated Modifiers Island (Per-Target-Node Grouped)
+	// =====================================================================
+	void BuildModifiersIsland(const AComposableCameraPlayerCameraManager* PCM, FModifiersIslandSnapshot& Out)
 	{
-		if (!Snapshot.bHasManager)
+		Out.Reset();
+		if (!PCM)
 		{
-			return KLineH;
-		}
-
-		float Height = KLineH; // running-camera tag context
-		if (!Snapshot.LastDecision.IsEmpty())
-		{
-			Height += KLineH;
-		}
-		if (Snapshot.Groups.IsEmpty())
-		{
-			return Height + KLineH;
-		}
-
-		for (const FModifierDebugGroupSnapshot& Group : Snapshot.Groups)
-		{
-			Height += KModifierGroupHeaderH;
-			if (Group.Entries.IsEmpty())
-			{
-				Height += KLineH;
-			}
-			else
-			{
-				Height += Group.Entries.Num() * KModifierCandidateH;
-				Height += FMath::Max(0, Group.Entries.Num() - 1)
-					* KModifierCandidateGap;
-			}
-			Height += Group.RuntimeProperties.Num() * KModifierPropertyH;
-			Height += KModifierGroupGap;
-		}
-		return Height - KModifierGroupGap;
-	}
-
-	void BuildModifiersLines(const FPanelCtx& Ctx, FRegionLines& Out)
-	{
-		Out.Title = TEXT("Modifiers");
-		Out.bIsModifiers = true;
-		FModifierDebugSnapshot& Snapshot = Out.ModifierSnapshot;
-
-		const UComposableCameraModifierManager* ModMgr = Ctx.PCM->GetModifierManager();
-		if (!ModMgr)
-		{
-			Out.ModifiersBodyHeight = ComputeModifiersBodyHeight(Snapshot);
 			return;
 		}
-		Snapshot.bHasManager = true;
-		Snapshot.LastDecision =
-			Ctx.PCM->GetRunningCameraModifierDecision();
 
-		const UComposableCameraInstance* Camera = Ctx.PCM->GetRunningCamera();
-		Snapshot.CameraTags = !Camera
-			? FString(TEXT("(No Running Camera)"))
-			: Camera->GetCameraTags().IsEmpty()
-				? FString(TEXT("(None)"))
-				: Camera->GetCameraTags().ToStringSimple();
+		const UComposableCameraModifierManager* ModMgr = PCM->GetModifierManager();
+		if (!ModMgr)
+		{
+			return;
+		}
+
+		const UComposableCameraInstance* Camera = PCM->GetRunningCamera();
+		Out.CameraTags = !Camera
+			? FString(TEXT("(no camera)"))
+			: (Camera->GetCameraTags().IsEmpty()
+				? FString(TEXT("(none)"))
+				: Camera->GetCameraTags().ToStringSimple());
+
+		// Gather live In-Place property bindings first so we know which (NodeClassPath, PropertyName)
+		// slots already have live interpolated runtime snapshots.
+		TArray<FComposableCameraModifierPropertyDebugSnapshot> LiveProperties;
+		if (Camera)
+		{
+			Camera->BuildModifierDebugSnapshot(LiveProperties);
+		}
 
 		const auto& Data = ModMgr->GetModifierData();
-		const auto& AllMods = Data.ModifierData;
-		const auto& Effective = Data.EffectiveModifiers;
 
-		for (const auto& NodePair : AllMods)
+		for (const auto& NodePair : Data.ModifierData)
 		{
-			const auto& NodeClass = NodePair.Key;
+			const UClass* TargetClass = NodePair.Key.Get();
 			const auto& ModList = NodePair.Value;
-			const UClass* TargetClass = NodeClass.Get();
+			if (ModList.IsEmpty())
+			{
+				continue;
+			}
 
-			FModifierDebugGroupSnapshot& Group =
-				Snapshot.Groups.AddDefaulted_GetRef();
-			Group.TargetNodeClassPath = TargetClass
-				? TargetClass->GetPathName() : FString();
-			Group.TargetNodeName = MakeModifierFriendlyClassName(TargetClass);
-			Group.bTargetNodePresent =
-				ModifierTargetExistsOnCamera(Camera, TargetClass);
+			FModifierNodeGroupSnapshot& Group = Out.Groups.AddDefaulted_GetRef();
+			Group.TargetNodeClassPath = TargetClass ? TargetClass->GetPathName() : FString();
+			Group.TargetNodeName = MakeShortCameraNodeName(TargetClass);
+			Group.bTargetNodePresent = DoesModifierTargetExistOnCamera(Camera, TargetClass);
 
-			const T_PropertyModifier* EffectiveProperties =
-				Effective.Find(NodeClass);
+			const T_PropertyModifier* EffectiveProps = Data.EffectiveModifiers.Find(NodePair.Key);
+
+			// 1. Candidate rows under this Target Node
 			for (const FModifierEntry& Entry : ModList)
 			{
-				++Snapshot.RegisteredCount;
-				FModifierDebugEntrySnapshot& EntrySnapshot =
-					Group.Entries.AddDefaulted_GetRef();
+				++Out.RegisteredCount;
+				FModifierCandidateRow& Cand = Group.Candidates.AddDefaulted_GetRef();
 
 				if (!Entry.Modifier || !Entry.Asset)
 				{
-					EntrySnapshot.AssetName = TEXT("(Destroyed Entry)");
-					EntrySnapshot.ScopeSummary = TEXT("Invalid Scope");
-					EntrySnapshot.BlendSummary = TEXT("(Unavailable)");
-					EntrySnapshot.Status =
-						EModifierDebugEntryStatus::Destroyed;
+					Cand.StatusTag = TEXT("DEAD");
+					Cand.StatusColor = CAccentError;
+					Cand.Identity = TEXT("(Destroyed Entry)");
+					Cand.SortRank = 6;
+					Cand.bIsProblem = true;
 					continue;
 				}
 
-				EntrySnapshot.AssetName = Entry.Asset->GetName();
-				EntrySnapshot.Priority = Entry.Asset->Priority;
-				EntrySnapshot.ApplyMode = Entry.Asset->ApplyMode;
-				EntrySnapshot.BlendSummary =
-					FormatModifierBlend(Entry.Asset.Get());
-
-				FString QueryDescription = Entry.Asset->CameraTagQuery.IsEmpty()
-					? FString(TEXT("All Cameras"))
+				Cand.Priority = Entry.Asset->Priority;
+				const FString AssetName = Entry.Asset->GetName();
+				FString ScopeStr = Entry.Asset->CameraTagQuery.IsEmpty()
+					? FString(TEXT("All"))
 					: Entry.Asset->CameraTagQuery.GetDescription();
-				if (QueryDescription.IsEmpty())
+				if (ScopeStr.IsEmpty())
 				{
-					QueryDescription = TEXT("Tag Query");
+					ScopeStr = TEXT("TagQuery");
 				}
-				EntrySnapshot.ScopeSummary = MoveTemp(QueryDescription);
+				Cand.Identity = FString::Printf(TEXT("%s [%s]"), *AssetName, *ScopeStr);
 
-				const bool bMatchesQuery =
-					Camera && Entry.Asset->MatchesCameraTags(Camera->GetCameraTags());
-				const bool bUnsupportedInPlaceCustom =
-					Entry.Asset->ApplyMode
-						== EComposableCameraModifierApplyMode::ModifyExistingInstance
+				const TCHAR* ModeLabel =
+					(Entry.Asset->ApplyMode == EComposableCameraModifierApplyMode::ModifyExistingInstance)
+						? TEXT("InPlace")
+						: TEXT("Reactivate");
+
+				const bool bMatchesQuery = Camera && Entry.Asset->MatchesCameraTags(Camera->GetCameraTags());
+				const bool bUnsupportedInPlace =
+					Entry.Asset->ApplyMode == EComposableCameraModifierApplyMode::ModifyExistingInstance
 					&& !Entry.Modifier->UsesNodeTemplateOverride();
-				int32 AuthoredPropertyCount = 0;
-				int32 EffectivePropertyCount = 0;
+
+				int32 AuthoredPropCount = 0;
+				int32 EffectivePropCount = 0;
 				if (Entry.Modifier->UsesNodeTemplateOverride())
 				{
-					for (const FName PropertyName
-						: Entry.Modifier->OverrideProperties)
+					for (const FName PropName : Entry.Modifier->OverrideProperties)
 					{
-						if (PropertyName.IsNone())
+						if (PropName.IsNone())
 						{
 							continue;
 						}
-						++AuthoredPropertyCount;
-						const FModifierEntry* EffectiveEntry =
-							EffectiveProperties
-								? EffectiveProperties->Find(PropertyName)
-								: nullptr;
-						if (EffectiveEntry && *EffectiveEntry == Entry)
+						++AuthoredPropCount;
+						const FModifierEntry* Eff = EffectiveProps ? EffectiveProps->Find(PropName) : nullptr;
+						if (Eff && *Eff == Entry)
 						{
-							++EffectivePropertyCount;
+							++EffectivePropCount;
 						}
 					}
 				}
 				else
 				{
-					AuthoredPropertyCount = 1;
-					const FModifierEntry* EffectiveEntry =
-						EffectiveProperties
-							? EffectiveProperties->Find(NAME_None)
-							: nullptr;
-					EffectivePropertyCount =
-						EffectiveEntry && *EffectiveEntry == Entry ? 1 : 0;
+					AuthoredPropCount = 1;
+					const FModifierEntry* Eff = EffectiveProps ? EffectiveProps->Find(NAME_None) : nullptr;
+					EffectivePropCount = (Eff && *Eff == Entry) ? 1 : 0;
 				}
-				const bool bIsEffective = EffectivePropertyCount > 0;
-				const bool bIsPartiallyEffective =
-					bIsEffective
-					&& EffectivePropertyCount < AuthoredPropertyCount;
+
+				const bool bIsEffective = EffectivePropCount > 0;
+				const bool bIsPartial = bIsEffective && EffectivePropCount < AuthoredPropCount;
 
 				if (!Group.bTargetNodePresent)
 				{
-					EntrySnapshot.Status =
-						EModifierDebugEntryStatus::NoTargetNode;
+					Cand.StatusTag = TEXT("NO NODE");
+					Cand.StatusColor = CAccentBlendText;
+					Cand.RightMeta = FString::Printf(TEXT("P%d · %s"), Cand.Priority, ModeLabel);
+					Cand.SortRank = 5;
+					Cand.bIsSecondary = true;
 				}
 				else if (!bMatchesQuery)
 				{
-					EntrySnapshot.Status =
-						EModifierDebugEntryStatus::Filtered;
+					Cand.StatusTag = TEXT("FILTER");
+					Cand.StatusColor = CTextDim;
+					Cand.RightMeta = FString::Printf(TEXT("P%d · %s"), Cand.Priority, ModeLabel);
+					Cand.SortRank = 4;
+					Cand.bIsSecondary = true;
 				}
-				else if (bUnsupportedInPlaceCustom)
+				else if (bUnsupportedInPlace)
 				{
-					EntrySnapshot.Status =
-						EModifierDebugEntryStatus::Unsupported;
+					Cand.StatusTag = TEXT("UNSUPP");
+					Cand.StatusColor = CAccentError;
+					Cand.RightMeta = FString::Printf(TEXT("P%d · Custom+InPlace"), Cand.Priority);
+					Cand.SortRank = 2;
+					Cand.bIsProblem = true;
 				}
 				else if (bIsEffective)
 				{
-					EntrySnapshot.Status =
-						bIsPartiallyEffective
-							? EModifierDebugEntryStatus::Partial
-							: EModifierDebugEntryStatus::Active;
-					++Snapshot.ActiveCount;
+					Cand.StatusTag = bIsPartial ? TEXT("PARTIAL") : TEXT("ACTIVE");
+					Cand.StatusColor = bIsPartial ? CAccentBlendText : CAccentLiveText;
+					Cand.RightMeta = bIsPartial
+						? FString::Printf(TEXT("%d/%d · P%d · %s"), EffectivePropCount, AuthoredPropCount, Cand.Priority, ModeLabel)
+						: FString::Printf(TEXT("P%d · %s"), Cand.Priority, ModeLabel);
+					Cand.SortRank = bIsPartial ? 1 : 0;
+					++Out.ActiveCount;
+					++Group.ActiveCount;
 				}
 				else
 				{
-					EntrySnapshot.Status =
-						EModifierDebugEntryStatus::Shadowed;
+					Cand.StatusTag = TEXT("SHADOW");
+					Cand.StatusColor = CAccentSkyText;
+					Cand.RightMeta = FString::Printf(TEXT("P%d · %s"), Cand.Priority, ModeLabel);
+					Cand.SortRank = 3;
+					Cand.bIsSecondary = true;
 				}
 			}
 
-			Group.Entries.Sort(
-				[](const FModifierDebugEntrySnapshot& A,
-					const FModifierDebugEntrySnapshot& B)
-				{
-					const int32 StatusA = ModifierStatusSortRank(A.Status);
-					const int32 StatusB = ModifierStatusSortRank(B.Status);
-					if (StatusA != StatusB)
-					{
-						return StatusA < StatusB;
-					}
-					if (A.Priority != B.Priority)
-					{
-						return A.Priority > B.Priority;
-					}
-					return A.AssetName < B.AssetName;
-				});
-		}
-
-		if (Camera)
-		{
-			TArray<FComposableCameraModifierPropertyDebugSnapshot> LiveProperties;
-			Camera->BuildModifierDebugSnapshot(LiveProperties);
-			for (FComposableCameraModifierPropertyDebugSnapshot& Property
-				: LiveProperties)
+			Group.Candidates.Sort([](const FModifierCandidateRow& A, const FModifierCandidateRow& B)
 			{
-				FModifierDebugGroupSnapshot* Group =
-					Snapshot.Groups.FindByPredicate(
-						[&Property](const FModifierDebugGroupSnapshot& Candidate)
-						{
-							return Candidate.TargetNodeClassPath
-								== Property.NodeClassPath;
-						});
-				if (!Group)
-				{
-					Group = &Snapshot.Groups.AddDefaulted_GetRef();
-					Group->TargetNodeClassPath = Property.NodeClassPath;
-					Group->TargetNodeName = Property.NodeClassName;
-					Group->bTargetNodePresent = true;
-				}
-				Group->RuntimeProperties.Add(MoveTemp(Property));
-			}
-		}
-		for (FModifierDebugGroupSnapshot& Group : Snapshot.Groups)
-		{
-			Group.RuntimeProperties.Sort(
-				[](const FComposableCameraModifierPropertyDebugSnapshot& A,
-					const FComposableCameraModifierPropertyDebugSnapshot& B)
-				{
-					return A.PropertyName == B.PropertyName
-						? A.OwnerName < B.OwnerName
-						: A.PropertyName < B.PropertyName;
-				});
-		}
-
-		Snapshot.Groups.Sort(
-			[](const FModifierDebugGroupSnapshot& A,
-				const FModifierDebugGroupSnapshot& B)
-			{
-				return A.TargetNodeName < B.TargetNodeName;
+				if (A.SortRank != B.SortRank) { return A.SortRank < B.SortRank; }
+				if (A.Priority != B.Priority) { return A.Priority > B.Priority; }
+				return A.Identity < B.Identity;
 			});
 
-		Out.Title = FString::Printf(
-			TEXT("Modifiers  [%d Active / %d Registered]"),
-			Snapshot.ActiveCount,
-			Snapshot.RegisteredCount);
-		Out.ModifiersBodyHeight = ComputeModifiersBodyHeight(Snapshot);
-	}
-
-	void DrawModifiersStructured(
-		const FPanelCtx& Ctx,
-		const FModifierDebugSnapshot& Snapshot,
-		const FVector2D& BodyPos,
-		const FVector2D& BodySize)
-	{
-		UCanvas* Canvas = Ctx.Canvas;
-		UFont* Font = Ctx.BodyFont;
-		const float RightX = BodyPos.X + BodySize.X;
-		const float ContentRightX =
-			FMath::Max(BodyPos.X, RightX - KModifierRightInset);
-		const float MaxY = BodyPos.Y + BodySize.Y;
-
-		if (!Snapshot.bHasManager)
-		{
-			DrawTextLineClipped(Canvas, Font, TEXT("(No Modifier Manager)"),
-				BodyPos.X, BodyPos.Y, ContentRightX, CDestroyed);
-			return;
-		}
-
-		float CursorY = BodyPos.Y;
-		if (CursorY + KLineH > MaxY) { return; }
-		const FString CameraTagsLabel = TEXT("Camera Tags");
-		const float CameraTagsValueX = BodyPos.X
-			+ MeasureTextWidth(Canvas, Font, CameraTagsLabel) + 10.f;
-		DrawTextLineClipped(Canvas, Font, CameraTagsLabel,
-			BodyPos.X, CursorY, CameraTagsValueX - 4.f, CLabel);
-		DrawTextLineClipped(Canvas, Font, Snapshot.CameraTags,
-			CameraTagsValueX, CursorY, ContentRightX, CNeutral);
-		CursorY += KLineH;
-		if (!Snapshot.LastDecision.IsEmpty())
-		{
-			if (CursorY + KLineH > MaxY) { return; }
-			const FString DecisionLabel = TEXT("Last Change");
-			const float DecisionValueX = BodyPos.X
-				+ MeasureTextWidth(Canvas, Font, DecisionLabel) + 10.f;
-			DrawTextLineClipped(Canvas, Font, DecisionLabel,
-				BodyPos.X, CursorY, DecisionValueX - 4.f, CLabel);
-			DrawTextLineClipped(Canvas, Font, Snapshot.LastDecision,
-				DecisionValueX, CursorY, ContentRightX,
-				Snapshot.LastDecision.StartsWith(TEXT("Reactivated"))
-					? CModifierReactivate
-					: Snapshot.LastDecision.StartsWith(TEXT("In Place"))
-						? CModifierInPlace : CNeutral);
-			CursorY += KLineH;
-		}
-
-		if (Snapshot.Groups.IsEmpty())
-		{
-			if (CursorY + KLineH <= MaxY)
+			// 2. Attach live In-Place runtime property rows belonging to this Target Node
+			TSet<FString> CoveredPropertyNames;
+			for (const FComposableCameraModifierPropertyDebugSnapshot& Prop : LiveProperties)
 			{
-				DrawTextLineClipped(Canvas, Font, TEXT("(None Registered)"),
-					BodyPos.X, CursorY, ContentRightX, CNeutral);
-			}
-			return;
-		}
-
-		constexpr float KStatusColumnW = 88.f;
-		const float DetailLabelW =
-			MeasureTextWidth(Canvas, Font, TEXT("Blend"));
-		const float DetailValueGap = 10.f;
-
-		for (const FModifierDebugGroupSnapshot& Group : Snapshot.Groups)
-		{
-			if (CursorY + KModifierGroupHeaderH > MaxY)
-			{
-				return;
-			}
-
-			const FLinearColor GroupColor = Group.bTargetNodePresent
-				? CModifierGroupBG
-				: FLinearColor(0.40f, 0.18f, 0.08f, 0.42f);
-			DrawFilledRect(Canvas,
-				FVector2D(BodyPos.X, CursorY),
-				FVector2D(BodySize.X, KModifierGroupHeaderH),
-				GroupColor);
-
-			const FString CountText = FString::Printf(
-				TEXT("%d Candidate%s"),
-				Group.Entries.Num(),
-				Group.Entries.Num() == 1 ? TEXT("") : TEXT("s"));
-			const float CountWidth = MeasureTextWidth(Canvas, Font, CountText);
-			const float CountMinX =
-				FMath::Min(BodyPos.X + 80.f, ContentRightX);
-			const float CountX = FMath::Clamp(
-				ContentRightX - CountWidth,
-				CountMinX,
-				ContentRightX);
-			DrawTextLineClipped(Canvas, Font, Group.TargetNodeName,
-				BodyPos.X + 5.f, CursorY + 2.f, CountX - 5.f, CLabel);
-			DrawTextLineClipped(Canvas, Font, CountText,
-				CountX, CursorY + 2.f, ContentRightX,
-				Group.bTargetNodePresent ? CNeutral : CModifierMissing);
-			CursorY += KModifierGroupHeaderH;
-
-			if (Group.Entries.IsEmpty())
-			{
-				DrawTextLineClipped(Canvas, Font, TEXT("  (None)"),
-					BodyPos.X, CursorY, ContentRightX, CNeutral);
-				CursorY += KLineH;
-			}
-
-			for (int32 EntryIndex = 0;
-				EntryIndex < Group.Entries.Num();
-				++EntryIndex)
-			{
-				if (CursorY + KModifierCandidateH > MaxY)
-				{
-					return;
-				}
-
-				const FModifierDebugEntrySnapshot& Entry =
-					Group.Entries[EntryIndex];
-				const FLinearColor StatusColor =
-					ModifierStatusColor(Entry.Status);
-
-				if (Entry.Status == EModifierDebugEntryStatus::Active
-					|| Entry.Status == EModifierDebugEntryStatus::Partial)
-				{
-					DrawFilledRect(Canvas,
-						FVector2D(BodyPos.X, CursorY),
-						FVector2D(BodySize.X, KModifierCandidateH),
-						CModifierActiveBG);
-				}
-				else if (Entry.Status == EModifierDebugEntryStatus::Unsupported
-					|| Entry.Status == EModifierDebugEntryStatus::Destroyed)
-				{
-					DrawFilledRect(Canvas,
-						FVector2D(BodyPos.X, CursorY),
-						FVector2D(BodySize.X, KModifierCandidateH),
-						CModifierProblemBG);
-				}
-
-				DrawFilledRect(Canvas,
-					FVector2D(BodyPos.X, CursorY + 1.f),
-					FVector2D(3.f, KModifierCandidateH - 2.f),
-					StatusColor);
-
-				const float ContentX = BodyPos.X + 8.f;
-				const float AssetX = ContentX + KStatusColumnW;
-				const TCHAR* ModeText =
-					Entry.ApplyMode
-						== EComposableCameraModifierApplyMode::ModifyExistingInstance
-					? TEXT("IN PLACE")
-					: TEXT("REACTIVATE");
-				const FString Meta = FString::Printf(
-					TEXT("P%d  %s"), Entry.Priority, ModeText);
-				const float MetaWidth = MeasureTextWidth(Canvas, Font, Meta);
-				const float MetaMinX = FMath::Min(AssetX, ContentRightX);
-				const float MetaX = FMath::Clamp(
-					ContentRightX - MetaWidth,
-					MetaMinX,
-					ContentRightX);
-
-				DrawTextLineClipped(Canvas, Font,
-					ModifierStatusLabel(Entry.Status),
-					ContentX, CursorY, AssetX - 4.f, StatusColor);
-				const FString ModifierIdentity = Entry.ScopeSummary.IsEmpty()
-					? Entry.AssetName
-					: FString::Printf(TEXT("%s  [%s]"),
-						*Entry.AssetName,
-						*Entry.ScopeSummary);
-				DrawTextLineClipped(Canvas, Font, ModifierIdentity,
-					AssetX, CursorY, MetaX - 6.f, CValue);
-				DrawTextLineClipped(Canvas, Font, Meta,
-					MetaX, CursorY, ContentRightX,
-					Entry.ApplyMode
-						== EComposableCameraModifierApplyMode::ModifyExistingInstance
-						? CModifierInPlace
-						: CModifierReactivate);
-
-				const float DetailX = AssetX;
-				const float DetailValueX =
-					DetailX + DetailLabelW + DetailValueGap;
-				DrawTextLineClipped(Canvas, Font, TEXT("Blend"),
-					DetailX, CursorY + KLineH,
-					DetailValueX - 3.f, CLabel);
-				DrawTextLineClipped(Canvas, Font, Entry.BlendSummary,
-					DetailValueX, CursorY + KLineH,
-					ContentRightX, CNeutral);
-
-				CursorY += KModifierCandidateH;
-				if (EntryIndex + 1 < Group.Entries.Num())
-				{
-					CursorY += KModifierCandidateGap;
-				}
-			}
-
-			for (const FComposableCameraModifierPropertyDebugSnapshot& Property
-				: Group.RuntimeProperties)
-			{
-				if (CursorY + KModifierPropertyH > MaxY)
-				{
-					return;
-				}
-				const float PropertyX = BodyPos.X + 12.f;
-				const FString Phase = Property.Phase
-					== EComposableCameraModifierPropertyPhase::Active
-						? FString(TEXT("ACTIVE"))
-						: FString::Printf(TEXT("%s  %.0f%%"),
-							ModifierPropertyPhaseLabel(Property.Phase),
-							Property.Progress * 100.f);
-				const float PhaseWidth = MeasureTextWidth(Canvas, Font, Phase);
-				const float PhaseX = FMath::Clamp(
-					ContentRightX - PhaseWidth,
-					FMath::Min(PropertyX + 70.f, ContentRightX),
-					ContentRightX);
-				const FString Identity = Property.OwnerName.IsEmpty()
-					? Property.PropertyName
-					: FString::Printf(TEXT("%s  /  %s"),
-						*Property.PropertyName, *Property.OwnerName);
-				DrawTextLineClipped(Canvas, Font, Identity,
-					PropertyX, CursorY, PhaseX - 6.f, CValue);
-				DrawTextLineClipped(Canvas, Font, Phase,
-					PhaseX, CursorY, ContentRightX, CModifierInPlace);
-
-				const float TargetX = PropertyX
-					+ (ContentRightX - PropertyX) * 0.5f;
-				const FString CurrentText = FString::Printf(
-					TEXT("Now: %s"), *Property.CurrentValue);
-				const FString TargetText = FString::Printf(
-					TEXT("Target: %s"), *Property.TargetValue);
-				DrawTextLineClipped(Canvas, Font, CurrentText,
-					PropertyX, CursorY + KLineH, TargetX - 5.f, CNeutral);
-				DrawTextLineClipped(Canvas, Font, TargetText,
-					TargetX, CursorY + KLineH, ContentRightX, CNeutral);
-				CursorY += KModifierPropertyH;
-			}
-
-			CursorY += KModifierGroupGap;
-		}
-	}
-
-	// ---- Region: Patches ---------------------------------------------
-	//
-	// Compact card per patch, designed to read at a glance:
-	//
-	//   ACTIVE   AssetName [BP]                              L0
-	//            Alpha  [bar] 1.00
-	//            Time   [bar] 7.39 / 10.00 s
-	//            Expire Duration | Manual | Camera Change
-	//
-	// Source, lifecycle, layer, progress, and expiration remain visible.
-	// Text columns are measured and share the same right safety inset as
-	// Actions and Modifiers.
-	static const FLinearColor CPatchEntering(0.55f, 0.85f, 0.95f, 1.00f); // cyan-ish (matches CLabel)
-	static const FLinearColor CPatchActive  (0.45f, 0.95f, 0.55f, 1.00f); // green
-	static const FLinearColor CPatchExiting (1.00f, 0.82f, 0.35f, 1.00f); // amber
-	static const FLinearColor CPatchExpired (0.75f, 0.45f, 0.45f, 1.00f); // muted red
-	static const FLinearColor CPatchCardBG  (0.12f, 0.22f, 0.34f, 0.16f);
-	static const FLinearColor CPatchExpiredBG(0.42f, 0.08f, 0.08f, 0.12f);
-
-	static FLinearColor PatchPhaseColor(EComposableCameraPatchPhase Phase)
-	{
-		switch (Phase)
-		{
-			case EComposableCameraPatchPhase::Entering: return CPatchEntering;
-			case EComposableCameraPatchPhase::Active:   return CPatchActive;
-			case EComposableCameraPatchPhase::Exiting:  return CPatchExiting;
-			case EComposableCameraPatchPhase::Expired:  return CPatchExpired;
-		}
-		return CValue;
-	}
-
-	static const TCHAR* PatchPhaseLabel(EComposableCameraPatchPhase Phase)
-	{
-		switch (Phase)
-		{
-			case EComposableCameraPatchPhase::Entering: return TEXT("ENTERING");
-			case EComposableCameraPatchPhase::Active:   return TEXT("ACTIVE");
-			case EComposableCameraPatchPhase::Exiting:  return TEXT("EXITING");
-			case EComposableCameraPatchPhase::Expired:  return TEXT("EXPIRED");
-		}
-		return TEXT("?");
-	}
-
-	// Spelled-out channel names joined by " | ". Returns empty when no
-	// channel and no camera-change rule is enabled.
-	static FString FormatPatchExpirationLine(const FComposableCameraPatchSnapshot& P)
-	{
-		TArray<FString, TInlineAllocator<4>> Channels;
-		if (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Duration))  Channels.Add(TEXT("Duration"));
-		if (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Manual))    Channels.Add(TEXT("Manual"));
-		if (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Condition)) Channels.Add(TEXT("Condition"));
-		if (P.bExpireOnCameraChange)
-		{
-			Channels.Add(TEXT("Camera Change"));
-		}
-		return FString::Join(Channels, TEXT(" | "));
-	}
-
-	// Row heights / paddings for the structured Patches render.
-	static constexpr float KPatchIdentityRowH   = KLineH;   // identity line
-	static constexpr float KPatchBarRowH        = 18.f;     // alpha or time bar row
-	static constexpr float KPatchBarHeight      = 8.f;      // filled-rect thickness
-	static constexpr float KPatchBarTopInset    = 5.f;      // distance from row top to bar top
-	static constexpr float KPatchBarLabelGap    = 6.f;      // gap between label text and bar
-	static constexpr float KPatchBarValueGap    = 8.f;      // gap between bar right edge and numeric value
-	static constexpr float KPatchInterRowGap    = 2.f;      // gap between consecutive rows within one patch
-	static constexpr float KPatchInterPatchGap  = 6.f;      // gap between adjacent patches
-	static constexpr float KPatchStatusColumnW  = 82.f;
-	static constexpr float KPatchRightInset     = 12.f;
-
-	static bool PatchHasTimeBar(const FComposableCameraPatchSnapshot& P, EComposableCameraPatchPhase Phase)
-	{
-		if (Phase == EComposableCameraPatchPhase::Entering && P.EnterDuration > 0.f) return true;
-		if (Phase == EComposableCameraPatchPhase::Exiting  && P.ExitDuration  > 0.f) return true;
-		if (Phase == EComposableCameraPatchPhase::Active
-			&& (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Duration))
-			&& P.Duration > 0.f)
-		{
-			return true;
-		}
-		return false;
-	}
-
-	static bool PatchHasExpire(const FComposableCameraPatchSnapshot& P)
-	{
-		return P.ExpirationType != 0 || P.bExpireOnCameraChange;
-	}
-
-	static float ComputePatchRowHeight(const FComposableCameraPatchSnapshot& P)
-	{
-		const EComposableCameraPatchPhase Phase = static_cast<EComposableCameraPatchPhase>(P.Phase);
-		float H = KPatchIdentityRowH
-		        + KPatchInterRowGap + KPatchBarRowH; // identity + Alpha bar always
-		if (PatchHasTimeBar(P, Phase)) H += KPatchInterRowGap + KPatchBarRowH;
-		if (PatchHasExpire(P))         H += KPatchInterRowGap + KLineH;
-		return H;
-	}
-
-	static float ComputePatchesBodyHeight(const TArray<FComposableCameraPatchSnapshot>& Snap)
-	{
-		if (Snap.Num() == 0)
-		{
-			return KLineH;
-		}
-		float H = 0.f;
-		for (int32 i = 0; i < Snap.Num(); ++i)
-		{
-			if (i > 0) H += KPatchInterPatchGap;
-			H += ComputePatchRowHeight(Snap[i]);
-		}
-		return H;
-	}
-
-	void BuildPatchesLines(const FPanelCtx& Ctx, FRegionLines& Out)
-	{
-		Out.bIsPatches = true;
-
-		// Source 1: BP path: PCM->ContextStack ->ActiveDirector->PatchManager.
-		// One snapshot row per patch added via UComposableCameraBlueprintLibrary::AddCameraPatch.
-		const UComposableCameraContextStack* Stack = Ctx.PCM->GetContextStack();
-		UComposableCameraDirector* Director = Stack ? Stack->GetActiveDirector() : nullptr;
-		if (const UComposableCameraPatchManager* Manager = Director ? Director->GetPatchManager() : nullptr)
-		{
-			Manager->BuildDebugSnapshot(Out.PatchSnapshots);
-		}
-		if (const UComposableCameraPatchManager* GlobalManager = Ctx.PCM->GetGlobalPatchManager())
-		{
-			GlobalManager->BuildDebugSnapshot(Out.PatchSnapshots);
-		}
-
-		// Source 2: Sequencer path: query the per-class UObject hash bucket via
-		// GetObjectsOfClass (O(K) instead of TObjectIterator's O(N) full GUObjectArray scan).
-		if (UWorld* World = Ctx.PCM->GetWorld())
-		{
-			TArray<UObject*> RawLSComponents;
-			GetObjectsOfClass(
-				UComposableCameraLevelSequenceComponent::StaticClass(),
-				RawLSComponents,
-				/*bIncludeDerivedClasses=*/true,
-				RF_ClassDefaultObject,
-				EInternalObjectFlags::Garbage);
-			for (UObject* Obj : RawLSComponents)
-			{
-				UComposableCameraLevelSequenceComponent* LSComp = Cast<UComposableCameraLevelSequenceComponent>(Obj);
-				if (!LSComp || !IsValid(LSComp) || LSComp->GetWorld() != World)
+				if (Prop.NodeClassPath != Group.TargetNodeClassPath)
 				{
 					continue;
 				}
-				LSComp->BuildSequencerPatchSnapshot(Out.PatchSnapshots);
+				CoveredPropertyNames.Add(Prop.PropertyName);
+
+				FModifierPropertyRow& PropRow = Group.Properties.AddDefaulted_GetRef();
+				PropRow.LeftLabel = Prop.OwnerName.IsEmpty()
+					? FString::Printf(TEXT("↳ %s"), *Prop.PropertyName)
+					: FString::Printf(TEXT("↳ %s ← %s"), *Prop.PropertyName, *Prop.OwnerName);
+
+				const FString CleanCur = CompactModifierPropertyValue(Prop.CurrentValue);
+				const FString CleanTgt = CompactModifierPropertyValue(Prop.TargetValue);
+
+				if (Prop.Phase == EComposableCameraModifierPropertyPhase::Active)
+				{
+					PropRow.AccentColor = CAccentLive;
+					PropRow.TextColor = CAccentLiveText;
+					PropRow.Progress = -1.f;
+					PropRow.RightSummary = CleanCur;
+				}
+				else
+				{
+					PropRow.AccentColor = (Prop.Phase == EComposableCameraModifierPropertyPhase::Exiting)
+						? CAccentBlend
+						: CAccentLive;
+					PropRow.TextColor = (Prop.Phase == EComposableCameraModifierPropertyPhase::Exiting)
+						? CAccentBlendText
+						: CAccentLiveText;
+					PropRow.Progress = FMath::Clamp(Prop.Progress, 0.f, 1.f);
+					PropRow.RightSummary = (CleanCur.Len() + CleanTgt.Len() <= 24)
+						? FString::Printf(TEXT("%s %.0f%% · %s→%s"),
+							ModifierPropertyPhaseShort(Prop.Phase),
+							PropRow.Progress * 100.f,
+							*CleanCur,
+							*CleanTgt)
+						: FString::Printf(TEXT("%s %.0f%% · %s"),
+							ModifierPropertyPhaseShort(Prop.Phase),
+							PropRow.Progress * 100.f,
+							*CleanCur);
+				}
 			}
-		}
 
-		Out.Title = FString::Printf(
-			TEXT("Patches  [%d Tracked]"),
-			Out.PatchSnapshots.Num());
-		Out.PatchesBodyHeight =
-			ComputePatchesBodyHeight(Out.PatchSnapshots);
-	}
-
-	/**
-	 * Render a single progress bar row: "Label  [bar      ] value".
-	 *
-	 * Layout (left->right, pixel offsets from BarOriginX):
-	 *   [0 .. LabelW)                                   . Label text
-	 *   [LabelW .. BarRight)                            . Bar (bg + filled fill + outline)
-	 *   [BarRight + gap .. RightX)                      . Value text, right-aligned
-	 *
-	 * The bar's background alpha is 0.15 and the fill alpha is 0.75. Same
-	 * ratio the Stack & Tree transition row uses, so the visual weight of
-	 * "how much is done" versus "total length" reads consistently.
-	 */
-	static void DrawPatchBarRow(
-		const FPanelCtx& Ctx,
-		float BarOriginX, float RowY, float RightX,
-		const TCHAR* LabelText, float Progress01,
-		const FString& ValueText, const FLinearColor& Hue)
-	{
-		UCanvas* Canvas = Ctx.Canvas;
-		UFont*   Font   = Ctx.BodyFont;
-
-		const float LabelX  = BarOriginX;
-		const float LabelW =
-			MeasureTextWidth(Canvas, Font, TEXT("Expire"));
-		const float BarX    = FMath::Min(
-			LabelX + LabelW + KPatchBarLabelGap,
-			RightX);
-		const float ValueW  = MeasureTextWidth(Canvas, Font, ValueText);
-		const float ValueX  = FMath::Clamp(
-			RightX - ValueW,
-			FMath::Min(BarX, RightX),
-			RightX);
-		const float BarRight = FMath::Max(BarX, ValueX - KPatchBarValueGap);
-		const float BarW    = BarRight - BarX;
-
-		// Label (neutral. The bar carries the phase color).
-		DrawTextLineClipped(Canvas, Font, LabelText,
-			LabelX, RowY + KPatchBarTopInset - 4.f,
-			FMath::Min(LabelX + LabelW, RightX), CNeutral);
-
-		// Bar body (bg + fill + outline).
-		const float BarY = RowY + KPatchBarTopInset;
-		const FLinearColor BarBgColor  (Hue.R, Hue.G, Hue.B, 0.15f);
-		const FLinearColor BarFillColor(Hue.R, Hue.G, Hue.B, 0.75f);
-		const FLinearColor BarBorderColor(Hue.R, Hue.G, Hue.B, 0.35f);
-		if (BarW > 0.f)
-		{
-			DrawFilledRect(Canvas, FVector2D(BarX, BarY), FVector2D(BarW, KPatchBarHeight), BarBgColor);
-			const float FillW = BarW * FMath::Clamp(Progress01, 0.f, 1.f);
-			if (FillW > 0.f)
+			// 3. Also emit effective non-In-Place (ReactivateCamera / Custom) property ownership rows
+			//    so stacked Reactivate modifiers show exact per-property winners on each Target Node!
+			if (Group.bTargetNodePresent && EffectiveProps)
 			{
-				DrawFilledRect(Canvas, FVector2D(BarX, BarY), FVector2D(FillW, KPatchBarHeight), BarFillColor);
+				for (const TPair<FName, FModifierEntry>& EffPair : *EffectiveProps)
+				{
+					const FModifierEntry& Winner = EffPair.Value;
+					if (!Winner.Asset || !Winner.Modifier)
+					{
+						continue;
+					}
+					const FString PropDisplay = EffPair.Key.IsNone()
+						? FString(TEXT("(Custom Callback)"))
+						: EffPair.Key.ToString();
+					if (CoveredPropertyNames.Contains(PropDisplay))
+					{
+						continue;
+					}
+
+					FModifierPropertyRow& PropRow = Group.Properties.AddDefaulted_GetRef();
+					PropRow.LeftLabel = FString::Printf(TEXT("↳ %s ← %s"), *PropDisplay, *Winner.Asset->GetName());
+					PropRow.AccentColor = CAccentBlend;
+					PropRow.TextColor = CAccentBlendText;
+					PropRow.Progress = -1.f;
+
+					FString AuthoredVal;
+					if (Winner.Modifier->UsesNodeTemplateOverride() && Winner.Modifier->NodeTemplate && !EffPair.Key.IsNone())
+					{
+						if (const FProperty* Prop = Winner.Modifier->NodeTemplate->GetClass()->FindPropertyByName(EffPair.Key))
+						{
+							FString RawText;
+							Prop->ExportTextItem_Direct(
+								RawText,
+								Prop->ContainerPtrToValuePtr<void>(Winner.Modifier->NodeTemplate.Get()),
+								nullptr, nullptr, PPF_None);
+							AuthoredVal = CompactModifierPropertyValue(RawText);
+						}
+					}
+
+					FString ModeSuffix = Winner.Asset->OverrideEnterTransition
+						? FString::Printf(TEXT("Reactivate (%s)"),
+							*MakeShortTransitionLabel(Winner.Asset->OverrideEnterTransition->GetClass()->GetName()))
+						: FString(TEXT("Reactivate"));
+					PropRow.RightSummary = AuthoredVal.IsEmpty()
+						? MoveTemp(ModeSuffix)
+						: FString::Printf(TEXT("%s · %s"), *AuthoredVal, *ModeSuffix);
+				}
 			}
-			DrawBorder(Canvas, FVector2D(BarX, BarY), FVector2D(BarW, KPatchBarHeight), BarBorderColor, 1.f);
+
+			Group.Properties.Sort([](const FModifierPropertyRow& A, const FModifierPropertyRow& B)
+			{
+				return A.LeftLabel < B.LeftLabel;
+			});
 		}
 
-		// Value (numeric). Right-aligned.
-		DrawTextLineClipped(Canvas, Font, ValueText,
-			ValueX, RowY + KPatchBarTopInset - 4.f, RightX, CNeutral);
+		// Catch any lingering exit-transition properties whose candidate asset was already unregistered
+		for (const FComposableCameraModifierPropertyDebugSnapshot& Prop : LiveProperties)
+		{
+			const bool bMatchedExisting = Out.Groups.ContainsByPredicate(
+				[&Prop](const FModifierNodeGroupSnapshot& G) { return G.TargetNodeClassPath == Prop.NodeClassPath; });
+			if (bMatchedExisting)
+			{
+				continue;
+			}
+
+			FModifierNodeGroupSnapshot& Group = Out.Groups.AddDefaulted_GetRef();
+			Group.TargetNodeClassPath = Prop.NodeClassPath;
+			Group.TargetNodeName = SanitizeDebugDisplayValue(Prop.NodeClassName);
+			Group.TargetNodeName.RemoveFromStart(TEXT("Composable Camera "));
+			Group.TargetNodeName.RemoveFromEnd(TEXT(" Node"));
+			Group.bTargetNodePresent = true;
+
+			FModifierPropertyRow& PropRow = Group.Properties.AddDefaulted_GetRef();
+			PropRow.LeftLabel = Prop.OwnerName.IsEmpty()
+				? FString::Printf(TEXT("↳ %s"), *Prop.PropertyName)
+				: FString::Printf(TEXT("↳ %s ← %s"), *Prop.PropertyName, *Prop.OwnerName);
+			PropRow.AccentColor = CAccentBlend;
+			PropRow.TextColor = CAccentBlendText;
+			PropRow.Progress = FMath::Clamp(Prop.Progress, 0.f, 1.f);
+			const FString CleanCur = CompactModifierPropertyValue(Prop.CurrentValue);
+			const FString CleanTgt = CompactModifierPropertyValue(Prop.TargetValue);
+			PropRow.RightSummary = (CleanCur.Len() + CleanTgt.Len() <= 24)
+				? FString::Printf(TEXT("%s %.0f%% · %s→%s"),
+					ModifierPropertyPhaseShort(Prop.Phase),
+					PropRow.Progress * 100.f,
+					*CleanCur,
+					*CleanTgt)
+				: FString::Printf(TEXT("%s %.0f%% · %s"),
+					ModifierPropertyPhaseShort(Prop.Phase),
+					PropRow.Progress * 100.f,
+					*CleanCur);
+		}
+
+		// Present target nodes first, then alphabetical
+		Out.Groups.Sort([](const FModifierNodeGroupSnapshot& A, const FModifierNodeGroupSnapshot& B)
+		{
+			if (A.bTargetNodePresent != B.bTargetNodePresent)
+			{
+				return A.bTargetNodePresent;
+			}
+			return A.TargetNodeName < B.TargetNodeName;
+		});
 	}
 
-	/**
-	 * Render the Patches region. For each patch:
-	 *   Row A: phase + source-aware identity + layer.
-	 *   Row B: "Alpha  [bar] 1.00" progress bar.
-	 *   Row C: "Time   [bar] X.XX / Y.YY s". Only when a meaningful denominator
-	 *          exists (Entering/EnterDuration, Exiting/ExitDuration,
-	 *          Active/Duration-channel).
-	 *   Row D: "Expire  Duration | Manual | Condition | Camera Change". Only when
-	 *          at least one channel or the OnCameraChange flag is on.
-	 *
-	 * The Time bar progress semantic matches the phase's natural direction:
-	 *   Entering->ElapsedInPhase / EnterDuration (fills up as it enters)
-	 *   Exiting->ElapsedInPhase / ExitDuration  (fills up as it exits;
-	 *               author reads "how far through the fade-out I am")
-	 *   Active->ElapsedTimeActive / Duration   (fills up toward expiration)
-	 */
-	void DrawPatchesStructured(
-		const FPanelCtx& Ctx,
-		const TArray<FComposableCameraPatchSnapshot>& Snap,
-		const FVector2D& BodyPos,
-		const FVector2D& BodySize)
+	float ComputeModifiersIslandHeight(const FModifiersIslandSnapshot& Snap)
 	{
-		UCanvas* Canvas = Ctx.Canvas;
-		UFont*   Font   = Ctx.BodyFont;
-		const float RightX = BodyPos.X + BodySize.X;
-		const float ContentRightX =
-			FMath::Max(BodyPos.X, RightX - KPatchRightInset);
-		const float MaxY = BodyPos.Y + BodySize.Y;
-		float CursorY = BodyPos.Y;
-
-		if (Snap.Num() == 0)
+		if (Snap.IsEmpty())
 		{
-			DrawTextLineClipped(Canvas, Font, TEXT("(None Tracked)"),
-				BodyPos.X, CursorY, ContentRightX, CNeutral);
+			return 0.f;
+		}
+
+		float H = KCardPadY * 2.f + KHeaderH;
+		H += KRowH; // Camera Tags row
+
+		for (const FModifierNodeGroupSnapshot& Group : Snap.Groups)
+		{
+			H += KDividerAdvance;
+			H += KRowH; // Target Node group header row
+			H += Group.Candidates.Num() * KRowH;
+			H += Group.Properties.Num() * KRowH;
+		}
+		return H;
+	}
+
+	void PaintModifiersIsland(const FPanelPaintCtx& Ctx, const FModifiersIslandSnapshot& Snap, const FVector2D& Pos, float Width)
+	{
+		if (Snap.IsEmpty())
+		{
 			return;
 		}
 
-		for (int32 i = 0; i < Snap.Num(); ++i)
+		const float Height = ComputeModifiersIslandHeight(Snap);
+		const int32 Layer = DrawGlassIsland(Ctx, Pos, FVector2D(Width, Height));
+
+		const float InnerLeft = Pos.X + KCardPadX;
+		const float InnerRight = Pos.X + Width - KCardPadX;
+		const float InnerW = FMath::Max(10.f, InnerRight - InnerLeft);
+		float CursorY = Pos.Y + KCardPadY;
+
+		// Header
+		const FString HeaderMeta = FString::Printf(TEXT("%d Active / %d Reg"), Snap.ActiveCount, Snap.RegisteredCount);
+		const float MetaLeft = DrawTextRightAligned(Ctx, Layer, HeaderMeta, Ctx.MonoFont,
+			InnerLeft + 80.f, InnerRight, CursorY, Snap.ActiveCount > 0 ? CAccentLiveText : CTextDim);
+		DrawTextClipped(Ctx, Layer, TEXT("Modifiers · By Target Node"), Ctx.SansBoldFont,
+			InnerLeft, CursorY, MetaLeft - 6.f, CTextMuted);
+		CursorY += KHeaderH;
+
+		// Camera Tags row
 		{
-			if (i > 0) CursorY += KPatchInterPatchGap;
+			const float ValLeft = DrawTextRightAligned(Ctx, Layer, Snap.CameraTags, Ctx.MonoFont,
+				InnerLeft + 68.f, InnerRight, CursorY, CTextSecondary);
+			DrawTextClipped(Ctx, Layer, TEXT("Cam Tags"), Ctx.SansFont,
+				InnerLeft, CursorY, ValLeft - 6.f, CTextMuted);
+			CursorY += KRowH;
+		}
 
-			const FComposableCameraPatchSnapshot& P = Snap[i];
-			const EComposableCameraPatchPhase Phase = static_cast<EComposableCameraPatchPhase>(P.Phase);
-			const FLinearColor Hue = PatchPhaseColor(Phase);
-			const float CardHeight = ComputePatchRowHeight(P);
-			if (CursorY + CardHeight > MaxY)
+		// Per-Target-Node visual groups
+		for (const FModifierNodeGroupSnapshot& Group : Snap.Groups)
+		{
+			DrawRect(Ctx, Layer, FVector2D(InnerLeft, CursorY + 2.f), FVector2D(InnerW, 1.f), CDivider);
+			CursorY += KDividerAdvance;
+
+			// Target Node header pill
+			float GroupRightX = InnerRight - 4.f;
+			if (Group.bTargetNodePresent)
 			{
-				return;
-			}
-
-			DrawFilledRect(Canvas,
-				FVector2D(BodyPos.X, CursorY),
-				FVector2D(BodySize.X, CardHeight),
-				Phase == EComposableCameraPatchPhase::Expired
-					? CPatchExpiredBG
-					: CPatchCardBG);
-			DrawFilledRect(Canvas,
-				FVector2D(BodyPos.X, CursorY + 1.f),
-				FVector2D(3.f, CardHeight - 2.f),
-				Hue);
-
-			const float ContentX =
-				FMath::Min(BodyPos.X + 8.f, ContentRightX);
-			const float IdentityX =
-				FMath::Min(ContentX + KPatchStatusColumnW, ContentRightX);
-			const FString LayerText =
-				FString::Printf(TEXT("L%d"), P.LayerIndex);
-			const float LayerWidth =
-				MeasureTextWidth(Canvas, Font, LayerText);
-			const float LayerX = FMath::Clamp(
-				ContentRightX - LayerWidth,
-				IdentityX,
-				ContentRightX);
-			FString Identity;
-			if (P.Source == EComposableCameraPatchSource::Sequencer)
-			{
-				Identity = FString::Printf(
-					TEXT("%s  [SEQ | %s]"),
-					*P.AssetName,
-					*P.HostActorName);
+				DrawRoundedWell(Ctx, Layer, FVector2D(InnerLeft, CursorY + 0.5f), FVector2D(InnerW, KRowH - 1.f), CWellFill);
 			}
 			else
 			{
-				Identity = FString::Printf(TEXT("%s  [BP]"), *P.AssetName);
-			}
-			DrawTextLineClipped(Canvas, Font, PatchPhaseLabel(Phase),
-				ContentX, CursorY, IdentityX - 4.f, Hue);
-			DrawTextLineClipped(Canvas, Font, Identity,
-				IdentityX, CursorY, LayerX - 6.f, CValue);
-			DrawTextLineClipped(Canvas, Font, LayerText,
-				LayerX, CursorY, ContentRightX, Hue);
-			CursorY += KPatchIdentityRowH;
-
-			// Row B: Alpha bar (always).
-			const float BarOriginX = IdentityX;
-			CursorY += KPatchInterRowGap;
-			DrawPatchBarRow(Ctx, BarOriginX, CursorY, ContentRightX,
-				TEXT("Alpha"), P.Alpha, FString::Printf(TEXT("%.2f"), P.Alpha), Hue);
-			CursorY += KPatchBarRowH;
-
-			// Row C: Time bar (conditional).
-			if (PatchHasTimeBar(P, Phase))
-			{
-				CursorY += KPatchInterRowGap;
-				float Elapsed = 0.f, Total = 0.f;
-				if (Phase == EComposableCameraPatchPhase::Entering)
-				{
-					Elapsed = P.ElapsedInPhase; Total = P.EnterDuration;
-				}
-				else if (Phase == EComposableCameraPatchPhase::Exiting)
-				{
-					Elapsed = P.ElapsedInPhase; Total = P.ExitDuration;
-				}
-				else // Active + Duration channel
-				{
-					Elapsed = P.ElapsedTimeActive; Total = P.Duration;
-				}
-				const float TimeProgress = Total > 0.f
-					? FMath::Clamp(Elapsed / Total, 0.f, 1.f) : 0.f;
-				DrawPatchBarRow(Ctx, BarOriginX, CursorY, ContentRightX,
-					TEXT("Time"), TimeProgress,
-					FString::Printf(TEXT("%.2f / %.2f s"), Elapsed, Total), Hue);
-				CursorY += KPatchBarRowH;
+				DrawWarnWell(Ctx, Layer, FVector2D(InnerLeft, CursorY + 0.5f), FVector2D(InnerW, KRowH - 1.f));
+				GroupRightX = DrawTextRightAligned(Ctx, Layer + 1, TEXT("no node on camera"), Ctx.MonoFont,
+					InnerLeft + 90.f, InnerRight - 4.f, CursorY, CAccentBlendText) - 6.f;
 			}
 
-			// Row D: Expire (conditional).
-			if (PatchHasExpire(P))
+			DrawDot(Ctx, Layer + 1, FVector2D(InnerLeft + 7.f, CursorY + KRowH * 0.5f), 2.3f,
+				Group.bTargetNodePresent ? CAccentSky : CAccentBlend, false);
+			DrawTextClipped(Ctx, Layer + 1, Group.TargetNodeName, Ctx.SansBoldFont,
+				InnerLeft + 13.f, CursorY, GroupRightX,
+				Group.bTargetNodePresent ? CAccentSkyText : CAccentBlendText);
+			CursorY += KRowH;
+
+			// Candidate rows
+			const float MinCandRightX = InnerLeft + FMath::FloorToFloat(InnerW * 0.56f);
+			for (const FModifierCandidateRow& Cand : Group.Candidates)
 			{
-				CursorY += KPatchInterRowGap;
-				const float ExpireLabelW =
-					MeasureTextWidth(Canvas, Font, TEXT("Expire"));
-				const float ExpireValueX = FMath::Min(
-					BarOriginX + ExpireLabelW + 10.f,
-					ContentRightX);
-				DrawTextLineClipped(Canvas, Font, TEXT("Expire"),
-					BarOriginX, CursorY,
-					ExpireValueX - 3.f, CLabel);
-				DrawTextLineClipped(Canvas, Font,
-					FormatPatchExpirationLine(P),
-					ExpireValueX, CursorY,
-					ContentRightX, CNeutral);
-				CursorY += KLineH;
+				if (Cand.bIsProblem)
+				{
+					DrawErrorWell(Ctx, Layer, FVector2D(InnerLeft + 4.f, CursorY + 0.5f), FVector2D(InnerW - 4.f, KRowH - 1.f));
+				}
+
+				const float RightMetaLeft = DrawTextRightAligned(Ctx, Layer + 1, Cand.RightMeta, Ctx.MonoFont,
+					MinCandRightX, InnerRight, CursorY,
+					Cand.bIsProblem ? CAccentError : (Cand.bIsSecondary ? CTextDim : CTextSecondary));
+
+				DrawTextClipped(Ctx, Layer + 1, Cand.StatusTag, Ctx.MonoFont,
+					InnerLeft + 6.f, CursorY, InnerLeft + 58.f, Cand.StatusColor);
+				DrawTextClipped(Ctx, Layer + 1, Cand.Identity, Ctx.SansFont,
+					InnerLeft + 60.f, CursorY, RightMetaLeft - 6.f,
+					Cand.bIsProblem ? CAccentError : (Cand.bIsSecondary ? CTextMuted : CTextPrimary));
+				CursorY += KRowH;
+			}
+
+			// Effective Property ownership & live blend rows
+			const float MinPropRightX = InnerLeft + FMath::FloorToFloat(InnerW * 0.56f);
+			for (const FModifierPropertyRow& Prop : Group.Properties)
+			{
+				float RightLimit = DrawTextRightAligned(Ctx, Layer + 1, Prop.RightSummary, Ctx.MonoFont,
+					MinPropRightX, InnerRight, CursorY, Prop.TextColor) - 6.f;
+
+				if (Prop.Progress >= 0.f && (RightLimit - InnerLeft) > 130.f)
+				{
+					const float BarW = 36.f;
+					const float BarX = RightLimit - BarW;
+					const float BarY = CursorY + (KRowH - KInlineBarH) * 0.5f;
+					DrawProgressBar(Ctx, Layer + 1, FVector2D(BarX, BarY), FVector2D(BarW, KInlineBarH), Prop.Progress, Prop.AccentColor);
+					RightLimit = BarX - 6.f;
+				}
+
+				DrawTextClipped(Ctx, Layer + 1, Prop.LeftLabel, Ctx.MonoFont,
+					InnerLeft + 10.f, CursorY, RightLimit, CTextSecondary);
+				CursorY += KRowH;
 			}
 		}
 	}
-} // namespace ComposableCameraDebugPanelPrivate
+
+	// =====================================================================
+	// Overlays Island: Actions / Patches / Warnings
+	// =====================================================================
+	void BuildOverlaysIsland(
+		const AComposableCameraPlayerCameraManager* PCM,
+		bool bWantPatches,
+		bool bWantWarnings,
+		FOverlaysIslandSnapshot& Out)
+	{
+		Out.Reset();
+		if (!PCM)
+		{
+			return;
+		}
+
+		// ---- 1. Active Camera Actions (full bitmask expiration + scope + target) ----
+		{
+			struct FSortedActionItem
+			{
+				const UComposableCameraActionBase* Action = nullptr;
+				FString Name;
+				FString Key;
+			};
+			TArray<FSortedActionItem, TInlineAllocator<8>> Sorted;
+			for (const UComposableCameraActionBase* Action : PCM->CameraActions)
+			{
+				if (!Action)
+				{
+					continue;
+				}
+				Sorted.Add({ Action, MakeShortActionClassName(Action->GetClass()), Action->GetPathName() });
+			}
+			Sorted.Sort([](const FSortedActionItem& A, const FSortedActionItem& B)
+			{
+				if (A.Action->ExecutionType != B.Action->ExecutionType)
+				{
+					return static_cast<uint8>(A.Action->ExecutionType) < static_cast<uint8>(B.Action->ExecutionType);
+				}
+				return A.Name != B.Name ? (A.Name < B.Name) : (A.Key < B.Key);
+			});
+
+			for (const FSortedActionItem& Item : Sorted)
+			{
+				const UComposableCameraActionBase* Action = Item.Action;
+				FActionOverlayRow& Row = Out.Actions.AddDefaulted_GetRef();
+				Row.PhaseTag = ActionPhaseLabel(Action->ExecutionType);
+				Row.PhaseColor = ActionPhaseAccent(Action->ExecutionType);
+
+				const TCHAR* ScopeTag = Action->bOnlyForCurrentCamera ? TEXT("curr") : TEXT("persist");
+				const bool bNodeScoped =
+					Action->ExecutionType == EComposableCameraActionExecutionType::PreNodeTick ||
+					Action->ExecutionType == EComposableCameraActionExecutionType::PostNodeTick;
+				if (bNodeScoped)
+				{
+					Row.bMissingTarget = !Action->TargetNodeClass;
+					const FString TargetShort = Action->TargetNodeClass
+						? MakeShortCameraNodeName(Action->TargetNodeClass.Get())
+						: FString(TEXT("MissingTarget"));
+					Row.Identity = FString::Printf(TEXT("%s (%s) → %s"), *Item.Name, ScopeTag, *TargetShort);
+				}
+				else
+				{
+					Row.Identity = FString::Printf(TEXT("%s (%s)"), *Item.Name, ScopeTag);
+				}
+
+				const uint8 Bits = Action->ExpirationType;
+				TArray<FString, TInlineAllocator<4>> ExpParts;
+				if (Bits & static_cast<uint8>(EComposableCameraActionExpirationType::Instant))
+				{
+					ExpParts.Add(TEXT("Instant"));
+				}
+				if (Bits & static_cast<uint8>(EComposableCameraActionExpirationType::Duration))
+				{
+					if (Action->Duration > 0.f)
+					{
+						Row.Progress = FMath::Clamp(Action->GetElapsedTime() / Action->Duration, 0.f, 1.f);
+					}
+					ExpParts.Add(FString::Printf(TEXT("%.2f/%.2fs"), Action->GetElapsedTime(), Action->Duration));
+				}
+				if (Bits & static_cast<uint8>(EComposableCameraActionExpirationType::Manual))
+				{
+					ExpParts.Add(TEXT("Manual"));
+				}
+				if (Bits & static_cast<uint8>(EComposableCameraActionExpirationType::Condition))
+				{
+					ExpParts.Add(TEXT("Cond"));
+				}
+				Row.MetaText = ExpParts.Num() > 0 ? FString::Join(ExpParts, TEXT("|")) : FString(TEXT("NoExpire"));
+			}
+		}
+
+		// ---- 2. Active Patches (Phase + Source/Host + Layer + Alpha + Time + Expire) ----
+		if (bWantPatches)
+		{
+			TArray<FComposableCameraPatchSnapshot> PatchSnaps;
+			const UComposableCameraContextStack* Stack = PCM->GetContextStack();
+			const UComposableCameraDirector* ActiveDirector = Stack ? Stack->GetActiveDirector() : nullptr;
+			if (const UComposableCameraPatchManager* DirMgr = ActiveDirector ? ActiveDirector->GetPatchManager() : nullptr)
+			{
+				DirMgr->BuildDebugSnapshot(PatchSnaps);
+			}
+			if (const UComposableCameraPatchManager* GlobalMgr = PCM->GetGlobalPatchManager())
+			{
+				GlobalMgr->BuildDebugSnapshot(PatchSnaps);
+			}
+			if (UWorld* World = PCM->GetWorld())
+			{
+				TArray<UObject*> RawLSComponents;
+				GetObjectsOfClass(
+					UComposableCameraLevelSequenceComponent::StaticClass(),
+					RawLSComponents,
+					/*bIncludeDerivedClasses=*/true,
+					RF_ClassDefaultObject,
+					EInternalObjectFlags::Garbage);
+				for (UObject* Obj : RawLSComponents)
+				{
+					UComposableCameraLevelSequenceComponent* LSComp = Cast<UComposableCameraLevelSequenceComponent>(Obj);
+					if (IsValid(LSComp) && LSComp->GetWorld() == World)
+					{
+						LSComp->BuildSequencerPatchSnapshot(PatchSnaps);
+					}
+				}
+			}
+
+			for (const FComposableCameraPatchSnapshot& P : PatchSnaps)
+			{
+				const EComposableCameraPatchPhase Phase = static_cast<EComposableCameraPatchPhase>(P.Phase);
+				FPatchOverlayRow& Row = Out.Patches.AddDefaulted_GetRef();
+				Row.PhaseTag = PatchPhaseShortLabel(Phase);
+				Row.PhaseColor = PatchPhaseAccent(Phase);
+				Row.TextColor = PatchPhaseTextAccent(Phase);
+				Row.Progress = FMath::Clamp(P.Alpha, 0.f, 1.f);
+
+				if (P.Source == EComposableCameraPatchSource::Sequencer)
+				{
+					const FString CleanHost = SanitizeDebugDisplayValue(P.HostActorName);
+					Row.Identity = CleanHost.IsEmpty()
+						? FString::Printf(TEXT("%s [SEQ L%d]"), *P.AssetName, P.LayerIndex)
+						: FString::Printf(TEXT("%s [SEQ·%s L%d]"), *P.AssetName, *CleanHost, P.LayerIndex);
+				}
+				else
+				{
+					Row.Identity = FString::Printf(TEXT("%s [BP L%d]"), *P.AssetName, P.LayerIndex);
+				}
+				Row.RightValue = FString::Printf(TEXT("α %.2f"), P.Alpha);
+
+				// Optional Row 2: Phase/Active timing & Expiration rules
+				float Elapsed = 0.f;
+				float Total = 0.f;
+				if (Phase == EComposableCameraPatchPhase::Entering && P.EnterDuration > 0.f)
+				{
+					Elapsed = P.ElapsedInPhase;
+					Total = P.EnterDuration;
+				}
+				else if (Phase == EComposableCameraPatchPhase::Exiting && P.ExitDuration > 0.f)
+				{
+					Elapsed = P.ElapsedInPhase;
+					Total = P.ExitDuration;
+				}
+				else if (Phase == EComposableCameraPatchPhase::Active
+					&& (P.ExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Duration))
+					&& P.Duration > 0.f)
+				{
+					Elapsed = P.ElapsedTimeActive;
+					Total = P.Duration;
+				}
+
+				const FString ExpStr = FormatPatchExpirationChannels(P);
+				if (Total > 0.f || !ExpStr.IsEmpty())
+				{
+					Row.bHasDetailRow = true;
+					if (Total > 0.f)
+					{
+						Row.TimeProgress = FMath::Clamp(Elapsed / Total, 0.f, 1.f);
+						Row.DetailLeft = FString::Printf(TEXT("↳ Time %.2f/%.2fs"), Elapsed, Total);
+					}
+					else
+					{
+						Row.DetailLeft = TEXT("↳ Expire");
+					}
+					Row.DetailRight = ExpStr.IsEmpty() ? FString() : FString::Printf(TEXT("Exp: %s"), *ExpStr);
+				}
+			}
+		}
+
+		// ---- 3. Recent Warnings / Errors -------------------------------
+		if (bWantWarnings)
+		{
+			TArray<FComposableCameraLogEntry> Entries;
+			FComposableCameraLogCapture::GetRecentEntries(Entries);
+			const double Now = FPlatformTime::Seconds();
+
+			const int32 TotalCount = Entries.Num();
+			const int32 ShowCount = FMath::Min(TotalCount, KMaxVisibleWarnings);
+			for (int32 i = 0; i < ShowCount; ++i)
+			{
+				const FComposableCameraLogEntry& E = Entries[TotalCount - 1 - i];
+				FWarningOverlayRow& Row = Out.Warnings.AddDefaulted_GetRef();
+
+				switch (E.Verbosity)
+				{
+				case ELogVerbosity::Fatal:
+				case ELogVerbosity::Error:
+					Row.VerbTag = TEXT("ERR");
+					Row.Color = CAccentError;
+					break;
+				default:
+					Row.VerbTag = TEXT("WARN");
+					Row.Color = CAccentBlendText;
+					break;
+				}
+
+				Row.Message = E.Message;
+				const double AgeSec = FMath::Max(0.0, Now - E.Timestamp);
+				const FString AgeStr = AgeSec < 1.0
+					? FString(TEXT("now"))
+					: (AgeSec < 60.0
+						? FString::Printf(TEXT("%.0fs"), AgeSec)
+						: FString::Printf(TEXT("%.0fm"), AgeSec / 60.0));
+				Row.AgeAndCount = (E.RepeatCount > 1)
+					? FString::Printf(TEXT("%s · ×%d"), *AgeStr, E.RepeatCount)
+					: AgeStr;
+			}
+
+			if (TotalCount > ShowCount)
+			{
+				FWarningOverlayRow& OverflowRow = Out.Warnings.AddDefaulted_GetRef();
+				OverflowRow.VerbTag = TEXT("LOG");
+				OverflowRow.Message = FString::Printf(TEXT("+%d older warning(s) captured"), TotalCount - ShowCount);
+				OverflowRow.Color = CTextMuted;
+			}
+		}
+	}
+
+	float ComputeOverlaysIslandHeight(const FOverlaysIslandSnapshot& Snap)
+	{
+		if (Snap.IsEmpty())
+		{
+			return 0.f;
+		}
+
+		float H = KCardPadY * 2.f + KHeaderH;
+		int32 ActiveGroups = 0;
+
+		auto AddGroupH = [&](float GroupRowsH)
+		{
+			if (GroupRowsH <= 0.f)
+			{
+				return;
+			}
+			if (ActiveGroups > 0)
+			{
+				H += KDividerAdvance;
+			}
+			H += GroupRowsH;
+			++ActiveGroups;
+		};
+
+		AddGroupH(Snap.Actions.Num() * KRowH);
+
+		float PatchesH = 0.f;
+		for (const FPatchOverlayRow& P : Snap.Patches)
+		{
+			PatchesH += KRowH + (P.bHasDetailRow ? KRowH : 0.f);
+		}
+		AddGroupH(PatchesH);
+
+		AddGroupH(Snap.Warnings.Num() * KRowH);
+		return H;
+	}
+
+	void PaintOverlaysIsland(const FPanelPaintCtx& Ctx, const FOverlaysIslandSnapshot& Snap, const FVector2D& Pos, float Width)
+	{
+		if (Snap.IsEmpty())
+		{
+			return;
+		}
+
+		const float Height = ComputeOverlaysIslandHeight(Snap);
+		const int32 Layer = DrawGlassIsland(Ctx, Pos, FVector2D(Width, Height));
+
+		const float InnerLeft = Pos.X + KCardPadX;
+		const float InnerRight = Pos.X + Width - KCardPadX;
+		const float InnerW = FMath::Max(10.f, InnerRight - InnerLeft);
+		float CursorY = Pos.Y + KCardPadY;
+
+		TArray<FString, TInlineAllocator<3>> SummaryParts;
+		if (Snap.Actions.Num() > 0)  { SummaryParts.Add(FString::Printf(TEXT("%d Act"), Snap.Actions.Num())); }
+		if (Snap.Patches.Num() > 0)  { SummaryParts.Add(FString::Printf(TEXT("%d Pat"), Snap.Patches.Num())); }
+		if (Snap.Warnings.Num() > 0) { SummaryParts.Add(FString::Printf(TEXT("%d Warn"), Snap.Warnings.Num())); }
+		const FString HeaderRight = FString::Join(SummaryParts, TEXT(" · "));
+
+		const float MetaLeft = DrawTextRightAligned(Ctx, Layer, HeaderRight, Ctx.MonoFont,
+			InnerLeft + 90.f, InnerRight, CursorY, CTextDim);
+		DrawTextClipped(Ctx, Layer, TEXT("Actions · Patches · Logs"), Ctx.SansBoldFont,
+			InnerLeft, CursorY, MetaLeft - 6.f, CTextMuted);
+		CursorY += KHeaderH;
+
+		int32 DrawnGroups = 0;
+		auto BeginGroup = [&]()
+		{
+			if (DrawnGroups > 0)
+			{
+				DrawRect(Ctx, Layer, FVector2D(InnerLeft, CursorY + 2.f), FVector2D(InnerW, 1.f), CDivider);
+				CursorY += KDividerAdvance;
+			}
+			++DrawnGroups;
+		};
+
+		// 1. Actions
+		if (Snap.Actions.Num() > 0)
+		{
+			BeginGroup();
+			for (const FActionOverlayRow& Row : Snap.Actions)
+			{
+				if (Row.bMissingTarget)
+				{
+					DrawErrorWell(Ctx, Layer, FVector2D(InnerLeft, CursorY), FVector2D(InnerW, KRowH));
+				}
+
+				float RightLimit = DrawTextRightAligned(Ctx, Layer + 1, Row.MetaText, Ctx.MonoFont,
+					InnerLeft + 110.f, InnerRight, CursorY, Row.bMissingTarget ? CAccentError : CTextSecondary) - 6.f;
+				if (Row.Progress >= 0.f && (RightLimit - InnerLeft) > 135.f)
+				{
+					const float BarW = 38.f;
+					const float BarX = RightLimit - BarW;
+					const float BarY = CursorY + (KRowH - KInlineBarH) * 0.5f;
+					DrawProgressBar(Ctx, Layer + 1, FVector2D(BarX, BarY), FVector2D(BarW, KInlineBarH), Row.Progress, Row.PhaseColor);
+					RightLimit = BarX - 6.f;
+				}
+
+				DrawTextClipped(Ctx, Layer + 1, Row.PhaseTag, Ctx.MonoFont,
+					InnerLeft, CursorY, InnerLeft + 62.f, Row.bMissingTarget ? CAccentError : Row.PhaseColor);
+				DrawTextClipped(Ctx, Layer + 1, Row.Identity, Ctx.SansFont,
+					InnerLeft + 64.f, CursorY, RightLimit, Row.bMissingTarget ? CAccentError : CTextPrimary);
+				CursorY += KRowH;
+			}
+		}
+
+		// 2. Patches
+		if (Snap.Patches.Num() > 0)
+		{
+			BeginGroup();
+			for (const FPatchOverlayRow& Row : Snap.Patches)
+			{
+				float RightLimit = DrawTextRightAligned(Ctx, Layer + 1, Row.RightValue, Ctx.MonoFont,
+					InnerLeft + 100.f, InnerRight, CursorY, Row.TextColor) - 6.f;
+
+				if ((RightLimit - InnerLeft) > 125.f)
+				{
+					const float BarX = RightLimit - KInlineBarW;
+					const float BarY = CursorY + (KRowH - KInlineBarH) * 0.5f;
+					DrawProgressBar(Ctx, Layer + 1, FVector2D(BarX, BarY), FVector2D(KInlineBarW, KInlineBarH), Row.Progress, Row.PhaseColor);
+					RightLimit = BarX - 6.f;
+				}
+
+				DrawTextClipped(Ctx, Layer + 1, Row.PhaseTag, Ctx.MonoFont,
+					InnerLeft, CursorY, InnerLeft + 46.f, Row.TextColor);
+				DrawTextClipped(Ctx, Layer + 1, Row.Identity, Ctx.SansFont,
+					InnerLeft + 48.f, CursorY, RightLimit, CTextPrimary);
+				CursorY += KRowH;
+
+				if (Row.bHasDetailRow)
+				{
+					float DetailRightLimit = InnerRight;
+					if (!Row.DetailRight.IsEmpty())
+					{
+						DetailRightLimit = DrawTextRightAligned(Ctx, Layer + 1, Row.DetailRight, Ctx.MonoFont,
+							InnerLeft + 110.f, InnerRight, CursorY, CTextMuted) - 6.f;
+					}
+					if (Row.TimeProgress >= 0.f && (DetailRightLimit - InnerLeft) > 130.f)
+					{
+						const float BarW = 36.f;
+						const float BarX = DetailRightLimit - BarW;
+						const float BarY = CursorY + (KRowH - KInlineBarH) * 0.5f;
+						DrawProgressBar(Ctx, Layer + 1, FVector2D(BarX, BarY), FVector2D(BarW, KInlineBarH), Row.TimeProgress, Row.PhaseColor);
+						DetailRightLimit = BarX - 6.f;
+					}
+					DrawTextClipped(Ctx, Layer + 1, Row.DetailLeft, Ctx.MonoFont,
+						InnerLeft + 10.f, CursorY, DetailRightLimit, CTextSecondary);
+					CursorY += KRowH;
+				}
+			}
+		}
+
+		// 3. Warnings
+		if (Snap.Warnings.Num() > 0)
+		{
+			BeginGroup();
+			for (const FWarningOverlayRow& Row : Snap.Warnings)
+			{
+				if (Row.Color == CAccentError)
+				{
+					DrawErrorWell(Ctx, Layer, FVector2D(InnerLeft, CursorY + 0.5f), FVector2D(InnerW, KRowH - 1.f));
+				}
+				else if (Row.Color == CAccentBlendText)
+				{
+					DrawWarnWell(Ctx, Layer, FVector2D(InnerLeft, CursorY + 0.5f), FVector2D(InnerW, KRowH - 1.f));
+				}
+
+				float RightLimit = InnerRight - 4.f;
+				if (!Row.AgeAndCount.IsEmpty())
+				{
+					RightLimit = DrawTextRightAligned(Ctx, Layer + 1, Row.AgeAndCount, Ctx.MonoFont,
+						InnerLeft + 80.f, RightLimit, CursorY, CTextMuted) - 6.f;
+				}
+
+				DrawTextClipped(Ctx, Layer + 1, Row.VerbTag, Ctx.MonoFont,
+					InnerLeft + 4.f, CursorY, InnerLeft + 38.f, Row.Color);
+				DrawTextClipped(Ctx, Layer + 1, Row.Message, Ctx.SansFont,
+					InnerLeft + 40.f, CursorY, RightLimit, Row.Color);
+				CursorY += KRowH;
+			}
+		}
+	}
+}
 
 #endif // !UE_BUILD_SHIPPING

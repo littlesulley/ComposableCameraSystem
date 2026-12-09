@@ -45,9 +45,9 @@ namespace
 			{
 				return 0;
 			}
-			if (!TagQuery.IsEmpty() && !TagQuery.Matches(Candidate->CameraTags))
+			if (!TagQuery.IsEmpty())
 			{
-				return 0;
+				return TagQuery.Matches(Candidate->CameraTags) ? 4 : 0;
 			}
 			return 3;
 		}
@@ -93,7 +93,12 @@ UComposableCameraTransitionBase* FComposableCameraTransitionTableEntry::ResolveE
 	}
 	if (!TransitionPreset.IsNull())
 	{
-		if (UComposableCameraTransitionDataAsset* Preset = TransitionPreset.LoadSynchronous())
+		UComposableCameraTransitionDataAsset* Preset = TransitionPreset.Get();
+		if (!Preset)
+		{
+			Preset = TransitionPreset.LoadSynchronous();
+		}
+		if (Preset)
 		{
 			return Preset->Transition.Get();
 		}
@@ -140,6 +145,21 @@ void UComposableCameraTransitionTableDataAsset::PostLoad()
 	for (FComposableCameraTransitionTableEntry& Entry : Entries)
 	{
 		Entry.UpdateDisplayTitle();
+	}
+}
+
+void UComposableCameraTransitionTableDataAsset::PreloadPresets()
+{
+	PreloadedPresets.Reset();
+	for (const FComposableCameraTransitionTableEntry& Entry : Entries)
+	{
+		if (!Entry.Transition && !Entry.TransitionPreset.IsNull())
+		{
+			if (UComposableCameraTransitionDataAsset* Preset = Entry.TransitionPreset.LoadSynchronous())
+			{
+				PreloadedPresets.AddUnique(Preset);
+			}
+		}
 	}
 }
 
@@ -192,8 +212,8 @@ UComposableCameraTransitionBase* UComposableCameraTransitionTableDataAsset::Find
 			continue;
 		}
 
-		// Exact pair match (Score == 6) is maximal and returns immediately.
-		if (EntryScore >= 6)
+		// Exact+Tag pair match (Score == 8) is maximal and returns immediately.
+		if (EntryScore >= 8)
 		{
 			return Resolved;
 		}

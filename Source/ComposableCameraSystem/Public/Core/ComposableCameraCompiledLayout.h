@@ -121,6 +121,23 @@ struct FComposableCameraCompiledInt64Input
 	}
 };
 
+struct FComposableCameraCompiledVectorInput
+{
+	int32 DataOffset = INDEX_NONE;
+	FVector Constant = FVector::ZeroVector;
+
+	FORCEINLINE FVector Read(const uint8* StorageData, int32 StorageSize) const
+	{
+		if (DataOffset >= 0 && StorageSize - DataOffset >= static_cast<int32>(sizeof(FVector)))
+		{
+			FVector Value = FVector::ZeroVector;
+			FMemory::Memcpy(&Value, StorageData + DataOffset, sizeof(FVector));
+			return Value;
+		}
+		return Constant;
+	}
+};
+
 enum class EComposableCameraCompiledStepKind : uint8
 {
 	CameraNode,
@@ -135,16 +152,24 @@ enum class EComposableCameraCompiledStepKind : uint8
 	MathSelect,
 	MathFloatToDouble,
 	MathDoubleToFloat,
+	MathCompare,
+	MathBooleanLogic,
+	MathVector,
+	MathMakeVector,
+	MathBreakVector,
 };
 
 /**
  * Pure POD inline math operator lowered from stateless math camera nodes
- * (Scalar, Clamp, Remap, Lerp, Select, FloatToDouble, DoubleToFloat).
+ * (Scalar, Clamp, Remap, Lerp, Select, FloatToDouble, DoubleToFloat, Compare,
+ * BooleanLogic, Vector, MakeVector, BreakVector).
  * Executes directly on RuntimeDataBlock::Storage without touching UObjects or TMap lookups.
  */
 struct COMPOSABLECAMERASYSTEM_API FComposableCameraCompiledMathPayload
 {
 	int32 ResultOffset = INDEX_NONE;
+	int32 ResultOffset1 = INDEX_NONE;
+	int32 ResultOffset2 = INDEX_NONE;
 	FComposableCameraCompiledFloatInput Float0;
 	FComposableCameraCompiledFloatInput Float1;
 	FComposableCameraCompiledFloatInput Float2;
@@ -152,14 +177,40 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraCompiledMathPayload
 	FComposableCameraCompiledFloatInput Float4;
 	FComposableCameraCompiledDoubleInput Double0;
 	FComposableCameraCompiledBoolInput Bool0;
+	FComposableCameraCompiledBoolInput Bool1;
 	FComposableCameraCompiledInt64Input Int0;
+	FComposableCameraCompiledVectorInput Vec0;
+	FComposableCameraCompiledVectorInput Vec1;
+
+	static FORCEINLINE void WriteFloatAtOffset(uint8* StorageData, int32 StorageSize, int32 Offset, float Value)
+	{
+		if (Offset >= 0 && StorageSize - Offset >= static_cast<int32>(sizeof(float)))
+		{
+			const float SafeValue = FMath::IsFinite(Value) ? Value : 0.f;
+			FMemory::Memcpy(StorageData + Offset, &SafeValue, sizeof(float));
+		}
+	}
 
 	FORCEINLINE void WriteFloatResult(uint8* StorageData, int32 StorageSize, float Value) const
 	{
-		if (ResultOffset >= 0 && StorageSize - ResultOffset >= static_cast<int32>(sizeof(float)))
+		WriteFloatAtOffset(StorageData, StorageSize, ResultOffset, Value);
+	}
+
+	FORCEINLINE void WriteBoolResult(uint8* StorageData, int32 StorageSize, bool bValue) const
+	{
+		if (ResultOffset >= 0 && StorageSize - ResultOffset >= static_cast<int32>(sizeof(uint8)))
 		{
-			const float SafeValue = FMath::IsFinite(Value) ? Value : 0.f;
-			FMemory::Memcpy(StorageData + ResultOffset, &SafeValue, sizeof(float));
+			const uint8 RawByte = bValue ? 1 : 0;
+			FMemory::Memcpy(StorageData + ResultOffset, &RawByte, sizeof(uint8));
+		}
+	}
+
+	FORCEINLINE void WriteVectorResult(uint8* StorageData, int32 StorageSize, const FVector& Value) const
+	{
+		if (ResultOffset >= 0 && StorageSize - ResultOffset >= static_cast<int32>(sizeof(FVector)))
+		{
+			const FVector SafeVec = Value.ContainsNaN() ? FVector::ZeroVector : Value;
+			FMemory::Memcpy(StorageData + ResultOffset, &SafeVec, sizeof(FVector));
 		}
 	}
 
@@ -278,6 +329,95 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraCompiledMathPayload
 					: 0.f);
 			break;
 		}
+		case EComposableCameraCompiledStepKind::MathCompare:
+		{
+			const float A = Float0.Read(StorageData, StorageSize);
+			const float B = Float1.Read(StorageData, StorageSize);
+			const float Tol = Float2.Read(StorageData, StorageSize);
+			const int64 OpCode = Int0.Read(StorageData, StorageSize);
+			bool bOut = false;
+			if (FMath::IsFinite(A) && FMath::IsFinite(B))
+			{
+				const float SafeTol = FMath::Max(0.f, FMath::IsFinite(Tol) ? Tol : 0.f);
+				switch (OpCode)
+				{
+				case 0: bOut = (A > B); break; // Greater
+				case 1: bOut = (A >= B); break; // GreaterOrEqual
+				case 2: bOut = (A < B); break; // Less
+				case 3: bOut = (A <= B); break; // LessOrEqual
+				case 4: bOut = FMath::IsNearlyEqual(A, B, SafeTol); break; // NearlyEqual
+				case 5: bOut = !FMath::IsNearlyEqual(A, B, SafeTol); break; // NotEqual
+				default: break;
+				}
+			}
+			WriteBoolResult(StorageData, StorageSize, bOut);
+			break;
+		}
+		case EComposableCameraCompiledStepKind::MathBooleanLogic:
+		{
+			const bool bA = Bool0.Read(StorageData, StorageSize);
+			const bool bB = Bool1.Read(StorageData, StorageSize);
+			const int64 OpCode = Int0.Read(StorageData, StorageSize);
+			bool bOut = false;
+			switch (OpCode)
+			{
+			case 0: bOut = (bA && bB); break; // AND
+			case 1: bOut = (bA || bB); break; // OR
+			case 2: bOut = (bA != bB); break; // XOR
+			case 3: bOut = !bA; break; // NOT
+			default: break;
+			}
+			WriteBoolResult(StorageData, StorageSize, bOut);
+			break;
+		}
+		case EComposableCameraCompiledStepKind::MathVector:
+		{
+			const FVector RawA = Vec0.Read(StorageData, StorageSize);
+			const FVector RawB = Vec1.Read(StorageData, StorageSize);
+			const float RawS = Float0.Read(StorageData, StorageSize);
+			const int64 OpCode = Int0.Read(StorageData, StorageSize);
+			const FVector SafeA = RawA.ContainsNaN() ? FVector::ZeroVector : RawA;
+			const FVector SafeB = RawB.ContainsNaN() ? FVector::ZeroVector : RawB;
+			const float SafeS = FMath::IsFinite(RawS) ? RawS : 0.f;
+			FVector Out = FVector::ZeroVector;
+			switch (OpCode)
+			{
+			case 0: Out = SafeA + SafeB; break; // Add
+			case 1: Out = SafeA - SafeB; break; // Subtract
+			case 2: Out = SafeA * SafeB; break; // Multiply
+			case 3: Out = SafeA * static_cast<double>(SafeS); break; // Scale
+			case 4: Out = FMath::Lerp(SafeA, SafeB, FMath::Clamp(static_cast<double>(SafeS), 0.0, 1.0)); break; // Lerp
+			default: break;
+			}
+			WriteVectorResult(StorageData, StorageSize, Out);
+			break;
+		}
+		case EComposableCameraCompiledStepKind::MathMakeVector:
+		{
+			const float X = Float0.Read(StorageData, StorageSize);
+			const float Y = Float1.Read(StorageData, StorageSize);
+			const float Z = Float2.Read(StorageData, StorageSize);
+			WriteVectorResult(StorageData, StorageSize, FVector(
+				FMath::IsFinite(X) ? static_cast<double>(X) : 0.0,
+				FMath::IsFinite(Y) ? static_cast<double>(Y) : 0.0,
+				FMath::IsFinite(Z) ? static_cast<double>(Z) : 0.0));
+			break;
+		}
+		case EComposableCameraCompiledStepKind::MathBreakVector:
+		{
+			const FVector Raw = Vec0.Read(StorageData, StorageSize);
+			const FVector Safe = Raw.ContainsNaN() ? FVector::ZeroVector : Raw;
+			auto ClampToFloat = [](double V) -> float
+			{
+				return FMath::IsFinite(V)
+					? static_cast<float>(FMath::Clamp(V, -static_cast<double>(MAX_flt), static_cast<double>(MAX_flt)))
+					: 0.f;
+			};
+			WriteFloatAtOffset(StorageData, StorageSize, ResultOffset, ClampToFloat(Safe.X));
+			WriteFloatAtOffset(StorageData, StorageSize, ResultOffset1, ClampToFloat(Safe.Y));
+			WriteFloatAtOffset(StorageData, StorageSize, ResultOffset2, ClampToFloat(Safe.Z));
+			break;
+		}
 		default:
 			break;
 		}
@@ -332,8 +472,14 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraCompiledLayout
 	/** Pre-computed reachability masks so ConstructCameraFromTypeAsset allocates no TSet on activation. */
 	TBitArray<> ActiveCameraNodeMask;
 	TBitArray<> ActiveComputeNodeMask;
+	/** Camera nodes lowered to pure inline MathPayloads (need zero runtime NodeEvaluator / UObject unless targeted by Modifiers/LiveEdit). */
+	TBitArray<> LoweredInlineMathNodeMask;
 	bool bFilterOrphanCameraNodes = false;
 	bool bFilterOrphanComputeNodes = false;
+
+	/** Pre-calculated Arena slab footprint for all active non-lowered camera + compute node evaluators. */
+	uint32 NodeEvaluatorArenaBytes = 0;
+	uint32 NodeEvaluatorMaxAlignment = 32;
 
 	/** Flat contiguous tables shared read-only by all instances of this camera type. */
 	TArray<FComposableCameraCompiledPinCopyOp> PinCopyOps;

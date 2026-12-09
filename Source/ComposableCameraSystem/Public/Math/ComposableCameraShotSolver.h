@@ -55,16 +55,25 @@ namespace ComposableCameraSystem::ShotSolver
 	inline FVector2D PreRotateScreenForRoll(
 		const FVector2D& Authored, float CosRoll, float SinRoll, float AspectRatio)
 	{
+		if (FMath::IsNearlyZero(SinRoll, 1e-6f))
+		{
+			return FVector2D(Authored.X * CosRoll, Authored.Y * CosRoll);
+		}
+		const float SafeAspect = (FMath::IsFinite(AspectRatio) && AspectRatio > 1e-3f) ? AspectRatio : (16.f / 9.f);
 		return FVector2D(
-			Authored.X * CosRoll + (Authored.Y / AspectRatio) * SinRoll,
-			-Authored.X * AspectRatio * SinRoll + Authored.Y * CosRoll);
+			Authored.X * CosRoll + (Authored.Y / SafeAspect) * SinRoll,
+			-Authored.X * SafeAspect * SinRoll + Authored.Y * CosRoll);
 	}
 
 	inline float DampAngleDeg(float LastDeg, float TargetDeg, float DeltaTime, float Speed)
 	{
-		if (Speed <= 0.f || DeltaTime <= 0.f)
+		if (Speed <= 0.f)
 		{
-			return TargetDeg;
+			return FRotator::NormalizeAxis(TargetDeg);
+		}
+		if (DeltaTime <= 0.f)
+		{
+			return FRotator::NormalizeAxis(LastDeg);
 		}
 		const float Delta = FRotator::NormalizeAxis(TargetDeg - LastDeg);
 		const float Step = FMath::Clamp(DeltaTime * Speed, 0.f, 1.f);
@@ -114,7 +123,8 @@ namespace ComposableCameraSystem::ShotSolver
 		const FVector2D& AimScreenPosition,
 		float RollRad,
 		float TanHalfHOR,
-		float AspectRatio);
+		float AspectRatio,
+		float FallbackYaw = 0.f);
 
 	COMPOSABLECAMERASYSTEM_API bool SolveAnchorAtScreenLookAtJointSeed(
 		const FVector& PlacementAnchorPos,

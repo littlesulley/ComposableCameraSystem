@@ -11,6 +11,7 @@
 #include "Engine/World.h"
 #include "Patches/ComposableCameraPatchManager.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 
 namespace
 {
@@ -37,9 +38,26 @@ namespace
 		return InitialTransform;
 	}
 
-	UComposableCameraTransitionBase* PrepareDuplicatedTransition(
-		UComposableCameraTransitionBase* SourceTransition,
-		UObject* Outer,
+	void InitializePreparedTransitionEvaluator(
+		FComposableCameraTransitionEvaluator& Evaluator,
+		UObject* ContextOwner,
+		AComposableCameraPlayerCameraManager* PlayerCameraManager,
+		const FComposableCameraPose& CurrentSourcePose,
+		const FComposableCameraPose& PreviousSourcePose,
+		const UWorld* World)
+	{
+		FComposableCameraTransitionInitParams TransInitParams;
+		TransInitParams.CurrentSourcePose = CurrentSourcePose;
+		TransInitParams.PreviousSourcePose = PreviousSourcePose;
+		TransInitParams.DeltaTime = SafeDeltaSeconds(World);
+		Evaluator.TransitionEnabled(TransInitParams, ContextOwner, PlayerCameraManager);
+		Evaluator.ResetTransitionState();
+	}
+
+	TSharedPtr<FComposableCameraTransitionEvaluator> PrepareTransitionEvaluator(
+		const UComposableCameraTransitionBase* SourceTransition,
+		UObject* ContextOwner,
+		AComposableCameraPlayerCameraManager* PlayerCameraManager,
 		const FComposableCameraPose& CurrentSourcePose,
 		const FComposableCameraPose& PreviousSourcePose,
 		const UWorld* World,
@@ -49,21 +67,18 @@ namespace
 		{
 			return nullptr;
 		}
-		UComposableCameraTransitionBase* Duplicated = DuplicateObject(SourceTransition, Outer);
-		if (!Duplicated)
+		TSharedPtr<FComposableCameraTransitionEvaluator> Evaluator =
+			SourceTransition->BuildTransitionEvaluator(ContextOwner, PlayerCameraManager, /*bCloneLegacyUObject=*/true);
+		if (!Evaluator)
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("%s: DuplicateObject returned null for transition '%s'. Falling back to hard cut."),
+				TEXT("%s: BuildTransitionEvaluator returned null for transition '%s'. Falling back to hard cut."),
 				CallSite, *GetNameSafe(SourceTransition));
 			return nullptr;
 		}
-		FComposableCameraTransitionInitParams TransInitParams;
-		TransInitParams.CurrentSourcePose = CurrentSourcePose;
-		TransInitParams.PreviousSourcePose = PreviousSourcePose;
-		TransInitParams.DeltaTime = SafeDeltaSeconds(World);
-		Duplicated->TransitionEnabled(TransInitParams);
-		Duplicated->ResetTransitionState();
-		return Duplicated;
+		InitializePreparedTransitionEvaluator(
+			*Evaluator, ContextOwner, PlayerCameraManager, CurrentSourcePose, PreviousSourcePose, World);
+		return Evaluator;
 	}
 
 	UComposableCameraInstance* CreateCameraInstanceForWorldOrNull(
@@ -202,6 +217,24 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCamera(
 	const FComposableCameraActivateParams& ActivationParams,
 	FOnCameraFinishConstructed OnPreBeginplayEvent)
 {
+	TSharedPtr<FComposableCameraTransitionEvaluator> Evaluator = TransitionInstance
+		? TransitionInstance->BuildTransitionEvaluator(this, PlayerCameraManager, /*bCloneLegacyUObject=*/true)
+		: nullptr;
+	return ActivateNewCameraWithTransitionEvaluator(
+		PlayerCameraManager,
+		CameraClass,
+		MoveTemp(Evaluator),
+		ActivationParams,
+		MoveTemp(OnPreBeginplayEvent));
+}
+
+UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraWithTransitionEvaluator(
+	AComposableCameraPlayerCameraManager* PlayerCameraManager,
+	TSubclassOf<AComposableCameraCameraBase> CameraClass,
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
+	const FComposableCameraActivateParams& ActivationParams,
+	FOnCameraFinishConstructed OnPreBeginplayEvent)
+{
 	const AComposableCameraCameraBase* CDO = *CameraClass
 		? CameraClass->GetDefaultObject<AComposableCameraCameraBase>()
 		: nullptr;
@@ -229,16 +262,18 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCamera(
 
 	FComposableCameraPose CurrentSourcePose;
 	FComposableCameraPose PreviousSourcePose;
-	if (RunningCamera)
+	if (RunningCamera && TransitionEvaluator)
 	{
 		ResolveTransitionSourcePoses(CurrentSourcePose, PreviousSourcePose);
+		InitializePreparedTransitionEvaluator(
+			*TransitionEvaluator, this, PlayerCameraManager, CurrentSourcePose, PreviousSourcePose, World);
 	}
-	UComposableCameraTransitionBase* Transition = (TransitionInstance && RunningCamera)
-		? PrepareDuplicatedTransition(
-			TransitionInstance, this, CurrentSourcePose, PreviousSourcePose, World, TEXT("Director::ActivateNewCamera"))
-		: nullptr;
+	else
+	{
+		TransitionEvaluator.Reset();
+	}
 
-	EvaluationTree->OnActivateNewCamera(NewCamera, Transition, ActivationParams.bFreezeSourceCamera);
+	EvaluationTree->OnActivateNewCamera(NewCamera, MoveTemp(TransitionEvaluator), ActivationParams.bFreezeSourceCamera);
 	RunningCamera = EvaluationTree->GetRunningCamera();
 	return IsValid(NewCamera) && !NewCamera->IsRetired() && RunningCamera == NewCamera ? NewCamera : nullptr;
 }
@@ -247,6 +282,26 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraWithRefer
 	AComposableCameraPlayerCameraManager* PlayerCameraManager,
 	TSubclassOf<AComposableCameraCameraBase> CameraClass,
 	UComposableCameraTransitionBase* TransitionInstance,
+	const FComposableCameraActivateParams& ActivationParams,
+	FOnCameraFinishConstructed OnPreBeginplayEvent,
+	UComposableCameraDirector* SourceDirector)
+{
+	TSharedPtr<FComposableCameraTransitionEvaluator> Evaluator = TransitionInstance
+		? TransitionInstance->BuildTransitionEvaluator(this, PlayerCameraManager, /*bCloneLegacyUObject=*/true)
+		: nullptr;
+	return ActivateNewCameraWithReferenceSourceAndEvaluator(
+		PlayerCameraManager,
+		CameraClass,
+		MoveTemp(Evaluator),
+		ActivationParams,
+		MoveTemp(OnPreBeginplayEvent),
+		SourceDirector);
+}
+
+UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraWithReferenceSourceAndEvaluator(
+	AComposableCameraPlayerCameraManager* PlayerCameraManager,
+	TSubclassOf<AComposableCameraCameraBase> CameraClass,
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
 	const FComposableCameraActivateParams& ActivationParams,
 	FOnCameraFinishConstructed OnPreBeginplayEvent,
 	UComposableCameraDirector* SourceDirector)
@@ -286,21 +341,18 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraWithRefer
 	FComposableCameraPose CurrentSourcePose;
 	FComposableCameraPose PreviousSourcePose;
 	const bool bSourceHasActiveCamera = SourceDirector->GetEvaluationTree() && SourceDirector->GetEvaluationTree()->HasActiveCamera();
-	if (bSourceHasActiveCamera)
+	if (bSourceHasActiveCamera && TransitionEvaluator)
 	{
 		SourceDirector->ResolveTransitionSourcePoses(CurrentSourcePose, PreviousSourcePose);
+		InitializePreparedTransitionEvaluator(
+			*TransitionEvaluator, this, PlayerCameraManager, CurrentSourcePose, PreviousSourcePose, World);
 	}
-	UComposableCameraTransitionBase* Transition = (TransitionInstance && bSourceHasActiveCamera)
-		? PrepareDuplicatedTransition(
-			TransitionInstance,
-			this,
-			CurrentSourcePose,
-			PreviousSourcePose,
-			World,
-			TEXT("Director::ActivateNewCameraWithReferenceSource"))
-		: nullptr;
+	else
+	{
+		TransitionEvaluator.Reset();
+	}
 
-	EvaluationTree->OnActivateNewCameraWithReferenceSource(NewCamera, Transition, SourceDirector, ActivationParams.bFreezeSourceCamera);
+	EvaluationTree->OnActivateNewCameraWithReferenceSource(NewCamera, MoveTemp(TransitionEvaluator), SourceDirector, ActivationParams.bFreezeSourceCamera);
 	RunningCamera = EvaluationTree->GetRunningCamera();
 	return IsValid(NewCamera) && !NewCamera->IsRetired() && RunningCamera == NewCamera ? NewCamera : nullptr;
 }
@@ -345,12 +397,18 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraFromTypeA
 	{
 		ResolveTransitionSourcePoses(CurrentSourcePose, PreviousSourcePose);
 	}
-	UComposableCameraTransitionBase* Transition = (TransitionInstance && RunningCamera)
-		? PrepareDuplicatedTransition(
-			TransitionInstance, this, CurrentSourcePose, PreviousSourcePose, World, TEXT("Director::ActivateNewCameraFromTypeAsset"))
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator = (TransitionInstance && RunningCamera)
+		? PrepareTransitionEvaluator(
+			TransitionInstance,
+			this,
+			PlayerCameraManager,
+			CurrentSourcePose,
+			PreviousSourcePose,
+			World,
+			TEXT("Director::ActivateNewCameraFromTypeAsset"))
 		: nullptr;
 
-	EvaluationTree->OnActivateNewCamera(NewCamera, Transition, ActivationParams.bFreezeSourceCamera);
+	EvaluationTree->OnActivateNewCamera(NewCamera, MoveTemp(TransitionEvaluator), ActivationParams.bFreezeSourceCamera);
 	RunningCamera = EvaluationTree->GetRunningCamera();
 	return IsValid(NewCamera) && !NewCamera->IsRetired() && RunningCamera == NewCamera ? NewCamera : nullptr;
 }
@@ -399,17 +457,18 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraFromTypeA
 	{
 		SourceDirector->ResolveTransitionSourcePoses(CurrentSourcePose, PreviousSourcePose);
 	}
-	UComposableCameraTransitionBase* Transition = (TransitionInstance && bSourceHasActiveCamera)
-		? PrepareDuplicatedTransition(
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator = (TransitionInstance && bSourceHasActiveCamera)
+		? PrepareTransitionEvaluator(
 			TransitionInstance,
 			this,
+			PlayerCameraManager,
 			CurrentSourcePose,
 			PreviousSourcePose,
 			World,
 			TEXT("Director::ActivateNewCameraFromTypeAssetWithReferenceSource"))
 		: nullptr;
 
-	EvaluationTree->OnActivateNewCameraWithReferenceSource(NewCamera, Transition, SourceDirector, ActivationParams.bFreezeSourceCamera);
+	EvaluationTree->OnActivateNewCameraWithReferenceSource(NewCamera, MoveTemp(TransitionEvaluator), SourceDirector, ActivationParams.bFreezeSourceCamera);
 	RunningCamera = EvaluationTree->GetRunningCamera();
 	return IsValid(NewCamera) && !NewCamera->IsRetired() && RunningCamera == NewCamera ? NewCamera : nullptr;
 }
@@ -477,16 +536,33 @@ UComposableCameraInstance* UComposableCameraDirector::ReactivateCurrentCamera(
 	FComposableCameraPose CurrentSourcePose;
 	FComposableCameraPose PreviousSourcePose;
 	ResolveTransitionSourcePoses(CurrentSourcePose, PreviousSourcePose);
-	Transition = PrepareDuplicatedTransition(
-		Transition, this, CurrentSourcePose, PreviousSourcePose, World, TEXT("Director::ReactivateCurrentCamera"));
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator = PrepareTransitionEvaluator(
+		Transition,
+		this,
+		PlayerCameraManager,
+		CurrentSourcePose,
+		PreviousSourcePose,
+		World,
+		TEXT("Director::ReactivateCurrentCamera"));
 
-	EvaluationTree->OnActivateNewCamera(NewCamera, Transition);
+	EvaluationTree->OnActivateNewCamera(NewCamera, MoveTemp(TransitionEvaluator));
 	RunningCamera = EvaluationTree->GetRunningCamera();
 	return IsValid(NewCamera) && !NewCamera->IsRetired() && RunningCamera == NewCamera ? NewCamera : nullptr;
 }
 
 UComposableCameraInstance* UComposableCameraDirector::ResumeCurrentCameraWithReferenceSource(
 	UComposableCameraTransitionBase* TransitionInstance,
+	UComposableCameraDirector* SourceDirector,
+	bool bFreezeSourceCamera)
+{
+	TSharedPtr<FComposableCameraTransitionEvaluator> Evaluator = TransitionInstance
+		? TransitionInstance->BuildTransitionEvaluator(this, GetTypedOuter<AComposableCameraPlayerCameraManager>(), /*bCloneLegacyUObject=*/true)
+		: nullptr;
+	return ResumeCurrentCameraWithReferenceSourceEvaluator(MoveTemp(Evaluator), SourceDirector, bFreezeSourceCamera);
+}
+
+UComposableCameraInstance* UComposableCameraDirector::ResumeCurrentCameraWithReferenceSourceEvaluator(
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
 	UComposableCameraDirector* SourceDirector,
 	bool bFreezeSourceCamera)
 {
@@ -504,20 +580,22 @@ UComposableCameraInstance* UComposableCameraDirector::ResumeCurrentCameraWithRef
 		return nullptr;
 	}
 
-	if (TransitionInstance)
+	if (TransitionEvaluator)
 	{
-		FComposableCameraTransitionInitParams TransInitParams;
-		SourceDirector->ResolveTransitionSourcePoses(
-			TransInitParams.CurrentSourcePose,
-			TransInitParams.PreviousSourcePose);
-		TransInitParams.DeltaTime          = SafeDeltaSeconds(GetWorld());
-
-		TransitionInstance->TransitionEnabled(TransInitParams);
-		TransitionInstance->ResetTransitionState();
+		FComposableCameraPose CurrentSourcePose;
+		FComposableCameraPose PreviousSourcePose;
+		SourceDirector->ResolveTransitionSourcePoses(CurrentSourcePose, PreviousSourcePose);
+		InitializePreparedTransitionEvaluator(
+			*TransitionEvaluator,
+			this,
+			GetTypedOuter<AComposableCameraPlayerCameraManager>(),
+			CurrentSourcePose,
+			PreviousSourcePose,
+			GetWorld());
 	}
 
 	EvaluationTree->OnResumeCurrentTreeWithReferenceSource(
-		TransitionInstance, SourceDirector, bFreezeSourceCamera);
+		MoveTemp(TransitionEvaluator), SourceDirector, bFreezeSourceCamera);
 
 	RunningCamera = EvaluationTree->GetRunningCamera();
 	return RunningCamera;

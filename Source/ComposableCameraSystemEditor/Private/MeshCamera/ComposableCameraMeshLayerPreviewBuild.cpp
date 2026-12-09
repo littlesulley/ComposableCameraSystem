@@ -43,7 +43,9 @@ namespace UE::ComposableCamera::MeshEditor
 					|| Source.Indices != Other.Indices || Source.TriangleLayerIndices != Other.TriangleLayerIndices) { return false; }
 				for (int32 Index = 0; Index < Layers.Num(); ++Index)
 				{
-					if (Layers[Index].LayerId != OtherLayers[Index].LayerId || Layers[Index].bEnabled != OtherLayers[Index].bEnabled
+					if (Layers[Index].LayerId != OtherLayers[Index].LayerId
+						|| Layers[Index].bEnabled != OtherLayers[Index].bEnabled
+						|| Layers[Index].Priority != OtherLayers[Index].Priority
 						|| Layers[Index].DebugColor != OtherLayers[Index].DebugColor) { return false; }
 				}
 				return true;
@@ -126,6 +128,7 @@ namespace UE::ComposableCamera::MeshEditor
 		{
 			LayerSnapshot[Index].LayerId = Layers[Index].LayerId;
 			LayerSnapshot[Index].bEnabled = Layers[Index].bEnabled;
+			LayerSnapshot[Index].Priority = Layers[Index].Priority;
 			LayerSnapshot[Index].DebugColor = Layers[Index].DebugColor;
 		}
 		State = MakeShared<FState, ESPMode::ThreadSafe>();
@@ -144,7 +147,8 @@ namespace UE::ComposableCamera::MeshEditor
 				Result.bBuiltOffGameThread = !IsInGameThread();
 				if (Job->Cancelled.load(std::memory_order_relaxed)) { return Result; }
 				FResolvedSurfaceVisualization SavedCoverage;
-				if (LoadEditorPreview(Saved, Layers, SavedCoverage))
+				if (LoadEditorPreview(Saved, Layers, SavedCoverage)
+					&& (HasVisualizationPatches(SavedCoverage) || !HasRenderableRuntimeCoverage(Snapshot, Layers)))
 				{
 					// Save already resolved priority/heights. Publish one ready document, without spatial-tile scheduling.
 					FPreviewGeometryBuildResult Batch; Batch.bComplete = false; Batch.bBuiltOffGameThread = Result.bBuiltOffGameThread;

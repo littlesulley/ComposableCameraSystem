@@ -50,6 +50,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraSplineNode : public UComposabl
 
 public:
 	UComposableCameraSplineNode() { PaletteCategory = TEXT("Position"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

@@ -19,6 +19,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraTwoPointMoveNode
 
 public:
 	UComposableCameraTwoPointMoveNode() { PaletteCategory = TEXT("Position"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

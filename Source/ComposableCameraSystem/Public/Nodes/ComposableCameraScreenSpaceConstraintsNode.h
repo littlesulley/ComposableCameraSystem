@@ -18,6 +18,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraScreenSpaceConstraintsNode : p
 
 public:
 	UComposableCameraScreenSpaceConstraintsNode() { PaletteCategory = TEXT("Framing"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

@@ -345,13 +345,13 @@ bool UComposableCameraNodeGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGr
 	if (Response.Response == CONNECT_RESPONSE_BREAK_OTHERS_AB)
 	{
 		// Exec pins: single connection per exec in AND per exec out.
-		OutputPin->BreakAllPinLinks();
-		InputPin->BreakAllPinLinks();
+		OutputPin->BreakAllPinLinks(/*bNotifyNodes=*/true);
+		InputPin->BreakAllPinLinks(/*bNotifyNodes=*/true);
 	}
 	else if (Response.Response == CONNECT_RESPONSE_BREAK_OTHERS_B)
 	{
 		// Data pins: single source per input.
-		InputPin->BreakAllPinLinks();
+		InputPin->BreakAllPinLinks(/*bNotifyNodes=*/true);
 	}
 
 	OutputPin->MakeLinkTo(InputPin);
@@ -1565,22 +1565,24 @@ void UComposableCameraNodeGraphSchema::BuildNodeContextMenuActions(UToolMenu* Me
 	FToolMenuSection& NodeSection = Menu->AddSection("ComposableCameraNodeActions",
 		LOCTEXT("NodeActionsSectionLabel", "Node Actions"));
 
+	const TWeakObjectPtr<UEdGraphNode> WeakClickedNode(const_cast<UEdGraphNode*>(ClickedNode));
+
 	NodeSection.AddMenuEntry(
 		"DeleteNode",
 		LOCTEXT("DeleteNode", "Delete"),
 		LOCTEXT("DeleteNodeTooltip", "Delete this node from the graph."),
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), "GenericCommands.Delete"),
-		FUIAction(FExecuteAction::CreateLambda([ClickedNode]()
+		FUIAction(FExecuteAction::CreateLambda([WeakClickedNode]()
 			{
-				if (ClickedNode && ClickedNode->CanUserDeleteNode())
+				UEdGraphNode* MutableNode = WeakClickedNode.Get();
+				if (IsValid(MutableNode) && MutableNode->CanUserDeleteNode())
 				{
 					const FScopedTransaction Transaction(LOCTEXT("DeleteNodeTransaction", "Delete Node"));
-					UEdGraph* Graph = ClickedNode->GetGraph();
+					UEdGraph* Graph = MutableNode->GetGraph();
 					if (Graph)
 					{
 						Graph->Modify();
 					}
-					UEdGraphNode* MutableNode = const_cast<UEdGraphNode*>(ClickedNode);
 					MutableNode->Modify();
 					MutableNode->DestroyNode();
 					if (UComposableCameraNodeGraph* NodeGraph = Cast<UComposableCameraNodeGraph>(Graph))
@@ -1589,9 +1591,10 @@ void UComposableCameraNodeGraphSchema::BuildNodeContextMenuActions(UToolMenu* Me
 					}
 				}
 			}),
-			FCanExecuteAction::CreateLambda([ClickedNode]()
+			FCanExecuteAction::CreateLambda([WeakClickedNode]()
 			{
-				return ClickedNode && ClickedNode->CanUserDeleteNode();
+				const UEdGraphNode* Node = WeakClickedNode.Get();
+				return IsValid(Node) && Node->CanUserDeleteNode();
 			})
 		)
 	);

@@ -124,3 +124,44 @@ void UComposableCameraFilmbackNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 }
+
+namespace
+{
+	class FFilmbackNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraFilmbackNode>
+	{
+		TComposableCameraNodeInput<float> SensorWidthIn;
+		TComposableCameraNodeInput<float> SensorHeightIn;
+		TComposableCameraNodeInput<float> SqueezeFactorIn;
+		TComposableCameraNodeInput<float> OverscanIn;
+		TComposableCameraNodeInput<bool> bConstrainAspectRatioIn;
+		TComposableCameraNodeInput<bool> bOverrideAspectRatioAxisConstraintIn;
+		TComposableCameraNodeEnumInput<EAspectRatioAxisConstraint> AspectRatioAxisConstraintIn;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("SensorWidth"), SensorWidthIn, T->SensorWidth);
+			Binder.BindInput(TEXT("SensorHeight"), SensorHeightIn, T->SensorHeight);
+			Binder.BindInput(TEXT("SqueezeFactor"), SqueezeFactorIn, T->SqueezeFactor);
+			Binder.BindInput(TEXT("Overscan"), OverscanIn, T->Overscan);
+			Binder.BindInput(TEXT("bConstrainAspectRatio"), bConstrainAspectRatioIn, T->bConstrainAspectRatio);
+			Binder.BindInput(TEXT("bOverrideAspectRatioAxisConstraint"), bOverrideAspectRatioAxisConstraintIn, T->bOverrideAspectRatioAxisConstraint);
+			Binder.BindEnumInput(TEXT("AspectRatioAxisConstraint"), AspectRatioAxisConstraintIn, T->AspectRatioAxisConstraint.GetValue());
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			OutCameraPose.SensorWidth   = FMath::Max(0.1f, SensorWidthIn.Get(DB));
+			OutCameraPose.SensorHeight  = FMath::Max(0.1f, SensorHeightIn.Get(DB));
+			OutCameraPose.SqueezeFactor = FMath::Max(0.01f, SqueezeFactorIn.Get(DB));
+			OutCameraPose.Overscan      = FMath::Max(0.f, OverscanIn.Get(DB) * 0.01f);
+			OutCameraPose.ConstrainAspectRatio              = bConstrainAspectRatioIn.Get(DB);
+			OutCameraPose.OverrideAspectRatioAxisConstraint = bOverrideAspectRatioAxisConstraintIn.Get(DB);
+			OutCameraPose.AspectRatioAxisConstraint         = AspectRatioAxisConstraintIn.Get(DB);
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraFilmbackNode, FFilmbackNodeEvaluator)

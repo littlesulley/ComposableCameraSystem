@@ -28,14 +28,14 @@ void UComposableCameraRotateToAction::OnExecute_Implementation(float DeltaTime,
 		UComposableCameraInstance* ExecCam = GetCurrentExecutingCamera();
 		for (int32 i = CameraInterps.Num() - 1; i >= 0; --i)
 		{
-			if (CameraInterps[i].Camera.Get() == ExecCam)
-			{
-				ActiveInterp = CameraInterps[i].Interp.Get();
-				break;
-			}
 			if (!CameraInterps[i].Camera.IsValid() && CameraInterps[i].Camera.IsStale())
 			{
 				CameraInterps.RemoveAtSwap(i, EAllowShrinking::No);
+				continue;
+			}
+			if (CameraInterps[i].Camera.Get() == ExecCam)
+			{
+				ActiveInterp = CameraInterps[i].Interp.Get();
 			}
 		}
 		if (!ActiveInterp)

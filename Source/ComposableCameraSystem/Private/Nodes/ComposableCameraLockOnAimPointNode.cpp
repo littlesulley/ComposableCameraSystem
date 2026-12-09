@@ -331,3 +331,136 @@ void UComposableCameraLockOnAimPointNode::DrawNodeDebug(FComposableCameraDebugDr
 	}
 }
 #endif
+
+namespace
+{
+	class FLockOnAimPointNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraLockOnAimPointNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraLockOnAimPointSource> FollowSourceIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> FollowActorSourceIn;
+		TComposableCameraNodeInput<FVector> FollowWorldPositionIn;
+		TComposableCameraNodeActorInput<AActor> FollowActorIn;
+		TComposableCameraNodeInput<float> FollowWorldUpOffsetIn;
+
+		TComposableCameraNodeEnumInput<EComposableCameraLockOnAimPointSource> AimSourceIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> AimActorSourceIn;
+		TComposableCameraNodeInput<FVector> AimWorldPositionIn;
+		TComposableCameraNodeActorInput<AActor> AimActorIn;
+		TComposableCameraNodeInput<float> AimWorldUpOffsetIn;
+
+		TComposableCameraNodeInput<float> RadiusIn;
+		TComposableCameraNodeInput<FVector2D> PitchRangeIn;
+		TComposableCameraNodeInput<float> BlendOutTimeIn;
+		TComposableCameraNodeInput<FVector> WeightsIn;
+		TComposableCameraNodeOutput<FVector> PivotPositionOut;
+
+		FComposableCameraLockOnAimPointState AimPointState;
+#if !UE_BUILD_SHIPPING
+		FVector LastRawAimPosition = FVector::ZeroVector;
+		FVector LastOutputPivotPosition = FVector::ZeroVector;
+		bool bLastAppliedCorrection = false;
+#endif
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("FollowSource"), FollowSourceIn, T->FollowSource);
+			Binder.BindEnumInput(TEXT("FollowActorSource"), FollowActorSourceIn, T->FollowActorSource);
+			Binder.BindInput(TEXT("FollowWorldPosition"), FollowWorldPositionIn, T->FollowWorldPosition);
+			Binder.BindActorInput(TEXT("FollowActor"), FollowActorIn, T->FollowActor.Get());
+			Binder.BindInput(TEXT("FollowWorldUpOffset"), FollowWorldUpOffsetIn, T->FollowWorldUpOffset);
+
+			Binder.BindEnumInput(TEXT("AimSource"), AimSourceIn, T->AimSource);
+			Binder.BindEnumInput(TEXT("AimActorSource"), AimActorSourceIn, T->AimActorSource);
+			Binder.BindInput(TEXT("AimWorldPosition"), AimWorldPositionIn, T->AimWorldPosition);
+			Binder.BindActorInput(TEXT("AimActor"), AimActorIn, T->AimActor.Get());
+			Binder.BindInput(TEXT("AimWorldUpOffset"), AimWorldUpOffsetIn, T->AimWorldUpOffset);
+
+			Binder.BindInput(TEXT("Radius"), RadiusIn, T->Radius);
+			Binder.BindInput(TEXT("PitchRange"), PitchRangeIn, T->PitchRange);
+			Binder.BindInput(TEXT("BlendOutTime"), BlendOutTimeIn, T->BlendOutTime);
+			Binder.BindInput(TEXT("Weights"), WeightsIn, T->Weights);
+			Binder.BindOutput(TEXT("PivotPosition"), PivotPositionOut);
+		}
+
+		virtual void OnInitialize() override
+		{
+			AimPointState = {};
+#if !UE_BUILD_SHIPPING
+			const FVector DefaultAim = GetNodeTemplate()->AimWorldPosition;
+			LastRawAimPosition = DefaultAim;
+			LastOutputPivotPosition = DefaultAim;
+			bLastAppliedCorrection = false;
+#endif
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const AComposableCameraPlayerCameraManager* PCM = GetOwningPlayerCameraManager();
+			const UObject* Ctx = GetEvaluationContextOwner();
+
+			const FVector ResolvedFollowPosition = ResolveLockOnAimPointSource(
+				FollowSourceIn.Get(DB),
+				FollowWorldPositionIn.Get(DB),
+				FollowActorSourceIn.Get(DB),
+				FollowActorIn.Get(DB),
+				FollowWorldUpOffsetIn.Get(DB),
+				PCM,
+				Ctx);
+
+			const FVector ResolvedAimPosition = ResolveLockOnAimPointSource(
+				AimSourceIn.Get(DB),
+				AimWorldPositionIn.Get(DB),
+				AimActorSourceIn.Get(DB),
+				AimActorIn.Get(DB),
+				AimWorldUpOffsetIn.Get(DB),
+				PCM,
+				Ctx);
+
+			const FVector StableAimPosition = ComposableCameraSystem::ComputeLockOnAimPoint(
+				ResolvedFollowPosition,
+				ResolvedAimPosition,
+				OutCameraPose.Position,
+				OutCameraPose.Rotation.Vector(),
+				RadiusIn.Get(DB),
+				WeightsIn.Get(DB),
+				PitchRangeIn.Get(DB),
+				AimPointState,
+				DeltaTime,
+				BlendOutTimeIn.Get(DB));
+
+			PivotPositionOut.Write(DB, StableAimPosition);
+#if !UE_BUILD_SHIPPING
+			LastRawAimPosition = ResolvedAimPosition;
+			LastOutputPivotPosition = StableAimPosition;
+			bLastAppliedCorrection = !StableAimPosition.Equals(ResolvedAimPosition, KINDA_SMALL_NUMBER);
+#endif
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (CVarShowLockOnAimPointGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+			constexpr uint8 KForeground = 1;
+			const FColor AimPointColor = FComposableCameraViewportDebugColors::LockOnAimPoint();
+			Draw.DrawSphere(LastOutputPivotPosition, /*Radius=*/8.f, AimPointColor,
+				/*Alpha=*/100, KForeground, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("LockOn Aim"));
+
+			if (bViewerIsOutsideCamera && bLastAppliedCorrection)
+			{
+				Draw.DrawLine(LastRawAimPosition, LastOutputPivotPosition, AimPointColor, /*Thickness=*/0.f, KForeground);
+			}
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraLockOnAimPointNode, FLockOnAimPointNodeEvaluator)

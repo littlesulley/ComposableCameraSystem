@@ -77,6 +77,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraScreenSpacePivotNode : public 
 
 public:
 	UComposableCameraScreenSpacePivotNode() { PaletteCategory = TEXT("Framing"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	
 public:
 	virtual void OnInitialize_Implementation() override;

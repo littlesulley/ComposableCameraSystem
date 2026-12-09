@@ -128,4 +128,11 @@ public:
 	UComposableCameraTransitionBase* FindTransition(
 		const UComposableCameraTypeAsset* Source,
 		const UComposableCameraTypeAsset* Target) const;
+
+	/** Preload and pin all soft TransitionPreset assets so runtime lookup never calls LoadSynchronous on hot paths. */
+	void PreloadPresets();
+
+private:
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UComposableCameraTransitionDataAsset>> PreloadedPresets;
 };

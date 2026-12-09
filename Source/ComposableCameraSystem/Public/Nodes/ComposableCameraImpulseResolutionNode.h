@@ -35,9 +35,11 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraImpulseResolutionNode : public
 
 public:
 	UComposableCameraImpulseResolutionNode() { PaletteCategory = TEXT("Composition"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;
+	virtual void OnPreTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void OnEvaluationStopped() override;
 	virtual void OnTeardown() override;
@@ -46,11 +48,13 @@ public:
 	virtual void OnLiveEditRefresh(FName PropertyName) override;
 #endif
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
+	virtual bool WantsPreTick() const override { return true; }
 
 public:
 	void AddImpulseShape(AActor* Shape);
 	void RemoveImpulseShape(AActor* Shape);
 	USphereComponent* GetImpulseSphereComponent() const { return Sphere; }
+	const TArray<TWeakObjectPtr<AActor>>& GetRegisteredImpulseShapes() const { return ImpulseShapeActors; }
 
 public:
 	// Controls how fast the camera moves.
@@ -65,19 +69,12 @@ private:
 	UPROPERTY()
 	TObjectPtr<USphereComponent> Sphere;
 
-	// Weak refs by design. The previous strong `TScriptInterface` array kept
-	// destroyed actors alive whenever the corresponding `EndOverlap` event was
-	// missed (actor PendingKill, level-streamed-out, or the overlap component
-	// was destroyed before broadcasting). The weak form lets each entry self-
-	// invalidate on actor destruction; OnTickNode resolves + prunes stale
-	// entries before calling the interface, and AddImpulseShape validates
-	// that the actor implements `IComposableCameraImpulseShapeInterface`
-	// before storing. A non-implementing actor passed in by mistake is
-	// rejected at Add-time rather than dispatched against a null interface
-	// vtable at Tick-time.
 	TArray<TWeakObjectPtr<AActor>> ImpulseShapeActors;
 
 	FVector RawVelocity { FVector::ZeroVector };
 	FVector OldVelocity { FVector::ZeroVector };
+	FVector ImpulseOffset { FVector::ZeroVector };
+	FVector LastOutputPosition { FVector::ZeroVector };
+	bool bHasLastOutput { false };
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<FVector>>> Interpolator_T;
 };

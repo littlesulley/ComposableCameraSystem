@@ -241,6 +241,37 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 	 */
 	TMap<FComposableCameraPinKey, int32> DefaultValueOffsets;
 
+	/**
+	 * Event-time PCM Modifier override slots (`ReactivateCamera` and `ModifyExistingInstance`)
+	 * for native non-UObject `FComposableCameraNodeEvaluator` instances.
+	 * Ranked above wired connections, exposed parameters, and per-instance defaults.
+	 */
+	TMap<FComposableCameraPinKey, int32> ModifierOverrideOffsets;
+
+#if WITH_EDITOR
+	/**
+	 * Event-time PIE Live Edit trial override slots. Ranked above Modifier, wired,
+	 * exposed, and default layers without mutating authored NodeTemplates.
+	 */
+	TMap<FComposableCameraPinKey, int32> LiveEditOverrideOffsets;
+#endif
+
+	/** Bound FScriptDelegates for exposed Delegate parameters across Camera and Compute nodes. */
+	TMap<FComposableCameraPinKey, FScriptDelegate> DelegateBindings;
+
+	/**
+	 * Per-instance reset seeds populated ONLY when the TypeAsset declares one or more
+	 * `bResetEveryFrame == true` internal/exposed variables. Merging caller-supplied
+	 * initial values for `bResetEveryFrame` exposed variables here once at activation /
+	 * parameter-update time allows per-frame resets to run as pure byte/ref copies
+	 * without touching persistent (`bResetEveryFrame == false`) exposed variables or
+	 * animated Sequencer parameters.
+	 */
+	TArray<uint8> ResetSeedStorage;
+	TArray<FInstancedStruct> ResetSeedStructSlots;
+	TMap<int32, TObjectPtr<AActor>> ResetSeedActorRefs;
+	TMap<int32, TObjectPtr<UObject>> ResetSeedObjectRefs;
+
 	/** Indices into the type asset's `FullExecChain` whose `SetVariable`
 	 *  entries failed type validation at activation time and must be skipped
 	 *  by the runtime SetVariable handler.
@@ -608,6 +639,40 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 		}
 		return false;
 	}
+
+	/**
+	 * Resolve an input pin's effective runtime slot offset across ALL five layers:
+	 *   LiveEdit (WITH_EDITOR) > ModifierOverride > Wired > Exposed > DefaultValueOverride.
+	 */
+	bool ResolveEffectiveInputPinOffset(int32 NodeIndex, FName PinName, int32& OutOffset) const
+	{
+		const FComposableCameraPinKey Key{ NodeIndex, PinName };
+#if WITH_EDITOR
+		if (const int32* LiveEditOffset = LiveEditOverrideOffsets.Find(Key))
+		{
+			OutOffset = *LiveEditOffset;
+			return true;
+		}
+#endif
+		if (const int32* ModifierOffset = ModifierOverrideOffsets.Find(Key))
+		{
+			OutOffset = *ModifierOffset;
+			return true;
+		}
+		return ResolveInputPinOffset(NodeIndex, PinName, OutOffset);
+	}
+
+	/**
+	 * Event-time helper: find or dynamically allocate an override slot in `OverrideMap`
+	 * (`ModifierOverrideOffsets` or `LiveEditOverrideOffsets`) for `(Key, PinType, StructType)`.
+	 * Safe while evaluation is paused between ticks because `TNodeInput` stores integer offsets,
+	 * never raw pointers into `Storage`.
+	 */
+	int32 GetOrAllocateOverrideSlot(
+		TMap<FComposableCameraPinKey, int32>& OverrideMap,
+		const FComposableCameraPinKey& Key,
+		EComposableCameraPinType PinType,
+		UScriptStruct* StructType);
 
 	/** Read an internal variable by name. */
 	template<typename T>

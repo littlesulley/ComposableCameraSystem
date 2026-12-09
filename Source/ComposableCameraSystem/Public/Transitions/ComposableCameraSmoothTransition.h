@@ -16,6 +16,12 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraSmoothTransition
 	GENERATED_BODY()
 
 public:
+	virtual bool HasNativeTransitionEvaluator() const override { return GetClass() == StaticClass(); }
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const override;
+
 	virtual FComposableCameraPose OnEvaluate_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 
 	// SmoothStep (3t - 2t) or SmootherStep (6t?- 15t?+ 10t),
@@ -33,5 +39,5 @@ public:
 public:
 	// Whether to use smoother step, a fifth-order polynomial algorithm for transition.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Transition")
-	bool bSmootherStep;
+	bool bSmootherStep { false };
 };

@@ -17,6 +17,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraDirectionalMoveNode
 
 public:
 	UComposableCameraDirectionalMoveNode() { PaletteCategory = TEXT("Position"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

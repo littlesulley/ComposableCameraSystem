@@ -4,6 +4,7 @@
 
 #include "Kismet/KismetMathLibrary.h"
 #include "Math/ComposableCameraMath.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
@@ -22,18 +23,6 @@ namespace
 		TEXT("Requires `CCS.Debug.Viewport 1`. Gizmo disappears when the transition finishes."),
 		ECVF_Default);
 
-	// Spatial position along the cylindrical arc at parameter t in [0, 1].
-	//
-	// Static file-local helper so the debug path can sample the whole curve
-	// without re-implementing the math. OnEvaluate still inlines the same
-	// formula because it also needs the intermediate StartPivot / TargetPivot
-	// for its look-at rotation branch. Splitting the pivot compute into a
-	// separate helper would be pure ceremony for two call sites.
-	//
-	// ?SYNC POINT: if you change the cylindrical formula here, mirror the
-	// change in `UComposableCameraCylindricalTransition::OnEvaluate_Implementation`
-	// (and vice versa). The debug polyline must trace the same curve the
-	// camera actually follows.
 	FVector SampleCylindricalPathPosition(
 		float t,
 		const FVector& SrcPos, const FRotator& SrcRot,
@@ -60,58 +49,154 @@ namespace
 }
 #endif
 
+namespace
+{
+	void EvaluateCylindricalPoseCommon(
+		float BlendPct,
+		float MinimumDistanceFromOrigin,
+		bool bLockToPivot,
+		const FComposableCameraPose& CurrentSourcePose,
+		const FComposableCameraPose& CurrentTargetPose,
+		FComposableCameraPose& InOutBlendedPose)
+	{
+		FComposableCameraRayDefinition StartRay {
+			CurrentSourcePose.Position,
+			CurrentSourcePose.Rotation.RotateVector(FVector::ForwardVector),
+			MinimumDistanceFromOrigin
+		};
+		FComposableCameraRayDefinition TargetRay {
+			CurrentTargetPose.Position,
+			CurrentTargetPose.Rotation.RotateVector(FVector::ForwardVector),
+			MinimumDistanceFromOrigin
+		};
+		const FComposableCameraNearestPointsOnRaysResult Result = StartRay.FindNearestPointsByOtherRay(TargetRay);
+
+		const FVector StartPosition = CurrentSourcePose.Position;
+		const FVector StartPivot = Result.FirstPoint;
+		const FVector TargetPosition = CurrentTargetPose.Position;
+		const FVector TargetPivot = Result.SecondPoint;
+
+		const FVector StartDirection = FVector::VectorPlaneProject(StartPosition - StartPivot, FVector::UpVector);
+		const FVector TargetDirection = FVector::VectorPlaneProject(TargetPosition - TargetPivot, FVector::UpVector);
+		const FVector ResultVector = ComposableCameraSystem::Slerp(StartDirection, TargetDirection, BlendPct);
+
+		const FVector StartResultPosition = StartPosition + (ResultVector - StartDirection);
+		const FVector TargetResultPosition = TargetPosition + (ResultVector - TargetDirection);
+		const FVector ResultPosition = FMath::Lerp(StartResultPosition, TargetResultPosition, BlendPct);
+
+		InOutBlendedPose.Position = ResultPosition;
+		if (bLockToPivot)
+		{
+			const FVector ResultPivot = FMath::Lerp(StartPivot, TargetPivot, BlendPct);
+			InOutBlendedPose.Rotation = UKismetMathLibrary::FindLookAtRotation(ResultPosition, ResultPivot);
+		}
+	}
+
+	class FCylindricalTransitionEvaluator final : public FComposableCameraTransitionEvaluator
+	{
+	public:
+		FCylindricalTransitionEvaluator(
+			const UComposableCameraCylindricalTransition* InTemplate,
+			UObject* InContextOwner,
+			AComposableCameraPlayerCameraManager* InOwningPCM)
+			: FComposableCameraTransitionEvaluator(InTemplate, InContextOwner, InOwningPCM, UComposableCameraCylindricalTransition::StaticClass())
+			, MinimumDistanceFromOrigin(InTemplate ? InTemplate->MinimumDistanceFromOrigin : 10.f)
+			, bLockToPivot(InTemplate ? InTemplate->bLockToPivot : true)
+		{
+		}
+
+		virtual TSharedPtr<FComposableCameraTransitionEvaluator> CloneEvaluator() const override
+		{
+			return MakeEvaluator<FCylindricalTransitionEvaluator>(*this);
+		}
+
+		virtual float GetBlendWeightAt(float NormalizedTime) const override
+		{
+			return ComposableCameraSystem::SmootherStep(FMath::Clamp(NormalizedTime, 0.f, 1.f));
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void DrawTransitionDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (CVarShowCylindricalTransitionGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllTransitionGizmos()
+				&& !Draw.ShouldForceDrawAllTransitionGizmos())
+			{
+				return;
+			}
+			const FColor AccentColor = FComposableCameraViewportDebugColors::TransitionCylindrical();
+			DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
+
+			constexpr int32 NumSamples = 32;
+			FVector PrevPoint = SampleCylindricalPathPosition(
+				0.f, LastDebugSource.Position, LastDebugSource.Rotation,
+				LastDebugTarget.Position, LastDebugTarget.Rotation, MinimumDistanceFromOrigin);
+			for (int32 i = 1; i <= NumSamples; ++i)
+			{
+				const float t = static_cast<float>(i) / static_cast<float>(NumSamples);
+				const FVector NextPoint = SampleCylindricalPathPosition(
+					t, LastDebugSource.Position, LastDebugSource.Rotation,
+					LastDebugTarget.Position, LastDebugTarget.Rotation, MinimumDistanceFromOrigin);
+				Draw.DrawLine(PrevPoint, NextPoint, AccentColor, /*Thickness=*/1.f, /*DepthPriority=*/SDPG_Foreground);
+				PrevPoint = NextPoint;
+			}
+		}
+#endif
+
+	protected:
+		virtual void OnEvaluate(
+			float /*DeltaTime*/,
+			const FComposableCameraPose& CurrentSourcePose,
+			const FComposableCameraPose& CurrentTargetPose,
+			FComposableCameraPose& OutPose) override
+		{
+			const float TotalTime = GetTransitionTime();
+			float BlendPct = (TotalTime > UE_KINDA_SMALL_NUMBER)
+				? FMath::Clamp((TotalTime - GetRemainingTime()) / TotalTime, 0.f, 1.f)
+				: 1.f;
+			BlendPct = ComposableCameraSystem::SmootherStep(BlendPct);
+			Percentage = BlendPct;
+
+			BlendPosesByLockedRotationPathInto(CurrentSourcePose, CurrentTargetPose, BlendPct, OutPose);
+			EvaluateCylindricalPoseCommon(
+				BlendPct, MinimumDistanceFromOrigin, bLockToPivot,
+				CurrentSourcePose, CurrentTargetPose, OutPose);
+		}
+
+	private:
+		float MinimumDistanceFromOrigin = 10.f;
+		bool bLockToPivot = true;
+	};
+}
+
+TSharedPtr<FComposableCameraTransitionEvaluator> UComposableCameraCylindricalTransition::BuildTransitionEvaluator(
+	UObject* ContextOwner,
+	AComposableCameraPlayerCameraManager* OwningPCM,
+	bool bCloneLegacyUObject) const
+{
+	if (!HasNativeTransitionEvaluator())
+	{
+		return Super::BuildTransitionEvaluator(ContextOwner, OwningPCM, bCloneLegacyUObject);
+	}
+	return FComposableCameraTransitionEvaluator::MakeEvaluator<FCylindricalTransitionEvaluator>(this, ContextOwner, OwningPCM);
+}
+
 FComposableCameraPose UComposableCameraCylindricalTransition::OnEvaluate_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose)
 {
-	// Position.
-	FComposableCameraRayDefinition StartRay { CurrentSourcePose.Position, CurrentSourcePose.Rotation.RotateVector(FVector::ForwardVector), MinimumDistanceFromOrigin };
-	FComposableCameraRayDefinition TargetRay { CurrentTargetPose.Position, CurrentTargetPose.Rotation.RotateVector(FVector::ForwardVector), MinimumDistanceFromOrigin };
-	FComposableCameraNearestPointsOnRaysResult Result = StartRay.FindNearestPointsByOtherRay(TargetRay);
-
-	float BlendPct = (TransitionTime - RemainingTime) / TransitionTime;
+	float BlendPct = (TransitionTime > UE_KINDA_SMALL_NUMBER)
+		? FMath::Clamp((TransitionTime - RemainingTime) / TransitionTime, 0.f, 1.f)
+		: 1.f;
 	BlendPct = ComposableCameraSystem::SmootherStep(BlendPct);
 	Percentage = BlendPct;
 
-	FVector StartPosition = CurrentSourcePose.Position;
-	FVector StartPivot = Result.FirstPoint;
-	FVector TargetPosition = CurrentTargetPose.Position;
-	FVector TargetPivot = Result.SecondPoint;
-
-	FVector StartDirection = FVector::VectorPlaneProject(StartPosition - StartPivot, FVector::UpVector);
-	FVector TargetDirection = FVector::VectorPlaneProject(TargetPosition - TargetPivot, FVector::UpVector);
-	FVector ResultVector = ComposableCameraSystem::Slerp(StartDirection, TargetDirection, BlendPct);
-
-	FVector StartResultPosition = StartPosition + (ResultVector - StartDirection);
-	FVector TargetResultPosition = TargetPosition + (ResultVector - TargetDirection);
-	FVector ResultPosition = FMath::Lerp(StartResultPosition, TargetResultPosition, BlendPct);
-
-	// Rotation, looking at the blended pivot or using vanilla rotation blend.
-	FVector ResultPivot = FMath::Lerp(StartPivot, TargetPivot, BlendPct);
-	FRotator ResultRotation = UKismetMathLibrary::FindLookAtRotation(ResultPosition, ResultPivot);
-
-	// Blend ALL pose fields (FOV, physical camera, projection, etc.) using the shared rule.
-	// Position is overwritten with the cylindrical path. Rotation keeps the locked-path
-	// blend unless bLockToPivot asks for an explicit look-at-pivot solve.
-	FComposableCameraPose ResultPose = BlendPosesByLockedRotationPath(
-		CurrentSourcePose,
-		CurrentTargetPose,
-		BlendPct);
-	ResultPose.Position = ResultPosition;
-	if (bLockToPivot)
-	{
-		ResultPose.Rotation = ResultRotation;
-	}
-
-	// Debug draw lives on the `CCS.Debug.Viewport.Transitions.Cylindrical`
-	// path now. See DrawTransitionDebug below.
-
+	FComposableCameraPose ResultPose = BlendPosesByLockedRotationPath(CurrentSourcePose, CurrentTargetPose, BlendPct);
+	EvaluateCylindricalPoseCommon(BlendPct, MinimumDistanceFromOrigin, bLockToPivot, CurrentSourcePose, CurrentTargetPose, ResultPose);
 	return ResultPose;
 }
 
 float UComposableCameraCylindricalTransition::GetBlendWeightAt(float NormalizedTime) const
 {
-	// Matches the SmootherStep OnEvaluate applies to BlendPct before the
-	// spatial (Slerp + Lerp) evaluation.
 	return ComposableCameraSystem::SmootherStep(FMath::Clamp(NormalizedTime, 0.f, 1.f));
 }
 
@@ -122,16 +207,9 @@ void UComposableCameraCylindricalTransition::DrawTransitionDebug(FComposableCame
 		&& !FComposableCameraViewportDebug::ShouldShowAllTransitionGizmos()
 		&& !Draw.ShouldForceDrawAllTransitionGizmos()) { return; }
 
-	// Aqua. Vivid enough to stand out against the curved path, separate
-	// from LookAt's pure cyan.
 	const FColor AccentColor = FComposableCameraViewportDebugColors::TransitionCylindrical();
-
 	DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
 
-	// Sample the actual cylindrical arc. 32 segments. Cheap, and matches
-	// the Spline / PathGuided resolution so overlapping transitions visually
-	// look uniform. The polyline IS the transition's path, so the user sees
-	// exactly where the camera will go, not a misleading straight line.
 	constexpr int32 NumSamples = 32;
 	const FVector SrcPos = LastDebugSource.Position;
 	const FVector TgtPos = LastDebugTarget.Position;

@@ -10,6 +10,29 @@
 #include "GameFramework/PlayerController.h"
 #include "MeshCamera/ComposableCameraMeshWorldSubsystem.h"
 
+namespace
+{
+	bool ShouldClearControllerMeshLayers(const UComposableCameraMeshLayerComponent* Self, APlayerController* OldController)
+	{
+		if (!Self || !OldController)
+		{
+			return false;
+		}
+		const AActor* Owner = Self->GetOwner();
+		if (Owner == OldController)
+		{
+			return true;
+		}
+		const APawn* CurrentPawn = OldController->GetPawn();
+		if (IsValid(CurrentPawn) && CurrentPawn != Owner
+			&& CurrentPawn->FindComponentByClass<UComposableCameraMeshLayerComponent>() != nullptr)
+		{
+			return false;
+		}
+		return true;
+	}
+}
+
 UComposableCameraMeshLayerComponent::UComposableCameraMeshLayerComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
@@ -65,7 +88,10 @@ bool UComposableCameraMeshLayerComponent::EvaluateMeshLayersNow()
 	APlayerController* PC = ResolveLocalPlayerController();
 	if (LastBoundController.IsValid() && LastBoundController.Get() != PC)
 	{
-		Subsystem->ClearMeshLayers(LastBoundController.Get());
+		if (ShouldClearControllerMeshLayers(this, LastBoundController.Get()))
+		{
+			Subsystem->ClearMeshLayers(LastBoundController.Get());
+		}
 		LastBoundController.Reset();
 	}
 	if (!PC)
@@ -93,7 +119,10 @@ void UComposableCameraMeshLayerComponent::ClearActiveMeshLayers()
 
 	if (APlayerController* PC = LastBoundController.IsValid() ? LastBoundController.Get() : ResolveLocalPlayerController())
 	{
-		Subsystem->ClearMeshLayers(PC);
+		if (ShouldClearControllerMeshLayers(this, PC))
+		{
+			Subsystem->ClearMeshLayers(PC);
+		}
 	}
 	LastBoundController.Reset();
 }

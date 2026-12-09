@@ -1,6 +1,7 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Transitions/ComposableCameraCubicTransition.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
@@ -19,24 +20,89 @@ namespace
 }
 #endif
 
+namespace
+{
+	class FCubicTransitionEvaluator final : public FComposableCameraTransitionEvaluator
+	{
+	public:
+		FCubicTransitionEvaluator(
+			const UComposableCameraCubicTransition* InTemplate,
+			UObject* InContextOwner,
+			AComposableCameraPlayerCameraManager* InOwningPCM)
+			: FComposableCameraTransitionEvaluator(InTemplate, InContextOwner, InOwningPCM, UComposableCameraCubicTransition::StaticClass())
+		{
+		}
+
+		virtual TSharedPtr<FComposableCameraTransitionEvaluator> CloneEvaluator() const override
+		{
+			return MakeEvaluator<FCubicTransitionEvaluator>(*this);
+		}
+
+		virtual float GetBlendWeightAt(float NormalizedTime) const override
+		{
+			return FMath::CubicInterp(0.f, 0.f, 1.f, 0.f, FMath::Clamp(NormalizedTime, 0.f, 1.f));
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void DrawTransitionDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (CVarShowCubicTransitionGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllTransitionGizmos()
+				&& !Draw.ShouldForceDrawAllTransitionGizmos())
+			{
+				return;
+			}
+			const FColor AccentColor = FComposableCameraViewportDebugColors::TransitionCubic();
+			DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
+			Draw.DrawLine(LastDebugSource.Position, LastDebugTarget.Position, AccentColor,
+				/*Thickness=*/0.f, /*DepthPriority=*/SDPG_Foreground);
+		}
+#endif
+
+	protected:
+		virtual void OnEvaluate(
+			float /*DeltaTime*/,
+			const FComposableCameraPose& CurrentSourcePose,
+			const FComposableCameraPose& CurrentTargetPose,
+			FComposableCameraPose& OutPose) override
+		{
+			const float TotalTime = GetTransitionTime();
+			const float DurationPct = (TotalTime > UE_KINDA_SMALL_NUMBER)
+				? FMath::Clamp((TotalTime - GetRemainingTime()) / TotalTime, 0.f, 1.f)
+				: 1.f;
+			const float BlendWeight = GetBlendWeightAt(DurationPct);
+			Percentage = BlendWeight;
+			BlendPosesByLockedRotationPathInto(CurrentSourcePose, CurrentTargetPose, BlendWeight, OutPose);
+		}
+	};
+}
+
+TSharedPtr<FComposableCameraTransitionEvaluator> UComposableCameraCubicTransition::BuildTransitionEvaluator(
+	UObject* ContextOwner,
+	AComposableCameraPlayerCameraManager* OwningPCM,
+	bool bCloneLegacyUObject) const
+{
+	if (!HasNativeTransitionEvaluator())
+	{
+		return Super::BuildTransitionEvaluator(ContextOwner, OwningPCM, bCloneLegacyUObject);
+	}
+	return FComposableCameraTransitionEvaluator::MakeEvaluator<FCubicTransitionEvaluator>(this, ContextOwner, OwningPCM);
+}
+
 FComposableCameraPose UComposableCameraCubicTransition::OnEvaluate_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose)
 {
-	float DurationPct = (GetTransitionTime() - GetRemainingTime()) / GetTransitionTime();
-	float BlendWeight = FMath::CubicInterp(0.f, 0.f, 1.f, 0.f, DurationPct);
+	const float TotalTime = GetTransitionTime();
+	const float DurationPct = (TotalTime > UE_KINDA_SMALL_NUMBER)
+		? FMath::Clamp((TotalTime - GetRemainingTime()) / TotalTime, 0.f, 1.f)
+		: 1.f;
+	const float BlendWeight = FMath::CubicInterp(0.f, 0.f, 1.f, 0.f, DurationPct);
 	Percentage = BlendWeight;
-
-	FComposableCameraPose CurrentPose = BlendPosesByLockedRotationPath(
-		CurrentSourcePose,
-		CurrentTargetPose,
-		BlendWeight);
-
-	return CurrentPose;
+	return BlendPosesByLockedRotationPath(CurrentSourcePose, CurrentTargetPose, BlendWeight);
 }
 
 float UComposableCameraCubicTransition::GetBlendWeightAt(float NormalizedTime) const
 {
-	// Same CubicInterp call OnEvaluate uses.
 	return FMath::CubicInterp(0.f, 0.f, 1.f, 0.f, FMath::Clamp(NormalizedTime, 0.f, 1.f));
 }
 
@@ -47,14 +113,8 @@ void UComposableCameraCubicTransition::DrawTransitionDebug(FComposableCameraDebu
 		&& !FComposableCameraViewportDebug::ShouldShowAllTransitionGizmos()
 		&& !Draw.ShouldForceDrawAllTransitionGizmos()) { return; }
 
-	// Lavender. Still in the cool family but well clear of LookAt cyan
-	// and SplineNode violet.
 	const FColor AccentColor = FComposableCameraViewportDebugColors::TransitionCubic();
-
 	DrawStandardTransitionDebug(Draw, bViewerIsOutsideCamera, AccentColor);
-
-	// Path is a straight line. Position lerps linearly in space. Only
-	// the cubic timing curve differs from Linear.
 	Draw.DrawLine(LastDebugSource.Position, LastDebugTarget.Position, AccentColor,
 		/*Thickness=*/0.f, /*DepthPriority=*/SDPG_Foreground);
 }

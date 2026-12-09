@@ -4,6 +4,56 @@
 
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "LevelSequence/ComposableCameraExposedBagUtils.h"
+#include "UObject/LinkerLoad.h"
+
+namespace
+{
+	bool AreParameterBlockEntriesEqual(
+		const FComposableCameraParameterBlock& A,
+		const FComposableCameraParameterBlock& B,
+		FName Name)
+	{
+		const FComposableCameraParameterValue* ValA = A.Values.Find(Name);
+		const FComposableCameraParameterValue* ValB = B.Values.Find(Name);
+		if ((ValA != nullptr) != (ValB != nullptr))
+		{
+			return false;
+		}
+		if (ValA && ValB)
+		{
+			if (ValA->PinType != ValB->PinType
+				|| ValA->StructType != ValB->StructType
+				|| ValA->bHasObjectReference != ValB->bHasObjectReference)
+			{
+				return false;
+			}
+			if (ValA->bHasObjectReference)
+			{
+				return ValA->ObjectReference == ValB->ObjectReference;
+			}
+			return ValA->Data.Num() == ValB->Data.Num()
+				&& FMemory::Memcmp(ValA->Data.GetData(), ValB->Data.GetData(), ValA->Data.Num()) == 0;
+		}
+
+		const FInstancedStruct* StructA = A.StructValues.Find(Name);
+		const FInstancedStruct* StructB = B.StructValues.Find(Name);
+		if ((StructA != nullptr) != (StructB != nullptr))
+		{
+			return false;
+		}
+		if (StructA && StructB)
+		{
+			if (!StructA->IsValid() || !StructB->IsValid()
+				|| StructA->GetScriptStruct() != StructB->GetScriptStruct())
+			{
+				return StructA->IsValid() == StructB->IsValid();
+			}
+			return StructA->GetScriptStruct()->CompareScriptStruct(
+				StructA->GetMemory(), StructB->GetMemory(), PPF_None);
+		}
+		return A.HasValue(Name) == B.HasValue(Name);
+	}
+}
 
 void FComposableCameraTypeAssetReference::RebuildBagsFromTypeAsset()
 {
@@ -12,6 +62,19 @@ void FComposableCameraTypeAssetReference::RebuildBagsFromTypeAsset()
 		Parameters.Reset();
 		Variables.Reset();
 		return;
+	}
+
+	if (TypeAsset->HasAnyFlags(RF_NeedLoad))
+	{
+		if (FLinkerLoad* Linker = TypeAsset->GetLinker())
+		{
+			Linker->Preload(TypeAsset);
+		}
+		if (TypeAsset->HasAnyFlags(RF_NeedLoad))
+		{
+			// Referenced TypeAsset is still an unserialized stub; preserve existing serialized bag overrides.
+			return;
+		}
 	}
 
 	// Parameters bag: one descriptor per entry in TypeAsset->ExposedParameters.
@@ -122,7 +185,9 @@ void FComposableCameraTypeAssetReference::RebuildBagsFromTypeAsset()
 	}
 }
 
-void FComposableCameraTypeAssetReference::BuildParameterBlock(FComposableCameraParameterBlock& OutBlock) const
+void FComposableCameraTypeAssetReference::BuildParameterBlock(
+	FComposableCameraParameterBlock& OutBlock,
+	FComposableCameraParameterBlock* InOutLastVariablesSnapshot) const
 {
 	if (!TypeAsset)
 	{
@@ -138,12 +203,41 @@ void FComposableCameraTypeAssetReference::BuildParameterBlock(FComposableCameraP
 		UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(Parameters, Param.ParameterName, Param.PinType, Param.StructType, Param.EnumType, OutBlock);
 	}
 
+	if (!InOutLastVariablesSnapshot)
+	{
+		for (const FComposableCameraInternalVariable& Var : TypeAsset->ExposedVariables)
+		{
+			if (Var.VariableName.IsNone())
+			{
+				continue;
+			}
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, OutBlock);
+		}
+		return;
+	}
+
+	FComposableCameraParameterBlock CurrentVarEntry;
 	for (const FComposableCameraInternalVariable& Var : TypeAsset->ExposedVariables)
 	{
 		if (Var.VariableName.IsNone())
 		{
 			continue;
 		}
-		UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, OutBlock);
+
+		CurrentVarEntry.Reset();
+		UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+			Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, CurrentVarEntry);
+
+		const bool bChanged = !AreParameterBlockEntriesEqual(*InOutLastVariablesSnapshot, CurrentVarEntry, Var.VariableName);
+		if (Var.bResetEveryFrame || bChanged)
+		{
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+				Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, OutBlock);
+			if (bChanged)
+			{
+				UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+					Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, *InOutLastVariablesSnapshot);
+			}
+		}
 	}
 }

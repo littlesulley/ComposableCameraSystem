@@ -57,9 +57,11 @@ public:
 		// Update EffectiveModifiers and classify the change as legacy
 		// reactivation or opt-in same-instance value mutation.
 		FComposableCameraModifierUpdateResult UpdateEffectiveModifiers(
-			FComposableCameraEvaluator& Evaluator);
+			FComposableCameraEvaluator& Evaluator,
+			bool bCommitToEvaluator = true);
 		FComposableCameraModifierUpdateResult UpdateEffectiveModifiers(
-			UComposableCameraInstance* Camera);
+			UComposableCameraInstance* Camera,
+			bool bCommitToEvaluator = true);
 
 		// Get current effective modifiers.
 		ComposableCameraModifier::T_EffectiveModifier& GetEffectiveModifiers()

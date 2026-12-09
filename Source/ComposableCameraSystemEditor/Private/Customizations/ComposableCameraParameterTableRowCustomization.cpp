@@ -19,6 +19,7 @@
 #include "IStructureDetailsView.h"
 #include "LevelSequence/ComposableCameraExposedBagUtils.h"
 #include "LevelSequence/ComposableCameraPinTypeUtils.h"
+#include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "PropertyCustomizationHelpers.h"
 #include "PropertyEditorModule.h"
@@ -105,6 +106,7 @@ void FComposableCameraParameterTableRowCustomization::UnbindAssetChangeDelegate(
 		FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(AssetChangedDelegateHandle);
 		AssetChangedDelegateHandle.Reset();
 	}
+	WatchedMeshProfile.Reset();
 	WatchedTypeAsset.Reset();
 	WatchedActionAsset.Reset();
 }
@@ -247,18 +249,30 @@ void FComposableCameraParameterTableRowCustomization::CustomizeChildren(
 	UComposableCameraActionTypeAsset* ActionAsset = nullptr;
 	ResolveSelectedAssets(TypeAsset, ActionAsset);
 
-	if (TypeAsset || ActionAsset)
+	UComposableCameraMeshProfile* SelectedMeshProfile = nullptr;
+	if (MeshProfileHandle.IsValid())
 	{
+		UObject* RawProfileObj = nullptr;
+		if (MeshProfileHandle->GetValue(RawProfileObj) == FPropertyAccess::Success)
+		{
+			SelectedMeshProfile = Cast<UComposableCameraMeshProfile>(RawProfileObj);
+		}
+	}
+
+	if (SelectedMeshProfile || TypeAsset || ActionAsset)
+	{
+		WatchedMeshProfile = SelectedMeshProfile;
 		WatchedTypeAsset = TypeAsset;
 		WatchedActionAsset = ActionAsset;
+		const TWeakObjectPtr<UObject> WeakProfile = SelectedMeshProfile;
 		const TWeakObjectPtr<UObject> WeakAsset = TypeAsset ? static_cast<UObject*>(TypeAsset) : ActionAsset;
 		const TWeakObjectPtr<UObject> WeakTemplate = ActionAsset ? ActionAsset->ActionTemplate.Get() : nullptr;
 		const TWeakPtr<IPropertyUtilities> WeakUtils = PropertyUtilities;
 
 		AssetChangedDelegateHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddLambda(
-			[WeakAsset, WeakTemplate, WeakUtils](UObject* Object, FPropertyChangedEvent&)
+			[WeakProfile, WeakAsset, WeakTemplate, WeakUtils](UObject* Object, FPropertyChangedEvent&)
 			{
-				if (Object && (Object == WeakAsset.Get() || Object == WeakTemplate.Get()))
+				if (Object && (Object == WeakProfile.Get() || Object == WeakAsset.Get() || Object == WeakTemplate.Get()))
 				{
 					if (const TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
 					{
@@ -293,6 +307,47 @@ void FComposableCameraParameterTableRowCustomization::CustomizeChildren(
 		GatherActionExposedSchema(ActionAsset, ActionParameters, &ActionDefaults);
 	}
 
+	const FComposableCameraExposedParameterValues* ProfileBaseParameters = nullptr;
+	if (SelectedMeshProfile)
+	{
+		switch (SelectedMeshProfile->Type)
+		{
+		case EComposableCameraMeshProfileType::CameraType:
+			ProfileBaseParameters = &SelectedMeshProfile->Camera.Parameters;
+			break;
+		case EComposableCameraMeshProfileType::Patch:
+			ProfileBaseParameters = &SelectedMeshProfile->Patch.Parameters;
+			break;
+		case EComposableCameraMeshProfileType::Action:
+			ProfileBaseParameters = &SelectedMeshProfile->Action.Parameters;
+			break;
+		default:
+			break;
+		}
+	}
+	auto ResolveInheritedDefault = [ProfileBaseParameters](
+		FName Name,
+		EComposableCameraPinType InPinType,
+		UScriptStruct* InStructType,
+		UEnum* InEnumType,
+		const FString& AssetDefault) -> FString
+	{
+		if (ProfileBaseParameters)
+		{
+			FString ProfileBagVal;
+			if (UE::ComposableCameras::ExposedBag::CopyBagValueToString(
+				ProfileBaseParameters->PropertyBag, Name, InPinType, InStructType, InEnumType, ProfileBagVal))
+			{
+				return ProfileBagVal;
+			}
+			if (const FString* LegacyVal = ProfileBaseParameters->Values.Find(Name))
+			{
+				return *LegacyVal;
+			}
+		}
+		return AssetDefault;
+	};
+
 	const TArray<FComposableCameraExposedParameter>& Exposed = TypeAsset ? TypeAsset->GetExposedParameters() : ActionParameters;
 	const TArray<FComposableCameraInternalVariable>& ExposedVars = TypeAsset ? TypeAsset->ExposedVariables : NoVariables;
 
@@ -309,15 +364,17 @@ void FComposableCameraParameterTableRowCustomization::CustomizeChildren(
 	}
 	else
 	{
+		const bool bIsLayerOverride = MeshProfileHandle.IsValid();
 		for (const FComposableCameraExposedParameter& Param : Exposed)
 		{
 			const FName ParamName = Param.ParameterName;
 			const EComposableCameraPinType PinType = Param.PinType;
 			UScriptStruct* StructType = Param.StructType;
 			UEnum* EnumType = Param.EnumType;
-			const FString ParamDefault = TypeAsset
+			const FString AssetDefault = TypeAsset
 				? TypeAsset->GetExposedParameterDefaultValue(Param)
 				: ActionDefaults.FindRef(ParamName);
+			const FString ParamDefault = ResolveInheritedDefault(ParamName, PinType, StructType, EnumType, AssetDefault);
 
 			const FText DisplayName = Param.DisplayName.IsEmpty()
 				? FText::FromName(ParamName)
@@ -330,7 +387,9 @@ void FComposableCameraParameterTableRowCustomization::CustomizeChildren(
 					Param.Tooltip,
 					GetFormatHint(PinType, StructType, EnumType));
 
-			const bool bRequired = Param.bRequired;
+			// Layer.ParameterOverrides is an optional per-layer delta over MeshProfile, which already satisfies
+			// required parameters. Never lock per-layer override checkboxes to Checked/Disabled.
+			const bool bRequired = Param.bRequired && !bIsLayerOverride;
 
 			ParamsGroup.AddWidgetRow()
 				.FilterString(DisplayName)
@@ -418,7 +477,7 @@ void FComposableCameraParameterTableRowCustomization::CustomizeChildren(
 			const EComposableCameraPinType PinType = Var.VariableType;
 			UScriptStruct* StructType = Var.StructType;
 			UEnum* EnumType = Var.EnumType;
-			const FString VarDefault = Var.GetInitialValueAsString();
+			const FString VarDefault = ResolveInheritedDefault(VarName, PinType, StructType, EnumType, Var.GetInitialValueAsString());
 			const FText DisplayName = FText::FromName(VarName);
 
 			const FText Tooltip = Var.Tooltip.IsEmpty()
@@ -899,6 +958,47 @@ TSharedRef<SWidget> FComposableCameraParameterTableRowCustomization::BuildTypedV
 	if (MeshProfileHandle.IsValid() && (PinType == EComposableCameraPinType::Actor || PinType == EComposableCameraPinType::Object))
 	{
 		UClass* AllowedObjClass = (PinType == EComposableCameraPinType::Actor) ? AActor::StaticClass() : UObject::StaticClass();
+		if (WatchedActionAsset.IsValid() && WatchedActionAsset->ActionTemplate)
+		{
+			if (const FObjectPropertyBase* ActionProp = FindFProperty<FObjectPropertyBase>(WatchedActionAsset->ActionTemplate->GetClass(), ParameterName))
+			{
+				if (ActionProp->PropertyClass)
+				{
+					AllowedObjClass = ActionProp->PropertyClass;
+				}
+			}
+		}
+		else if (WatchedTypeAsset.IsValid())
+		{
+			if (const FComposableCameraExposedParameter* FoundParam = WatchedTypeAsset->GetExposedParameters().FindByPredicate(
+				[ParameterName](const FComposableCameraExposedParameter& Candidate) { return Candidate.ParameterName == ParameterName; }))
+			{
+				if (WatchedTypeAsset->NodeTemplates.IsValidIndex(FoundParam->TargetNodeIndex))
+				{
+					if (const UObject* NodeTemplate = WatchedTypeAsset->NodeTemplates[FoundParam->TargetNodeIndex].Get())
+					{
+						if (const FObjectPropertyBase* DirectObjProp = FindFProperty<FObjectPropertyBase>(NodeTemplate->GetClass(), FoundParam->TargetPinName))
+						{
+							if (DirectObjProp->PropertyClass)
+							{
+								AllowedObjClass = DirectObjProp->PropertyClass;
+							}
+						}
+						else if (const FStructProperty* PinStructProp = FindFProperty<FStructProperty>(NodeTemplate->GetClass(), FoundParam->TargetPinName))
+						{
+							for (TFieldIterator<FObjectPropertyBase> It(PinStructProp->Struct); It; ++It)
+							{
+								if (It->PropertyClass)
+								{
+									AllowedObjClass = It->PropertyClass;
+									break;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		return SNew(SObjectPropertyEntryBox)
 			.AllowedClass(AllowedObjClass)
 			.AllowClear(true)

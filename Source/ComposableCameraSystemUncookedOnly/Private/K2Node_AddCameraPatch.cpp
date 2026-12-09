@@ -180,8 +180,6 @@ FText UK2Node_AddCameraPatch::GetAssetKindDisplayName() const
 
 void UK2Node_AddCameraPatch::ExpandNode(FKismetCompilerContext& CompilerContext, UEdGraph* SourceGraph)
 {
-	Super::ExpandNode(CompilerContext, SourceGraph);
-
 	if (!CachedPatchAsset && DynamicParameterPinNames.Num() > 0)
 	{
 		CompilerContext.MessageLog.Error(
@@ -196,6 +194,8 @@ void UK2Node_AddCameraPatch::ExpandNode(FKismetCompilerContext& CompilerContext,
 	UEdGraphPin* FirstSetterExec = nullptr;
 	UEdGraphPin* LastSetterThen = nullptr;
 	ExpandParameterBlockSetters(CompilerContext, SourceGraph, TempBlockVarPin, FirstSetterExec, LastSetterThen);
+
+	Super::ExpandNode(CompilerContext, SourceGraph);
 
 	UK2Node_CallFunction* AddPatchNode =
 		CompilerContext.SpawnIntermediateNode<UK2Node_CallFunction>(this, SourceGraph);

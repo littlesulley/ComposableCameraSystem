@@ -182,6 +182,9 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraTargetInfo
 	 *                     path fired, which is the cleaner contract for
 	 *                     forward-looking authored content.
 	 */
+	/** Resolve Actor with full PIE path & world-counterpart remapping (zero LoadSynchronous). */
+	AActor* ResolveActor() const;
+
 	bool ResolveWorldPoint(FVector& OutPoint, bool* OutUsedBone = nullptr) const;
 
 	/** Resolve the unoffset actor/component/bone pivot frame, with unit scale.

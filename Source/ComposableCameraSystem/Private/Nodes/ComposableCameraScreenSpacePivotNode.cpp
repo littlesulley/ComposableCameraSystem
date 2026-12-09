@@ -189,6 +189,18 @@ void UComposableCameraScreenSpacePivotNode::GetPinDeclarations_Implementation(TA
 	PinDecl.DefaultValueString = SafeZoneHeight.ToString();
 	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraScreenSpacePivotNode", "SafeZoneHeightTip", "Safe zone height bounds.");
 	OutPins.Add(PinDecl);
+
+	// Input: TranslationParams.CameraDistance
+	PinDecl = {};
+	PinDecl.PinName = TEXT("TranslationParams.CameraDistance");
+	PinDecl.DisplayName = NSLOCTEXT("UComposableCameraScreenSpacePivotNode", "CameraDistance", "Translation Params: Camera Distance");
+	PinDecl.Direction = EComposableCameraPinDirection::Input;
+	PinDecl.PinType = EComposableCameraPinType::Double;
+	PinDecl.bRequired = false;
+	PinDecl.bDefaultAsPin = false;
+	PinDecl.DefaultValueString = FString::SanitizeFloat(TranslationParams.CameraDistance);
+	PinDecl.Tooltip = NSLOCTEXT("UComposableCameraScreenSpacePivotNode", "CameraDistanceTip", "Desired camera distance to the pivot in Translate mode.");
+	OutPins.Add(PinDecl);
 }
 
 
@@ -363,47 +375,44 @@ void UComposableCameraScreenSpacePivotNode::EnsureWithinBoundsRotation(const FRo
 
 std::pair<float, float> UComposableCameraScreenSpacePivotNode::GetTanHalfHORAndAspectRatio(const FComposableCameraPose& OutCameraPose)
 {
-	// Viewport size is resolved through a general helper (PCM->GameViewport
-	// ->fallback) rather than hard-wiring a PCM deref - this lets the node
-	// evaluate correctly in the Level Sequence component path where there is
-	// no PCM. See UE::ComposableCameras::TryGetEffectiveViewportSize.
 	FIntPoint ViewportSize;
 	UE::ComposableCameras::TryGetEffectiveViewportSize(OwningPlayerCameraManager, ViewportSize);
-	const int32 ViewportX = ViewportSize.X;
-	const int32 ViewportY = ViewportSize.Y;
+	const int32 ViewportX = FMath::Max(1, ViewportSize.X);
+	const int32 ViewportY = FMath::Max(1, ViewportSize.Y);
 
-	// Resolve effective FOV once so this math works whether the pose is in degrees-mode
-	// (FieldOfView > 0) or physical-mode (FocalLength > 0).
 	const float EffectiveFOV = static_cast<float>(OutCameraPose.GetEffectiveFieldOfView());
-
 	float DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f);
-	float AspectRatio = 1.0f * ViewportX / ViewportY;
+	float AspectRatio = static_cast<float>(ViewportX) / static_cast<float>(ViewportY);
 
-	// Aspect ratio is different when bConstrainAspectRatio is true or false.
-	// If bConstrainAspectRatio is false, ViewportX / ViewportY is the real aspect ratio, and FOV is computed according to AspectRatioAxisConstraint.
-	// If bConstrainAspectRatio is true, camera's own aspect ratio is used, FOV is not modified, and black bars will be added to sides of the viewport.
 	const FComposableCameraLensViewConfig LensConfig = GetLensViewConfig();
-	if (OwningEvaluator && !LensConfig.bConstrainAspectRatio)
+	const float PoseSensorAspect = (OutCameraPose.SensorWidth > UE_KINDA_SMALL_NUMBER && OutCameraPose.SensorHeight > UE_KINDA_SMALL_NUMBER)
+		? (OutCameraPose.SensorWidth * FMath::Max(0.01f, OutCameraPose.SqueezeFactor) / OutCameraPose.SensorHeight)
+		: 1.777778f;
+	const float CameraAspect = OutCameraPose.ConstrainAspectRatio
+		? FMath::Max(PoseSensorAspect, 1e-3f)
+		: FMath::Max(LensConfig.AspectRatio > UE_KINDA_SMALL_NUMBER ? LensConfig.AspectRatio : PoseSensorAspect, 1e-3f);
+	const bool bConstrain = OutCameraPose.ConstrainAspectRatio || (OwningEvaluator && LensConfig.bConstrainAspectRatio);
+	const bool bOverrideAxis = OutCameraPose.OverrideAspectRatioAxisConstraint || (OwningEvaluator && LensConfig.bOverrideAspectRatioAxisConstraint);
+	const EAspectRatioAxisConstraint AxisConstraint = OutCameraPose.OverrideAspectRatioAxisConstraint
+		? OutCameraPose.AspectRatioAxisConstraint.GetValue()
+		: LensConfig.AspectRatioAxisConstraint.GetValue();
+
+	if (!bConstrain)
 	{
-		if (LensConfig.bOverrideAspectRatioAxisConstraint)
+		if (bOverrideAxis)
 		{
-			switch (LensConfig.AspectRatioAxisConstraint)
+			switch (AxisConstraint)
 			{
 			case AspectRatio_MaintainXFOV:
 				DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f);
 				break;
 			case AspectRatio_MaintainYFOV:
-				DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / LensConfig.AspectRatio * AspectRatio;
+				DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / CameraAspect * AspectRatio;
 				break;
 			case AspectRatio_MajorAxisFOV:
-				if (ViewportX > ViewportY)
-				{
-					DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f);
-				}
-				else
-				{
-					DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / LensConfig.AspectRatio * AspectRatio;
-				}
+				DegTanHalfHOR = (ViewportX > ViewportY)
+					? UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f)
+					: (UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / CameraAspect * AspectRatio);
 				break;
 			default:
 				DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f);
@@ -411,9 +420,9 @@ std::pair<float, float> UComposableCameraScreenSpacePivotNode::GetTanHalfHORAndA
 			}
 		}
 	}
-	else if (OwningEvaluator)
+	else
 	{
-		AspectRatio = LensConfig.AspectRatio;
+		AspectRatio = CameraAspect;
 	}
 
 	return { DegTanHalfHOR, AspectRatio };
@@ -492,10 +501,20 @@ void UComposableCameraScreenSpacePivotNode::DrawNodeDebug2D(UCanvas* Canvas, APl
 
 	const int32 ScreenWidth  = Canvas->SizeX;
 	const int32 ScreenHeight = Canvas->SizeY;
+	if (ScreenWidth <= 0 || ScreenHeight <= 0) { return; }
+
+	const FComposableCameraPose EvalPose = GetEvaluatedCameraPose();
+	const bool bConstrain = EvalPose.ConstrainAspectRatio || LensConfig.bConstrainAspectRatio;
+	const float PoseSensorAspect = (EvalPose.SensorWidth > UE_KINDA_SMALL_NUMBER && EvalPose.SensorHeight > UE_KINDA_SMALL_NUMBER)
+		? (EvalPose.SensorWidth * FMath::Max(0.01f, EvalPose.SqueezeFactor) / EvalPose.SensorHeight)
+		: 1.777778f;
+	const float EffectiveAspect = FMath::Max(
+		EvalPose.ConstrainAspectRatio ? PoseSensorAspect : (LensConfig.AspectRatio > UE_KINDA_SMALL_NUMBER ? LensConfig.AspectRatio : PoseSensorAspect),
+		1e-3f);
 
 	const FVector Pivot = GetCurrentPivot();
 
-	if (!LensConfig.bConstrainAspectRatio)
+	if (!bConstrain)
 	{
 		const float ScreenX = (SafeZoneCenter.X + 0.5f + SafeZoneWidth.X)  * ScreenWidth;
 		const float ScreenY = (-SafeZoneCenter.Y + 0.5f - SafeZoneHeight.Y) * ScreenHeight;
@@ -517,8 +536,8 @@ void UComposableCameraScreenSpacePivotNode::DrawNodeDebug2D(UCanvas* Canvas, APl
 	}
 	else
 	{
-		const float ViewportAspectRatio = 1.0f * ScreenWidth / ScreenHeight;
-		const float AspectRatio = LensConfig.AspectRatio;
+		const float ViewportAspectRatio = static_cast<float>(ScreenWidth) / static_cast<float>(ScreenHeight);
+		const float AspectRatio = EffectiveAspect;
 
 		float ClampedScreenWidth  = ScreenWidth;
 		float ClampedScreenHeight = ScreenHeight;
@@ -566,3 +585,395 @@ void UComposableCameraScreenSpacePivotNode::DrawNodeDebug2D(UCanvas* Canvas, APl
 	}
 }
 #endif
+
+namespace
+{
+	class FScreenSpacePivotNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraScreenSpacePivotNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraScreenSpacePivotSource> PivotSourceIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> PivotActorSourceIn;
+		TComposableCameraNodeInput<FVector> PivotWorldPositionIn;
+		TComposableCameraNodeActorInput<AActor> PivotActorIn;
+		TComposableCameraNodeInput<float> PivotWorldUpOffsetIn;
+		TComposableCameraNodeEnumInput<EComposableCameraScreenSpaceMethod> MethodIn;
+		TComposableCameraNodeInput<FVector2D> SafeZoneCenterIn;
+		TComposableCameraNodeInput<FVector2D> SafeZoneWidthIn;
+		TComposableCameraNodeInput<FVector2D> SafeZoneHeightIn;
+		TComposableCameraNodeInput<double> CameraDistanceIn;
+
+		TComposableCameraNodeInterpolatorInput<double> XInterp;
+		TComposableCameraNodeInterpolatorInput<double> YInterp;
+		TComposableCameraNodeInterpolatorInput<double> ZInterp;
+		TComposableCameraNodeInterpolatorInput<double> YawInterp;
+		TComposableCameraNodeInterpolatorInput<double> PitchInterp;
+
+		FVector ResolvePivot(const FComposableCameraRuntimeDataBlock* DB) const
+		{
+			switch (PivotSourceIn.Get(DB))
+			{
+			case EComposableCameraScreenSpacePivotSource::WorldPosition:
+				return PivotWorldPositionIn.Get(DB);
+			case EComposableCameraScreenSpacePivotSource::ActorPosition:
+			{
+				AActor* Actor = ComposableCameraSystem::ResolveActorInput(
+					PivotActorSourceIn.Get(DB),
+					PivotActorIn.Get(DB),
+					GetOwningPlayerCameraManager(),
+					GetEvaluationContextOwner());
+				if (IsValid(Actor))
+				{
+					return Actor->GetActorLocation() + FVector::UpVector * PivotWorldUpOffsetIn.Get(DB);
+				}
+				return PivotWorldPositionIn.Get(DB);
+			}
+			default:
+				return FVector::ZeroVector;
+			}
+		}
+
+		std::pair<float, float> ComputeProjectionMetrics(const FComposableCameraPose& OutCameraPose) const
+		{
+			FIntPoint ViewportSize;
+			UE::ComposableCameras::TryGetEffectiveViewportSize(GetOwningPlayerCameraManager(), ViewportSize);
+			const int32 ViewportX = FMath::Max(1, ViewportSize.X);
+			const int32 ViewportY = FMath::Max(1, ViewportSize.Y);
+
+			const float EffectiveFOV = static_cast<float>(OutCameraPose.GetEffectiveFieldOfView());
+			float DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f);
+			float AspectRatio = static_cast<float>(ViewportX) / static_cast<float>(ViewportY);
+
+			const FComposableCameraLensViewConfig LensConfig = GetLensViewConfig();
+			const float PoseSensorAspect = (OutCameraPose.SensorWidth > UE_KINDA_SMALL_NUMBER && OutCameraPose.SensorHeight > UE_KINDA_SMALL_NUMBER)
+				? (OutCameraPose.SensorWidth * FMath::Max(0.01f, OutCameraPose.SqueezeFactor) / OutCameraPose.SensorHeight)
+				: 1.777778f;
+			const float CameraAspect = OutCameraPose.ConstrainAspectRatio
+				? FMath::Max(PoseSensorAspect, 1e-3f)
+				: FMath::Max(LensConfig.AspectRatio > UE_KINDA_SMALL_NUMBER ? LensConfig.AspectRatio : PoseSensorAspect, 1e-3f);
+			const bool bConstrain = OutCameraPose.ConstrainAspectRatio || (GetOwningEvaluator() && LensConfig.bConstrainAspectRatio);
+			const bool bOverrideAxis = OutCameraPose.OverrideAspectRatioAxisConstraint || (GetOwningEvaluator() && LensConfig.bOverrideAspectRatioAxisConstraint);
+			const EAspectRatioAxisConstraint AxisConstraint = OutCameraPose.OverrideAspectRatioAxisConstraint
+				? OutCameraPose.AspectRatioAxisConstraint.GetValue()
+				: LensConfig.AspectRatioAxisConstraint.GetValue();
+
+			if (!bConstrain)
+			{
+				if (bOverrideAxis)
+				{
+					switch (AxisConstraint)
+					{
+					case AspectRatio_MaintainXFOV:
+						DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f);
+						break;
+					case AspectRatio_MaintainYFOV:
+						DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / CameraAspect * AspectRatio;
+						break;
+					case AspectRatio_MajorAxisFOV:
+						DegTanHalfHOR = (ViewportX > ViewportY)
+							? UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f)
+							: (UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f) / CameraAspect * AspectRatio);
+						break;
+					default:
+						DegTanHalfHOR = UKismetMathLibrary::DegTan(EffectiveFOV / 2.0f);
+						break;
+					}
+				}
+			}
+			else
+			{
+				AspectRatio = CameraAspect;
+			}
+			return { DegTanHalfHOR, AspectRatio };
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("PivotSource"), PivotSourceIn, T->PivotSource);
+			Binder.BindEnumInput(TEXT("PivotActorSource"), PivotActorSourceIn, T->PivotActorSource);
+			Binder.BindInput(TEXT("PivotWorldPosition"), PivotWorldPositionIn, T->PivotWorldPosition);
+			Binder.BindActorInput(TEXT("PivotActor"), PivotActorIn, T->PivotActor.Get());
+			Binder.BindInput(TEXT("PivotWorldUpOffset"), PivotWorldUpOffsetIn, T->PivotWorldUpOffset);
+			Binder.BindEnumInput(TEXT("Method"), MethodIn, T->Method);
+			Binder.BindInput(TEXT("SafeZoneCenter"), SafeZoneCenterIn, T->SafeZoneCenter);
+			Binder.BindInput(TEXT("SafeZoneWidth"), SafeZoneWidthIn, T->SafeZoneWidth);
+			Binder.BindInput(TEXT("SafeZoneHeight"), SafeZoneHeightIn, T->SafeZoneHeight);
+			Binder.BindInput(TEXT("TranslationParams.CameraDistance"), CameraDistanceIn, T->TranslationParams.CameraDistance);
+
+			Binder.BindInterpolator(
+				TEXT("TranslationParams.XInterpolator"),
+				XInterp,
+				ResolveInterpolatorTemplate(TEXT("TranslationParams.XInterpolator"), T->TranslationParams.XInterpolator.Get()));
+			Binder.BindInterpolator(
+				TEXT("TranslationParams.YInterpolator"),
+				YInterp,
+				ResolveInterpolatorTemplate(TEXT("TranslationParams.YInterpolator"), T->TranslationParams.YInterpolator.Get()));
+			Binder.BindInterpolator(
+				TEXT("TranslationParams.ZInterpolator"),
+				ZInterp,
+				ResolveInterpolatorTemplate(TEXT("TranslationParams.ZInterpolator"), T->TranslationParams.ZInterpolator.Get()));
+			Binder.BindInterpolator(
+				TEXT("RotationParams.YawInterpolator"),
+				YawInterp,
+				ResolveInterpolatorTemplate(TEXT("RotationParams.YawInterpolator"), T->RotationParams.YawInterpolator.Get()));
+			Binder.BindInterpolator(
+				TEXT("RotationParams.PitchInterpolator"),
+				PitchInterp,
+				ResolveInterpolatorTemplate(TEXT("RotationParams.PitchInterpolator"), T->RotationParams.PitchInterpolator.Get()));
+		}
+
+		virtual void OnInitialize() override
+		{
+			XInterp.ResetState();
+			YInterp.ResetState();
+			ZInterp.ResetState();
+			YawInterp.ResetState();
+			PitchInterp.ResetState();
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const FVector Pivot = ResolvePivot(DB);
+			const FVector2D Center = SafeZoneCenterIn.Get(DB);
+			const FVector2D ZoneW = SafeZoneWidthIn.Get(DB);
+			const FVector2D ZoneH = SafeZoneHeightIn.Get(DB);
+			auto [DegTanHalfHOR, AspectRatio] = ComputeProjectionMetrics(OutCameraPose);
+
+			const EComposableCameraScreenSpaceMethod ActiveMethod = MethodIn.Get(DB);
+			if (ActiveMethod == EComposableCameraScreenSpaceMethod::Translate)
+			{
+				YawInterp.ResetState();
+				PitchInterp.ResetState();
+				if (AspectRatio <= UE_KINDA_SMALL_NUMBER || DegTanHalfHOR <= UE_KINDA_SMALL_NUMBER)
+				{
+					return;
+				}
+
+				double CameraDistance = CameraDistanceIn.Get(DB);
+				const FVector CameraPosition = OutCameraPose.Position;
+				const FRotator CameraRotation = OutCameraPose.Rotation;
+				const FVector CameraSpacePivotPosition = UKismetMathLibrary::LessLess_VectorRotator(Pivot - CameraPosition, CameraRotation);
+
+				double CameraSpaceDampedXOffset = XInterp.DampDelta(DB, CameraSpacePivotPosition.X - CameraDistance, DeltaTime);
+
+				constexpr double MinSafeCameraDistance = 1.0;
+				CameraDistance = CameraSpacePivotPosition.X - CameraSpaceDampedXOffset;
+				if (CameraDistance < MinSafeCameraDistance)
+				{
+					CameraDistance = MinSafeCameraDistance;
+					CameraSpaceDampedXOffset = CameraSpacePivotPosition.X - MinSafeCameraDistance;
+				}
+
+				const float W = DegTanHalfHOR * static_cast<float>(CameraDistance) * 2.0f;
+				const float DesiredCameraSpaceY = W * static_cast<float>(Center.X);
+				const float DesiredCameraSpaceZ = W / AspectRatio * static_cast<float>(Center.Y);
+
+				const double CameraSpaceDampedYOffset = YInterp.DampDelta(DB, CameraSpacePivotPosition.Y - DesiredCameraSpaceY, DeltaTime);
+				const double CameraSpaceDampedZOffset = ZInterp.DampDelta(DB, CameraSpacePivotPosition.Z - DesiredCameraSpaceZ, DeltaTime);
+
+				FVector CameraSpaceDampedOffset{ CameraSpaceDampedXOffset, CameraSpaceDampedYOffset, CameraSpaceDampedZOffset };
+				const FVector DesiredCameraSpacePivotPosition = CameraSpacePivotPosition - CameraSpaceDampedOffset;
+				const float EffectiveDistance = FMath::Max(static_cast<float>(CameraDistance), 1.0f);
+				const float BoundW = DegTanHalfHOR * EffectiveDistance * 2.0f;
+				float LeftBound = static_cast<float>(Center.X + ZoneW.X) * BoundW;
+				float RightBound = static_cast<float>(Center.X + ZoneW.Y) * BoundW;
+				if (LeftBound > RightBound) { Swap(LeftBound, RightBound); }
+				float BottomBound = static_cast<float>(Center.Y + ZoneH.X) * BoundW / AspectRatio;
+				float TopBound = static_cast<float>(Center.Y + ZoneH.Y) * BoundW / AspectRatio;
+				if (BottomBound > TopBound) { Swap(BottomBound, TopBound); }
+
+				if (DesiredCameraSpacePivotPosition.Y < LeftBound)   CameraSpaceDampedOffset.Y += DesiredCameraSpacePivotPosition.Y - LeftBound;
+				if (DesiredCameraSpacePivotPosition.Y > RightBound)  CameraSpaceDampedOffset.Y += DesiredCameraSpacePivotPosition.Y - RightBound;
+				if (DesiredCameraSpacePivotPosition.Z < BottomBound) CameraSpaceDampedOffset.Z += DesiredCameraSpacePivotPosition.Z - BottomBound;
+				if (DesiredCameraSpacePivotPosition.Z > TopBound)    CameraSpaceDampedOffset.Z += DesiredCameraSpacePivotPosition.Z - TopBound;
+
+				OutCameraPose.Position += UKismetMathLibrary::GreaterGreater_VectorRotator(CameraSpaceDampedOffset, CameraRotation);
+			}
+			else if (ActiveMethod == EComposableCameraScreenSpaceMethod::Rotate)
+			{
+				XInterp.ResetState();
+				YInterp.ResetState();
+				ZInterp.ResetState();
+
+				const FRotator CameraRotation = OutCameraPose.Rotation;
+				const FVector Direction = Pivot - OutCameraPose.Position;
+
+				auto [Pitch, Yaw] = ComposableCameraSystem::SolveCameraRotationForScreenTarget(
+					DegTanHalfHOR,
+					AspectRatio,
+					Direction,
+					static_cast<float>(Center.X),
+					static_cast<float>(Center.Y),
+					static_cast<float>(CameraRotation.Yaw));
+
+				const FRotator DesiredCenterRot{ Pitch, Yaw, 0.f };
+				FRotator DeltaRotation = UKismetMathLibrary::NormalizedDeltaRotator(DesiredCenterRot, CameraRotation);
+				DeltaRotation.Yaw = YawInterp.DampDelta(DB, DeltaRotation.Yaw, DeltaTime);
+				DeltaRotation.Pitch = PitchInterp.DampDelta(DB, DeltaRotation.Pitch, DeltaTime);
+
+				if (AspectRatio > UE_KINDA_SMALL_NUMBER && DegTanHalfHOR > UE_KINDA_SMALL_NUMBER && !Direction.IsNearlyZero())
+				{
+					FRotator DesiredRotation = (CameraRotation + DeltaRotation).GetNormalized();
+					const FVector CameraSpaceDirection = DesiredRotation.UnrotateVector(Direction);
+					float MinX = static_cast<float>(Center.X + ZoneW.X);
+					float MaxX = static_cast<float>(Center.X + ZoneW.Y);
+					if (MinX > MaxX) { Swap(MinX, MaxX); }
+					float MinY = static_cast<float>(Center.Y + ZoneH.X);
+					float MaxY = static_cast<float>(Center.Y + ZoneH.Y);
+					if (MinY > MaxY) { Swap(MinY, MaxY); }
+
+					float ScreenPositionX = static_cast<float>(Center.X);
+					float ScreenPositionY = static_cast<float>(Center.Y);
+					if (CameraSpaceDirection.X > UE_KINDA_SMALL_NUMBER)
+					{
+						ScreenPositionX = FMath::Clamp(static_cast<float>(CameraSpaceDirection.Y) / (2.0f * DegTanHalfHOR * static_cast<float>(CameraSpaceDirection.X)), MinX, MaxX);
+						ScreenPositionY = FMath::Clamp(static_cast<float>(CameraSpaceDirection.Z) / (2.0f * DegTanHalfHOR / AspectRatio * static_cast<float>(CameraSpaceDirection.X)), MinY, MaxY);
+					}
+					else
+					{
+						ScreenPositionX = (CameraSpaceDirection.Y >= 0.0) ? MaxX : MinX;
+						ScreenPositionY = (CameraSpaceDirection.Z >= 0.0) ? MaxY : MinY;
+					}
+
+					auto [ClampedPitch, ClampedYaw] = ComposableCameraSystem::SolveCameraRotationForScreenTarget(
+						DegTanHalfHOR,
+						AspectRatio,
+						Direction,
+						ScreenPositionX,
+						ScreenPositionY,
+						static_cast<float>(DesiredRotation.Yaw));
+					DesiredRotation.Yaw = ClampedYaw;
+					DesiredRotation.Pitch = ClampedPitch;
+					DeltaRotation = (DesiredRotation - CameraRotation).GetNormalized();
+				}
+
+				OutCameraPose.Rotation = (OutCameraPose.Rotation + DeltaRotation).GetNormalized();
+			}
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool) const override
+		{
+			if (CVarShowScreenSpacePivotGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+			constexpr uint8 KForeground = 1;
+			Draw.DrawSphere(ResolvePivot(GetDataBlock()), /*Radius=*/8.f, FComposableCameraViewportDebugColors::ScreenSpacePivot(),
+				/*Alpha=*/100, KForeground, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Screen Pivot"));
+		}
+
+		virtual void OnDrawDebug2D(UCanvas* Canvas, APlayerController* PC) const override
+		{
+			if (!Canvas || !GetOwningEvaluator())
+			{
+				return;
+			}
+			if (CVarShowScreenSpacePivotGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos())
+			{
+				return;
+			}
+
+			const int32 ScreenWidth = Canvas->SizeX;
+			const int32 ScreenHeight = Canvas->SizeY;
+			if (ScreenWidth <= 0 || ScreenHeight <= 0)
+			{
+				return;
+			}
+
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const FVector2D Center = SafeZoneCenterIn.Get(DB);
+			const FVector2D ZoneW = SafeZoneWidthIn.Get(DB);
+			const FVector2D ZoneH = SafeZoneHeightIn.Get(DB);
+			const FVector Pivot = ResolvePivot(DB);
+
+			const FComposableCameraLensViewConfig LensConfig = GetLensViewConfig();
+			const FComposableCameraPose EvalPose = GetEvaluatedCameraPose();
+			const bool bConstrain = EvalPose.ConstrainAspectRatio || LensConfig.bConstrainAspectRatio;
+			const float PoseSensorAspect = (EvalPose.SensorWidth > UE_KINDA_SMALL_NUMBER && EvalPose.SensorHeight > UE_KINDA_SMALL_NUMBER)
+				? (EvalPose.SensorWidth * FMath::Max(0.01f, EvalPose.SqueezeFactor) / EvalPose.SensorHeight)
+				: 1.777778f;
+			const float EffectiveAspect = FMath::Max(
+				EvalPose.ConstrainAspectRatio ? PoseSensorAspect : (LensConfig.AspectRatio > UE_KINDA_SMALL_NUMBER ? LensConfig.AspectRatio : PoseSensorAspect),
+				1e-3f);
+
+			constexpr FLinearColor RectColor(0.8f, 0.9f, 1.0f, 0.8f);
+			constexpr FLinearColor CenterColor(0.7f, 0.9f, 1.0f, 0.8f);
+			constexpr FLinearColor PivotCenterColor(0.6f, 0.78f, 1.0f, 0.8f);
+			constexpr float Radius = 5.0f;
+
+			if (!bConstrain)
+			{
+				const float ScreenX = static_cast<float>(Center.X + 0.5 + ZoneW.X) * ScreenWidth;
+				const float ScreenY = static_cast<float>(-Center.Y + 0.5 - ZoneH.Y) * ScreenHeight;
+				const float ScreenW = static_cast<float>(ZoneW.Y - ZoneW.X) * ScreenWidth;
+				const float ScreenH = static_cast<float>(ZoneH.Y - ZoneH.X) * ScreenHeight;
+				DrawScreenSpacePivotCanvasRect(Canvas, ScreenX, ScreenY, ScreenW, ScreenH, RectColor);
+
+				const float CenterX = static_cast<float>(Center.X + 0.5) * ScreenWidth;
+				const float CenterY = static_cast<float>(-Center.Y + 0.5) * ScreenHeight;
+				DrawScreenSpacePivotCanvasRect(Canvas, CenterX - Radius, CenterY - Radius, 2.f * Radius, 2.f * Radius, CenterColor);
+
+				FVector2D ScreenPosition;
+				if (PC && UGameplayStatics::ProjectWorldToScreen(PC, Pivot, ScreenPosition))
+				{
+					DrawScreenSpacePivotCanvasRect(Canvas,
+						ScreenPosition.X - Radius, ScreenPosition.Y - Radius,
+						2.f * Radius, 2.f * Radius, PivotCenterColor);
+				}
+			}
+			else
+			{
+				const float ViewportAspectRatio = static_cast<float>(ScreenWidth) / static_cast<float>(ScreenHeight);
+				float ClampedScreenWidth = static_cast<float>(ScreenWidth);
+				float ClampedScreenHeight = static_cast<float>(ScreenHeight);
+				if (ViewportAspectRatio > EffectiveAspect)
+				{
+					ClampedScreenWidth = ScreenHeight * EffectiveAspect;
+				}
+				else
+				{
+					ClampedScreenHeight = ScreenWidth / EffectiveAspect;
+				}
+
+				FVector2D ScreenOffset = FVector2D::ZeroVector;
+				ULocalPlayer* const LP = PC ? PC->GetLocalPlayer() : nullptr;
+				if (LP && LP->ViewportClient)
+				{
+					FSceneViewProjectionData ProjectionData;
+					LP->GetProjectionData(LP->ViewportClient->Viewport, ProjectionData);
+					ScreenOffset = FVector2D(ProjectionData.GetConstrainedViewRect().Min);
+				}
+
+				const float RatioX = ClampedScreenWidth / ScreenWidth;
+				const float RatioY = ClampedScreenHeight / ScreenHeight;
+
+				const float ScreenX = (static_cast<float>(Center.X) * RatioX + 0.5f + static_cast<float>(ZoneW.X) * RatioX) * ScreenWidth - ScreenOffset.X;
+				const float ScreenY = (-static_cast<float>(Center.Y) * RatioY + 0.5f - static_cast<float>(ZoneH.Y) * RatioY) * ScreenHeight - ScreenOffset.Y;
+				const float ScreenW = (static_cast<float>(ZoneW.Y) * RatioX - static_cast<float>(ZoneW.X) * RatioX) * ScreenWidth;
+				const float ScreenH = (static_cast<float>(ZoneH.Y) * RatioY - static_cast<float>(ZoneH.X) * RatioY) * ScreenHeight;
+				DrawScreenSpacePivotCanvasRect(Canvas, ScreenX, ScreenY, ScreenW, ScreenH, RectColor);
+
+				const float CenterX = (static_cast<float>(Center.X) * RatioX + 0.5f) * ScreenWidth - ScreenOffset.X;
+				const float CenterY = (-static_cast<float>(Center.Y) * RatioY + 0.5f) * ScreenHeight - ScreenOffset.Y;
+				DrawScreenSpacePivotCanvasRect(Canvas, CenterX - Radius, CenterY - Radius, 2.f * Radius, 2.f * Radius, CenterColor);
+
+				FVector2D ScreenPosition;
+				if (PC && UGameplayStatics::ProjectWorldToScreen(PC, Pivot, ScreenPosition, /*bPlayerViewportRelative=*/true))
+				{
+					DrawScreenSpacePivotCanvasRect(Canvas,
+						ScreenPosition.X - Radius, ScreenPosition.Y - Radius,
+						2.f * Radius, 2.f * Radius, PivotCenterColor);
+				}
+			}
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraScreenSpacePivotNode, FScreenSpacePivotNodeEvaluator)

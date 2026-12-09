@@ -176,6 +176,42 @@ namespace
 							if (!Segments.IsEmpty())
 							{
 								FComposableCameraTimelineSegment& Prev = Segments.Last();
+								const bool bCoincidentFrame = FMath::Abs(EventStart - LastSampleTime) <= 0.002;
+								if (bCoincidentFrame
+									&& Prev.SourceKind == EComposableCameraTraceSourceKind::CCS_LevelSequence
+									&& Frame.SourceKind == EComposableCameraTraceSourceKind::CCS_PCM
+									&& Frame.CameraTypeAssetName.IsNone())
+								{
+									Prev.EndTime = FMath::Max(Prev.EndTime, SampleEnd);
+									return TraceServices::EEventEnumerate::Continue;
+								}
+								if (bCoincidentFrame
+									&& Prev.SourceKind == EComposableCameraTraceSourceKind::CCS_PCM
+									&& Prev.CameraName.IsNone()
+									&& Frame.SourceKind == EComposableCameraTraceSourceKind::CCS_LevelSequence)
+								{
+									Prev.ContextName = Frame.ContextName;
+									Prev.CameraName = Frame.CameraTypeAssetName;
+									Prev.StackDepth = Frame.ContextStackDepth;
+									Prev.SourceKind = Frame.SourceKind;
+									Prev.EndTime = FMath::Max(Prev.EndTime, SampleEnd);
+									LastSampleTime = EventStart;
+									if (Segments.Num() >= 2)
+									{
+										FComposableCameraTimelineSegment& BeforePrev = Segments[Segments.Num() - 2];
+										if (BeforePrev.ContextName == Prev.ContextName
+											&& BeforePrev.CameraName == Prev.CameraName
+											&& BeforePrev.StackDepth == Prev.StackDepth
+											&& BeforePrev.SourceKind == Prev.SourceKind
+											&& (Prev.StartTime - BeforePrev.StartTime) <= 0.15 + BeforePrev.EndTime - BeforePrev.StartTime)
+										{
+											BeforePrev.EndTime = FMath::Max(BeforePrev.EndTime, Prev.EndTime);
+											Segments.Pop(EAllowShrinking::No);
+										}
+									}
+									return TraceServices::EEventEnumerate::Continue;
+								}
+
 								const bool bSameState = Prev.ContextName == Frame.ContextName
 									&& Prev.CameraName == Frame.CameraTypeAssetName
 									&& Prev.StackDepth == Frame.ContextStackDepth
@@ -401,12 +437,24 @@ namespace
 								[&](double, double, uint32, const FComposableCameraEvaluationTraceFrame& Data)
 								{
 									const bool bMatch = bNewHasActive
-										? DoesComposableCameraEvaluationMatchActiveFrame(NewActive, Data)
+										? (DoesComposableCameraEvaluationMatchActiveFrame(NewActive, Data)
+											|| (Data.SourceKind == EComposableCameraTraceSourceKind::CCS_LevelSequence
+												&& NewActive.ViewTargetActorId != 0
+												&& NewActive.ViewTargetActorId == Data.ViewTargetActorId))
 										: (EffectiveTargetId == 0 || Data.OwnerPawnId == EffectiveTargetId || Data.ViewTargetActorId == EffectiveTargetId);
 									if (bMatch)
 									{
-										NewEval = Data;
-										bNewHasEval = true;
+										const bool bKeepExistingLevelSequence =
+											bNewHasEval
+											&& NewEval.SourceKind == EComposableCameraTraceSourceKind::CCS_LevelSequence
+											&& Data.SourceKind == EComposableCameraTraceSourceKind::CCS_PCM
+											&& Data.CameraTypeAssetName.IsNone()
+											&& (!bNewHasActive || (NewActive.ViewTargetActorId != 0 && NewEval.ViewTargetActorId == NewActive.ViewTargetActorId));
+										if (!bKeepExistingLevelSequence)
+										{
+											NewEval = Data;
+											bNewHasEval = true;
+										}
 									}
 									return TraceServices::EEventEnumerate::Continue;
 								});

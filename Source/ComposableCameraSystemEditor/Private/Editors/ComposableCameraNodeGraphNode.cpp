@@ -245,54 +245,61 @@ void UComposableCameraNodeGraphNode::PostEditUndo()
 {
 	Super::PostEditUndo();
 
+	UComposableCameraNodeGraph* Graph = Cast<UComposableCameraNodeGraph>(GetGraph());
+	if (!IsValid(this) || !Graph || !Graph->Nodes.Contains(this))
+	{
+		return;
+	}
+
 	// Always re-hydrate Transient NodeTemplate AND RuntimePinOverrides from
 	// OwningTypeAsset on undo/redo (even when NodeTemplate is already non-null,
 	// because RuntimePinOverrides is Transient and not directly transacted).
-	if (UComposableCameraNodeGraph* Graph = Cast<UComposableCameraNodeGraph>(GetGraph()))
+	if (UComposableCameraTypeAsset* TypeAsset = Graph->OwningTypeAsset)
 	{
-		if (UComposableCameraTypeAsset* TypeAsset = Graph->OwningTypeAsset)
+		if (bIsComputeNode)
 		{
-			if (bIsComputeNode)
+			int32 Idx = TemplateGuid.IsValid()
+				? TypeAsset->ComputeNodeTemplateGuids.IndexOfByKey(TemplateGuid)
+				: (TypeAsset->ComputeNodeTemplates.IsValidIndex(NodeIndex) ? NodeIndex : INDEX_NONE);
+			if (TypeAsset->ComputeNodeTemplates.IsValidIndex(Idx))
 			{
-				int32 Idx = TemplateGuid.IsValid() ? TypeAsset->ComputeNodeTemplateGuids.IndexOfByKey(TemplateGuid) : INDEX_NONE;
-				if (Idx == INDEX_NONE && TypeAsset->ComputeNodeTemplates.IsValidIndex(NodeIndex))
-				{
-					Idx = NodeIndex;
-				}
-				if (TypeAsset->ComputeNodeTemplates.IsValidIndex(Idx))
-				{
-					NodeTemplate = TypeAsset->ComputeNodeTemplates[Idx];
-					NodeIndex = Idx;
-					RuntimePinOverrides = TypeAsset->ComputeNodePinOverrides.IsValidIndex(Idx)
-						? TypeAsset->ComputeNodePinOverrides[Idx].Overrides
-						: TArray<FComposableCameraPinOverride>();
-				}
+				NodeTemplate = TypeAsset->ComputeNodeTemplates[Idx];
+				NodeIndex = Idx;
+				RuntimePinOverrides = TypeAsset->ComputeNodePinOverrides.IsValidIndex(Idx)
+					? TypeAsset->ComputeNodePinOverrides[Idx].Overrides
+					: TArray<FComposableCameraPinOverride>();
 			}
 			else
 			{
-				int32 Idx = TemplateGuid.IsValid() ? TypeAsset->NodeTemplateGuids.IndexOfByKey(TemplateGuid) : INDEX_NONE;
-				if (Idx == INDEX_NONE && TypeAsset->NodeTemplates.IsValidIndex(NodeIndex))
-				{
-					Idx = NodeIndex;
-				}
-				if (TypeAsset->NodeTemplates.IsValidIndex(Idx))
-				{
-					NodeTemplate = TypeAsset->NodeTemplates[Idx];
-					NodeIndex = Idx;
-					RuntimePinOverrides = TypeAsset->NodePinOverrides.IsValidIndex(Idx)
-						? TypeAsset->NodePinOverrides[Idx].Overrides
-						: TArray<FComposableCameraPinOverride>();
-				}
+				NodeTemplate = nullptr;
+				NodeIndex = INDEX_NONE;
+				RuntimePinOverrides.Reset();
+			}
+		}
+		else
+		{
+			int32 Idx = TemplateGuid.IsValid()
+				? TypeAsset->NodeTemplateGuids.IndexOfByKey(TemplateGuid)
+				: (TypeAsset->NodeTemplates.IsValidIndex(NodeIndex) ? NodeIndex : INDEX_NONE);
+			if (TypeAsset->NodeTemplates.IsValidIndex(Idx))
+			{
+				NodeTemplate = TypeAsset->NodeTemplates[Idx];
+				NodeIndex = Idx;
+				RuntimePinOverrides = TypeAsset->NodePinOverrides.IsValidIndex(Idx)
+					? TypeAsset->NodePinOverrides[Idx].Overrides
+					: TArray<FComposableCameraPinOverride>();
+			}
+			else
+			{
+				NodeTemplate = nullptr;
+				NodeIndex = INDEX_NONE;
+				RuntimePinOverrides.Reset();
 			}
 		}
 	}
 
 	ReconstructPins(false);
-
-	if (UEdGraph* Graph = GetGraph())
-	{
-		Graph->NotifyGraphChanged();
-	}
+	Graph->NotifyGraphChanged();
 }
 
 void UComposableCameraNodeGraphNode::ReconstructPins(bool bPreservePinDefaults)
@@ -828,7 +835,7 @@ void UComposableCameraNodeGraphNode::SetPinAsPin(FName PinName, bool bNewAsPin)
 		{
 			if (Pin->LinkedTo.Num() > 0)
 			{
-				Pin->BreakAllPinLinks();
+				Pin->BreakAllPinLinks(/*bNotifyNodes=*/true);
 			}
 		}
 	}

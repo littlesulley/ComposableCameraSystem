@@ -69,6 +69,10 @@ void FComposableCameraShotEditor::UnregisterTabSpawner()
 
 	if (FSlateApplication::IsInitialized())
 	{
+		if (TSharedPtr<SDockTab> LiveTab = FGlobalTabmanager::Get()->FindExistingLiveTab(FTabId(TabId)))
+		{
+			LiveTab->RequestCloseTab();
+		}
 		FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(TabId);
 	}
 	GLiveRootWidget.Reset();

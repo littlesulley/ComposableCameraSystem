@@ -36,6 +36,7 @@ UAsyncPlayCutsceneSequence* UAsyncPlayCutsceneSequence::Create(
 void UAsyncPlayCutsceneSequence::Activate()
 {
 	if (bIsActive || bCapturingContext || bCleaningUp) return;
+	bFinishedNaturally = false;
 	if (!LevelSequence)
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
@@ -246,8 +247,12 @@ void UAsyncPlayCutsceneSequence::StopCutsceneSequence(UComposableCameraTransitio
 		return;
 	}
 
+	const bool bShouldBroadcastCancelled = !bFinishedNaturally;
 	CleanUp(ExitTransition);
-	OnCancelled.Broadcast();
+	if (bShouldBroadcastCancelled)
+	{
+		OnCancelled.Broadcast();
+	}
 	SetReadyToDestroy();
 }
 
@@ -263,6 +268,7 @@ void UAsyncPlayCutsceneSequence::OnSequenceFinished()
 		LevelSequence ? *LevelSequence->GetName() : TEXT("(null)"),
 		CachedPlaybackSettings.bPauseAtEnd ? TEXT("true") : TEXT("false"));
 
+	bFinishedNaturally = true;
 	if (CachedPlaybackSettings.bPauseAtEnd)
 	{
 		// The LS player is now paused at the last frame. Keep the cutscene
@@ -286,8 +292,12 @@ void UAsyncPlayCutsceneSequence::OnSequenceStopped()
 	{
 		return;
 	}
+	const bool bShouldBroadcastCancelled = !bFinishedNaturally;
 	CleanUp();
-	OnCancelled.Broadcast();
+	if (bShouldBroadcastCancelled)
+	{
+		OnCancelled.Broadcast();
+	}
 	SetReadyToDestroy();
 }
 
@@ -295,9 +305,9 @@ void UAsyncPlayCutsceneSequence::HandleWorldCleanup(UWorld* InWorld, bool /*bSes
 {
 	if (InWorld && InWorld == CachedWorld.Get() && !bCleaningUp)
 	{
-		const bool bWasActive = bIsActive;
+		const bool bShouldBroadcastCancelled = bIsActive && !bFinishedNaturally;
 		CleanUp();
-		if (bWasActive)
+		if (bShouldBroadcastCancelled)
 		{
 			OnCancelled.Broadcast();
 		}

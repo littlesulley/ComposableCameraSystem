@@ -22,12 +22,14 @@ namespace UE::ComposableCamera::MeshEditor
 		TFuture<FDocumentPreviewResult> Future;
 		FGuid Revision;
 		bool bResident = false;
+		bool bStreaming = false;
 		TSharedRef<FDocumentPreviewState, ESPMode::ThreadSafe> State = MakeShared<FDocumentPreviewState, ESPMode::ThreadSafe>();
 		~FDocumentPreviewWork() { State->Cancel(); }
 	};
 	FMeshLayerDocumentBuild::FMeshLayerDocumentBuild() = default;
 	FMeshLayerDocumentBuild::~FMeshLayerDocumentBuild() { Cancel(); }
 	bool FMeshLayerDocumentBuild::IsResident() const { return Work && Work->bResident; }
+	bool FMeshLayerDocumentBuild::IsStreaming() const { return Work && Work->bStreaming; }
 	FGuid FMeshLayerDocumentBuild::GetRevision() const { return Work ? Work->Revision : FGuid(); }
 	void FMeshLayerDocumentBuild::Wait() { if (Work) { Work->Future.Wait(); } }
 	bool FMeshLayerDocumentBuild::TakeIndex(const FGuid& Revision, FDocumentPreviewIndex& Out)
@@ -44,28 +46,117 @@ namespace UE::ComposableCamera::MeshEditor
 
 	void FMeshLayerDocumentBuild::StartResident(const FComposableCameraMeshSurfaceAuthoringData& Data,
 		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers, const FGuid& Revision,
-		const FComposableCameraMeshSurfaceEditorPreview* Saved, FResolvedSurfaceVisualization* RetiredCache, bool bPublishPreview)
+		const FComposableCameraMeshSurfaceEditorPreview* Saved, FResolvedSurfaceVisualization* RetiredCache, bool bPublishPreview,
+		const FVector2D& LocalFocus, bool bStreamTiles)
 	{
 		Cancel(); Work = MakeUnique<FDocumentPreviewWork>(); Work->Revision = Revision; Work->bResident = true;
+		Work->bStreaming = bStreamTiles && bPublishPreview;
 		FComposableCameraMeshSurfaceAuthoringData Source;
 		Source.Vertices = Data.Vertices; Source.Indices = Data.Indices; Source.TriangleLayerIds = Data.TriangleLayerIds;
 		TArray<FComposableCameraMeshLayerDefinition> Options; Options.SetNum(Layers.Num());
 		for (int32 Index = 0; Index < Layers.Num(); ++Index)
-		{ Options[Index].LayerId = Layers[Index].LayerId; Options[Index].bEnabled = Layers[Index].bEnabled; }
+		{
+			Options[Index].LayerId = Layers[Index].LayerId;
+			Options[Index].bEnabled = Layers[Index].bEnabled;
+			Options[Index].Priority = Layers[Index].Priority;
+		}
 		FComposableCameraMeshSurfaceEditorPreview Cache; if (Saved && Saved->Version == 1) { Cache = *Saved; }
 		FResolvedSurfaceVisualization Retired; if (RetiredCache) { Retired = MoveTemp(*RetiredCache); }
+		const bool bStream = Work->bStreaming;
 		Work->Future = AsyncMeshLayerEdit([Source = MoveTemp(Source), Options = MoveTemp(Options), Saved = MoveTemp(Cache),
-			Retired = MoveTemp(Retired), Job = Work->State, bPublishPreview]() mutable
+			Retired = MoveTemp(Retired), Job = Work->State, bPublishPreview, LocalFocus, bStream]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_ResidentDocumentWorker);
 			FDocumentPreviewResult Result;
 			if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
 			Result.Index.Build(Source);
-			const bool bLoaded = LoadEditorPreview(Saved, Options, Result.Visualization);
-			const double CellSize = bLoaded ? Result.Visualization.CellSize : GetAuthoringVisualizationCellSize(Result.Index.GetProjectedBounds(Options));
+			bool bLoaded = LoadEditorPreview(Saved, Options, Result.Visualization);
+			if (bLoaded && !HasVisualizationPatches(Result.Visualization) && HasRenderableAuthoringCoverage(Source, Options))
+			{
+				bLoaded = false;
+				Result.Visualization.Reset();
+			}
+			const FBox2D ProjectedBounds = Result.Index.GetProjectedBounds(Options);
+			const double CellSize = bLoaded ? Result.Visualization.CellSize : GetAuthoringVisualizationCellSize(ProjectedBounds);
 			// Release the native broad phase before expensive legacy coverage; Brush never rebuilds it on the editor thread.
 			if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
 			Job->IndexReady.Enqueue({Result.Index, CellSize});
+			if (bStream)
+			{
+				if (!bLoaded)
+				{
+					FComposableCameraMeshSurfaceRuntimeData Triangles;
+					Triangles.Vertices = MoveTemp(Source.Vertices); Triangles.Indices = MoveTemp(Source.Indices);
+					TMap<FGuid, int32> LayerIndices;
+					for (int32 Index = 0; Index < Options.Num(); ++Index) { LayerIndices.Add(Options[Index].LayerId, Index); }
+					Triangles.TriangleLayerIndices.Reserve(Source.TriangleLayerIds.Num());
+					for (const FGuid& Id : Source.TriangleLayerIds)
+					{
+						if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
+						const int32* Layer = LayerIndices.Find(Id); Triangles.TriangleLayerIndices.Add(Layer ? *Layer : INDEX_NONE);
+					}
+					FResolvedSurfaceVisualization CurrentTile;
+					FIntPoint CurrentKey(0, 0); bool bHasTile = false;
+					BuildRuntimeVisualizationTiles(Triangles, Options, LocalFocus, [&](FResolvedSurfaceVisualization&& Batch)
+					{
+						if (!Job->Alive.load(std::memory_order_relaxed) || Batch.Cells.IsEmpty()) { return; }
+						const double TileSize = Batch.CellSize * EditPreviewTileCells;
+						const FIntPoint Key(FMath::FloorToInt(Batch.Cells[0].LocalPosition.X / TileSize), FMath::FloorToInt(Batch.Cells[0].LocalPosition.Y / TileSize));
+						if (!bHasTile || Key != CurrentKey) { CurrentTile.Reset(); CurrentKey = Key; bHasTile = true; }
+						CurrentTile.CellSize = Batch.CellSize; CurrentTile.LocalBounds = Batch.LocalBounds;
+						CurrentTile.Cells.Append(Batch.Cells);
+						auto Prepared = PrepareEditPreview(CurrentTile, Options, &Job->Alive, nullptr, true);
+						if (!Job->Alive.load(std::memory_order_relaxed)) { return; }
+						Job->Ready.Enqueue(MoveTemp(Prepared));
+
+						const int32 Base = Result.Visualization.Cells.Num();
+						Result.Visualization.CellSize = Batch.CellSize; Result.Visualization.LocalBounds = Batch.LocalBounds;
+						Result.Visualization.Cells.Append(MoveTemp(Batch.Cells));
+						for (const auto& Pair : Batch.CellsByGrid)
+						{
+							auto& Indices = Result.Visualization.CellsByGrid.FindOrAdd(Pair.Key);
+							for (int32 Index : Pair.Value) { Indices.Add(Base + Index); }
+						}
+					}, &Job->Cancelled);
+					if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
+					Result.Visualization.LocalBounds = ProjectedBounds;
+					Result.Visualization.CellSize = CellSize;
+				}
+				else if (!Result.Visualization.Cells.IsEmpty())
+				{
+					const double TileSize = Result.Visualization.CellSize * EditPreviewTileCells;
+					TSet<FIntPoint> SeenTiles;
+					TArray<FIntPoint> TileOrder;
+					for (const FResolvedSurfaceCell& Cell : Result.Visualization.Cells)
+					{
+						if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
+						const FIntPoint Tile(FMath::FloorToInt(Cell.LocalPosition.X / TileSize), FMath::FloorToInt(Cell.LocalPosition.Y / TileSize));
+						if (!SeenTiles.Contains(Tile)) { SeenTiles.Add(Tile); TileOrder.Add(Tile); }
+					}
+					TileOrder.Sort([&](const FIntPoint& A, const FIntPoint& B)
+					{
+						const double DA = (FVector2D(A.X + 0.5, A.Y + 0.5) * TileSize - LocalFocus).SizeSquared();
+						const double DB = (FVector2D(B.X + 0.5, B.Y + 0.5) * TileSize - LocalFocus).SizeSquared();
+						return DA != DB ? DA < DB : (A.Y != B.Y ? A.Y < B.Y : A.X < B.X);
+					});
+					int32 Cursor = 0;
+					int32 BatchWidth = 1;
+					while (Cursor < TileOrder.Num() && Job->Alive.load(std::memory_order_relaxed))
+					{
+						const int32 Count = FMath::Min(BatchWidth, TileOrder.Num() - Cursor);
+						auto Prepared = PrepareEditPreviewTiles(
+							Result.Visualization, Options, MakeArrayView(TileOrder.GetData() + Cursor, Count), LocalFocus, &Job->Alive, true);
+						if (Job->Alive.load(std::memory_order_relaxed) && !Prepared.Tiles.IsEmpty())
+						{
+							Job->Ready.Enqueue(MoveTemp(Prepared));
+						}
+						Cursor += Count;
+						BatchWidth = FMath::Min(4, BatchWidth * 2);
+					}
+				}
+				Retired.Reset();
+				return Result;
+			}
 			if (!bLoaded)
 			{
 				FAuthoringVisualizationUpdate Update; Update.Begin(Source, Options, Result.Visualization, nullptr, &Result.Index);
@@ -94,7 +185,9 @@ namespace UE::ComposableCamera::MeshEditor
 		TArray<FComposableCameraMeshLayerDefinition> Options; Options.SetNum(Layers.Num());
 		for (int32 Index = 0; Index < Layers.Num(); ++Index)
 		{
-			Options[Index].LayerId = Layers[Index].LayerId; Options[Index].bEnabled = Layers[Index].bEnabled;
+			Options[Index].LayerId = Layers[Index].LayerId;
+			Options[Index].bEnabled = Layers[Index].bEnabled;
+			Options[Index].Priority = Layers[Index].Priority;
 		}
 		Work = MakeUnique<FDocumentPreviewWork>(); Work->Revision = Revision;
 		FResolvedSurfaceVisualization Retired;
@@ -163,13 +256,23 @@ namespace UE::ComposableCamera::MeshEditor
 		Source.Vertices = Data.Vertices; Source.Indices = Data.Indices; Source.TriangleLayerIds = Data.TriangleLayerIds;
 		TArray<FComposableCameraMeshLayerDefinition> Options; Options.SetNum(Layers.Num());
 		for (int32 Index = 0; Index < Layers.Num(); ++Index)
-		{ Options[Index].LayerId = Layers[Index].LayerId; Options[Index].bEnabled = Layers[Index].bEnabled; }
+		{
+			Options[Index].LayerId = Layers[Index].LayerId;
+			Options[Index].bEnabled = Layers[Index].bEnabled;
+			Options[Index].Priority = Layers[Index].Priority;
+		}
 		Work->Future = UE::ComposableCamera::MeshEditor::AsyncMeshLayerEdit(
 			[Saved = Saved, Source = MoveTemp(Source), Options = MoveTemp(Options), Job = Work->State]() mutable
 		{
 			FDocumentPreviewResult Result;
 			if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
-			if (!LoadEditorPreview(Saved, Options, Result.Visualization))
+			bool bLoaded = LoadEditorPreview(Saved, Options, Result.Visualization);
+			if (bLoaded && !HasVisualizationPatches(Result.Visualization) && HasRenderableAuthoringCoverage(Source, Options))
+			{
+				bLoaded = false;
+				Result.Visualization.Reset();
+			}
+			if (!bLoaded)
 			{ BuildAuthoringVisualization(Source, Options, Result.Visualization); }
 			if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
 			auto Prepared = PrepareEditPreview(Result.Visualization, Options, &Job->Alive);

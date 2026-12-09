@@ -97,6 +97,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraHitchcockZoomNode
 
 public:
 	UComposableCameraHitchcockZoomNode() { PaletteCategory = TEXT("Focus & Effects"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

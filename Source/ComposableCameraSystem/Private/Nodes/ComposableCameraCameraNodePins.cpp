@@ -166,8 +166,105 @@ void UComposableCameraCameraNodeBase::GatherAllPinDeclarations(
 	// Step 1: subclass-declared pins (virtual chain).
 	GetPinDeclarations(OutPins);
 
-	// Step 2: auto-discover Instanced subobject pins.
+	// Step 2: auto-discover Instance Editable Blueprint variables on BP node subclasses.
+	AutoDeclareBlueprintPropertyPins(OutPins);
+
+	// Step 3: auto-discover Instanced subobject pins.
 	AutoDeclareSubobjectPins(OutPins);
+}
+
+void UComposableCameraCameraNodeBase::AutoDeclareBlueprintPropertyPins(
+	TArray<FComposableCameraNodePinDeclaration>& OutPins) const
+{
+	const UClass* NodeClass = GetClass();
+	if (!NodeClass || NodeClass->HasAnyClassFlags(CLASS_Native))
+	{
+		return;
+	}
+
+	TSet<FName> AlreadyDeclared;
+	AlreadyDeclared.Reserve(OutPins.Num());
+	for (const FComposableCameraNodePinDeclaration& Existing : OutPins)
+	{
+		AlreadyDeclared.Add(Existing.PinName);
+	}
+
+	for (TFieldIterator<FProperty> PropIt(NodeClass); PropIt; ++PropIt)
+	{
+		const FProperty* Property = *PropIt;
+		if (!Property)
+		{
+			continue;
+		}
+
+		// Only variables authored on non-native Blueprint classes qualify as implicit BP pins.
+		const UClass* OwnerClass = Property->GetOwnerClass();
+		if (!OwnerClass || OwnerClass->HasAnyClassFlags(CLASS_Native))
+		{
+			continue;
+		}
+
+		// Require "Instance Editable" (CPF_Edit without CPF_DisableEditOnInstance) and skip read-only/transient/instanced internals.
+		if (!Property->HasAnyPropertyFlags(CPF_Edit)
+			|| Property->HasAnyPropertyFlags(CPF_DisableEditOnInstance | CPF_EditConst | CPF_Transient | CPF_InstancedReference))
+		{
+			continue;
+		}
+
+#if WITH_METADATA
+		if (Property->HasMetaData(TEXT("NoPinExposure")))
+		{
+			continue;
+		}
+#endif
+
+		const FName PropName = Property->GetFName();
+		if (AlreadyDeclared.Contains(PropName))
+		{
+			continue;
+		}
+
+		EComposableCameraPinType PinType;
+		UScriptStruct* StructType = nullptr;
+		UEnum* EnumType = nullptr;
+		UFunction* SignatureFunction = nullptr;
+		if (!TryMapPropertyToPinType(Property, PinType, StructType, EnumType, &SignatureFunction))
+		{
+			continue;
+		}
+
+		FComposableCameraNodePinDeclaration PinDecl;
+		PinDecl.PinName = PropName;
+#if WITH_METADATA
+		PinDecl.DisplayName = Property->GetDisplayNameText();
+		PinDecl.Tooltip = Property->GetToolTipText();
+#else
+		PinDecl.DisplayName = FText::FromString(FName::NameToDisplayString(Property->GetName(), Property->IsA<FBoolProperty>()));
+		PinDecl.Tooltip = FText::GetEmpty();
+#endif
+		PinDecl.Direction = EComposableCameraPinDirection::Input;
+		PinDecl.PinType = PinType;
+		PinDecl.StructType = StructType;
+		PinDecl.EnumType = EnumType;
+		PinDecl.SignatureFunction = SignatureFunction;
+		PinDecl.bRequired = false;
+		PinDecl.bDefaultAsPin = true;
+
+		if (PinType != EComposableCameraPinType::Delegate)
+		{
+			FString ValueString;
+			Property->ExportTextItem_Direct(
+				ValueString,
+				Property->ContainerPtrToValuePtr<void>(this),
+				nullptr,
+				nullptr,
+				PPF_None);
+			PinDecl.DefaultValueString = MoveTemp(ValueString);
+		}
+
+		AlreadyDeclared.Add(PropName);
+		OutPins.Add(MoveTemp(PinDecl));
+	}
 }
 
 void UComposableCameraCameraNodeBase::AutoDeclareSubobjectPins(
@@ -334,6 +431,7 @@ TSharedRef<const FComposableCameraNodePinBindingTable> UComposableCameraCameraNo
 
 	TArray<FComposableCameraNodePinDeclaration> Pins;
 	CDO->GetPinDeclarations(Pins);
+	CDO->AutoDeclareBlueprintPropertyPins(Pins);
 
 	// 2. Index UPROPERTYs on the class by FName for O(1) lookup. Only top-level
 	//    edit-visible properties that are NOT Instanced subobjects qualify -

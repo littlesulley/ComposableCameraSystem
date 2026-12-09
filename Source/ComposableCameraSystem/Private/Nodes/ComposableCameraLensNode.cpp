@@ -95,4 +95,64 @@ void UComposableCameraLensNode::GetPinDeclarations_Implementation(
 			"Override the lens-driven DoF contribution weight [0,1]. Exposure is controlled by ExposureNode.");
 		OutPins.Add(Pin);
 	}
+
+	// Input: bOverrideFieldOfViewFromFocalLength
+	{
+		FComposableCameraNodePinDeclaration Pin;
+		Pin.PinName = "bOverrideFieldOfViewFromFocalLength";
+		Pin.DisplayName = NSLOCTEXT("ComposableCameraSystem", "Lens_OverrideFOVIn", "Override Field Of View From Focal Length");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Bool;
+		Pin.bRequired = false;
+		Pin.bDefaultAsPin = false;
+		Pin.DefaultValueString = bOverrideFieldOfViewFromFocalLength ? TEXT("true") : TEXT("false");
+		Pin.Tooltip = NSLOCTEXT("ComposableCameraSystem", "Lens_OverrideFOVTooltip",
+			"When true, clears FieldOfView to -1 so FocalLength and sensor width drive effective FOV.");
+		OutPins.Add(Pin);
+	}
 }
+
+namespace
+{
+	class FLensNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraLensNode>
+	{
+		TComposableCameraNodeInput<float> FocalLengthIn;
+		TComposableCameraNodeInput<float> ApertureIn;
+		TComposableCameraNodeInput<float> FocusDistanceIn;
+		TComposableCameraNodeInput<int32> DiaphragmBladeCountIn;
+		TComposableCameraNodeInput<float> PhysicalCameraBlendWeightIn;
+		TComposableCameraNodeInput<bool> bOverrideFOVIn;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("FocalLength"), FocalLengthIn, T->FocalLength);
+			Binder.BindInput(TEXT("Aperture"), ApertureIn, T->Aperture);
+			Binder.BindInput(TEXT("FocusDistance"), FocusDistanceIn, T->FocusDistance);
+			Binder.BindInput(TEXT("DiaphragmBladeCount"), DiaphragmBladeCountIn, T->DiaphragmBladeCount);
+			Binder.BindInput(TEXT("PhysicalCameraBlendWeight"), PhysicalCameraBlendWeightIn, T->PhysicalCameraBlendWeight);
+			Binder.BindInput(TEXT("bOverrideFieldOfViewFromFocalLength"), bOverrideFOVIn, T->bOverrideFieldOfViewFromFocalLength);
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const bool bOverrideFOV = bOverrideFOVIn.Get(DB);
+			if (bOverrideFOV || OutCameraPose.FieldOfView <= 0.0)
+			{
+				OutCameraPose.FocalLength = FMath::Max(FocalLengthIn.Get(DB), 1.f);
+			}
+			OutCameraPose.Aperture = FMath::Max(ApertureIn.Get(DB), 0.1f);
+			OutCameraPose.DiaphragmBladeCount = FMath::Max(DiaphragmBladeCountIn.Get(DB), 3);
+			OutCameraPose.FocusDistance = FocusDistanceIn.Get(DB);
+			OutCameraPose.PhysicalCameraBlendWeight = FMath::Clamp(PhysicalCameraBlendWeightIn.Get(DB), 0.f, 1.f);
+			if (bOverrideFOV)
+			{
+				OutCameraPose.FieldOfView = -1.0;
+			}
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraLensNode, FLensNodeEvaluator)

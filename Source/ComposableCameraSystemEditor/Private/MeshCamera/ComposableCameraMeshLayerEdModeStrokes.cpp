@@ -24,6 +24,86 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraMeshLayerEdMode"
 
+namespace
+{
+	FORCENOINLINE void BuildBrushStampOutline(double Radius, int32 Segments, TArray<FVector2D>& OutOutline)
+	{
+		OutOutline.Reset();
+		OutOutline.Reserve(Segments);
+		for (int32 Segment = 0; Segment < Segments; ++Segment)
+		{
+			const double Angle = 2.0 * UE_DOUBLE_PI * Segment / Segments;
+			OutOutline.Add(FVector2D(FMath::Cos(Angle), FMath::Sin(Angle)) * Radius);
+		}
+	}
+
+	FORCENOINLINE bool ProjectBrushStampPoint(
+		const UWorld& World,
+		const FVector& StampCenter,
+		const FVector& TangentX,
+		const FVector& TangentY,
+		const FVector& Up,
+		double ProjectionDistance,
+		double MinimumFloorNormalZ,
+		ECollisionChannel Channel,
+		const FCollisionQueryParams& QueryParams,
+		const FVector2D& Point,
+		FVector& OutPosition,
+		FVector& OutNormal)
+	{
+		const FVector Desired = StampCenter + TangentX * Point.X + TangentY * Point.Y;
+		FHitResult Hit;
+		if (Channel >= ECC_OverlapAll_Deprecated
+			|| !World.LineTraceSingleByChannel(
+				Hit,
+				Desired + Up * ProjectionDistance,
+				Desired - Up * ProjectionDistance,
+				Channel,
+				QueryParams)
+			|| FVector::DotProduct(Hit.ImpactNormal, Up) < MinimumFloorNormalZ)
+		{
+			return false;
+		}
+		OutPosition = Hit.ImpactPoint - StampCenter;
+		OutNormal = Hit.ImpactNormal;
+		return true;
+	}
+
+	FORCENOINLINE int32 AppendProjectedBrushGeometry(
+		FComposableCameraMeshSurfaceAuthoringData& Data,
+		const FTransform& AnchorTransform,
+		const FVector& WorldCenter,
+		const FComposableCameraMeshSurfaceAuthoringData& Geometry,
+		UE::ComposableCamera::MeshEditor::FMeshLayerAuthoringIndex* AuthoringIndex,
+		FBox2D* OutDirtyBounds)
+	{
+		const int32 Base = Data.Vertices.Num();
+		const int32 AppendedFirstTriangle = Data.TriangleLayerIds.Num();
+		Data.TriangleShapeIds.SetNum(Data.TriangleLayerIds.Num());
+		for (const FVector3f& Vertex : Geometry.Vertices)
+		{
+			const FVector Local = AnchorTransform.InverseTransformPosition(WorldCenter + FVector(Vertex));
+			const FVector3f Stored(Local);
+			Data.Vertices.Add(Stored);
+			if (OutDirtyBounds)
+			{
+				*OutDirtyBounds += FVector2D(Stored.X, Stored.Y);
+			}
+		}
+		for (int32 Index : Geometry.Indices)
+		{
+			Data.Indices.Add(Base + Index);
+		}
+		Data.TriangleLayerIds.Append(Geometry.TriangleLayerIds);
+		Data.TriangleShapeIds.SetNum(Data.TriangleLayerIds.Num());
+		if (AuthoringIndex)
+		{
+			AuthoringIndex->Append(Data, AppendedFirstTriangle);
+		}
+		return AppendedFirstTriangle;
+	}
+}
+
 void FComposableCameraMeshLayerEdMode::QueuePaintAtHover(FEditorViewportClient* ViewportClient)
 {
 	if (!bPainting || (bStrokeReleased && DeferredStrokes.IsEmpty()) || !bHasHoverHit || !Settings || !Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex)) { return; }
@@ -111,11 +191,7 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 			else
 			{
 				TArray<FVector2D> Outline;
-				for (int32 Segment = 0; Segment < Stamp.Segments; ++Segment)
-				{
-					const double Angle = 2.0 * UE_DOUBLE_PI * Segment / Stamp.Segments;
-					Outline.Add(FVector2D(FMath::Cos(Angle), FMath::Sin(Angle)) * Stamp.Radius);
-				}
+				BuildBrushStampOutline(Stamp.Radius, Stamp.Segments, Outline);
 				const auto ProjectionStarted = Task.Projection.Begin(Outline, FMath::Clamp(Stamp.Radius * 0.5, 10.0, 100.0), Stamp.LayerId, 4096);
 				if (ProjectionStarted != EShapeBuildResult::Success)
 				{
@@ -130,7 +206,7 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 		if (Task.Phase == FComposableCameraMeshStrokeTask::EPhase::Project)
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_BrushProjection);
-			UWorld* World = GetWorld();
+			UWorld* World = GetSafeWorld();
 			if (!World || World->IsBeingCleanedUp() || !TargetLevel.IsValid() || TargetLevel->GetWorld() != World)
 			{
 				FinishStroke(true); return;
@@ -141,12 +217,19 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 			if (auto* Actor = StorageActor.Get()) { QueryParams.AddIgnoredActor(Actor); }
 			if (!Task.Projection.AdvanceWithNormals([&](const FVector2D& Point, FVector& Position, FVector& Normal)
 			{
-				const FVector Desired = Stamp.Center + Task.TangentX * Point.X + Task.TangentY * Point.Y;
-				FHitResult Hit;
-				if (Stamp.Channel >= ECC_OverlapAll_Deprecated || !World->LineTraceSingleByChannel(Hit,
-					Desired + Up * Stamp.ProjectionDistance, Desired - Up * Stamp.ProjectionDistance, Stamp.Channel, QueryParams)
-					|| FVector::DotProduct(Hit.ImpactNormal, Up) < Stamp.MinimumFloorNormalZ) { return false; }
-				Position = Hit.ImpactPoint - Stamp.Center; Normal = Hit.ImpactNormal; return true;
+				return ProjectBrushStampPoint(
+					*World,
+					Stamp.Center,
+					Task.TangentX,
+					Task.TangentY,
+					Up,
+					Stamp.ProjectionDistance,
+					Stamp.MinimumFloorNormalZ,
+					Stamp.Channel,
+					QueryParams,
+					Point,
+					Position,
+					Normal);
 			}, MaxOperations, Remaining(), Up)) { break; }
 			const auto Result = Task.Projection.GetResult();
 			if (Result != EShapeBuildResult::Success && Result != EShapeBuildResult::PartialSurface)
@@ -157,17 +240,17 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 			ShapeFeedback = Result == EShapeBuildResult::PartialSurface
 				? LOCTEXT("BrushPartialFloor", "Some brush coverage could not follow the surface. Check gaps and projection settings.") : FText::GetEmpty();
 			auto Geometry = Task.Projection.TakeData();
-			auto& Data = Settings->WorkingData;
-			const int32 Base = Data.Vertices.Num(); Task.FirstAddedTriangle = Data.TriangleLayerIds.Num();
-			Data.TriangleShapeIds.SetNum(Data.TriangleLayerIds.Num());
-			for (const auto& Vertex : Geometry.Vertices)
-			{
-				const FVector Local = AnchorTransform.InverseTransformPosition(Stamp.Center + FVector(Vertex));
-				const FVector3f Stored(Local); Data.Vertices.Add(Stored); Task.DirtyBounds += FVector2D(Stored.X, Stored.Y);
-			}
-			for (int32 Index : Geometry.Indices) { Data.Indices.Add(Base + Index); }
-			Data.TriangleLayerIds.Append(Geometry.TriangleLayerIds); Data.TriangleShapeIds.SetNum(Data.TriangleLayerIds.Num());
-			AuthoringIndex->Append(Data, Task.FirstAddedTriangle);
+			// Keep live interactive Brush strokes 100% append-only so every stamp snapshots only
+			// its ~20 new triangles, coalesces in Pending, and never copies WorkingData or
+			// re-rasterizes underlying Layer coverage mid-drag.
+			const int32 AppendedFirstTriangle = AppendProjectedBrushGeometry(
+				Settings->WorkingData,
+				AnchorTransform,
+				Stamp.Center,
+				Geometry,
+				AuthoringIndex.Get(),
+				&Task.DirtyBounds);
+			Task.FirstAddedTriangle = AppendedFirstTriangle;
 		}
 		else if (Task.Phase == FComposableCameraMeshStrokeTask::EPhase::Erase)
 		{
@@ -241,6 +324,7 @@ void FComposableCameraMeshLayerEdMode::AdvanceStrokeCoverage(bool bFlush)
 			break;
 		}
 		RetireEditingCheckpoint();
+		SyncCachedCoverageLayers();
 		bVisualizationDirty = false;
 		if (bEditPreviewDirty)
 		{
@@ -271,31 +355,24 @@ bool FComposableCameraMeshLayerEdMode::PaintAtHover(FEditorViewportClient* Viewp
 	const bool bTemporaryErase = ViewportClient && ViewportClient->IsShiftPressed();
 	const bool bErase = Settings->Tool == EComposableCameraMeshDrawTool::Erase || bTemporaryErase;
 	if (bErase && bPainting) { CaptureStrokeSourceBeforeErase(); }
-	const int32 FirstAddedVertex = Settings->WorkingData.Vertices.Num();
 	const int32 FirstAddedTriangle = Settings->WorkingData.TriangleLayerIds.Num();
 	FBox2D DirtyBounds(ForceInit);
+	bool bSubtractedOverlap = false;
 	const bool bChanged = bErase
 		? EraseBrushStamp(HoverHit, LayerId, &DirtyBounds)
-		: AddProjectedBrushStamp(HoverHit, LayerId);
+		: AddProjectedBrushStamp(HoverHit, LayerId, &DirtyBounds, &bSubtractedOverlap);
 	// Space attempts too: a no-op eraser must not rescan the document at every pixel.
 	LastPaintWorldPosition = HoverHit.ImpactPoint;
 	bHasLastPaintPosition = true;
 	if (bChanged)
 	{
-		if (!bErase)
-		{
-			for (int32 Index = FirstAddedVertex; Index < Settings->WorkingData.Vertices.Num(); ++Index)
-			{
-				const FVector3f& Point = Settings->WorkingData.Vertices[Index];
-				DirtyBounds += FVector2D(Point.X, Point.Y);
-			}
-		}
 		Settings->TouchDocument();
 		bDirty = Settings->DocumentRevision != SavedRevision;
 		if (bVisualizationDirty)
 		{
 			RetireEditingCheckpoint();
 			UE::ComposableCamera::MeshEditor::BuildAuthoringVisualization(Settings->WorkingData, Settings->Layers, Visualization);
+			SyncCachedCoverageLayers();
 			bVisualizationDirty = false;
 			bEditPreviewDirty = true;
 			UpdateCachedPreview();
@@ -306,7 +383,7 @@ bool FComposableCameraMeshLayerEdMode::PaintAtHover(FEditorViewportClient* Viewp
 			if (EditingCheckpoint && Visualization.Cells.IsEmpty() && !Visualization.LocalBounds.bIsValid)
 			{ Visualization = EditingCheckpoint->Visualization; }
 			RetireEditingCheckpoint();
-			if (bErase)
+			if (bErase || bSubtractedOverlap)
 			{
 				UE::ComposableCamera::MeshEditor::UpdateAuthoringVisualization(Settings->WorkingData, Settings->Layers, DirtyBounds,
 					Visualization, nullptr, AuthoringIndex.Get());
@@ -324,13 +401,184 @@ bool FComposableCameraMeshLayerEdMode::PaintAtHover(FEditorViewportClient* Viewp
 	return bChanged;
 }
 
+bool FComposableCameraMeshLayerEdMode::SubtractFreehandBrushOverlap(
+	const FVector& WorldCenter,
+	const FVector& TangentX,
+	const FVector& TangentY,
+	const FVector& WorldNormal,
+	double Radius,
+	int32 Segments,
+	double Depth,
+	const FGuid& LayerId,
+	FBox2D* OutDirtyBounds)
+{
+	if (!Settings || !LayerId.IsValid() || Settings->WorkingData.TriangleLayerIds.IsEmpty())
+	{
+		return false;
+	}
+	const int32 ClampedSegments = FMath::Clamp(Segments, 6, 32);
+	const double Apothem = Radius * FMath::Cos(UE_DOUBLE_PI / ClampedSegments);
+	if (Apothem <= 1.0 || Depth <= 0.0)
+	{
+		return false;
+	}
+
+	auto LocalAxis = [this](const FVector& Axis)
+	{
+		return FVector(
+			FVector::DotProduct(Axis, AnchorTransform.TransformVector(FVector::ForwardVector)),
+			FVector::DotProduct(Axis, AnchorTransform.TransformVector(FVector::RightVector)),
+			FVector::DotProduct(Axis, AnchorTransform.TransformVector(FVector::UpVector)));
+	};
+
+	const FVector LocalCenter = AnchorTransform.InverseTransformPosition(WorldCenter);
+	const FVector AxisX = LocalAxis(TangentX);
+	const FVector AxisY = LocalAxis(TangentY);
+	const FVector AxisZ = LocalAxis(WorldNormal);
+
+	TArray<FVector2D, TInlineAllocator<32>> EdgeNormals;
+	EdgeNormals.SetNumUninitialized(ClampedSegments);
+	for (int32 Side = 0; Side < ClampedSegments; ++Side)
+	{
+		const double MidAngle = (static_cast<double>(Side) + 0.5) * 2.0 * UE_DOUBLE_PI / ClampedSegments;
+		EdgeNormals[Side] = FVector2D(FMath::Cos(MidAngle), FMath::Sin(MidAngle));
+	}
+
+	constexpr double CoverageEpsilon = 1.e-2;
+	const double EffectiveApothem = Apothem + CoverageEpsilon;
+	const double EffectiveDepth = Depth + CoverageEpsilon;
+	auto IsVertexCoveredByConvexStamp = [&](const FVector3f& V) -> bool
+	{
+		const FVector Rel = FVector(V) - LocalCenter;
+		if (FMath::Abs(FVector::DotProduct(Rel, AxisZ)) > EffectiveDepth)
+		{
+			return false;
+		}
+		const double PX = FVector::DotProduct(Rel, AxisX);
+		const double PY = FVector::DotProduct(Rel, AxisY);
+		for (int32 Side = 0; Side < ClampedSegments; ++Side)
+		{
+			if (PX * EdgeNormals[Side].X + PY * EdgeNormals[Side].Y > EffectiveApothem)
+			{
+				return false;
+			}
+		}
+		return true;
+	};
+
+	auto& Data = Settings->WorkingData;
+	if (!AuthoringIndex->IsCurrent(Data))
+	{
+		AuthoringIndex->Build(Data);
+	}
+
+	FComposableCameraMeshEraseStamp CandidateStamp;
+	CandidateStamp.Center = LocalCenter;
+	CandidateStamp.AxisX = AxisX;
+	CandidateStamp.AxisY = AxisY;
+	CandidateStamp.AxisZ = AxisZ;
+	CandidateStamp.Radius = Radius + 1.0;
+	CandidateStamp.Depth = Depth + 1.0;
+
+	TArray<int32> Candidates;
+	AuthoringIndex->FindEraseCandidates(CandidateStamp, LayerId, Candidates);
+	if (Candidates.IsEmpty())
+	{
+		return false;
+	}
+	Candidates.Sort(TGreater<int32>());
+
+	const bool bHasShapeIds = !Data.TriangleShapeIds.IsEmpty();
+	bool bRemovedAny = false;
+	int32 LastTriangle = INDEX_NONE;
+	for (int32 Triangle : Candidates)
+	{
+		if (Triangle == LastTriangle)
+		{
+			continue;
+		}
+		LastTriangle = Triangle;
+		if (!Data.TriangleLayerIds.IsValidIndex(Triangle) || Data.TriangleLayerIds[Triangle] != LayerId)
+		{
+			continue;
+		}
+		if (bHasShapeIds && Data.TriangleShapeIds.IsValidIndex(Triangle) && Data.TriangleShapeIds[Triangle].IsValid())
+		{
+			continue;
+		}
+		const int32 Offset = Triangle * 3;
+		if (!Data.Indices.IsValidIndex(Offset + 2))
+		{
+			continue;
+		}
+		const int32 I0 = Data.Indices[Offset];
+		const int32 I1 = Data.Indices[Offset + 1];
+		const int32 I2 = Data.Indices[Offset + 2];
+		if (!Data.Vertices.IsValidIndex(I0) || !Data.Vertices.IsValidIndex(I1) || !Data.Vertices.IsValidIndex(I2))
+		{
+			continue;
+		}
+		const FVector3f V0 = Data.Vertices[I0];
+		const FVector3f V1 = Data.Vertices[I1];
+		const FVector3f V2 = Data.Vertices[I2];
+		if (!IsVertexCoveredByConvexStamp(V0) || !IsVertexCoveredByConvexStamp(V1) || !IsVertexCoveredByConvexStamp(V2))
+		{
+			continue;
+		}
+
+		if (bPainting && !bRemovedAny && Triangle < StrokeStartIndices / 3)
+		{
+			CaptureStrokeSourceBeforeErase();
+		}
+		if (OutDirtyBounds)
+		{
+			*OutDirtyBounds += FVector2D(V0.X, V0.Y);
+			*OutDirtyBounds += FVector2D(V1.X, V1.Y);
+			*OutDirtyBounds += FVector2D(V2.X, V2.Y);
+		}
+		AuthoringIndex->MarkChanged(Triangle, Triangle + 1);
+		AuthoringIndex->MarkChanged(Data.TriangleLayerIds.Num() - 1, Data.TriangleLayerIds.Num());
+		Data.Indices.RemoveAtSwap(Offset, 3, EAllowShrinking::No);
+		Data.TriangleLayerIds.RemoveAtSwap(Triangle, 1, EAllowShrinking::No);
+		if (bHasShapeIds)
+		{
+			Data.TriangleShapeIds.RemoveAtSwap(Triangle, 1, EAllowShrinking::No);
+		}
+		bRemovedAny = true;
+	}
+
+	if (bRemovedAny)
+	{
+		if (Data.Indices.IsEmpty())
+		{
+			Data.Vertices.Reset();
+		}
+		AuthoringIndex->RefreshChanged(Data);
+	}
+	return bRemovedAny;
+}
+
 bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 	const FHitResult& CenterHit,
-	const FGuid& LayerId)
+	const FGuid& LayerId,
+	FBox2D* OutDirtyBounds,
+	bool* bOutSubtractedOverlap)
 {
+	if (bOutSubtractedOverlap)
+	{
+		*bOutSubtractedOverlap = false;
+	}
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_BrushProjection);
-	UWorld* World = GetWorld();
+	UWorld* World = GetSafeWorld();
 	if (!World || !LayerId.IsValid())
+	{
+		return false;
+	}
+
+	const auto* LayerDef = Settings
+		? Settings->Layers.FindByPredicate([&LayerId](const auto& Item) { return Item.LayerId == LayerId; })
+		: nullptr;
+	if (!LayerDef || LayerDef->TraceChannel.GetValue() >= ECC_OverlapAll_Deprecated)
 	{
 		return false;
 	}
@@ -345,15 +593,11 @@ bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 	const int32 SegmentCount = FMath::Clamp(Settings->BrushSegments, 6, 32);
 	const FVector Up = AnchorTransform.TransformVectorNoScale(FVector::UpVector).GetSafeNormal();
 	TArray<FVector2D> Outline;
-	Outline.Reserve(SegmentCount);
-	for (int32 Segment = 0; Segment < SegmentCount; ++Segment)
-	{
-		const double Angle = 2.0 * UE_DOUBLE_PI * Segment / SegmentCount;
-		Outline.Add(FVector2D(FMath::Cos(Angle), FMath::Sin(Angle)) * Settings->BrushRadius);
-	}
+	BuildBrushStampOutline(Settings->BrushRadius, SegmentCount, Outline);
 
-	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerProjection), true);
-	QueryParams.bTraceComplex = true;
+	const ECollisionChannel Channel = LayerDef->TraceChannel.GetValue();
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(CCSMeshLayerProjection), LayerDef->bTraceComplex);
+	QueryParams.bTraceComplex = LayerDef->bTraceComplex;
 	if (AComposableCameraMeshSurfaceStorageActor* Actor = StorageActor.Get())
 	{
 		QueryParams.AddIgnoredActor(Actor);
@@ -366,17 +610,22 @@ bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 	using namespace UE::ComposableCamera::MeshEditor;
 	const EShapeBuildResult Result = BuildProjectedShapeWithNormals(Outline,
 		FMath::Clamp(Settings->BrushRadius * 0.5, 10.0, 100.0), LayerId,
-		[this, World, LayerId, &CenterHit, TangentX, TangentY, Up, &QueryParams](const FVector2D& Point, FVector& Position, FVector& SurfaceNormal)
+		[World, &CenterHit, TangentX, TangentY, Up, ProjDist = Settings->ProjectionDistance, MinNormZ = Settings->MinimumFloorNormalZ, Channel, &QueryParams](
+			const FVector2D& Point, FVector& Position, FVector& SurfaceNormal)
 	{
-		const FVector Desired = CenterHit.ImpactPoint
-			+ TangentX * Point.X + TangentY * Point.Y;
-		FHitResult ProjectionHit;
-		if (!TraceLayerSurface(*World, LayerId, Desired + Up * Settings->ProjectionDistance,
-			Desired - Up * Settings->ProjectionDistance, QueryParams, ProjectionHit)
-			|| FVector::DotProduct(ProjectionHit.ImpactNormal, Up) < Settings->MinimumFloorNormalZ) { return false; }
-		Position = ProjectionHit.ImpactPoint - CenterHit.ImpactPoint; // Relative world cm; retain precision far from the origin.
-		SurfaceNormal = ProjectionHit.ImpactNormal;
-		return true;
+		return ProjectBrushStampPoint(
+			*World,
+			CenterHit.ImpactPoint,
+			TangentX,
+			TangentY,
+			Up,
+			ProjDist,
+			MinNormZ,
+			Channel,
+			QueryParams,
+			Point,
+			Position,
+			SurfaceNormal);
 	}, Stamp, 4096, 1.0, Up);
 	if (Result != EShapeBuildResult::Success && Result != EShapeBuildResult::PartialSurface)
 	{
@@ -388,17 +637,35 @@ bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 	}
 	ShapeFeedback = Result == EShapeBuildResult::PartialSurface
 		? LOCTEXT("BrushPartialFloor", "Some brush coverage could not follow the surface. Check gaps and projection settings.") : FText::GetEmpty();
-	const int32 Base = Settings->WorkingData.Vertices.Num();
-	const int32 FirstTriangle = Settings->WorkingData.TriangleLayerIds.Num();
-	Settings->WorkingData.TriangleShapeIds.SetNum(Settings->WorkingData.TriangleLayerIds.Num());
-	for (const FVector3f& Vertex : Stamp.Vertices)
+	if (!AuthoringIndex->IsCurrent(Settings->WorkingData))
 	{
-		Settings->WorkingData.Vertices.Add(FVector3f(AnchorTransform.InverseTransformPosition(CenterHit.ImpactPoint + FVector(Vertex))));
+		AuthoringIndex->Build(Settings->WorkingData);
 	}
-	for (int32 Index : Stamp.Indices) { Settings->WorkingData.Indices.Add(Base + Index); }
-	Settings->WorkingData.TriangleLayerIds.Append(Stamp.TriangleLayerIds);
-	Settings->WorkingData.TriangleShapeIds.SetNum(Settings->WorkingData.TriangleLayerIds.Num());
-	AuthoringIndex->Append(Settings->WorkingData, FirstTriangle);
+	bool bSubtracted = false;
+	if (Result == EShapeBuildResult::Success)
+	{
+		bSubtracted = SubtractFreehandBrushOverlap(
+			CenterHit.ImpactPoint,
+			TangentX,
+			TangentY,
+			Normal,
+			Settings->BrushRadius,
+			SegmentCount,
+			Settings->ProjectionDistance,
+			LayerId,
+			OutDirtyBounds);
+	}
+	if (bOutSubtractedOverlap)
+	{
+		*bOutSubtractedOverlap = bSubtracted;
+	}
+	AppendProjectedBrushGeometry(
+		Settings->WorkingData,
+		AnchorTransform,
+		CenterHit.ImpactPoint,
+		Stamp,
+		AuthoringIndex.Get(),
+		OutDirtyBounds);
 	return true;
 }
 

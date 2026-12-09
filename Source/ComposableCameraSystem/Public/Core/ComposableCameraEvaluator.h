@@ -6,6 +6,7 @@
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraNamespaces.h"
 #include "Core/ComposableCameraCompiledLayout.h"
+#include "Core/ComposableCameraNodeEvaluator.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "GameplayTagContainer.h"
@@ -169,6 +170,46 @@ public:
 	UWorld* GetWorld() const;
 
 	UComposableCameraCameraNodeBase* GetNodeByClass(TSubclassOf<UComposableCameraCameraNodeBase> NodeClass) const;
+	bool HasCameraNodeOfClass(TSubclassOf<UComposableCameraCameraNodeBase> NodeClass) const;
+
+	int32 GetNumCameraNodeSlots() const;
+	FComposableCameraNodeEvaluator* GetCameraNodeEvaluator(int32 NodeIndex) const;
+	const UComposableCameraCameraNodeBase* GetCameraNodeTemplate(int32 NodeIndex) const;
+	UComposableCameraCameraNodeBase* GetMutableCameraNodeUObject(int32 NodeIndex) const;
+	FComposableCameraNodeEvaluator* EnsureCameraNodeEvaluatorForSlot(int32 NodeIndex);
+
+	int32 GetNumComputeNodeSlots() const;
+	FComposableCameraNodeEvaluator* GetComputeNodeEvaluator(int32 ComputeIndex) const;
+	const UComposableCameraComputeNodeBase* GetComputeNodeTemplate(int32 ComputeIndex) const;
+
+	template <typename EvaluatorType>
+	EvaluatorType* FindCameraNodeEvaluatorOfClass(TSubclassOf<UComposableCameraCameraNodeBase> NodeClass) const
+	{
+		const int32 NumSlots = GetNumCameraNodeSlots();
+		for (int32 i = 0; i < NumSlots; ++i)
+		{
+			FComposableCameraNodeEvaluator* Eval = GetCameraNodeEvaluator(i);
+			if (Eval && Eval->GetNodeClass() == NodeClass)
+			{
+				if constexpr (!std::is_same_v<EvaluatorType, FComposableCameraNodeEvaluator>)
+				{
+					if (Eval->HasEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::IsLegacyUObjectWrapper))
+					{
+						continue;
+					}
+				}
+				return static_cast<EvaluatorType*>(Eval);
+			}
+		}
+		return nullptr;
+	}
+
+#if WITH_EDITOR
+	bool SetNodeLiveEditProperty(int32 NodeIndex, FProperty* Property, UComposableCameraCameraNodeBase* Values);
+	void RemoveNodeLiveEditProperty(int32 NodeIndex, FName PropertyName);
+	void RefreshNodeLiveEditState(int32 NodeIndex, FName PropertyName);
+	bool NodeHasLiveEditOverrides(int32 NodeIndex) const;
+#endif
 
 	void AddReferencedObjects(FReferenceCollector& Collector);
 
@@ -188,11 +229,25 @@ public:
 
 	FComposableCameraLensViewConfig LensViewConfig;
 
+	/** Contiguous 32B-aligned Arena owning all active FComposableCameraNodeEvaluator instances. */
+	FComposableCameraNodeEvaluatorStorage NodeEvaluatorStorage;
+	TArray<FComposableCameraNodeEvaluator*> CameraNodeEvaluators;
+	TArray<FComposableCameraNodeEvaluator*> ComputeNodeEvaluators;
+	TArray<FComposableCameraNodeEvaluator*> PreTickNodeEvaluators;
+	TArray<FComposableCameraNodeEvaluator*> PostTickNodeEvaluators;
+	TArray<FComposableCameraNodeEvaluator*> GCReferencedNodeEvaluators;
+
+	/**
+	 * Legacy / Blueprint UObject node slots.
+	 * Entries are nullptr for all native C++ FComposableCameraNodeEvaluator nodes (zero DuplicateObject),
+	 * and non-null ONLY for FLegacyUObjectCameraNodeEvaluator slots (Blueprint camera nodes, unmigrated
+	 * external subclasses, or ad-hoc unit-test nodes added before Initialize()).
+	 */
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> CameraNodes;
 	TArray<TObjectPtr<UComposableCameraComputeNodeBase>> ComputeNodes;
 	TArray<int32> ComputeNodeTemplateIndices;
 
-	/** Direct opt-in node arrays replacing per-camera multicast bindings for node PreTick/PostTick. */
+	/** Retained for legacy external signature compatibility; populated only for legacy UObject pre/post-tick nodes. */
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> PreTickNodes;
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> PostTickNodes;
 
@@ -229,6 +284,12 @@ private:
 #if !UE_BUILD_SHIPPING
 	void ClearNodeDebugFlags();
 #endif
+	void ApplyOneShotModifiersToSlot(
+		int32 NodeIndex,
+		const ComposableCameraModifier::T_PropertyModifier& PropertyModifiers,
+		bool bApplyNodeTemplateModifiers,
+		bool bApplyLegacyBlueprintModifiers);
+	void RebuildEvaluatorLists();
 	FComposableCameraPose TickEvaluatorInternal(float DeltaTime, bool bPreserveInputPostProcess);
 	UObject* ResolveSubobjectOuter() const;
 

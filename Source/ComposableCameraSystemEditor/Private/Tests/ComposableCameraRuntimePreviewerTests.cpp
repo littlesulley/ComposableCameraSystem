@@ -2,6 +2,7 @@
 
 #include "Editors/ComposableCameraRuntimePreviewerViewportClient.h"
 #include "Misc/AutomationTest.h"
+#include "Widgets/SComposableCameraRuntimePreviewer.h"
 
 #define LOCTEXT_NAMESPACE "ComposableCameraRuntimePreviewerTests"
 
@@ -203,6 +204,27 @@ bool FRuntimePreviewerComputeFloorOffsetForBoundsTest::RunTest(
 	TestEqual(TEXT("Invalid bounds returns zero offset"),
 		ComputeFloorOffsetForBounds(InvalidBounds), 0.0f);
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRuntimePreviewerWidgetDestructionLifetimeTest,
+	"ComposableCameraSystem.RuntimePreviewer.WidgetDestructionSatisfiesSceneViewportInvariants",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRuntimePreviewerWidgetDestructionLifetimeTest::RunTest(
+	const FString& /*Parameters*/)
+{
+	// Regression: ~SComposableCameraRuntimePreviewer previously called SceneViewport.Reset(),
+	// leaving SceneViewport == nullptr when ~SEditorViewport ran check(SceneViewport.IsUnique()).
+	TSharedPtr<SComposableCameraRuntimePreviewer> Previewer = SNew(SComposableCameraRuntimePreviewer);
+	if (!TestTrue(TEXT("RuntimePreviewer widget constructed"), Previewer.IsValid()))
+	{
+		return false;
+	}
+
+	Previewer->ClearPreviewData(ERuntimePreviewerStatus::NoPIE);
+	Previewer.Reset();
+	TestFalse(TEXT("RuntimePreviewer destroyed cleanly without tripping SEditorViewport check"), Previewer.IsValid());
 	return true;
 }
 

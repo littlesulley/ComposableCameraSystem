@@ -9,6 +9,7 @@
 #include "Debug/ComposableCameraDebugDrawSink.h"
 #include "Patches/ComposableCameraPatchManager.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 
 namespace ComposableCameraEvaluationTreePrivate
 {
@@ -21,6 +22,52 @@ namespace ComposableCameraEvaluationTreePrivate
 	uint64 BeginOperation()
 	{
 		return ++OperationSerial;
+	}
+
+	TSharedPtr<FComposableCameraTransitionEvaluator> WrapDirectTransitionForTree(
+		UComposableCameraTransitionBase* InTransition,
+		UObject* ContextOwner)
+	{
+		if (!InTransition)
+		{
+			return nullptr;
+		}
+		TSharedPtr<FComposableCameraTransitionEvaluator> Eval =
+			InTransition->BuildTransitionEvaluator(ContextOwner, /*OwningPCM=*/nullptr, /*bCloneLegacyUObject=*/false);
+		if (Eval && InTransition->HasNativeTransitionEvaluator())
+		{
+			Eval->CopyBaseStateFromTransitionObject(*InTransition);
+			if (InTransition->OnTransitionFinishesDelegate.IsBound())
+			{
+				Eval->OnTransitionFinishesDelegate = InTransition->OnTransitionFinishesDelegate;
+			}
+		}
+		return Eval;
+	}
+
+	TSharedPtr<FComposableCameraEvaluationTreeNode> CloneTreeNodeForMutation(
+		const FComposableCameraEvaluationTreeNode& SourceNode)
+	{
+		TSharedPtr<FComposableCameraEvaluationTreeNode> Cloned =
+			MakeShared<FComposableCameraEvaluationTreeNode>(SourceNode);
+		if (Cloned->IsInner())
+		{
+			FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Cloned->AsInner();
+			if (Inner.TransitionEvaluator)
+			{
+				Inner.TransitionEvaluator = Inner.TransitionEvaluator->CloneEvaluator();
+			}
+			else if (Inner.Transition)
+			{
+				UComposableCameraTransitionBase* ClonedTransition = Inner.Transition->CloneTransitionInstance();
+				Inner.Transition = ClonedTransition;
+				Inner.TransitionLifetime = ClonedTransition
+					? TSharedPtr<FComposableCameraEvaluationTransitionLifetime>(
+						MakeShared<FComposableCameraEvaluationTransitionLifetime>(ClonedTransition))
+					: nullptr;
+			}
+		}
+		return Cloned;
 	}
 }
 
@@ -153,6 +200,12 @@ void FComposableCameraEvaluationTreeInnerNodeWrapper::EvaluateInto(float DeltaTi
 		return;
 	}
 
+	if (bFrozen && LastEvaluatedFrameCounter != MAX_uint64)
+	{
+		OutPose = CachedBlendedPose;
+		return;
+	}
+
 	const uint64 CurrentFrame = GFrameCounter;
 	if (LastEvaluatedFrameCounter == CurrentFrame)
 	{
@@ -160,11 +213,13 @@ void FComposableCameraEvaluationTreeInnerNodeWrapper::EvaluateInto(float DeltaTi
 		return;
 	}
 
+	const float EffectiveDeltaTime = bFrozen ? 0.f : DeltaTime;
 	const TSharedPtr<FComposableCameraEvaluationTreeNode> TargetNode = RightNode;
 	const TSharedPtr<FComposableCameraEvaluationTreeNode> SourceNode = LeftNode;
-	UComposableCameraTransitionBase* EvaluatedTransition = Transition.Get();
+	const TSharedPtr<FComposableCameraTransitionEvaluator> EvaluatedTransitionEval = TransitionEvaluator;
+	UComposableCameraTransitionBase* LegacyEvaluatedTransition = Transition.Get();
 	FComposableCameraPose TargetPose;
-	TargetNode->EvaluateInto(DeltaTime, TargetPose);
+	TargetNode->EvaluateInto(EffectiveDeltaTime, TargetPose);
 
 	const bool bSourceLeafDead = SourceNode
 		&& SourceNode->IsLeaf()
@@ -173,7 +228,10 @@ void FComposableCameraEvaluationTreeInnerNodeWrapper::EvaluateInto(float DeltaTi
 		&& SourceNode->IsReferenceLeaf()
 		&& !SourceNode->AsReferenceLeaf().bFrozen
 		&& !SourceNode->AsReferenceLeaf().SnapshotRoot.IsValid();
-	if (!SourceNode || bSourceLeafDead || bSourceRefLeafEmpty || !EvaluatedTransition || EvaluatedTransition->IsFinished())
+	const bool bHasActiveTransition = EvaluatedTransitionEval
+		? !EvaluatedTransitionEval->IsFinished()
+		: (LegacyEvaluatedTransition && !LegacyEvaluatedTransition->IsFinished());
+	if (!SourceNode || bSourceLeafDead || bSourceRefLeafEmpty || !bHasActiveTransition)
 	{
 		CachedBlendedPose = TargetPose;
 		LastEvaluatedFrameCounter = CurrentFrame;
@@ -181,30 +239,58 @@ void FComposableCameraEvaluationTreeInnerNodeWrapper::EvaluateInto(float DeltaTi
 		return;
 	}
 	FComposableCameraPose SourcePose;
-	SourceNode->EvaluateInto(DeltaTime, SourcePose);
+	SourceNode->EvaluateInto(EffectiveDeltaTime, SourcePose);
 
+	if (EvaluatedTransitionEval)
+	{
 #if !UE_BUILD_SHIPPING
-	EvaluatedTransition->LastDebugSource = {
-		SourcePose.Position,
-		SourcePose.Rotation,
-		static_cast<float>(SourcePose.GetEffectiveFieldOfView())
-	};
-	EvaluatedTransition->LastDebugTarget = {
-		TargetPose.Position,
-		TargetPose.Rotation,
-		static_cast<float>(TargetPose.GetEffectiveFieldOfView())
-	};
+		EvaluatedTransitionEval->LastDebugSource = {
+			SourcePose.Position,
+			SourcePose.Rotation,
+			static_cast<float>(SourcePose.GetEffectiveFieldOfView())
+		};
+		EvaluatedTransitionEval->LastDebugTarget = {
+			TargetPose.Position,
+			TargetPose.Rotation,
+			static_cast<float>(TargetPose.GetEffectiveFieldOfView())
+		};
 #endif
 
-	OutPose = EvaluatedTransition->Evaluate(DeltaTime, SourcePose, TargetPose);
+		EvaluatedTransitionEval->EvaluateInto(EffectiveDeltaTime, SourcePose, TargetPose, OutPose);
 
 #if !UE_BUILD_SHIPPING
-	EvaluatedTransition->LastDebugBlended = {
-		OutPose.Position,
-		OutPose.Rotation,
-		static_cast<float>(OutPose.GetEffectiveFieldOfView())
-	};
+		EvaluatedTransitionEval->LastDebugBlended = {
+			OutPose.Position,
+			OutPose.Rotation,
+			static_cast<float>(OutPose.GetEffectiveFieldOfView())
+		};
 #endif
+	}
+	else if (LegacyEvaluatedTransition)
+	{
+#if !UE_BUILD_SHIPPING
+		LegacyEvaluatedTransition->LastDebugSource = {
+			SourcePose.Position,
+			SourcePose.Rotation,
+			static_cast<float>(SourcePose.GetEffectiveFieldOfView())
+		};
+		LegacyEvaluatedTransition->LastDebugTarget = {
+			TargetPose.Position,
+			TargetPose.Rotation,
+			static_cast<float>(TargetPose.GetEffectiveFieldOfView())
+		};
+#endif
+
+		OutPose = LegacyEvaluatedTransition->Evaluate(EffectiveDeltaTime, SourcePose, TargetPose);
+
+#if !UE_BUILD_SHIPPING
+		LegacyEvaluatedTransition->LastDebugBlended = {
+			OutPose.Position,
+			OutPose.Rotation,
+			static_cast<float>(OutPose.GetEffectiveFieldOfView())
+		};
+#endif
+	}
 
 	CachedBlendedPose = OutPose;
 	LastEvaluatedFrameCounter = CurrentFrame;
@@ -302,8 +388,10 @@ void UComposableCameraEvaluationTree::EvaluateInto(float DeltaTime, FComposableC
 		return;
 	}
 
-	const TSharedPtr<FComposableCameraEvaluationTreeNode> RootToEvaluate = RootNode;
-	RootToEvaluate->EvaluateInto(DeltaTime, OutPose);
+	{
+		const TSharedPtr<FComposableCameraEvaluationTreeNode> RootToEvaluate = RootNode;
+		RootToEvaluate->EvaluateInto(DeltaTime, OutPose);
+	}
 
 	PruneFinishedTransitions();
 }
@@ -311,6 +399,17 @@ void UComposableCameraEvaluationTree::EvaluateInto(float DeltaTime, FComposableC
 void UComposableCameraEvaluationTree::OnActivateNewCamera(
 	UComposableCameraInstance* NewCamera,
 	UComposableCameraTransitionBase* InTransition,
+	bool bFreezeSourceCamera)
+{
+	OnActivateNewCamera(
+		NewCamera,
+		ComposableCameraEvaluationTreePrivate::WrapDirectTransitionForTree(InTransition, this),
+		bFreezeSourceCamera);
+}
+
+void UComposableCameraEvaluationTree::OnActivateNewCamera(
+	UComposableCameraInstance* NewCamera,
+	TSharedPtr<FComposableCameraTransitionEvaluator> InTransitionEvaluator,
 	bool bFreezeSourceCamera)
 {
 	if (!ensureMsgf(IsValid(NewCamera), TEXT(
@@ -335,7 +434,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 		// First camera ever: just set it as root.
 		RootNode = NewLeaf;
 	}
-	else if (!InTransition)
+	else if (!InTransitionEvaluator)
 	{
 		// Camera cut (no transition). If the root is an inter-context transition
 		// (left child is a reference leaf), replace only the RIGHT subtree to
@@ -348,7 +447,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 				// COW clone RootNode when externally captured by a ReferenceLeaf SnapshotRoot.
 				if (!RootNode.IsUnique())
 				{
-					RootNode = MakeShared<FComposableCameraEvaluationTreeNode>(*RootNode);
+					RootNode = ComposableCameraEvaluationTreePrivate::CloneTreeNodeForMutation(*RootNode);
 				}
 				RootNode->AsInner().RightNode = NewLeaf;
 				return;
@@ -367,7 +466,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 			{
 				if (!RootNode.IsUnique())
 				{
-					RootNode = MakeShared<FComposableCameraEvaluationTreeNode>(*RootNode);
+					RootNode = ComposableCameraEvaluationTreePrivate::CloneTreeNodeForMutation(*RootNode);
 				}
 				FComposableCameraEvaluationTreeInnerNodeWrapper& RootInner = RootNode->AsInner();
 				TSharedPtr<FComposableCameraEvaluationTreeNode> CurrentRight = RootInner.RightNode;
@@ -378,8 +477,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 				}
 
 				FComposableCameraEvaluationTreeInnerNodeWrapper IntraWrapper;
-				IntraWrapper.Transition = InTransition;
-				IntraWrapper.TransitionLifetime = MakeShared<FComposableCameraEvaluationTransitionLifetime>(InTransition);
+				IntraWrapper.TransitionEvaluator = MoveTemp(InTransitionEvaluator);
 				IntraWrapper.LeftNode = CurrentRight;
 				IntraWrapper.RightNode = NewLeaf;
 
@@ -397,8 +495,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 			: RootNode;
 
 		FComposableCameraEvaluationTreeInnerNodeWrapper InnerWrapper;
-		InnerWrapper.Transition = InTransition;
-		InnerWrapper.TransitionLifetime = MakeShared<FComposableCameraEvaluationTransitionLifetime>(InTransition);
+		InnerWrapper.TransitionEvaluator = MoveTemp(InTransitionEvaluator);
 		InnerWrapper.LeftNode = SourceRoot;
 		InnerWrapper.RightNode = NewLeaf;
 
@@ -412,6 +509,19 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 	UComposableCameraInstance* NewCamera,
 	UComposableCameraTransitionBase* InTransition,
+	UComposableCameraDirector* SourceDirector,
+	bool bFreezeSourceCamera)
+{
+	OnActivateNewCameraWithReferenceSource(
+		NewCamera,
+		ComposableCameraEvaluationTreePrivate::WrapDirectTransitionForTree(InTransition, this),
+		SourceDirector,
+		bFreezeSourceCamera);
+}
+
+void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
+	UComposableCameraInstance* NewCamera,
+	TSharedPtr<FComposableCameraTransitionEvaluator> InTransitionEvaluator,
 	UComposableCameraDirector* SourceDirector,
 	bool bFreezeSourceCamera)
 {
@@ -433,7 +543,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 	// from its destruction callback must retain the final RunningCamera value.
 	RunningCamera = NewCamera;
 
-	if (!InTransition)
+	if (!InTransitionEvaluator)
 	{
 		// Camera cut. No blending needed. Just replace with the new leaf.
 		RootNode = NewLeaf;
@@ -465,8 +575,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 
 		// Build the inner node: reference leaf (source) ->transition ->new camera (target).
 		FComposableCameraEvaluationTreeInnerNodeWrapper InnerWrapper;
-		InnerWrapper.Transition = InTransition;
-		InnerWrapper.TransitionLifetime = MakeShared<FComposableCameraEvaluationTransitionLifetime>(InTransition);
+		InnerWrapper.TransitionEvaluator = MoveTemp(InTransitionEvaluator);
 		InnerWrapper.LeftNode = RefLeaf;
 		InnerWrapper.RightNode = NewLeaf;
 
@@ -481,6 +590,17 @@ void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 
 void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
 	UComposableCameraTransitionBase* InTransition,
+	UComposableCameraDirector* SourceDirector,
+	bool bFreezeSourceCamera)
+{
+	OnResumeCurrentTreeWithReferenceSource(
+		ComposableCameraEvaluationTreePrivate::WrapDirectTransitionForTree(InTransition, this),
+		SourceDirector,
+		bFreezeSourceCamera);
+}
+
+void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
+	TSharedPtr<FComposableCameraTransitionEvaluator> InTransitionEvaluator,
 	UComposableCameraDirector* SourceDirector,
 	bool bFreezeSourceCamera)
 {
@@ -501,7 +621,7 @@ void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
 	}
 	ComposableCameraEvaluationTreePrivate::BeginOperation();
 
-	if (!InTransition)
+	if (!InTransitionEvaluator)
 	{
 		// Cut path: no transition needed. Our current RootNode stays as
 		// the root. The resumed context keeps rendering its existing
@@ -550,8 +670,7 @@ void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
 	// keeps the resuming camera ticking with its accumulated per-node
 	// state. No "fresh instance snap" artifact on first post-pop tick.
 	FComposableCameraEvaluationTreeInnerNodeWrapper InnerWrapper;
-	InnerWrapper.Transition = InTransition;
-	InnerWrapper.TransitionLifetime = MakeShared<FComposableCameraEvaluationTransitionLifetime>(InTransition);
+	InnerWrapper.TransitionEvaluator = MoveTemp(InTransitionEvaluator);
 	InnerWrapper.LeftNode   = RefLeaf;
 	InnerWrapper.RightNode  = RootNode;   // preserved, NOT destroyed
 
@@ -583,7 +702,8 @@ void UComposableCameraEvaluationTree::PruneFinishedTransitions()
 	// root alive. A callback can also change a child without replacing the root,
 	// so both operation and root identity must still match before installation.
 	const TSharedPtr<FComposableCameraEvaluationTreeNode> RootToPrune = RootNode;
-	TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedRoot = CollapseFinishedTransitions(RootToPrune, PruneOperation);
+	TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedRoot =
+		CollapseFinishedTransitions(RootToPrune, PruneOperation, /*bCallerPinsOneExtraRef=*/true);
 	if (ComposableCameraEvaluationTreePrivate::OperationSerial == PruneOperation && RootNode == RootToPrune)
 	{
 		RootNode = MoveTemp(PrunedRoot);
@@ -591,19 +711,24 @@ void UComposableCameraEvaluationTree::PruneFinishedTransitions()
 }
 
 TSharedPtr<FComposableCameraEvaluationTreeNode> UComposableCameraEvaluationTree::CollapseFinishedTransitions(
-	TSharedPtr<FComposableCameraEvaluationTreeNode> Node, uint64 PruneOperation)
+	const TSharedPtr<FComposableCameraEvaluationTreeNode>& InNode,
+	uint64 PruneOperation,
+	bool bCallerPinsOneExtraRef)
 {
-	if (!Node || ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+	if (!InNode || ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
 	{
-		return Node;
+		return InNode;
 	}
 
-	if (Node->LastPrunedOperation == PruneOperation)
+	if (InNode->LastPrunedOperation == PruneOperation)
 	{
-		return Node->PrunedReplacement.Pin();
+		return InNode->PrunedReplacement.Pin();
 	}
 
-	TSharedPtr<FComposableCameraEvaluationTreeNode> Replacement = Node;
+	const int32 MaxExclusiveRefs = bCallerPinsOneExtraRef ? 2 : 1;
+	const bool bExclusivelyOwned = InNode.GetSharedReferenceCount() <= MaxExclusiveRefs;
+	TSharedPtr<FComposableCameraEvaluationTreeNode> Node = InNode;
+	TSharedPtr<FComposableCameraEvaluationTreeNode> Replacement;
 	// Reference leaves evaluate their captured roots directly, bypassing the
 	// source tree's Evaluate/cleanup pair. Traverse that captured topology,
 	// never the source Director's current root. Frozen cached poses stay intact;
@@ -611,65 +736,107 @@ TSharedPtr<FComposableCameraEvaluationTreeNode> UComposableCameraEvaluationTree:
 	if (Node->IsReferenceLeaf())
 	{
 		FComposableCameraEvaluationTreeReferenceLeafNodeWrapper& Reference = Node->AsReferenceLeaf();
+		const FComposableCameraEvaluationTreeNode* OriginalSnapshotPtr = Reference.SnapshotRoot.Get();
 		TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedSnapshot =
 			CollapseFinishedTransitions(Reference.SnapshotRoot, PruneOperation);
 		if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
 		{
 			return Node;
 		}
-		Reference.SnapshotRoot = MoveTemp(PrunedSnapshot);
+		if (PrunedSnapshot.Get() != OriginalSnapshotPtr)
+		{
+			if (bExclusivelyOwned)
+			{
+				Reference.SnapshotRoot = MoveTemp(PrunedSnapshot);
+			}
+			else
+			{
+				Replacement = ComposableCameraEvaluationTreePrivate::CloneTreeNodeForMutation(*Node);
+				Replacement->AsReferenceLeaf().SnapshotRoot = MoveTemp(PrunedSnapshot);
+			}
+		}
 	}
 	else if (Node->IsInner())
 	{
 		FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Node->AsInner();
-		// A canceled cleanup may already have released the source. Match the
-		// target-only Evaluate path and finish collapsing it on the next pass.
-		const bool bNeedsCollapse = !Inner.LeftNode || !Inner.Transition || Inner.Transition->IsFinished();
-		bool bSourceDestroyed = false;
-		if (!bNeedsCollapse)
+		const bool bFrozenWithPose = Inner.bFrozen && Inner.LastEvaluatedFrameCounter != MAX_uint64;
+		if (!bFrozenWithPose)
 		{
-			if (Inner.LeftNode->IsLeaf())
+			// A canceled cleanup may already have released the source. Match the
+			// target-only Evaluate path and finish collapsing it on the next pass.
+			const bool bTransitionDone = Inner.TransitionEvaluator
+				? (!Inner.bFrozen && Inner.TransitionEvaluator->IsFinished())
+				: (!Inner.Transition || (!Inner.bFrozen && Inner.Transition->IsFinished()));
+			const bool bNeedsCollapse = !Inner.LeftNode || bTransitionDone;
+			bool bSourceDestroyed = false;
+			if (!bNeedsCollapse)
 			{
-				bSourceDestroyed = !IsValid(Inner.LeftNode->AsLeaf().RunningCamera.Get());
-			}
-			else if (Inner.LeftNode->IsReferenceLeaf())
-			{
-				// Source Director lifetime is irrelevant; the captured root owns its leaves.
-				bSourceDestroyed = !Inner.LeftNode->AsReferenceLeaf().SnapshotRoot.IsValid();
-			}
-		}
-
-		if (bNeedsCollapse || bSourceDestroyed)
-		{
-			// Release only this source path. Other leaves retain shared camera lifetimes.
-			Inner.LeftNode.Reset();
-			if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
-			{
-				return Node;
-			}
-			Replacement = CollapseFinishedTransitions(Inner.RightNode, PruneOperation);
-		}
-		else
-		{
-			TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedLeft =
-				CollapseFinishedTransitions(Inner.LeftNode, PruneOperation);
-			if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
-			{
-				return Node;
-			}
-			Inner.LeftNode = MoveTemp(PrunedLeft);
-			if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
-			{
-				return Node;
+				if (Inner.LeftNode->IsLeaf())
+				{
+					bSourceDestroyed = !IsValid(Inner.LeftNode->AsLeaf().RunningCamera.Get());
+				}
+				else if (Inner.LeftNode->IsReferenceLeaf())
+				{
+					// Source Director lifetime is irrelevant; the captured root owns its leaves.
+					bSourceDestroyed = !Inner.LeftNode->AsReferenceLeaf().bFrozen
+						&& !Inner.LeftNode->AsReferenceLeaf().SnapshotRoot.IsValid();
+				}
 			}
 
-			TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedRight =
-				CollapseFinishedTransitions(Inner.RightNode, PruneOperation);
-			if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+			if (bNeedsCollapse || bSourceDestroyed)
 			{
-				return Node;
+				// Release only this source path when exclusively owned; shared DAG snapshots retain their edges.
+				if (bExclusivelyOwned)
+				{
+					Inner.LeftNode.Reset();
+				}
+				if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+				{
+					return Node;
+				}
+				TSharedPtr<FComposableCameraEvaluationTreeNode> CollapsedRight =
+					CollapseFinishedTransitions(Inner.RightNode, PruneOperation);
+				if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+				{
+					return Node;
+				}
+				Node->PrunedReplacement = CollapsedRight;
+				Node->LastPrunedOperation = PruneOperation;
+				return CollapsedRight;
 			}
-			Inner.RightNode = MoveTemp(PrunedRight);
+			else
+			{
+				const FComposableCameraEvaluationTreeNode* OriginalLeftPtr = Inner.LeftNode.Get();
+				const FComposableCameraEvaluationTreeNode* OriginalRightPtr = Inner.RightNode.Get();
+				TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedLeft =
+					CollapseFinishedTransitions(Inner.LeftNode, PruneOperation);
+				if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+				{
+					return Node;
+				}
+
+				TSharedPtr<FComposableCameraEvaluationTreeNode> PrunedRight =
+					CollapseFinishedTransitions(Inner.RightNode, PruneOperation);
+				if (ComposableCameraEvaluationTreePrivate::OperationSerial != PruneOperation)
+				{
+					return Node;
+				}
+
+				if (PrunedLeft.Get() != OriginalLeftPtr || PrunedRight.Get() != OriginalRightPtr)
+				{
+					if (bExclusivelyOwned)
+					{
+						Inner.LeftNode = MoveTemp(PrunedLeft);
+						Inner.RightNode = MoveTemp(PrunedRight);
+					}
+					else
+					{
+						Replacement = ComposableCameraEvaluationTreePrivate::CloneTreeNodeForMutation(*Node);
+						Replacement->AsInner().LeftNode = MoveTemp(PrunedLeft);
+						Replacement->AsInner().RightNode = MoveTemp(PrunedRight);
+					}
+				}
+			}
 		}
 	}
 
@@ -678,9 +845,10 @@ TSharedPtr<FComposableCameraEvaluationTreeNode> UComposableCameraEvaluationTree:
 	{
 		return Node;
 	}
-	Node->PrunedReplacement = Replacement;
+	const TSharedPtr<FComposableCameraEvaluationTreeNode>& FinalNode = Replacement ? Replacement : Node;
+	Node->PrunedReplacement = FinalNode;
 	Node->LastPrunedOperation = PruneOperation;
-	return Replacement;
+	return FinalNode;
 }
 
 TSharedPtr<FComposableCameraEvaluationTreeNode> UComposableCameraEvaluationTree::CloneFrozenSubtree(
@@ -693,7 +861,7 @@ TSharedPtr<FComposableCameraEvaluationTreeNode> UComposableCameraEvaluationTree:
 
 	TSharedPtr<FComposableCameraEvaluationTreeNode> Target = Node.IsUnique()
 		? Node
-		: MakeShared<FComposableCameraEvaluationTreeNode>(*Node);
+		: ComposableCameraEvaluationTreePrivate::CloneTreeNodeForMutation(*Node);
 
 	if (Target->IsLeaf())
 	{
@@ -706,6 +874,7 @@ TSharedPtr<FComposableCameraEvaluationTreeNode> UComposableCameraEvaluationTree:
 	else if (Target->IsInner())
 	{
 		FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Target->AsInner();
+		Inner.bFrozen = bFrozen;
 		Inner.LeftNode = CloneFrozenSubtree(Inner.LeftNode, bFrozen);
 		Inner.RightNode = CloneFrozenSubtree(Inner.RightNode, bFrozen);
 	}
@@ -851,18 +1020,28 @@ void UComposableCameraEvaluationTree::BuildNodeDebugSnapshot(
 	{
 		Entry.Kind = EComposableCameraTreeNodeKind::InnerTransition;
 		const auto& Inner = Node->AsInner();
-		if (Inner.Transition)
+		if (Inner.TransitionEvaluator)
+		{
+			Entry.DisplayLabel       = Inner.TransitionEvaluator->GetTransitionClassName();
+			Entry.TransitionProgress = Inner.TransitionEvaluator->GetPercentage();
+			Entry.TransitionTotal    = Inner.TransitionEvaluator->GetTransitionTime();
+			Entry.TransitionElapsed  = Entry.TransitionTotal - Inner.TransitionEvaluator->GetRemainingTime();
+
+			constexpr int32 CurveSamples = 24;
+			Entry.BlendCurveSamples.Reserve(CurveSamples + 1);
+			for (int32 i = 0; i <= CurveSamples; ++i)
+			{
+				const float NormalizedT = static_cast<float>(i) / static_cast<float>(CurveSamples);
+				Entry.BlendCurveSamples.Add(Inner.TransitionEvaluator->GetBlendWeightAt(NormalizedT));
+			}
+		}
+		else if (Inner.Transition)
 		{
 			Entry.DisplayLabel       = Inner.Transition->GetClass()->GetName();
 			Entry.TransitionProgress = Inner.Transition->GetPercentage();
 			Entry.TransitionTotal    = Inner.Transition->GetTransitionTime();
 			Entry.TransitionElapsed  = Entry.TransitionTotal - Inner.Transition->GetRemainingTime();
 
-			// Sample the timing curve so the panel can render a sparkline.
-			// 24 segments ->25 sample values. Enough for Ease-In-Out
-			// shoulders and Smoother curves to read distinctly while
-			// keeping the per-frame allocation trivial. Pure math call on
-			// the transition's authored UPROPERTYs only, no state reads.
 			constexpr int32 CurveSamples = 24;
 			Entry.BlendCurveSamples.Reserve(CurveSamples + 1);
 			for (int32 i = 0; i <= CurveSamples; ++i)
@@ -952,10 +1131,12 @@ void UComposableCameraEvaluationTree::DrawTransitionsNodeDebug(
 	if (Node->IsInner())
 	{
 		const FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Node->AsInner();
-		if (Inner.Transition)
+		if (Inner.TransitionEvaluator)
 		{
-			// Transition self-gates on its own CVar. We always invoke the
-			// virtual; the override returns immediately if its CVar is off.
+			Inner.TransitionEvaluator->DrawTransitionDebug(Draw, bViewerIsOutsideCamera);
+		}
+		else if (Inner.Transition)
+		{
 			Inner.Transition->DrawTransitionDebug(Draw, bViewerIsOutsideCamera);
 		}
 		DrawTransitionsNodeDebug(Inner.LeftNode,  Draw, bViewerIsOutsideCamera, VisitedNodes);
@@ -1031,7 +1212,14 @@ void UComposableCameraEvaluationTree::AddTreeReferencedObjects(
 	else if (Node->IsInner())
 	{
 		FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Node->AsInner();
-		Collector.AddReferencedObject(Inner.Transition);
+		if (Inner.TransitionEvaluator)
+		{
+			Inner.TransitionEvaluator->AddReferencedObjects(Collector);
+		}
+		if (Inner.Transition)
+		{
+			Collector.AddReferencedObject(Inner.Transition);
+		}
 		AddTreeReferencedObjects(Inner.LeftNode, Collector, VisitedNodes);
 		AddTreeReferencedObjects(Inner.RightNode, Collector, VisitedNodes);
 		WalkPose(Inner.CachedBlendedPose);

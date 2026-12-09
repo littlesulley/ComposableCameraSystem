@@ -2,7 +2,9 @@
 
 #include "Editors/ComposableCameraShotEditorHistory.h"
 
+#include "Core/ComposableCameraEvaluator.h"
 #include "Core/ComposableCameraInstance.h"
+#include "Core/ComposableCameraNodeEvaluator.h"
 #include "DataAssets/ComposableCameraShotAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "EdGraph/EdGraph.h"
@@ -100,7 +102,27 @@ bool FShotEditorHistory::IsHostAvailable(UObject* Host)
 		}
 		if (const auto* CameraInstance = Node->GetTypedOuter<UComposableCameraInstance>())
 		{
-			return IsValid(CameraInstance) && !CameraInstance->IsRetired() && CameraInstance->GetCameraNodes().Contains(Node);
+			if (!IsValid(CameraInstance) || CameraInstance->IsRetired())
+			{
+				return false;
+			}
+			if (CameraInstance->GetCameraNodes().Contains(Node))
+			{
+				return true;
+			}
+			const FComposableCameraEvaluator& Eval = CameraInstance->GetEvaluator();
+			const int32 NumSlots = Eval.GetNumCameraNodeSlots();
+			for (int32 SlotIdx = 0; SlotIdx < NumSlots; ++SlotIdx)
+			{
+				if (const FComposableCameraNodeEvaluator* NodeEval = Eval.GetCameraNodeEvaluator(SlotIdx))
+				{
+					if (NodeEval->GetEffectiveTemplateBase() == Node || NodeEval->GetMutableUObjectNode() == Node)
+					{
+						return true;
+					}
+				}
+			}
+			return false;
 		}
 		return false;
 	}

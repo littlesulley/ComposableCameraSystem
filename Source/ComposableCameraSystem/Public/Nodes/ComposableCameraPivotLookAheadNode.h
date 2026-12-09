@@ -24,6 +24,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraPivotLookAheadNode
 
 public:
 	UComposableCameraPivotLookAheadNode() { PaletteCategory = TEXT("Pivot"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

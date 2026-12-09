@@ -41,14 +41,66 @@ void UComposableCameraCameraNodeBase::CacheBlueprintDispatchFlags()
 	const UClass* NodeClass = GetClass();
 	if (!NodeClass || NodeClass->HasAnyClassFlags(CLASS_Native))
 	{
+		bHasBlueprintInitOverride = false;
 		bHasBlueprintFirstTickOverride = false;
 		bHasBlueprintTickOverride = false;
 		return;
 	}
+	static const FName NAME_OnInitialize(TEXT("OnInitialize"));
 	static const FName NAME_OnFirstTickNode(TEXT("OnFirstTickNode"));
 	static const FName NAME_OnTickNode(TEXT("OnTickNode"));
+	bHasBlueprintInitOverride = HasBlueprintImplementedFunction(NodeClass, NAME_OnInitialize);
 	bHasBlueprintFirstTickOverride = HasBlueprintImplementedFunction(NodeClass, NAME_OnFirstTickNode);
 	bHasBlueprintTickOverride = HasBlueprintImplementedFunction(NodeClass, NAME_OnTickNode);
+}
+
+FComposableCameraNodeEvaluatorSizeInfo UComposableCameraCameraNodeBase::GetNodeEvaluatorSizeInfo() const
+{
+	return FComposableCameraNodeEvaluatorSizeInfo::For<FLegacyUObjectCameraNodeEvaluator>();
+}
+
+FComposableCameraNodeEvaluator* UComposableCameraCameraNodeBase::BuildNodeEvaluator(
+	FComposableCameraNodeEvaluatorBuilder& Builder) const
+{
+	return Builder.Build<FLegacyUObjectCameraNodeEvaluator>(
+		this,
+		this,
+		Builder.SubobjectOuter,
+		Builder.bWrapExistingInstanceInPlace);
+}
+
+FComposableCameraNodeEvaluator* UComposableCameraCameraNodeBase::EnsureStandaloneNodeEvaluator()
+{
+	if (!HasNativeNodeEvaluator())
+	{
+		return nullptr;
+	}
+	if (!StandaloneEvaluatorStorage)
+	{
+		StandaloneEvaluatorStorage = MakeUnique<FComposableCameraNodeEvaluatorStorage>();
+	}
+	if (!StandaloneNodeEvaluator)
+	{
+		const FComposableCameraNodeEvaluatorSizeInfo SizeInfo = GetNodeEvaluatorSizeInfo();
+		StandaloneEvaluatorStorage->ReserveSingleSlab(SizeInfo.Size, SizeInfo.Alignment, 1);
+		FComposableCameraNodeEvaluatorBuilder Builder(
+			*StandaloneEvaluatorStorage,
+			OwningEvaluator,
+			GetOuter(),
+			RuntimeNodeIndex,
+			/*bInWrapExisting=*/true);
+		StandaloneNodeEvaluator = BuildNodeEvaluator(Builder);
+		if (StandaloneNodeEvaluator)
+		{
+			StandaloneNodeEvaluator->AssignIdentity(this, OwningEvaluator, RuntimeNodeIndex, RuntimeDataBlock);
+			StandaloneNodeEvaluator->Initialize();
+		}
+	}
+	else
+	{
+		StandaloneNodeEvaluator->AssignIdentity(this, OwningEvaluator, RuntimeNodeIndex, RuntimeDataBlock);
+	}
+	return StandaloneNodeEvaluator;
 }
 
 UWorld* UComposableCameraCameraNodeBase::GetWorld() const
@@ -108,6 +160,17 @@ void UComposableCameraCameraNodeBase::InitializeForEvaluator(
 	// Reset so OnFirstTickNode fires again on the first tick of this activation.
 	bHasHadFirstTick = false;
 
+	if (HasNativeNodeEvaluator())
+	{
+		StandaloneNodeEvaluator = nullptr;
+		if (StandaloneEvaluatorStorage)
+		{
+			StandaloneEvaluatorStorage->DestroyObjects(/*bFreeMemory=*/false);
+		}
+		EnsureStandaloneNodeEvaluator();
+		return;
+	}
+
 	OnInitialize();
 }
 
@@ -115,6 +178,30 @@ DECLARE_CYCLE_STAT(TEXT("Node TickNode"),            STAT_CCS_Node_TickNode,    
 
 void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
+	const bool bHasLegacyUObjectOverrides =
+		!ModifierOverrideFieldOffsets.IsEmpty()
+		|| !InPlaceModifierPinOverrides.IsEmpty()
+#if WITH_EDITOR
+		|| HasAnyLiveEditOverrides()
+#endif
+		;
+	if (HasNativeNodeEvaluator() && !bHasLegacyUObjectOverrides)
+	{
+		if (FComposableCameraNodeEvaluator* NativeEval = EnsureStandaloneNodeEvaluator())
+		{
+			// Re-bind pins against `this` + `RuntimeDataBlock` so direct unit-test field mutations
+			// (`Node->FieldOfView = 75.f; Node->TickNode(...)`) take effect immediately.
+			NativeEval->BindPins();
+			NativeEval->Tick(DeltaTime, CurrentCameraPose, OutCameraPose);
+#if !UE_BUILD_SHIPPING
+			DebugPoseBeforeTick = NativeEval->DebugPoseBeforeTick;
+			DebugPoseAfterTick = NativeEval->DebugPoseAfterTick;
+			bDebugWasTickedThisFrame = NativeEval->bDebugWasTickedThisFrame;
+#endif
+			return;
+		}
+	}
+
 	SCOPE_CYCLE_COUNTER(STAT_CCS_Node_TickNode);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_Node_TickNode);
 #if CPUPROFILERTRACE_ENABLED
@@ -259,12 +346,26 @@ void UComposableCameraCameraNodeBase::SetLensViewConfig(const FComposableCameraL
 
 void UComposableCameraCameraNodeBase::OnPreTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	// Intentionally empty. Override in C++ subclasses if pre-tick behavior is needed.
+	if (HasNativeNodeEvaluator())
+	{
+		if (FComposableCameraNodeEvaluator* NativeEval = EnsureStandaloneNodeEvaluator())
+		{
+			NativeEval->BindPins();
+			NativeEval->PreTick(DeltaTime, CurrentCameraPose, OutCameraPose);
+		}
+	}
 }
 
 void UComposableCameraCameraNodeBase::OnPostTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	// Intentionally empty. Override in C++ subclasses if post-tick behavior is needed.
+	if (HasNativeNodeEvaluator())
+	{
+		if (FComposableCameraNodeEvaluator* NativeEval = EnsureStandaloneNodeEvaluator())
+		{
+			NativeEval->BindPins();
+			NativeEval->PostTick(DeltaTime, CurrentCameraPose, OutCameraPose);
+		}
+	}
 }
 
 // --- Pin Gathering -----------------------------------------------------

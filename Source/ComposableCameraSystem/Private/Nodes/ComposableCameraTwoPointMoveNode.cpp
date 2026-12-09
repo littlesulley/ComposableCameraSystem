@@ -16,7 +16,7 @@ void UComposableCameraTwoPointMoveNode::OnTickNode_Implementation(
 	const FComposableCameraPose& CurrentCameraPose,
 	FComposableCameraPose& OutCameraPose)
 {
-	ElapsedTime += DeltaTime;
+	ElapsedTime = FMath::Max(0.f, ElapsedTime + (FMath::IsFinite(DeltaTime) ? DeltaTime : 0.f));
 
 	const float NormalizedTime = Duration > SMALL_NUMBER
 		? FMath::Clamp(ElapsedTime / Duration, 0.f, 1.f)
@@ -94,3 +94,52 @@ void UComposableCameraTwoPointMoveNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 }
+
+namespace
+{
+	class FTwoPointMoveNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraTwoPointMoveNode>
+	{
+		TComposableCameraNodeInput<FTransform> SourceTransformIn;
+		TComposableCameraNodeInput<FTransform> TargetTransformIn;
+		TComposableCameraNodeObjectInput<UCurveFloat> CurveIn;
+		TComposableCameraNodeInput<float> DurationIn;
+		float ElapsedTime = 0.f;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("SourceTransform"), SourceTransformIn, T->SourceTransform);
+			Binder.BindInput(TEXT("TargetTransform"), TargetTransformIn, T->TargetTransform);
+			Binder.BindObjectInput(TEXT("Curve"), CurveIn, T->Curve.Get());
+			Binder.BindInput(TEXT("Duration"), DurationIn, T->Duration);
+		}
+
+		virtual void OnInitialize() override
+		{
+			ElapsedTime = 0.f;
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			ElapsedTime = FMath::Max(0.f, ElapsedTime + (FMath::IsFinite(DeltaTime) ? DeltaTime : 0.f));
+
+			const float DurationVal = DurationIn.Get(DB);
+			const float NormalizedTime = DurationVal > SMALL_NUMBER
+				? FMath::Clamp(ElapsedTime / DurationVal, 0.f, 1.f)
+				: 1.f;
+			UCurveFloat* Curve = CurveIn.Get(DB);
+			const float Alpha = IsValid(Curve)
+				? FMath::Clamp(Curve->GetFloatValue(NormalizedTime), 0.f, 1.f)
+				: NormalizedTime;
+
+			const FTransform Src = SourceTransformIn.Get(DB);
+			const FTransform Dst = TargetTransformIn.Get(DB);
+			OutCameraPose.Position = FMath::Lerp(Src.GetLocation(), Dst.GetLocation(), Alpha);
+			OutCameraPose.Rotation = FQuat::Slerp(Src.GetRotation(), Dst.GetRotation(), Alpha).Rotator();
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraTwoPointMoveNode, FTwoPointMoveNodeEvaluator)

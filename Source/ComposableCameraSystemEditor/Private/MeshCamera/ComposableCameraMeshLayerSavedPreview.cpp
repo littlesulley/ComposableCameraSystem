@@ -84,4 +84,77 @@ namespace UE::ComposableCamera::MeshEditor
 		}
 		Out = MoveTemp(Loaded); return true;
 	}
+
+	namespace
+	{
+		bool IsRenderableProjectedTriangle(TConstArrayView<FVector3f> Vertices, TConstArrayView<int32> Indices, int32 TriangleIndex)
+		{
+			const int32 Offset = TriangleIndex * 3;
+			if (!Indices.IsValidIndex(Offset + 2)) { return false; }
+			const int32 I0 = Indices[Offset], I1 = Indices[Offset + 1], I2 = Indices[Offset + 2];
+			if (!Vertices.IsValidIndex(I0) || !Vertices.IsValidIndex(I1) || !Vertices.IsValidIndex(I2)) { return false; }
+			const FVector A(Vertices[I0]), B(Vertices[I1]), C(Vertices[I2]);
+			const double ProjectedArea = FMath::Abs((B.X - A.X) * (C.Y - A.Y) - (B.Y - A.Y) * (C.X - A.X)) * 0.5;
+			if (ProjectedArea <= UE_DOUBLE_SMALL_NUMBER) { return false; }
+			const FVector Normal = FVector::CrossProduct(B - A, C - A).GetSafeNormal();
+			return !Normal.IsNearlyZero() && FMath::Abs(Normal.Z) > UE_DOUBLE_KINDA_SMALL_NUMBER;
+		}
+	}
+
+	bool HasVisualizationPatches(const FResolvedSurfaceVisualization& Visualization)
+	{
+		for (const auto& Cell : Visualization.Cells)
+		{
+			if (!Cell.Patches.IsEmpty()) { return true; }
+		}
+		return false;
+	}
+
+	bool HasRenderableAuthoringCoverage(const FComposableCameraMeshSurfaceAuthoringData& Data,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers)
+	{
+		if (Layers.IsEmpty() || Data.Vertices.IsEmpty() || Data.Indices.Num() < 3 || Data.TriangleLayerIds.IsEmpty())
+		{
+			return false;
+		}
+		TArray<FGuid, TInlineAllocator<16>> EnabledLayerIds;
+		for (const auto& Layer : Layers)
+		{
+			if (Layer.bEnabled && Layer.LayerId.IsValid()) { EnabledLayerIds.Add(Layer.LayerId); }
+		}
+		if (EnabledLayerIds.IsEmpty()) { return false; }
+		const int32 TriangleCount = FMath::Min(Data.Indices.Num() / 3, Data.TriangleLayerIds.Num());
+		for (int32 TriangleIndex = 0; TriangleIndex < TriangleCount; ++TriangleIndex)
+		{
+			if (EnabledLayerIds.Contains(Data.TriangleLayerIds[TriangleIndex])
+				&& IsRenderableProjectedTriangle(Data.Vertices, Data.Indices, TriangleIndex))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool HasRenderableRuntimeCoverage(const FComposableCameraMeshSurfaceRuntimeData& Data,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers)
+	{
+		if (Layers.IsEmpty() || Data.Vertices.IsEmpty() || Data.Indices.Num() < 3 || Data.TriangleLayerIndices.IsEmpty())
+		{
+			return false;
+		}
+		bool bAnyEnabled = false;
+		for (const auto& Layer : Layers) { if (Layer.bEnabled) { bAnyEnabled = true; break; } }
+		if (!bAnyEnabled) { return false; }
+		const int32 TriangleCount = FMath::Min(Data.Indices.Num() / 3, Data.TriangleLayerIndices.Num());
+		for (int32 TriangleIndex = 0; TriangleIndex < TriangleCount; ++TriangleIndex)
+		{
+			const int32 LayerIndex = Data.TriangleLayerIndices[TriangleIndex];
+			if (Layers.IsValidIndex(LayerIndex) && Layers[LayerIndex].bEnabled
+				&& IsRenderableProjectedTriangle(Data.Vertices, Data.Indices, TriangleIndex))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 }

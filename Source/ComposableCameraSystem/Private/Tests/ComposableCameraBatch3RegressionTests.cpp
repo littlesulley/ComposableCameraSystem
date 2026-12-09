@@ -390,14 +390,22 @@ bool FComposableCameraBatch3CoreUpgradesTest::RunTest(const FString& Parameters)
 			FMath::IsNearlyEqual(PostTickImpulse, 12.5f, 1e-3f));
 		UTEST_TRUE("Modifier applied 55 deg FOV", FMath::IsNearlyEqual(TickPose.FieldOfView, 55.0, 1e-2));
 
-		// Mutate reordered ComputeNodes[0] (which is Comp1: BeginPlaySetRotationNode!) and call ResetState()!
-		UComposableCameraBeginPlaySetRotationNode* RuntimeSetRot = Cast<UComposableCameraBeginPlaySetRotationNode>(Eval.ComputeNodes[0]);
-		UTEST_NOT_NULL("Reordered ComputeNodes[0] is BeginPlaySetRotationNode (template index 1)", RuntimeSetRot);
-		RuntimeSetRot->Rotation = FRotator(0.0, -10.0, 0.0);
+		// Verify reordered ComputeNodeEvaluators[0] maps to ComputeNodeTemplates[1] (Comp1: BeginPlaySetRotationNode, Yaw=77) with zero UObject clone!
+		FComposableCameraNodeEvaluator* RuntimeSetRotEval = Eval.GetComputeNodeEvaluator(0);
+		UTEST_NOT_NULL("Reordered ComputeNodeEvaluators[0] exists in Arena", RuntimeSetRotEval);
+		UTEST_NULL("Reordered ComputeNodes[0] allocates zero DuplicateObject UObject clone", Eval.ComputeNodes[0].Get());
+		UTEST_EQUAL("Reordered ComputeNodeEvaluators[0] binds ComputeNodeTemplates[1] (Comp1)",
+			RuntimeSetRotEval->GetTemplateNode(), static_cast<const UComposableCameraCameraNodeBase*>(Comp1));
+
+		Eval.BeginPlayEvaluator();
+		UTEST_TRUE("BeginPlayEvaluator applied Comp1 initial rotation (Yaw=77)",
+			FMath::IsNearlyEqual(Eval.CameraPose.Rotation.Yaw, 77.0, 1e-2));
+		Eval.CameraPose.Rotation = FRotator(0.0, -10.0, 0.0);
 
 		Eval.ResetState(FTransform::Identity);
-		UTEST_TRUE("ResetState restored reordered ComputeNodes[0] from ComputeNodeTemplates[1] (Yaw=77)",
-			FMath::IsNearlyEqual(RuntimeSetRot->Rotation.Yaw, 77.0, 1e-2));
+		Eval.BeginPlayEvaluator();
+		UTEST_TRUE("ResetState + BeginPlayEvaluator restored reordered ComputeNodeEvaluators[0] from ComputeNodeTemplates[1] (Yaw=77)",
+			FMath::IsNearlyEqual(Eval.CameraPose.Rotation.Yaw, 77.0, 1e-2));
 
 		Eval.InvalidateTickCache();
 		const FComposableCameraPose PostResetPose = Eval.TickEvaluator(0.016f);
@@ -720,19 +728,29 @@ bool FComposableCameraBatch3CameraFeelAndCutsceneTest::RunTest(const FString& Pa
 		LookAhead->VerticalVelocityScale = 0.0f; // default jump Z filter
 		Asset->NodeTemplates.Add(LookAhead);
 		Asset->ExecutionOrder.Add(0);
+
+		FComposableCameraExposedParameter PivotParam;
+		PivotParam.ParameterName = TEXT("PivotIn");
+		PivotParam.PinType = EComposableCameraPinType::Vector3D;
+		PivotParam.TargetNodeIndex = 0;
+		PivotParam.TargetPinName = TEXT("PivotPosition");
+		Asset->ExposedParameters.Add(PivotParam);
 		Asset->Build(false);
 
-		FComposableCameraEvaluator Eval;
-		Eval.BuildFromTypeAsset(Asset.Get(), FComposableCameraParameterBlock());
-		UComposableCameraPivotLookAheadNode* LiveLookAhead = Cast<UComposableCameraPivotLookAheadNode>(Eval.CameraNodes[0]);
-		UTEST_NOT_NULL("Live PivotLookAheadNode instantiated", LiveLookAhead);
+		FComposableCameraParameterBlock Params;
+		Params.SetVector(TEXT("PivotIn"), FVector::ZeroVector);
 
-		LiveLookAhead->PivotPosition = FVector::ZeroVector;
+		FComposableCameraEvaluator Eval;
+		Eval.BuildFromTypeAsset(Asset.Get(), Params);
+		UTEST_NOT_NULL("Native PivotLookAheadNode evaluator built in Arena", Eval.GetCameraNodeEvaluator(0));
+		UTEST_NULL("Zero DuplicateObject UObject clone for PivotLookAheadNode", Eval.CameraNodes[0].Get());
+
 		(void)Eval.TickEvaluator(0.1f);
 
 		// Move pivot by (+200, 0, +500) over dt=0.1s -> raw velocity = (2000, 0, 5000) cm/s!
 		// VerticalVelocityScale=0 strips Z=5000, MaxLookAheadDistance=50 clamps +2000*1s to +50 along X!
-		LiveLookAhead->PivotPosition = FVector(200.0, 0.0, 500.0);
+		Params.SetVector(TEXT("PivotIn"), FVector(200.0, 0.0, 500.0));
+		Asset->ApplyParameterInputs(*Eval.OwnedRuntimeDataBlock, Params);
 		Eval.InvalidateTickCache();
 		(void)Eval.TickEvaluator(0.1f);
 
@@ -756,20 +774,37 @@ bool FComposableCameraBatch3CameraFeelAndCutsceneTest::RunTest(const FString& Pa
 		Damp->LandingCatchupDuration = 0.25f;
 		Asset->NodeTemplates.Add(Damp);
 		Asset->ExecutionOrder.Add(0);
+
+		FComposableCameraExposedParameter PivotParam;
+		PivotParam.ParameterName = TEXT("PivotIn");
+		PivotParam.PinType = EComposableCameraPinType::Vector3D;
+		PivotParam.TargetNodeIndex = 0;
+		PivotParam.TargetPinName = TEXT("PivotPosition");
+		Asset->ExposedParameters.Add(PivotParam);
+
+		FComposableCameraExposedParameter GroundedParam;
+		GroundedParam.ParameterName = TEXT("GroundedIn");
+		GroundedParam.PinType = EComposableCameraPinType::Bool;
+		GroundedParam.TargetNodeIndex = 0;
+		GroundedParam.TargetPinName = TEXT("bGrounded");
+		Asset->ExposedParameters.Add(GroundedParam);
 		Asset->Build(false);
 
-		FComposableCameraEvaluator Eval;
-		Eval.BuildFromTypeAsset(Asset.Get(), FComposableCameraParameterBlock());
-		UComposableCameraPivotDampingNode* LiveDamp = Cast<UComposableCameraPivotDampingNode>(Eval.CameraNodes[0]);
-		UTEST_NOT_NULL("Live PivotDampingNode instantiated", LiveDamp);
+		FComposableCameraParameterBlock Params;
+		Params.SetVector(TEXT("PivotIn"), FVector::ZeroVector);
+		Params.SetBool(TEXT("GroundedIn"), true);
 
-		LiveDamp->PivotPosition = FVector::ZeroVector;
-		LiveDamp->bGrounded = true;
+		FComposableCameraEvaluator Eval;
+		Eval.BuildFromTypeAsset(Asset.Get(), Params);
+		UTEST_NOT_NULL("Native PivotDampingNode evaluator built in Arena", Eval.GetCameraNodeEvaluator(0));
+		UTEST_NULL("Zero DuplicateObject UObject clone for PivotDampingNode", Eval.CameraNodes[0].Get());
+
 		(void)Eval.TickEvaluator(0.05f);
 
 		// Jump to Z=100 while airborne (!bGrounded): 1.0s 99%-settle SimpleExpDamp moves Z by 1 - exp(ln(0.01)*0.05/1.0) ~= 20.57 cm (vs 100 cm unclamped).
-		LiveDamp->PivotPosition = FVector(0.0, 0.0, 100.0);
-		LiveDamp->bGrounded = false;
+		Params.SetVector(TEXT("PivotIn"), FVector(0.0, 0.0, 100.0));
+		Params.SetBool(TEXT("GroundedIn"), false);
+		Asset->ApplyParameterInputs(*Eval.OwnedRuntimeDataBlock, Params);
 		Eval.InvalidateTickCache();
 		(void)Eval.TickEvaluator(0.05f);
 		const int32* OutOffset = Eval.OwnedRuntimeDataBlock->OutputPinOffsets.Find({ 0, TEXT("PivotPosition") });
@@ -779,7 +814,8 @@ bool FComposableCameraBatch3CameraFeelAndCutsceneTest::RunTest(const FString& Pa
 			FMath::IsNearlyEqual(AirborneZ, 20.567, 0.25));
 
 		// Land on elevated platform at Z=100 (bGrounded false -> true): 0.05s 99%-settle catch-up converges to ~99.2 cm!
-		LiveDamp->bGrounded = true;
+		Params.SetBool(TEXT("GroundedIn"), true);
+		Asset->ApplyParameterInputs(*Eval.OwnedRuntimeDataBlock, Params);
 		Eval.InvalidateTickCache();
 		(void)Eval.TickEvaluator(0.05f);
 		const double LandedZ = Eval.OwnedRuntimeDataBlock->ReadValue<FVector>(*OutOffset).Z;

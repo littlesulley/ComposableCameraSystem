@@ -134,7 +134,8 @@ void FComposableCameraTrace::TraceEvaluation(UWorld* World, const FComposableCam
 		UE::Trace::ToggleChannel(TEXT("ComposableCameraSystemChannel"), true);
 	}
 
-	TArray<uint8> SerializedPrimitives;
+	static thread_local TArray<uint8> SerializedPrimitives;
+	SerializedPrimitives.Reset();
 	if (!SerializeComposableCameraDebugPrimitives(Frame.Primitives, SerializedPrimitives))
 	{
 		SerializedPrimitives.Reset();

@@ -33,6 +33,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraCollisionPushNode
 
 public:
 	UComposableCameraCollisionPushNode() { PaletteCategory = TEXT("Collision & Occlusion"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual bool WantsPreTick() const override { return true; }

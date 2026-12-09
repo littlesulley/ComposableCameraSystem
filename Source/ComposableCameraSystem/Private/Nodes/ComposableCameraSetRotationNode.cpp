@@ -16,8 +16,9 @@ namespace
 		return (WorldYawQuat * BaseQuat * LocalPitchRollQuat).GetNormalized().Rotator();
 	}
 
-	bool TryResolveSetRotation(
-		const UComposableCameraCameraNodeBase* Node,
+	bool TryResolveSetRotationContext(
+		const AComposableCameraPlayerCameraManager* PCM,
+		const UObject* ContextOwner,
 		EComposableCameraSetRotationSource RotationSource,
 		EComposableCameraActorInputSource RotationActorSource,
 		AActor* RotationActor,
@@ -38,8 +39,8 @@ namespace
 				AActor* EffectiveRotationActor = ComposableCameraSystem::ResolveActorInput(
 					RotationActorSource,
 					RotationActor,
-					Node ? Node->GetOwningPlayerCameraManager() : nullptr,
-					Node);
+					PCM,
+					ContextOwner);
 				if (IsValid(EffectiveRotationActor))
 				{
 					OutRotation = UKismetMathLibrary::MakeRotFromX(EffectiveRotationActor->GetActorForwardVector());
@@ -59,13 +60,13 @@ namespace
 				AActor* EffectiveFirstActor = ComposableCameraSystem::ResolveActorInput(
 					FirstActorSource,
 					FirstActor,
-					Node ? Node->GetOwningPlayerCameraManager() : nullptr,
-					Node);
+					PCM,
+					ContextOwner);
 				AActor* EffectiveSecondActor = ComposableCameraSystem::ResolveActorInput(
 					SecondActorSource,
 					SecondActor,
-					Node ? Node->GetOwningPlayerCameraManager() : nullptr,
-					Node);
+					PCM,
+					ContextOwner);
 				if (!IsValid(EffectiveFirstActor) || !IsValid(EffectiveSecondActor))
 				{
 					if (bShouldLogWarning)
@@ -115,6 +116,38 @@ namespace
 
 		OutRotation = ApplySetRotationOffset(OutRotation, RotationOffset);
 		return true;
+	}
+
+	bool TryResolveSetRotation(
+		const UComposableCameraCameraNodeBase* Node,
+		EComposableCameraSetRotationSource RotationSource,
+		EComposableCameraActorInputSource RotationActorSource,
+		AActor* RotationActor,
+		EComposableCameraActorInputSource FirstActorSource,
+		AActor* FirstActor,
+		EComposableCameraActorInputSource SecondActorSource,
+		AActor* SecondActor,
+		const FVector& RotationVector,
+		const FRotator& Rotation,
+		const FRotator& RotationOffset,
+		FRotator& OutRotation,
+		bool bShouldLogWarning = true)
+	{
+		return TryResolveSetRotationContext(
+			Node ? Node->GetOwningPlayerCameraManager() : nullptr,
+			Node,
+			RotationSource,
+			RotationActorSource,
+			RotationActor,
+			FirstActorSource,
+			FirstActor,
+			SecondActorSource,
+			SecondActor,
+			RotationVector,
+			Rotation,
+			RotationOffset,
+			OutRotation,
+			bShouldLogWarning);
 	}
 
 	void DeclareSetRotationPins(
@@ -310,6 +343,11 @@ void UComposableCameraSetRotationNode::GetPinDeclarations_Implementation(
 
 void UComposableCameraBeginPlaySetRotationNode::ExecuteBeginPlay()
 {
+	if (HasNativeNodeEvaluator())
+	{
+		Super::ExecuteBeginPlay();
+		return;
+	}
 	ResolveAllInputPins();
 
 	FRotator TargetRotation;
@@ -357,3 +395,108 @@ void UComposableCameraBeginPlaySetRotationNode::GetPinDeclarations_Implementatio
 		Rotation,
 		RotationOffset);
 }
+
+namespace
+{
+	template <typename SetRotNodeClass>
+	class TSetRotationNodeEvaluatorBase : public TComposableCameraNodeEvaluator<SetRotNodeClass>
+	{
+	protected:
+		TComposableCameraNodeEnumInput<EComposableCameraSetRotationSource> RotationSourceIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> RotationActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> RotationActorIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> FirstActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> FirstActorIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> SecondActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> SecondActorIn;
+		TComposableCameraNodeInput<FVector> RotationVectorIn;
+		TComposableCameraNodeInput<FRotator> RotationIn;
+		TComposableCameraNodeInput<FRotator> RotationOffsetIn;
+		bool bHasWarnedInvalidSource = false;
+
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const SetRotNodeClass* T = this->GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("RotationSource"), RotationSourceIn, T->RotationSource);
+			Binder.BindEnumInput(TEXT("RotationActorSource"), RotationActorSourceIn, T->RotationActorSource);
+			Binder.BindActorInput(TEXT("RotationActor"), RotationActorIn, T->RotationActor.Get());
+			Binder.BindEnumInput(TEXT("FirstActorSource"), FirstActorSourceIn, T->FirstActorSource);
+			Binder.BindActorInput(TEXT("FirstActor"), FirstActorIn, T->FirstActor.Get());
+			Binder.BindEnumInput(TEXT("SecondActorSource"), SecondActorSourceIn, T->SecondActorSource);
+			Binder.BindActorInput(TEXT("SecondActor"), SecondActorIn, T->SecondActor.Get());
+			Binder.BindInput(TEXT("RotationVector"), RotationVectorIn, T->RotationVector);
+			Binder.BindInput(TEXT("Rotation"), RotationIn, T->Rotation);
+			Binder.BindInput(TEXT("RotationOffset"), RotationOffsetIn, T->RotationOffset);
+		}
+
+		virtual void OnInitialize() override
+		{
+			bHasWarnedInvalidSource = false;
+		}
+
+		bool ResolveTargetRotation(FRotator& OutRotation, bool bShouldLogWarning) const
+		{
+			FComposableCameraRuntimeDataBlock* DB = this->GetDataBlock();
+			return TryResolveSetRotationContext(
+				this->GetOwningPlayerCameraManager(),
+				this->GetEvaluationContextOwner(),
+				RotationSourceIn.Get(DB),
+				RotationActorSourceIn.Get(DB),
+				RotationActorIn.Get(DB),
+				FirstActorSourceIn.Get(DB),
+				FirstActorIn.Get(DB),
+				SecondActorSourceIn.Get(DB),
+				SecondActorIn.Get(DB),
+				RotationVectorIn.Get(DB),
+				RotationIn.Get(DB),
+				RotationOffsetIn.Get(DB),
+				OutRotation,
+				bShouldLogWarning);
+		}
+	};
+
+	class FSetRotationNodeEvaluator : public TSetRotationNodeEvaluatorBase<UComposableCameraSetRotationNode>
+	{
+	protected:
+		virtual void OnTick(float, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FRotator TargetRotation;
+			if (ResolveTargetRotation(TargetRotation, !bHasWarnedInvalidSource))
+			{
+				bHasWarnedInvalidSource = false;
+				OutCameraPose.Rotation = TargetRotation;
+			}
+			else
+			{
+				bHasWarnedInvalidSource = true;
+			}
+		}
+	};
+
+	class FBeginPlaySetRotationNodeEvaluator : public TSetRotationNodeEvaluatorBase<UComposableCameraBeginPlaySetRotationNode>
+	{
+	protected:
+		virtual void OnExecuteBeginPlay() override
+		{
+			FRotator TargetRotation;
+			if (!ResolveTargetRotation(TargetRotation, /*bShouldLogWarning=*/true))
+			{
+				return;
+			}
+			if (!SetEvaluatedInitialRotation(TargetRotation))
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("SetRotation: BeginPlay node has no owning camera or evaluator; cannot set initial rotation."));
+				return;
+			}
+			const UObject* OwnerContext = GetEvaluationContextOwner();
+			UE_LOG(LogComposableCameraSystem, Verbose,
+				TEXT("SetRotation: BeginPlay wrote initial rotation %s on %s."),
+				*TargetRotation.ToCompactString(),
+				OwnerContext ? *OwnerContext->GetName() : TEXT("(evaluator)"));
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraSetRotationNode, FSetRotationNodeEvaluator)
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraBeginPlaySetRotationNode, FBeginPlaySetRotationNodeEvaluator)

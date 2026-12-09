@@ -136,6 +136,19 @@ namespace
 		const int32 PIEInstanceID = UE::GetPlayInEditorID();
 		if (GIsEditor && PIEInstanceID != INDEX_NONE && !Soft.IsNull())
 		{
+			// Fast path: if Soft already points at a loaded actor inside the active PIE world,
+			// return it directly without allocating an FString inside ToSoftObjectPath().
+			if (AActor* AlreadyLoaded = Soft.Get())
+			{
+				const UWorld* ActorWorld = AlreadyLoaded->GetWorld();
+				const UPackage* Pkg = AlreadyLoaded->GetOutermost();
+				if (ActorWorld && ActorWorld->WorldType == EWorldType::PIE
+					&& (!Pkg || Pkg->GetPIEInstanceID() == PIEInstanceID || Pkg->GetPIEInstanceID() == INDEX_NONE))
+				{
+					return AlreadyLoaded;
+				}
+			}
+
 			FSoftObjectPath FixedPath = Soft.ToSoftObjectPath();
 			if (FixedPath.FixupForPIE(PIEInstanceID))
 			{
@@ -143,12 +156,6 @@ namespace
 				{
 					return PIEActor;
 				}
-				// Path rewrite succeeded but the rewritten object isn't
-				// loaded. Fall through to direct Get + walk fallback. Don't
-				// LoadSynchronous: hot-path resolve, and a missing PIE-
-				// duplicated actor at this point is almost certainly a
-				// streaming-level / Spawnable timing issue that the walk
-				// fallback handles by name.
 			}
 		}
 #endif
@@ -159,6 +166,11 @@ namespace
 		}
 		return RemapToPIECounterpartIfNeeded(Direct);
 	}
+}
+
+AActor* FComposableCameraTargetInfo::ResolveActor() const
+{
+	return ResolvePIEAwareActor(Actor);
 }
 
 bool FComposableCameraTargetInfo::ResolveWorldPoint(FVector& OutPoint, bool* OutUsedBone) const

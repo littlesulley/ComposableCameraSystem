@@ -344,20 +344,46 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 				}
 
 				// Attach refresh callback for subobject property changes.
-				// Capture IPropertyUtilities weak (DetailBuilder is local; the
-				// utilities object is owned by the SDetailsView and outlives
-				// the layout). See the matching note above on the compound-
-				// pin class-picker site for the dangling-capture rationale.
 				if (TSharedPtr<IPropertyHandle> SubHandle = SubRow->GetPropertyHandle())
 				{
+					const TWeakObjectPtr<UComposableCameraNodeGraphNode> WeakNode = WeakGraphNode;
 					const TWeakPtr<IPropertyUtilities> WeakUtils = DetailBuilder.GetPropertyUtilities().ToWeakPtr();
+					const TWeakObjectPtr<UObject> WeakSubObj = Subobject;
+					const FName CompoundSubPinName(*(PropPrefix + SubProperty->GetName()));
 					SubHandle->SetOnPropertyValueChangedWithData(TDelegate<void(const FPropertyChangedEvent&)>::CreateLambda(
-						[WeakUtils](const FPropertyChangedEvent& ChangeEvent)
+						[WeakNode, WeakUtils, WeakSubObj, SubPropName, CompoundSubPinName](const FPropertyChangedEvent& ChangeEvent)
 						{
 							// Skip Interactive ticks (SpinBox drag).
 							if (ChangeEvent.ChangeType == EPropertyChangeType::Interactive)
 							{
 								return;
+							}
+							UComposableCameraNodeGraphNode* GN = WeakNode.Get();
+							UComposableCameraNodeGraph* OwningGraph = GN
+								? Cast<UComposableCameraNodeGraph>(GN->GetGraph())
+								: nullptr;
+							FComposableCameraDetailsRebuildScope Scope(OwningGraph);
+
+							if (GN && WeakSubObj.IsValid())
+							{
+								if (const FProperty* EditedSubProp = FindFProperty<FProperty>(WeakSubObj->GetClass(), SubPropName))
+								{
+									FString ExportedValue;
+									EditedSubProp->ExportText_InContainer(0, ExportedValue, WeakSubObj.Get(), WeakSubObj.Get(), WeakSubObj.Get(), PPF_None);
+									if (const FComposableCameraPinOverride* ExistingOverride = GN->FindPinOverride(CompoundSubPinName);
+										ExistingOverride && ExistingOverride->bHasDefaultOverride)
+									{
+										GN->SetPinDefaultOverride(CompoundSubPinName, ExportedValue);
+									}
+									else if (UEdGraphPin* VisualPin = GN->FindPin(CompoundSubPinName, EGPD_Input))
+									{
+										VisualPin->DefaultValue = ExportedValue;
+									}
+								}
+							}
+							if (OwningGraph)
+							{
+								OwningGraph->NotifyGraphChanged();
 							}
 							if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
 							{
@@ -435,6 +461,312 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 			}
 
 			continue; // Parent + children handled, skip the top-level pin logic.
+		}
+
+		// Category B2 (`[P1-17]`): Struct property containing nested compound pins
+		// (e.g. `TranslationParams.CameraDistance` or `TranslationParams.XInterpolator.Speed`).
+		const FStructProperty* StructProp = CastField<FStructProperty>(Property);
+		const bool bIsStructWithCompoundPins = StructProp && SubobjectPinPrefixes.Contains(PropPrefix);
+		if (bIsStructWithCompoundPins)
+		{
+			IDetailPropertyRow* StructRow = PropertiesCategory.AddExternalObjectProperty(ExternalObjects, PropName);
+			TSharedPtr<IPropertyHandle> StructHandle = StructRow ? StructRow->GetPropertyHandle() : nullptr;
+			if (StructRow)
+			{
+				StructRow->CustomWidget(/*bShowChildren=*/false)
+				.NameContent()
+				[SNew(STextBlock)
+					.Text(Property->GetDisplayNameText())
+					.ToolTipText(Property->GetToolTipText())
+					.Font(IDetailLayoutBuilder::GetDetailFontBold())];
+			}
+
+			void* StructPtr = StructProp->ContainerPtrToValuePtr<void>(GraphNode->NodeTemplate.Get());
+			for (TFieldIterator<FProperty> FieldIt(StructProp->Struct); FieldIt; ++FieldIt)
+			{
+				FProperty* FieldProp = *FieldIt;
+				if (!FieldProp || !FieldProp->HasAnyPropertyFlags(CPF_Edit))
+				{
+					continue;
+				}
+
+				const FName FieldName = FieldProp->GetFName();
+				const FString TwoPartPinStr = PropPrefix + FieldProp->GetName();
+				const FName TwoPartPinName(*TwoPartPinStr);
+				TSharedPtr<IPropertyHandle> FieldHandle = StructHandle
+					? StructHandle->GetChildHandle(FieldName, /*bRecurse=*/false)
+					: nullptr;
+
+				const FObjectPropertyBase* NestedInstancedObjProp =
+					FieldProp->HasAnyPropertyFlags(CPF_InstancedReference)
+						? CastField<FObjectPropertyBase>(FieldProp)
+						: nullptr;
+
+				if (NestedInstancedObjProp && FieldHandle.IsValid())
+				{
+					IDetailPropertyRow& SubObjRow = PropertiesCategory.AddProperty(FieldHandle);
+					TSharedPtr<SWidget> SubObjNameWidget;
+					TSharedPtr<SWidget> SubObjValueWidget;
+					SubObjRow.GetDefaultWidgets(SubObjNameWidget, SubObjValueWidget);
+
+					SubObjRow.CustomWidget(/*bShowChildren=*/false)
+					.NameContent()
+					[SNew(SBox)
+						.Padding(FMargin(12.f, 0.f, 0.f, 0.f))
+						[SNew(STextBlock)
+							.Text(FieldProp->GetDisplayNameText())
+							.ToolTipText(FieldProp->GetToolTipText())
+							.Font(IDetailLayoutBuilder::GetDetailFontBold())]]
+					.ValueContent()
+					[SubObjValueWidget.ToSharedRef()];
+
+					const TWeakObjectPtr<UComposableCameraNodeGraphNode> WeakNode = WeakGraphNode;
+					const TWeakPtr<IPropertyUtilities> WeakUtils = DetailBuilder.GetPropertyUtilities().ToWeakPtr();
+					FieldHandle->SetOnPropertyValueChangedWithData(TDelegate<void(const FPropertyChangedEvent&)>::CreateLambda(
+						[WeakNode, WeakUtils](const FPropertyChangedEvent& ChangeEvent)
+						{
+							if (ChangeEvent.ChangeType == EPropertyChangeType::Interactive)
+							{
+								return;
+							}
+							UComposableCameraNodeGraphNode* GN = WeakNode.Get();
+							UComposableCameraNodeGraph* OwningGraph = GN
+								? Cast<UComposableCameraNodeGraph>(GN->GetGraph())
+								: nullptr;
+							FComposableCameraDetailsRebuildScope Scope(OwningGraph);
+
+							if (GN)
+							{
+								GN->ReconstructPins();
+								if (OwningGraph)
+								{
+									OwningGraph->NotifyGraphChanged();
+								}
+							}
+							if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
+							{
+								Utils->ForceRefresh();
+							}
+						}));
+
+					UObject* NestedSubobject = NestedInstancedObjProp->GetObjectPropertyValue_InContainer(StructPtr);
+					if (!NestedSubobject)
+					{
+						continue;
+					}
+
+					const FString ThreePartPrefix = TwoPartPinStr + TEXT(".");
+					const TArray<UObject*> NestedExternalObjects{ NestedSubobject };
+					for (TFieldIterator<FProperty> LeafIt(NestedSubobject->GetClass()); LeafIt; ++LeafIt)
+					{
+						FProperty* LeafProp = *LeafIt;
+						if (!LeafProp || !LeafProp->HasAnyPropertyFlags(CPF_Edit))
+						{
+							continue;
+						}
+
+						const FName LeafPropName = LeafProp->GetFName();
+						const FName ThreePartPinName(*(ThreePartPrefix + LeafProp->GetName()));
+						IDetailPropertyRow* LeafRow = PropertiesCategory.AddExternalObjectProperty(NestedExternalObjects, LeafPropName);
+						if (!LeafRow)
+						{
+							continue;
+						}
+
+						if (TSharedPtr<IPropertyHandle> LeafHandle = LeafRow->GetPropertyHandle())
+						{
+							const TWeakObjectPtr<UObject> WeakNestedObj = NestedSubobject;
+							LeafHandle->SetOnPropertyValueChangedWithData(TDelegate<void(const FPropertyChangedEvent&)>::CreateLambda(
+								[WeakNode, WeakUtils, WeakNestedObj, LeafPropName, ThreePartPinName](const FPropertyChangedEvent& ChangeEvent)
+								{
+									if (ChangeEvent.ChangeType == EPropertyChangeType::Interactive)
+									{
+										return;
+									}
+									UComposableCameraNodeGraphNode* GN = WeakNode.Get();
+									UComposableCameraNodeGraph* OwningGraph = GN
+										? Cast<UComposableCameraNodeGraph>(GN->GetGraph())
+										: nullptr;
+									FComposableCameraDetailsRebuildScope Scope(OwningGraph);
+
+									if (GN && WeakNestedObj.IsValid())
+									{
+										if (const FProperty* EditedLeaf = FindFProperty<FProperty>(WeakNestedObj->GetClass(), LeafPropName))
+										{
+											FString ExportedValue;
+											EditedLeaf->ExportText_InContainer(0, ExportedValue, WeakNestedObj.Get(), WeakNestedObj.Get(), WeakNestedObj.Get(), PPF_None);
+											if (const FComposableCameraPinOverride* ExistingOverride = GN->FindPinOverride(ThreePartPinName);
+												ExistingOverride && ExistingOverride->bHasDefaultOverride)
+											{
+												GN->SetPinDefaultOverride(ThreePartPinName, ExportedValue);
+											}
+											else if (UEdGraphPin* VisualPin = GN->FindPin(ThreePartPinName, EGPD_Input))
+											{
+												VisualPin->DefaultValue = ExportedValue;
+											}
+										}
+									}
+									if (OwningGraph)
+									{
+										OwningGraph->NotifyGraphChanged();
+									}
+									if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
+									{
+										Utils->ForceRefresh();
+									}
+								}));
+						}
+
+						TSharedPtr<SWidget> LeafNameWidget;
+						TSharedPtr<SWidget> LeafValueWidget;
+						LeafRow->GetDefaultWidgets(LeafNameWidget, LeafValueWidget);
+
+						TSharedRef<SWidget> IndentedLeafName =
+							SNew(SBox)
+							.Padding(FMargin(24.f, 0.f, 0.f, 0.f))
+							[SNew(STextBlock)
+								.Text(LeafProp->GetDisplayNameText())
+								.ToolTipText(LeafProp->GetToolTipText())
+								.Font(IDetailLayoutBuilder::GetDetailFont())];
+
+						if (InputPinNameToIndex.Contains(ThreePartPinName))
+						{
+							MatchedPinNames.Add(ThreePartPinName);
+							LeafRow->EditCondition(TAttribute<bool>(true), FOnBooleanValueChanged());
+							TSharedPtr<IPropertyHandle> LeafRowHandle = LeafRow->GetPropertyHandle();
+
+							LeafRow->CustomWidget(/*bShowChildren=*/true)
+							.NameContent()
+							[IndentedLeafName]
+							.ValueContent()
+							[SNew(SHorizontalBox)
+								+ SHorizontalBox::Slot()
+								.FillWidth(1.f)
+								.VAlign(VAlign_Center)
+								[SNew(SBox)
+									.IsEnabled_Lambda([LeafRowHandle]()
+									{
+										return LeafRowHandle.IsValid() && LeafRowHandle->IsEditable();
+									})
+									[LeafValueWidget.ToSharedRef()]]
+								+ SHorizontalBox::Slot()
+								.AutoWidth()
+								.VAlign(VAlign_Center)
+								.Padding(8.f, 0.f, 0.f, 0.f)
+								[BuildPinControlStrip(ThreePartPinName)]];
+						}
+						else
+						{
+							LeafRow->CustomWidget(/*bShowChildren=*/true)
+							.NameContent()
+							[IndentedLeafName]
+							.ValueContent()
+							[LeafValueWidget.ToSharedRef()];
+						}
+					}
+					continue;
+				}
+
+				if (!FieldHandle.IsValid())
+				{
+					continue;
+				}
+
+				IDetailPropertyRow& FieldRow = PropertiesCategory.AddProperty(FieldHandle);
+				const TWeakObjectPtr<UComposableCameraNodeGraphNode> WeakNode = WeakGraphNode;
+				const TWeakPtr<IPropertyUtilities> WeakUtils = DetailBuilder.GetPropertyUtilities().ToWeakPtr();
+				FieldHandle->SetOnPropertyValueChangedWithData(TDelegate<void(const FPropertyChangedEvent&)>::CreateLambda(
+					[WeakNode, WeakUtils, PropName, FieldName, TwoPartPinName](const FPropertyChangedEvent& ChangeEvent)
+					{
+						if (ChangeEvent.ChangeType == EPropertyChangeType::Interactive)
+						{
+							return;
+						}
+						UComposableCameraNodeGraphNode* GN = WeakNode.Get();
+						UComposableCameraNodeGraph* OwningGraph = GN
+							? Cast<UComposableCameraNodeGraph>(GN->GetGraph())
+							: nullptr;
+						FComposableCameraDetailsRebuildScope Scope(OwningGraph);
+
+						if (GN && GN->NodeTemplate)
+						{
+							if (const FStructProperty* OuterStructProp = FindFProperty<FStructProperty>(GN->NodeTemplate->GetClass(), PropName))
+							{
+								const void* OuterStructPtr = OuterStructProp->ContainerPtrToValuePtr<void>(GN->NodeTemplate);
+								if (const FProperty* EditedField = FindFProperty<FProperty>(OuterStructProp->Struct, FieldName))
+								{
+									FString ExportedValue;
+									EditedField->ExportText_InContainer(0, ExportedValue, OuterStructPtr, OuterStructPtr, GN->NodeTemplate, PPF_None);
+									if (const FComposableCameraPinOverride* ExistingOverride = GN->FindPinOverride(TwoPartPinName);
+										ExistingOverride && ExistingOverride->bHasDefaultOverride)
+									{
+										GN->SetPinDefaultOverride(TwoPartPinName, ExportedValue);
+									}
+									else if (UEdGraphPin* VisualPin = GN->FindPin(TwoPartPinName, EGPD_Input))
+									{
+										VisualPin->DefaultValue = ExportedValue;
+									}
+								}
+							}
+						}
+						if (OwningGraph)
+						{
+							OwningGraph->NotifyGraphChanged();
+						}
+						if (TSharedPtr<IPropertyUtilities> Utils = WeakUtils.Pin())
+						{
+							Utils->ForceRefresh();
+						}
+					}));
+
+				TSharedPtr<SWidget> FieldNameWidget;
+				TSharedPtr<SWidget> FieldValueWidget;
+				FieldRow.GetDefaultWidgets(FieldNameWidget, FieldValueWidget);
+
+				TSharedRef<SWidget> IndentedFieldName =
+					SNew(SBox)
+					.Padding(FMargin(12.f, 0.f, 0.f, 0.f))
+					[SNew(STextBlock)
+						.Text(FieldProp->GetDisplayNameText())
+						.ToolTipText(FieldProp->GetToolTipText())
+						.Font(IDetailLayoutBuilder::GetDetailFont())];
+
+				if (InputPinNameToIndex.Contains(TwoPartPinName))
+				{
+					MatchedPinNames.Add(TwoPartPinName);
+					FieldRow.EditCondition(TAttribute<bool>(true), FOnBooleanValueChanged());
+
+					FieldRow.CustomWidget(/*bShowChildren=*/true)
+					.NameContent()
+					[IndentedFieldName]
+					.ValueContent()
+					[SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot()
+						.FillWidth(1.f)
+						.VAlign(VAlign_Center)
+						[SNew(SBox)
+							.IsEnabled_Lambda([FieldHandle]()
+							{
+								return FieldHandle.IsValid() && FieldHandle->IsEditable();
+							})
+							[FieldValueWidget.ToSharedRef()]]
+						+ SHorizontalBox::Slot()
+						.AutoWidth()
+						.VAlign(VAlign_Center)
+						.Padding(8.f, 0.f, 0.f, 0.f)
+						[BuildPinControlStrip(TwoPartPinName)]];
+				}
+				else
+				{
+					FieldRow.CustomWidget(/*bShowChildren=*/true)
+					.NameContent()
+					[IndentedFieldName]
+					.ValueContent()
+					[FieldValueWidget.ToSharedRef()];
+				}
+			}
+
+			continue;
 		}
 
 		// Category A & C: normal top-level properties 

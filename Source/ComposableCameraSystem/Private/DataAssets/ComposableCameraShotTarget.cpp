@@ -14,7 +14,7 @@ void FComposableCameraShotTarget::RefreshAutoBoundsCache()
 		return;
 	}
 
-	AActor* Actor = Target.Actor.Get();
+	AActor* Actor = Target.ResolveActor();
 	if (!Actor)
 	{
 		// Leave the cache at whatever it was; the next valid refresh will

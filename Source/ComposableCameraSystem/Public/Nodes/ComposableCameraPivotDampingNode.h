@@ -25,6 +25,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraPivotDampingNode
 
 public:
 	UComposableCameraPivotDampingNode() { PaletteCategory = TEXT("Pivot"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;
@@ -103,6 +104,8 @@ private:
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<double>>> BackwardInterpolator_T;
 
 	FVector LastPivotPosition;
+	FRotator LastLocalCameraRotation { FRotator::ZeroRotator };
 	float RemainingLandingCatchupTime { 0.f };
 	bool bWasGroundedLastTick { true };
+	bool bHasLastLocalCameraRotation { false };
 };

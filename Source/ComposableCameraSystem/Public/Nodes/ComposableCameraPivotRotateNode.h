@@ -42,6 +42,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraPivotRotateNode : public UComp
 
 public:
 	UComposableCameraPivotRotateNode() { PaletteCategory = TEXT("Rotation"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

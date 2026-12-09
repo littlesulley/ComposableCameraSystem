@@ -306,11 +306,13 @@ bool FComposableCameraPhase3SequencerZeroSpawnAndResetTest::RunTest(const FStrin
 	const double DampedX = Output->OutputCineCameraComponent->GetComponentLocation().X;
 	TestTrue(TEXT("Continuous evaluation applies damping"), DampedX > 0.0 && DampedX < 200.0);
 
-	// Snapshot node object pointers before repeated scrub seeks.
-	TArray<UComposableCameraCameraNodeBase*> OriginalNodes;
-	for (UComposableCameraCameraNodeBase* Node : InternalEval->CameraNodes)
+	// Snapshot Arena node evaluator pointers before repeated scrub seeks.
+	TArray<FComposableCameraNodeEvaluator*> OriginalEvaluators;
+	for (int32 i = 0; i < InternalEval->GetNumCameraNodeSlots(); ++i)
 	{
-		OriginalNodes.Add(Node);
+		OriginalEvaluators.Add(InternalEval->GetCameraNodeEvaluator(i));
+		TestNull(TEXT("Built-in C++ node slot creates zero DuplicateObject UObject clones"),
+			InternalEval->CameraNodes[i].Get());
 	}
 	const uint64 GenBeforeScrub = InternalEval->GetResetGeneration();
 
@@ -323,11 +325,11 @@ bool FComposableCameraPhase3SequencerZeroSpawnAndResetTest::RunTest(const FStrin
 
 		TestEqual(TEXT("Scrub seek spawns zero world actors"), CountWorldActors(Scope.World), ActorsBefore);
 		TestTrue(TEXT("Scrub seek reuses same FComposableCameraEvaluator"), Output->GetInternalEvaluator() == InternalEval);
-		TestEqual(TEXT("Scrub seek retains node count"), InternalEval->CameraNodes.Num(), OriginalNodes.Num());
-		for (int32 NodeIdx = 0; NodeIdx < OriginalNodes.Num(); ++NodeIdx)
+		TestEqual(TEXT("Scrub seek retains node slot count"), InternalEval->GetNumCameraNodeSlots(), OriginalEvaluators.Num());
+		for (int32 NodeIdx = 0; NodeIdx < OriginalEvaluators.Num(); ++NodeIdx)
 		{
-			TestTrue(TEXT("Scrub seek reuses node UObject in place without DuplicateObject"),
-				InternalEval->CameraNodes[NodeIdx].Get() == OriginalNodes[NodeIdx]);
+			TestTrue(TEXT("Scrub seek reuses Arena FComposableCameraNodeEvaluator in place without reallocation"),
+				InternalEval->GetCameraNodeEvaluator(NodeIdx) == OriginalEvaluators[NodeIdx]);
 		}
 		TestTrue(TEXT("Scrub seek cold-resets damping to exact Subject X"),
 			FMath::IsNearlyEqual(Output->OutputCineCameraComponent->GetComponentLocation().X, TargetX, 1e-2));
@@ -578,10 +580,11 @@ bool FComposableCameraPhase3GameplayUnifiedZeroSpawnTest::RunTest(const FString&
 		CountWorldActors(Scope.World), ActorsBefore);
 	TestEqual(TEXT("Zero AComposableCameraCameraBase actors in UWorld"), CountCameraActors(Scope.World), 0);
 
-	auto* ImpulseNode = Cast<UComposableCameraImpulseResolutionNode>(
-		CamA->GetNodeByClass(UComposableCameraImpulseResolutionNode::StaticClass()));
-	TestNotNull(TEXT("ImpulseResolutionNode initialized on PCM without camera actor"),
-		ImpulseNode ? ImpulseNode->GetImpulseSphereComponent() : nullptr);
+	FComposableCameraNodeEvaluator* ImpulseEval = CamA->GetEvaluator().FindCameraNodeEvaluatorOfClass<FComposableCameraNodeEvaluator>(
+		UComposableCameraImpulseResolutionNode::StaticClass());
+	TestNotNull(TEXT("ImpulseResolutionNode initialized as native Arena evaluator on PCM without camera actor"), ImpulseEval);
+	TestNull(TEXT("ImpulseResolutionNode spawns zero dynamic USphereComponent on PCM"),
+		PCM->GetComponentByClass<UComposableCameraImpulseSphereComponent>());
 
 	int32 CamARetiredCount = 0;
 	PC->RetiredCallback = [&](UComposableCameraInstance* Retired)
@@ -620,8 +623,8 @@ bool FComposableCameraPhase3GameplayUnifiedZeroSpawnTest::RunTest(const FString&
 
 	TestEqual(TEXT("CamA OnCameraRetired fired exactly once on transition collapse"), CamARetiredCount, 1);
 	TestFalse(TEXT("Retired CamA is marked garbage (IsValid == false)"), IsValid(CamA));
-	TestTrue(TEXT("CamA ImpulseSphere destroyed on node teardown"),
-		!ImpulseNode || !IsValid(ImpulseNode->GetImpulseSphereComponent()));
+	TestNull(TEXT("PCM remains free of ImpulseSphereComponent after CamA teardown"),
+		PCM->GetComponentByClass<UComposableCameraImpulseSphereComponent>());
 	TestTrue(TEXT("CamB remains active running camera"), PCM->GetRunningCamera() == CamB && IsValid(CamB));
 	TestTrue(TEXT("PCM camera pose matches CamB evaluated offset"),
 		FMath::IsNearlyEqual(PCM->GetCurrentCameraPose().Position.X, 300.0, 1e-2));

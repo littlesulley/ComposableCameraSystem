@@ -168,6 +168,7 @@ void FComposableCameraRuntimePreviewerViewportClient::ClearPreviewData(ERuntimeP
 void FComposableCameraRuntimePreviewerViewportClient::ReleaseSceneResources()
 {
 	ClearPreviewData(ERuntimePreviewerStatus::NoPIE);
+	PreviewScene = nullptr;
 }
 
 void FComposableCameraRuntimePreviewerViewportClient::Tick(float DeltaSeconds)

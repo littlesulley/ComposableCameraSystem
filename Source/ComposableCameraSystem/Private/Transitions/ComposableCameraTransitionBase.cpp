@@ -4,6 +4,7 @@
 
 #include "ComposableCameraSystemModule.h"   // STATGROUP_CCS
 #include "Core/ComposableCameraPlayerCameraManager.h"
+#include "Transitions/ComposableCameraTransitionEvaluator.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
@@ -36,6 +37,43 @@ void UComposableCameraTransitionBase::PostInitProperties()
 	}
 }
 
+void UComposableCameraTransitionBase::BeginDestroy()
+{
+	StandaloneEvaluator.Reset();
+	Super::BeginDestroy();
+}
+
+void UComposableCameraTransitionBase::OnTransitionRetired()
+{
+	if (StandaloneEvaluator)
+	{
+		StandaloneEvaluator->Retire();
+		StandaloneEvaluator.Reset();
+	}
+}
+
+void UComposableCameraTransitionBase::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
+{
+	UComposableCameraTransitionBase* This = CastChecked<UComposableCameraTransitionBase>(InThis);
+	if (This->StandaloneEvaluator)
+	{
+		This->StandaloneEvaluator->AddReferencedObjects(Collector);
+	}
+	Super::AddReferencedObjects(InThis, Collector);
+}
+
+TSharedPtr<FComposableCameraTransitionEvaluator> UComposableCameraTransitionBase::BuildTransitionEvaluator(
+	UObject* ContextOwner,
+	AComposableCameraPlayerCameraManager* OwningPCM,
+	bool bCloneLegacyUObject) const
+{
+	return FComposableCameraTransitionEvaluator::MakeEvaluator<FLegacyUObjectTransitionEvaluator>(
+		this,
+		ContextOwner,
+		OwningPCM,
+		bCloneLegacyUObject);
+}
+
 void UComposableCameraTransitionBase::CacheBlueprintDispatchFlags()
 {
 	const UClass* TransitionClass = GetClass();
@@ -57,6 +95,47 @@ void UComposableCameraTransitionBase::CacheBlueprintDispatchFlags()
 FComposableCameraPose UComposableCameraTransitionBase::Evaluate(float DeltaTime,
 	const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose)
 {
+	if (HasNativeTransitionEvaluator())
+	{
+		if (!StandaloneEvaluator)
+		{
+			AComposableCameraPlayerCameraManager* EffectivePCM = CachedPlayerCameraManager.IsValid()
+				? CachedPlayerCameraManager.Get()
+				: GetTypedOuter<AComposableCameraPlayerCameraManager>();
+			StandaloneEvaluator = BuildTransitionEvaluator(this, EffectivePCM, /*bCloneLegacyUObject=*/false);
+			if (StandaloneEvaluator)
+			{
+				StandaloneEvaluator->CopyBaseStateFromTransitionObject(*this);
+			}
+		}
+
+		if (StandaloneEvaluator)
+		{
+			const bool bWasFinished = bFinished;
+			FComposableCameraPose OutResult;
+			StandaloneEvaluator->EvaluateInto(DeltaTime, CurrentSourcePose, CurrentTargetPose, OutResult);
+
+			TransitionTime = StandaloneEvaluator->GetTransitionTime();
+			RemainingTime = StandaloneEvaluator->GetRemainingTime();
+			Percentage = StandaloneEvaluator->GetPercentage();
+			bFirstFrame = StandaloneEvaluator->IsFirstFrame();
+#if !UE_BUILD_SHIPPING
+			LastDebugSource = StandaloneEvaluator->LastDebugSource;
+			LastDebugTarget = StandaloneEvaluator->LastDebugTarget;
+			LastDebugBlended = StandaloneEvaluator->LastDebugBlended;
+#endif
+			if (!bWasFinished && StandaloneEvaluator->IsFinished())
+			{
+				TransitionFinished();
+			}
+			else
+			{
+				bFinished = StandaloneEvaluator->IsFinished();
+			}
+			return OutResult;
+		}
+	}
+
 	SCOPE_CYCLE_COUNTER(STAT_CCS_Transition_Evaluate);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_Transition_Evaluate);
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(*TransitionClassTraceName);
@@ -101,6 +180,7 @@ void UComposableCameraTransitionBase::TransitionEnabled(const FComposableCameraT
 	bFinished = false;
 	CacheBlueprintDispatchFlags();
 	CachedPlayerCameraManager = GetTypedOuter<AComposableCameraPlayerCameraManager>();
+	StandaloneEvaluator.Reset();
 }
 
 void UComposableCameraTransitionBase::TransitionFinished()
@@ -122,14 +202,25 @@ void UComposableCameraTransitionBase::TransitionFinished()
 void UComposableCameraTransitionBase::SetTransitionTime(float NewTransitionTime)
 {
 	TransitionTime = NewTransitionTime;
+	if (bFirstFrame)
+	{
+		RemainingTime = NewTransitionTime;
+	}
+	if (StandaloneEvaluator)
+	{
+		StandaloneEvaluator->SetTransitionTime(NewTransitionTime);
+	}
 }
 
 void UComposableCameraTransitionBase::ResetTransitionState()
 {
 	RemainingTime = TransitionTime;
+	Percentage = 0.f;
 	bFinished = false;
 	bFirstFrame = true;
 	bHasLockedRotationPathState = false;
+	OnTransitionFinishesDelegate.Clear();
+	StandaloneEvaluator.Reset();
 	InitialSourceRotation = FRotator::ZeroRotator;
 	InitialTargetRotation = FRotator::ZeroRotator;
 	InitialRotationDelta = FRotator::ZeroRotator;
@@ -137,6 +228,45 @@ void UComposableCameraTransitionBase::ResetTransitionState()
 	PreviousTargetRotation = FRotator::ZeroRotator;
 	AccumulatedSourceRotationOffset = FRotator::ZeroRotator;
 	AccumulatedTargetRotationOffset = FRotator::ZeroRotator;
+}
+
+UComposableCameraTransitionBase* UComposableCameraTransitionBase::CloneTransitionInstance(UObject* NewOuter) const
+{
+	UObject* EffectiveOuter = NewOuter ? NewOuter : GetOuter();
+	UComposableCameraTransitionBase* Cloned = DuplicateObject<UComposableCameraTransitionBase>(this, EffectiveOuter);
+	if (Cloned)
+	{
+		CopyRuntimeStateTo(Cloned);
+	}
+	return Cloned;
+}
+
+void UComposableCameraTransitionBase::CopyRuntimeStateTo(UComposableCameraTransitionBase* Target) const
+{
+	if (!Target)
+	{
+		return;
+	}
+	Target->InitialSourceRotation = InitialSourceRotation;
+	Target->InitialTargetRotation = InitialTargetRotation;
+	Target->InitialRotationDelta = InitialRotationDelta;
+	Target->PreviousSourceRotation = PreviousSourceRotation;
+	Target->PreviousTargetRotation = PreviousTargetRotation;
+	Target->AccumulatedSourceRotationOffset = AccumulatedSourceRotationOffset;
+	Target->AccumulatedTargetRotationOffset = AccumulatedTargetRotationOffset;
+	Target->bHasLockedRotationPathState = bHasLockedRotationPathState;
+	Target->CachedPlayerCameraManager = CachedPlayerCameraManager;
+	Target->TransitionClassTraceName = TransitionClassTraceName;
+	Target->CacheBlueprintDispatchFlags();
+	if (StandaloneEvaluator)
+	{
+		Target->StandaloneEvaluator = StandaloneEvaluator->CloneEvaluator();
+	}
+#if !UE_BUILD_SHIPPING
+	Target->LastDebugSource = LastDebugSource;
+	Target->LastDebugTarget = LastDebugTarget;
+	Target->LastDebugBlended = LastDebugBlended;
+#endif
 }
 
 FComposableCameraPose UComposableCameraTransitionBase::BlendPosesByLockedRotationPath(

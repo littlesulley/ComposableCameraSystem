@@ -60,7 +60,7 @@ void FComposableCameraMeshLayerPreviewEdMode::AdvancePreview()
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_EditorPreviewTick);
 	using namespace UE::ComposableCamera::MeshEditor;
 	PumpPreviewGeometryBuilds();
-	UWorld* World = GetWorld();
+	UWorld* World = Owner ? GetWorld() : nullptr;
 	if (!World || World->WorldType != EWorldType::Editor || World->IsBeingCleanedUp())
 	{
 		ResetPreviews();

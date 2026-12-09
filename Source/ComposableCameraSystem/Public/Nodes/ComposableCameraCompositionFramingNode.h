@@ -4,9 +4,11 @@
 
 #include "CoreMinimal.h"
 #include "ComposableCameraCameraNodeBase.h"
+#include "Core/ComposableCameraNodeEvaluator.h"
 #include "DataAssets/ComposableCameraShot.h"
 #include "ComposableCameraCompositionFramingNode.generated.h"
 
+class FComposableCameraCompositionFramingNodeEvaluator;
 class UComposableCameraTransitionDataAsset;
 
 /**
@@ -73,6 +75,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraCompositionFramingNode
 
 public:
 	UComposableCameraCompositionFramingNode() { PaletteCategory = TEXT("Framing"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;
@@ -306,4 +309,76 @@ private:
 	 *  `FGetActiveEditorViewport` hook). 0 = no override, fall back to
 	 *  `GetEffectiveViewportAspectRatio(OwningPlayerCameraManager)`. */
 	float ExternalAspectRatioOverride = 0.f;
+};
+
+/**
+ * Native Arena-allocated node evaluator for UComposableCameraCompositionFramingNode (zero DuplicateObject).
+ * Publicly exposed so UComposableCameraLevelSequenceComponent and FComposableCameraShotZoneOverlay
+ * can push/read Sequencer Shot overrides and aspect-ratio overrides directly.
+ */
+class COMPOSABLECAMERASYSTEM_API FComposableCameraCompositionFramingNodeEvaluator
+	: public TComposableCameraNodeEvaluator<UComposableCameraCompositionFramingNode>
+{
+public:
+	FComposableCameraCompositionFramingNodeEvaluator();
+	virtual ~FComposableCameraCompositionFramingNodeEvaluator() override;
+
+	void SetActiveShotsFromSequencer(
+		const FComposableCameraShot& InPrimaryShot,
+		const FComposableCameraShot* InSecondaryShot,
+		UComposableCameraTransitionDataAsset* InTransition,
+		float InAlpha,
+		bool bPrimaryChanged = false,
+		bool bPrimaryWasPreviousSecondary = false,
+		bool bSecondaryChanged = false);
+
+	void SetExternalAspectRatioOverride(float Aspect)
+	{
+		ExternalAspectRatioOverride = (Aspect > 0.f) ? Aspect : 0.f;
+	}
+
+	const FComposableCameraShot& GetPrimaryShot() const { return PrimaryShot; }
+
+#if !UE_BUILD_SHIPPING
+	static const TSet<const FComposableCameraCompositionFramingNodeEvaluator*>& GetActiveEvaluators();
+#endif
+
+protected:
+	virtual void OnInitialize() override;
+	virtual void OnEvaluationStopped() override;
+	virtual void OnTeardown() override;
+	virtual void OnAddReferencedObjects(FReferenceCollector& Collector) override;
+	virtual void OnTick(float DeltaTime, const FComposableCameraPose& CurrentPose, FComposableCameraPose& OutPose) override;
+#if WITH_EDITOR
+	virtual void OnLiveEditRefresh(FName PropertyName) override;
+#endif
+#if !UE_BUILD_SHIPPING
+	virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override;
+#endif
+
+private:
+	FComposableCameraShot PrimaryShot;
+	FComposableCameraShot SecondaryShot;
+	TObjectPtr<UComposableCameraTransitionDataAsset> ActiveBlendTransition = nullptr;
+	float ActiveBlendAlpha = 0.0f;
+	float ExternalAspectRatioOverride = 0.0f;
+	int32 LocalFrameCounter = 0;
+	int32 LastUnresolvedTargetCount = INDEX_NONE;
+	bool bHasSecondaryShot = false;
+	bool bDrivenBySequencer = false;
+	bool bLastTickWasUnresolved = false;
+
+	bool bHasLastPrimaryOutputPose = false;
+	FVector LastPrimaryOutputPosition = FVector::ZeroVector;
+	FRotator LastPrimaryOutputRotation = FRotator::ZeroRotator;
+	float LastPrimaryDistance = -1.f;
+	float LastPrimaryFOV = -1.f;
+	float LastPrimaryRoll = TNumericLimits<float>::Max();
+
+	bool bHasLastSecondaryOutputPose = false;
+	FVector LastSecondaryOutputPosition = FVector::ZeroVector;
+	FRotator LastSecondaryOutputRotation = FRotator::ZeroRotator;
+	float LastSecondaryDistance = -1.f;
+	float LastSecondaryFOV = -1.f;
+	float LastSecondaryRoll = TNumericLimits<float>::Max();
 };

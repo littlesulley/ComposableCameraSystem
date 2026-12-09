@@ -568,6 +568,7 @@ void UComposableCameraTypeAsset::PostLoad()
 		}
 		CachedCompiledLayout.Reset();
 		(void)GetCompiledLayout();
+		++EvaluationRevision;
 	}
 }
 

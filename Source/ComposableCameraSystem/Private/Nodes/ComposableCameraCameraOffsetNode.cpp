@@ -4,6 +4,42 @@
 
 #include "Kismet/KismetMathLibrary.h"
 
+namespace
+{
+	class FCameraOffsetNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraCameraOffsetNode>
+	{
+		TComposableCameraNodeInput<FVector> PivotPositionIn;
+		TComposableCameraNodeInput<FVector> CameraOffsetIn;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("PivotPosition"), PivotPositionIn, T->PivotPosition);
+			Binder.BindInput(TEXT("CameraOffset"), CameraOffsetIn, T->CameraOffset);
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const auto* T = GetNodeTemplate();
+			const FRotator CameraRotation = OutCameraPose.Rotation;
+			FVector EffectiveCameraOffset = CameraOffsetIn.Get(DB);
+			if (const FRichCurve* ForwardDeltaCurve = T->ForwardOffsetDeltaByPitchCurve.GetRichCurveConst())
+			{
+				EffectiveCameraOffset.X += ForwardDeltaCurve->Eval(static_cast<float>(CameraRotation.Pitch));
+			}
+
+			OutCameraPose.Position = PivotPositionIn.Get(DB)
+				+ UKismetMathLibrary::GetRightVector(CameraRotation) * EffectiveCameraOffset.Y
+				+ UKismetMathLibrary::GetUpVector(CameraRotation) * EffectiveCameraOffset.Z
+				+ UKismetMathLibrary::GetForwardVector(CameraRotation) * EffectiveCameraOffset.X;
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraCameraOffsetNode, FCameraOffsetNodeEvaluator)
+
 void UComposableCameraCameraOffsetNode::OnTickNode_Implementation(
 	float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {

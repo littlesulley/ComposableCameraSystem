@@ -1049,10 +1049,17 @@ bool FBeginPlaySetRotationFeedsFirstRuntimeTickTest::RunTest(const FString& Para
 	Eval.BindContext(nullptr, Camera);
 	Eval.BuildFromTypeAsset(TypeAsset, Params);
 
-	UComposableCameraBeginPlaySetRotationNode* RuntimeInitialRotation =
-		Eval.ComputeNodes.Num() > 0 ? Cast<UComposableCameraBeginPlaySetRotationNode>(Eval.ComputeNodes[0]) : nullptr;
-	TestTrue(TEXT("Compute initialization resolves the rotation actor from its runtime slot"),
-		IsValid(PivotActor) && RuntimeInitialRotation && RuntimeInitialRotation->RotationActor.Get() == PivotActor);
+	FComposableCameraNodeEvaluator* RuntimeInitialRotationEval = Eval.GetComputeNodeEvaluator(0);
+	AActor* ResolvedRotActor = nullptr;
+	if (Eval.OwnedRuntimeDataBlock)
+	{
+		Eval.OwnedRuntimeDataBlock->TryResolveInputPin<AActor*>(1, TEXT("RotationActor"), ResolvedRotActor);
+	}
+	TestTrue(TEXT("Compute initialization resolves the rotation actor from its runtime slot in Arena"),
+		IsValid(PivotActor)
+		&& RuntimeInitialRotationEval != nullptr
+		&& (Eval.ComputeNodes.IsEmpty() || Eval.ComputeNodes[0].Get() == nullptr)
+		&& ResolvedRotActor == PivotActor);
 	Camera->BeginPlayCamera();
 
 	const FRotator BeginPlayRotation = Eval.CameraPose.Rotation;
@@ -1612,7 +1619,10 @@ bool FPhase2CompiledLayoutSeedAndFastPathTest::RunTest(const FString& Parameters
 	UComposableCameraInstance* CameraDefault = NewObject<UComposableCameraInstance>(World);
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(CameraDefault, Asset, FComposableCameraParameterBlock());
 
-	const bool bOrphanSkipped = (CameraDefault->GetCameraNodes().Num() == 3 && CameraDefault->GetCameraNodes()[2] == nullptr);
+	const FComposableCameraEvaluator& DefaultEval = CameraDefault->GetEvaluator();
+	const bool bOrphanSkipped = (DefaultEval.GetNumCameraNodeSlots() == 3
+		&& DefaultEval.GetCameraNodeEvaluator(2) == nullptr
+		&& CameraDefault->GetCameraNodes()[2] == nullptr);
 
 	GFrameCounter++;
 	const FComposableCameraPose PoseDefault = CameraDefault->TickCamera(0.016f);

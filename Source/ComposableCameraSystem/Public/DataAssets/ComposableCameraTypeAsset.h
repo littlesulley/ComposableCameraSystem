@@ -632,21 +632,32 @@ public:
 
 	/** Refresh supplied exposed inputs on an existing evaluator. Internal variables
 	 *  and omitted exposed variables retain their runtime state. */
-	void ApplyParameterInputs(FComposableCameraRuntimeDataBlock& DataBlock,
-		const FComposableCameraParameterBlock& Parameters) const;
+	void ApplyParameterInputs(
+		FComposableCameraRuntimeDataBlock& DataBlock,
+		const FComposableCameraParameterBlock& Parameters,
+		bool bApplyExposedVariables = true) const;
 
 private:
 	void ApplyParameterBlockInternal(
 		FComposableCameraRuntimeDataBlock& DataBlock,
 		const FComposableCameraParameterBlock& Parameters,
 		bool bInitializeVariables,
-		bool bWarnOnMissingRequired) const;
+		bool bWarnOnMissingRequired,
+		bool bApplyExposedVariables = true) const;
 public:
 
-	/** Apply delegate bindings from the parameter block to the camera's node UPROPERTYs. */
+	/** Apply delegate bindings from the parameter block to DataBlock::DelegateBindings and any legacy UObject nodes. */
 	void ApplyDelegateBindings(
 		TConstArrayView<TObjectPtr<UComposableCameraCameraNodeBase>> InCameraNodes,
 		const FComposableCameraParameterBlock& Parameters) const;
+
+	void ApplyDelegateBindingsToEvaluator(
+		FComposableCameraRuntimeDataBlock* DataBlock,
+		TConstArrayView<TObjectPtr<UComposableCameraCameraNodeBase>> InCameraNodes,
+		TConstArrayView<TObjectPtr<UComposableCameraComputeNodeBase>> InComputeNodes,
+		TConstArrayView<int32> InComputeNodeTemplateIndices,
+		const FComposableCameraParameterBlock& Parameters,
+		bool bWarnOnMissingRequired = true) const;
 
 #if WITH_EDITOR
 	/**

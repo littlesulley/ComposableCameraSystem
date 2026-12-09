@@ -10,6 +10,9 @@
 class UComposableCameraTransitionBase;
 class AComposableCameraPlayerCameraManager;
 class FComposableCameraDebugDrawSink;
+class FComposableCameraTransitionEvaluator;
+class FLegacyUObjectTransitionEvaluator;
+class FReferenceCollector;
 
 DECLARE_MULTICAST_DELEGATE(FOnTransitionFinishes);
 
@@ -49,7 +52,21 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraTransitionBase
 	GENERATED_BODY()
 
 public:
+	friend class FComposableCameraTransitionEvaluator;
+	friend class FLegacyUObjectTransitionEvaluator;
+
 	virtual void PostInitProperties() override;
+	virtual void BeginDestroy() override;
+	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
+
+	/** True when this exact transition class executes via a zero-UObject native FComposableCameraTransitionEvaluator. */
+	virtual bool HasNativeTransitionEvaluator() const { return false; }
+
+	/** Build a runtime transition evaluator from this authored definition (zero UObject allocation for all built-in C++ transitions). */
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const;
 
 	/** Evaluate the transition for this frame, blending between source and target poses. */
 	FComposableCameraPose Evaluate(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose);
@@ -62,6 +79,10 @@ public:
 
 	void SetTransitionTime(float NewTransitionTime);
 	void ResetTransitionState();
+
+	/** Duplicate this transition instance and copy all non-UPROPERTY runtime state for COW tree splits. */
+	UComposableCameraTransitionBase* CloneTransitionInstance(UObject* NewOuter = nullptr) const;
+	virtual void CopyRuntimeStateTo(UComposableCameraTransitionBase* Target) const;
 
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Transition")
 	bool IsFinished() const { return bFinished; }
@@ -160,7 +181,7 @@ protected:
 public:
 	/** Deterministic teardown hook invoked when the evaluation tree releases the last
 	 *  inner-node reference to this transition outside garbage collection. */
-	virtual void OnTransitionRetired() {}
+	virtual void OnTransitionRetired();
 
 	FOnTransitionFinishes OnTransitionFinishesDelegate;
 
@@ -302,6 +323,9 @@ private:
 	bool bHasBlueprintEvaluateOverride = false;
 	bool bHasBlueprintFinishedOverride = false;
 	void CacheBlueprintDispatchFlags();
+
+	/** Lazy zero-UObject evaluator used only when standalone code/tests invoke Transition->Evaluate() directly on a built-in transition UObject. */
+	mutable TSharedPtr<FComposableCameraTransitionEvaluator> StandaloneEvaluator;
 
 	void InitializeLockedRotationPathState(
 		const FComposableCameraPose& CurrentSourcePose,

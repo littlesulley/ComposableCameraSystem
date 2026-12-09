@@ -131,7 +131,7 @@ void FComposableCameraSystemEditorModule::StartupModule()
 #endif
 	// Initialize the editor style early so ClassIcon / ClassThumbnail brushes
 	// are registered before the Content Browser renders any asset tiles.
-	FComposableCameraEditorStyle::Get();
+	FComposableCameraEditorStyle::Initialize();
 
 	RegisterDetailsCustomizations();
 	RegisterNodeGraphPinFactory();
@@ -207,6 +207,7 @@ void FComposableCameraSystemEditorModule::ShutdownModule()
 	UnregisterGraphNodeFactory();
 	UnregisterNodeGraphPinFactory();
 	UnregisterDetailsCustomizations();
+	FComposableCameraEditorStyle::Shutdown();
 }
 
 void FComposableCameraSystemEditorModule::RegisterRewindDebuggerSupport()

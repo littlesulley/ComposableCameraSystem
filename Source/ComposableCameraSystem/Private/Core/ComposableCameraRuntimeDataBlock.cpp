@@ -2,8 +2,63 @@
 
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 
+#include "Templates/AlignmentTemplates.h"
 #include "UObject/GCObject.h"
 #include "UObject/UObjectGlobals.h"
+
+int32 FComposableCameraRuntimeDataBlock::GetOrAllocateOverrideSlot(
+	TMap<FComposableCameraPinKey, int32>& OverrideMap,
+	const FComposableCameraPinKey& Key,
+	EComposableCameraPinType PinType,
+	UScriptStruct* StructType)
+{
+	if (const int32* Existing = OverrideMap.Find(Key))
+	{
+		if (const FSlotShape* Shape = SlotShapes.Find(*Existing))
+		{
+			if (Shape->PinType == PinType
+				&& (PinType != EComposableCameraPinType::Struct || Shape->StructType == StructType))
+			{
+				return *Existing;
+			}
+		}
+	}
+
+	if (PinType == EComposableCameraPinType::Struct
+		&& StructType != nullptr
+		&& !IsBytewiseSafeStruct(StructType))
+	{
+		const int32 StructOffset = RegisterStructSlot(StructType);
+		SlotShapes.Add(StructOffset, FSlotShape{ PinType, /*Size=*/0, StructType });
+		OverrideMap.Add(Key, StructOffset);
+		return StructOffset;
+	}
+
+	const int32 Size = GetPinTypeSize(PinType, StructType);
+	const int32 Alignment = GetPinTypeAlignment(PinType, StructType);
+	if (Size <= 0)
+	{
+		return INDEX_NONE;
+	}
+
+	int32 BaseOffset = FMath::Max(TotalSize, Storage.Num());
+	if (Alignment > 1)
+	{
+		BaseOffset = Align(BaseOffset, Alignment);
+	}
+	const int32 NewEnd = BaseOffset + Size;
+	if (Storage.Num() < NewEnd)
+	{
+		Storage.SetNumZeroed(NewEnd);
+	}
+	TotalSize = Storage.Num();
+
+	RegisterReferenceSlot(PinType, BaseOffset);
+	UScriptStruct* RecordStructType = (PinType == EComposableCameraPinType::Struct) ? StructType : nullptr;
+	SlotShapes.Add(BaseOffset, FSlotShape{ PinType, Size, RecordStructType });
+	OverrideMap.Add(Key, BaseOffset);
+	return BaseOffset;
+}
 
 void FComposableCameraRuntimeDataBlock::RegisterReferenceSlot(EComposableCameraPinType PinType, int32 Offset)
 {
@@ -134,6 +189,27 @@ void FComposableCameraRuntimeDataBlock::AddReferencedObjects(FReferenceCollector
 		if (Pair.Value.StructType)
 		{
 			Collector.AddReferencedObject(Pair.Value.StructType);
+		}
+	}
+
+	for (auto& Pair : ResetSeedActorRefs)
+	{
+		Collector.AddReferencedObject(Pair.Value);
+	}
+	for (auto& Pair : ResetSeedObjectRefs)
+	{
+		Collector.AddReferencedObject(Pair.Value);
+	}
+	for (FInstancedStruct& Slot : ResetSeedStructSlots)
+	{
+		if (Slot.IsValid())
+		{
+			if (const UScriptStruct* ConstStruct = Slot.GetScriptStruct())
+			{
+				TObjectPtr<UScriptStruct> TypeRef = const_cast<UScriptStruct*>(ConstStruct);
+				Collector.AddReferencedObject(TypeRef);
+				Collector.AddPropertyReferencesWithStructARO(ConstStruct, Slot.GetMutableMemory());
+			}
 		}
 	}
 }

@@ -232,6 +232,9 @@ private:
 	/** Called when PIE ends. Clears all debug state. */
 	void OnPIEEnded(bool bIsSimulating);
 
+	/** Called when any Blueprint compiles so placed UComposableCameraBlueprintCameraNode instances refresh pins & Details. */
+	void OnBlueprintCompiled();
+
 	/** Debug ticker: runs every frame during PIE when a camera is bound.
 	 * Polls the debugged camera's state and pushes it into graph nodes. */
 	bool DebugTick(float DeltaTime);
@@ -312,6 +315,9 @@ private:
 
 	/** Handle for the PIE-ended delegate. */
 	FDelegateHandle PIEEndedHandle;
+
+	/** Handle for GEditor->OnBlueprintCompiled(). */
+	FDelegateHandle BlueprintCompiledHandle;
 
 	/** Handle for the debug ticker. */
 	FTSTicker::FDelegateHandle DebugTickerHandle;

@@ -41,6 +41,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraLookAtNode : public UComposabl
 
 public:
 	UComposableCameraLookAtNode() { PaletteCategory = TEXT("Rotation"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;
@@ -79,15 +80,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)
 	EComposableCameraLookAtConstraintType LookAtConstraintType;
 
-	// Soft look at range in degrees.
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (EditCondition = "LookAtConstraintType == EComposableCameraLookAtConstraintType::Soft", EditConditionHides))
+	// Soft look at range in degrees (dead-zone cone half-angle around the target direction).
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.0", EditCondition = "LookAtConstraintType == EComposableCameraLookAtConstraintType::Soft", EditConditionHides))
 	float SoftLookAtRange { 20.f };
-	
-	// Soft look at weight. The larger it is, the harder the camera will look at the target.
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters, meta = (ClampMin = "0.0", ClampMax = "1.0", EditCondition = "LookAtConstraintType == EComposableCameraLookAtConstraintType::Soft", EditConditionHides))
-	float SoftLookAtWeight { 0.2f };
 
-	// Soft look at interpolator when resuming to the look-at direction.
+	// Optional soft look-at interpolator smoothly pulling camera rotation toward the look-at direction.
+	// When null, Soft mode acts as a pure dead-zone cone of half-angle SoftLookAtRange.
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Instanced, Category = InputParameters, meta = (EditCondition = "LookAtConstraintType == EComposableCameraLookAtConstraintType::Soft", EditConditionHides))
 	TObjectPtr<UComposableCameraInterpolatorBase> SoftLookAtInterpolator { nullptr };
 

@@ -276,18 +276,37 @@ void UComposableCameraMixingCameraNode::SetUpdateWeights(FOnReceiveMixingCameraW
 
 bool UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 {
-	if (Weights.IsEmpty())
+	if (Weights.IsEmpty() || Weights.Num() != ChildEvaluators.Num())
+	{
+		return false;
+	}
+
+	float MaxWeight = -TNumericLimits<float>::Max();
+	bool bHasValidFiniteWeight = false;
+	for (int32 Index = 0; Index < ChildEvaluators.Num(); ++Index)
+	{
+		if (ChildEvaluators[Index].IsValid() && FMath::IsFinite(Weights[Index]))
+		{
+			MaxWeight = FMath::Max(MaxWeight, Weights[Index]);
+			bHasValidFiniteWeight = true;
+		}
+	}
+	if (!bHasValidFiniteWeight)
 	{
 		return false;
 	}
 
 	float Accumulation = 0.f;
-	const float MaxWeight = *Algo::MaxElement(Weights);
-	
-	for (uint32 Index = 0; const TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+	for (int32 Index = 0; Index < ChildEvaluators.Num(); ++Index)
 	{
+		if (!ChildEvaluators[Index].IsValid() || !FMath::IsFinite(Weights[Index]))
+		{
+			Weights[Index] = 0.f;
+			continue;
+		}
+
 		float CurrentWeight = 0.f;
-		const float RawWeight = FMath::IsFinite(Weights[Index]) ? Weights[Index] : 0.f;
+		const float RawWeight = Weights[Index];
 
 		switch (WeightNormalizationMethod)
 		{
@@ -301,15 +320,9 @@ bool UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 			CurrentWeight = FMath::Exp(RawWeight - MaxWeight);
 			break;
 		}
-		
-		if (!Child.IsValid())
-		{
-			CurrentWeight = 0.f;
-		}
 
 		Weights[Index] = CurrentWeight;
-		Accumulation += CurrentWeight; 
-		Index++;
+		Accumulation += CurrentWeight;
 	}
 
 	if (Accumulation <= UE_KINDA_SMALL_NUMBER || !FMath::IsFinite(Accumulation))
@@ -393,3 +406,345 @@ double UComposableCameraMixingCameraNode::GetMixedFieldOfView(const TArray<FComp
 
 	return OutFieldOfView;
 }
+
+namespace
+{
+	class FMixingCameraNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraMixingCameraNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraMixingCameraMode> MixModeIn;
+		TComposableCameraNodeEnumInput<EComposableCameraMixingCameraWeightNormalizationMethod> NormalizationMethodIn;
+		TComposableCameraNodeEnumInput<EComposableCameraMixingCameraRotationMethod> RotationMethodIn;
+		TComposableCameraNodeInput<float> CircularInterpEpsilonIn;
+		TComposableCameraNodeDelegateInput UpdateWeightsDelegateIn;
+
+		TArray<TSharedPtr<FComposableCameraEvaluator>> ChildEvaluators;
+		TArray<FComposableCameraPose> PosesScratch;
+		TArray<FRotator> RotationsScratch;
+		FVector4 InitialEigenVector{ 0, 0, 0, 1 };
+		bool bEvaluatingMix = false;
+		bool bHasWarnedWeightCountMismatch = false;
+
+	public:
+		FMixingCameraNodeEvaluator()
+		{
+			SetEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects);
+		}
+
+		virtual ~FMixingCameraNodeEvaluator() override
+		{
+			TeardownChildren();
+		}
+
+	private:
+		void TeardownChildren()
+		{
+			if (!IsGarbageCollecting())
+			{
+				for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+				{
+					if (Child.IsValid())
+					{
+						Child->StopEvaluation();
+						Child->TeardownNodes();
+					}
+				}
+			}
+			ChildEvaluators.Reset();
+		}
+
+		bool NormalizeChildWeights(
+			TArray<float>& Weights,
+			EComposableCameraMixingCameraWeightNormalizationMethod NormMethod) const
+		{
+			if (Weights.IsEmpty() || Weights.Num() != ChildEvaluators.Num())
+			{
+				return false;
+			}
+
+			float MaxWeight = -TNumericLimits<float>::Max();
+			bool bHasValidFiniteWeight = false;
+			for (int32 i = 0; i < ChildEvaluators.Num(); ++i)
+			{
+				if (ChildEvaluators[i].IsValid() && FMath::IsFinite(Weights[i]))
+				{
+					MaxWeight = FMath::Max(MaxWeight, Weights[i]);
+					bHasValidFiniteWeight = true;
+				}
+			}
+			if (!bHasValidFiniteWeight)
+			{
+				return false;
+			}
+
+			float Accumulation = 0.f;
+			for (int32 i = 0; i < ChildEvaluators.Num(); ++i)
+			{
+				if (!ChildEvaluators[i].IsValid() || !FMath::IsFinite(Weights[i]))
+				{
+					Weights[i] = 0.f;
+					continue;
+				}
+
+				float CurrentWeight = 0.f;
+				const float RawWeight = Weights[i];
+				switch (NormMethod)
+				{
+				case EComposableCameraMixingCameraWeightNormalizationMethod::L1:
+					CurrentWeight = FMath::Abs(RawWeight);
+					break;
+				case EComposableCameraMixingCameraWeightNormalizationMethod::L2:
+					CurrentWeight = RawWeight * RawWeight;
+					break;
+				case EComposableCameraMixingCameraWeightNormalizationMethod::SoftMax:
+					CurrentWeight = FMath::Exp(RawWeight - MaxWeight);
+					break;
+				}
+				Weights[i] = CurrentWeight;
+				Accumulation += CurrentWeight;
+			}
+
+			if (Accumulation <= UE_KINDA_SMALL_NUMBER || !FMath::IsFinite(Accumulation))
+			{
+				return false;
+			}
+
+			for (int32 i = 0; i < Weights.Num(); ++i)
+			{
+				Weights[i] /= Accumulation;
+			}
+			return true;
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("MixMode"), MixModeIn, T->MixMode);
+			Binder.BindEnumInput(TEXT("WeightNormalizationMethod"), NormalizationMethodIn, T->WeightNormalizationMethod);
+			Binder.BindEnumInput(TEXT("MixRotationMethod"), RotationMethodIn, T->MixRotationMethod);
+			Binder.BindInput(TEXT("CircularInterpEpsilon"), CircularInterpEpsilonIn, T->CircularInterpEpsilon);
+			Binder.BindDelegateInput(TEXT("OnReceiveMixingCameraWeights"), UpdateWeightsDelegateIn, &T->OnReceiveMixingCameraWeights);
+		}
+
+		virtual void OnInitialize() override
+		{
+			TeardownChildren();
+			bHasWarnedWeightCountMismatch = false;
+			InitialEigenVector = FVector4(0, 0, 0, 1);
+
+			AComposableCameraPlayerCameraManager* PCM = GetOwningPlayerCameraManager();
+			const auto* T = GetNodeTemplate();
+			if (!PCM || !T)
+			{
+				PosesScratch.Reset();
+				RotationsScratch.Reset();
+				return;
+			}
+
+			const UObject* ContextOwner = GetEvaluationContextOwner();
+			if (!ContextOwner)
+			{
+				ContextOwner = PCM;
+			}
+
+			ChildEvaluators.Reserve(T->Cameras.Num());
+			for (const FComposableCameraMixingCameraNodeCameraDefinition& Definition : T->Cameras)
+			{
+				if (!Definition.CameraTypeAsset && !*Definition.CameraClass)
+				{
+					ChildEvaluators.Add(nullptr);
+					continue;
+				}
+
+				FTransform InitialTransform = Definition.ActivationParams.InitialTransform;
+				if (Definition.ActivationParams.bPreserveCameraPose)
+				{
+					InitialTransform.SetLocation(PCM->GetCameraLocation());
+					InitialTransform.SetRotation(PCM->GetCameraRotation().Quaternion());
+				}
+
+				TSharedRef<FComposableCameraEvaluator> Child = MakeShared<FComposableCameraEvaluator>();
+				Child->bIsTransient = false;
+				Child->LifeTime = -1.f;
+				Child->RemainingLifeTime = -1.f;
+				Child->ForcePoses(InitialTransform);
+				Child->BindContext(PCM, const_cast<UObject*>(ContextOwner));
+
+				if (Definition.CameraTypeAsset)
+				{
+					Child->BuildFromTypeAsset(Definition.CameraTypeAsset.Get(), FComposableCameraParameterBlock{});
+				}
+				else
+				{
+					Child->BuildFromCameraClass(Definition.CameraClass);
+				}
+
+				Child->BeginPlayEvaluator();
+				PCM->RegisterEvaluatorForEvaluation(Child);
+				ChildEvaluators.Add(Child);
+			}
+
+			PosesScratch.SetNum(ChildEvaluators.Num());
+			RotationsScratch.SetNum(ChildEvaluators.Num());
+		}
+
+		virtual void OnEvaluationStopped() override
+		{
+			if (!IsGarbageCollecting())
+			{
+				for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+				{
+					if (Child.IsValid())
+					{
+						Child->StopEvaluation();
+					}
+				}
+			}
+		}
+
+		virtual void OnTeardown() override
+		{
+			TeardownChildren();
+			PosesScratch.Reset();
+			RotationsScratch.Reset();
+		}
+
+		virtual void OnAddReferencedObjects(FReferenceCollector& Collector) override
+		{
+			for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+			{
+				if (Child.IsValid())
+				{
+					Child->AddReferencedObjects(Collector);
+				}
+			}
+			for (FComposableCameraPose& Pose : PosesScratch)
+			{
+				Pose.AddStructReferencedObjects(Collector);
+			}
+		}
+
+#if WITH_EDITOR
+		virtual void OnLiveEditRefresh(FName PropertyName) override
+		{
+			if (PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraMixingCameraNode, Cameras))
+			{
+				OnInitialize();
+			}
+		}
+#endif
+
+		virtual void OnTick(
+			float DeltaTime,
+			const FComposableCameraPose& /*CurrentCameraPose*/,
+			FComposableCameraPose& OutCameraPose) override
+		{
+			if (bEvaluatingMix)
+			{
+				return;
+			}
+			TGuardValue<bool> EvaluatingGuard(bEvaluatingMix, true);
+
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			TArray<float> Weights;
+			if (const FScriptDelegate* RawDelegate = UpdateWeightsDelegateIn.Get(DB, GetRuntimeNodeIndex());
+				RawDelegate && RawDelegate->IsBound())
+			{
+				FOnReceiveMixingCameraWeights TypedDelegate;
+				static_cast<FScriptDelegate&>(TypedDelegate) = *RawDelegate;
+				if (TypedDelegate.IsBound())
+				{
+					Weights = TypedDelegate.Execute();
+				}
+			}
+
+			if (Weights.Num() != ChildEvaluators.Num())
+			{
+				if (!bHasWarnedWeightCountMismatch)
+				{
+					bHasWarnedWeightCountMismatch = true;
+					UE_LOG(LogComposableCameraSystem, Error,
+						TEXT("The number of weights (%d) is not equal to the number of cameras (%d), will not proceed."),
+						Weights.Num(), ChildEvaluators.Num());
+				}
+				return;
+			}
+			bHasWarnedWeightCountMismatch = false;
+			if (PosesScratch.Num() != ChildEvaluators.Num() || RotationsScratch.Num() != ChildEvaluators.Num())
+			{
+				return;
+			}
+
+			for (int32 i = 0; i < ChildEvaluators.Num(); ++i)
+			{
+				PosesScratch[i] = ChildEvaluators[i].IsValid()
+					? ChildEvaluators[i]->TickEvaluator(DeltaTime)
+					: FComposableCameraPose();
+			}
+
+			if (!NormalizeChildWeights(Weights, NormalizationMethodIn.Get(DB)))
+			{
+				return;
+			}
+
+			auto ComputeMixedPos = [&]() -> FVector
+			{
+				FVector OutPos = FVector::ZeroVector;
+				for (int32 i = 0; i < PosesScratch.Num(); ++i)
+				{
+					OutPos += Weights[i] * PosesScratch[i].Position;
+				}
+				return OutPos;
+			};
+
+			auto ComputeMixedRot = [&]() -> FRotator
+			{
+				for (int32 i = 0; i < PosesScratch.Num(); ++i)
+				{
+					RotationsScratch[i] = PosesScratch[i].Rotation;
+				}
+				switch (RotationMethodIn.Get(DB))
+				{
+				case EComposableCameraMixingCameraRotationMethod::MatrixInterp:
+					{
+						auto [Rotation, EigenVec] = ComposableCameraSystem::MatrixInterpRotation(
+							RotationsScratch, Weights, InitialEigenVector);
+						InitialEigenVector = EigenVec;
+						return Rotation;
+					}
+				case EComposableCameraMixingCameraRotationMethod::CircularInterp:
+					return ComposableCameraSystem::CircularInterpRotation(
+						RotationsScratch, Weights, CircularInterpEpsilonIn.Get(DB));
+				case EComposableCameraMixingCameraRotationMethod::QuaternionInterpolation:
+					return ComposableCameraSystem::QuaternionInterpRotation(RotationsScratch, Weights);
+				case EComposableCameraMixingCameraRotationMethod::AngleInterpolation:
+					return ComposableCameraSystem::AngleInterpRotation(RotationsScratch, Weights);
+				}
+				return FRotator::ZeroRotator;
+			};
+
+			switch (MixModeIn.Get(DB))
+			{
+			case EComposableCameraMixingCameraMode::PositionOnly:
+				OutCameraPose.Position = ComputeMixedPos();
+				break;
+			case EComposableCameraMixingCameraMode::RotationOnly:
+				OutCameraPose.Rotation = ComputeMixedRot();
+				break;
+			case EComposableCameraMixingCameraMode::Both:
+				OutCameraPose.Position = ComputeMixedPos();
+				OutCameraPose.Rotation = ComputeMixedRot();
+				break;
+			}
+
+			double MixedFov = 0.0;
+			for (int32 i = 0; i < PosesScratch.Num(); ++i)
+			{
+				MixedFov += Weights[i] * PosesScratch[i].GetEffectiveFieldOfView();
+			}
+			OutCameraPose.SetFieldOfViewDegrees(MixedFov);
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraMixingCameraNode, FMixingCameraNodeEvaluator)

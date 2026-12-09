@@ -13,9 +13,11 @@ void UComposableCameraAutoRotateNode::OnInitialize_Implementation()
 
 	Interpolator_T = IsValid(RotateInterpolator) ? RotateInterpolator->BuildRotatorInterpolator() : nullptr;
 	bInAutoRotate = false;
+	bHasBeenInterrupted = false;
 	bHasWarnedZeroDirection = false;
 	BeyondValidRangeCooldownRemaining = 0.f;
 	InputInterruptCooldownRemaining = 0.f;
+	UsedCountAfterInputInterrupt = 0;
 }
 
 std::pair<bool, bool> UComposableCameraAutoRotateNode::CheckIfInValidRange(const FVector2D& ValidRangeYaw, const FVector2D& ValidRangePitch, const FRotator& Rotation)
@@ -66,8 +68,12 @@ void UComposableCameraAutoRotateNode::OnTickNode_Implementation(float DeltaTime,
 
 	FRotator MainRotation = UKismetMathLibrary::MakeRotFromX(ResolvedDirection);
 
-	FVector2D ValidRangeYaw { MainRotation.Yaw + YawRange[0], MainRotation.Yaw + YawRange[1] };
-	FVector2D ValidRangePitch { MainRotation.Pitch + PitchRange[0], MainRotation.Pitch + PitchRange[1] };
+	const double SortedYawLo = FMath::Min(YawRange[0], YawRange[1]);
+	const double SortedYawHi = FMath::Max(YawRange[0], YawRange[1]);
+	const double SortedPitchLo = FMath::Min(PitchRange[0], PitchRange[1]);
+	const double SortedPitchHi = FMath::Max(PitchRange[0], PitchRange[1]);
+	FVector2D ValidRangeYaw { MainRotation.Yaw + SortedYawLo, MainRotation.Yaw + SortedYawHi };
+	FVector2D ValidRangePitch { MainRotation.Pitch + SortedPitchLo, MainRotation.Pitch + SortedPitchHi };
 
 	// Only evaluate user interrupt when bInterruptOnUserInput is enabled; if it
 	// is disabled the Interrupt cooldown and counter are never armed.
@@ -76,13 +82,9 @@ void UComposableCameraAutoRotateNode::OnTickNode_Implementation(float DeltaTime,
 		const bool bHasUserInterrupt = !CameraRotationInput.IsNearlyZero();
 		if (bHasUserInterrupt)
 		{
-			InputInterruptCooldownRemaining = InputInterruptCooldown;
-
-			if (bInAutoRotate)
-			{
-				UsedCountAfterInputInterrupt++;
-				bInAutoRotate = false;
-			}
+			InputInterruptCooldownRemaining = FMath::Max(0.f, InputInterruptCooldown);
+			bHasBeenInterrupted = true;
+			bInAutoRotate = false;
 		}
 	}
 
@@ -93,15 +95,27 @@ void UComposableCameraAutoRotateNode::OnTickNode_Implementation(float DeltaTime,
 
 	const bool bInterruptGateOpen = !bInterruptOnUserInput
 		|| (InputInterruptCooldownRemaining <= 0.f
-			&& (MaxCountAfterInputInterrupt == -1 || UsedCountAfterInputInterrupt <= MaxCountAfterInputInterrupt));
+			&& (!bHasBeenInterrupted
+				|| MaxCountAfterInputInterrupt < 0
+				|| (bInAutoRotate
+					? UsedCountAfterInputInterrupt <= MaxCountAfterInputInterrupt
+					: UsedCountAfterInputInterrupt < MaxCountAfterInputInterrupt)));
 
 	if (!bBeyondValidRange)
 	{
-		BeyondValidRangeCooldownRemaining = BeyondValidRangeCooldown;
+		bInAutoRotate = false;
+		BeyondValidRangeCooldownRemaining = FMath::Max(0.f, BeyondValidRangeCooldown);
 	}
 	else if (bInterruptGateOpen && BeyondValidRangeCooldownRemaining <= 0.f)
 	{
-		bInAutoRotate = true;
+		if (!bInAutoRotate)
+		{
+			bInAutoRotate = true;
+			if (bInterruptOnUserInput && bHasBeenInterrupted)
+			{
+				++UsedCountAfterInputInterrupt;
+			}
+		}
 
 		float TargetYaw = bYawInValidRange
 			? OutCameraPose.Rotation.Yaw
@@ -291,3 +305,197 @@ void UComposableCameraAutoRotateNode::GetPinDeclarations_Implementation(TArray<F
 		OutPins.Add(PinDecl);
 	}
 }
+
+namespace
+{
+	class FAutoRotateNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraAutoRotateNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraAutoRotateDirectionMode> DirectionModeIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> PrimaryActorSourceIn;
+		TComposableCameraNodeInput<FVector> MainDirectionIn;
+		TComposableCameraNodeActorInput<AActor> PrimaryActorIn;
+		TComposableCameraNodeInput<bool> bInterruptOnUserInputIn;
+		TComposableCameraNodeInput<FVector2D> CameraRotationInputIn;
+		TComposableCameraNodeInput<FVector2D> YawRangeIn;
+		TComposableCameraNodeInput<FVector2D> PitchRangeIn;
+		TComposableCameraNodeInput<bool> bYawOnlyIn;
+		TComposableCameraNodeInput<float> BeyondValidRangeCooldownIn;
+		TComposableCameraNodeInput<float> InputInterruptCooldownIn;
+		TComposableCameraNodeInput<int32> MaxCountAfterInputInterruptIn;
+		TComposableCameraNodeInterpolatorInput<FRotator> RotateInterp;
+
+		float BeyondValidRangeCooldownRemaining = 0.f;
+		float InputInterruptCooldownRemaining = 0.f;
+		int32 UsedCountAfterInputInterrupt = 0;
+		bool bInAutoRotate = false;
+		bool bHasBeenInterrupted = false;
+		bool bHasWarnedZeroDirection = false;
+
+		static std::pair<bool, bool> CheckValidRange(const FVector2D& ValidRangeYaw, const FVector2D& ValidRangePitch, const FRotator& Rotation)
+		{
+			const float UnwoundYaw = FMath::UnwindDegrees(static_cast<float>(Rotation.Yaw));
+			const float UnwoundPitch = FMath::UnwindDegrees(static_cast<float>(Rotation.Pitch));
+			const bool bYawOk = UKismetMathLibrary::InRange_FloatFloat(UnwoundYaw, ValidRangeYaw[0], ValidRangeYaw[1])
+				|| UKismetMathLibrary::InRange_FloatFloat(UnwoundYaw + 360.f, ValidRangeYaw[0], ValidRangeYaw[1])
+				|| UKismetMathLibrary::InRange_FloatFloat(UnwoundYaw - 360.f, ValidRangeYaw[0], ValidRangeYaw[1]);
+			const bool bPitchOk = UKismetMathLibrary::InRange_FloatFloat(UnwoundPitch, ValidRangePitch[0], ValidRangePitch[1]);
+			return { bYawOk, bPitchOk };
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("DirectionMode"), DirectionModeIn, T->DirectionMode);
+			Binder.BindEnumInput(TEXT("PrimaryActorSource"), PrimaryActorSourceIn, T->PrimaryActorSource);
+			Binder.BindInput(TEXT("MainDirection"), MainDirectionIn, T->MainDirection);
+			Binder.BindActorInput(TEXT("PrimaryActor"), PrimaryActorIn, T->PrimaryActor.Get());
+			Binder.BindInput(TEXT("bInterruptOnUserInput"), bInterruptOnUserInputIn, T->bInterruptOnUserInput);
+			Binder.BindInput(TEXT("CameraRotationInput"), CameraRotationInputIn, T->CameraRotationInput);
+			Binder.BindInput(TEXT("YawRange"), YawRangeIn, T->YawRange);
+			Binder.BindInput(TEXT("PitchRange"), PitchRangeIn, T->PitchRange);
+			Binder.BindInput(TEXT("bYawOnly"), bYawOnlyIn, T->bYawOnly);
+			Binder.BindInput(TEXT("BeyondValidRangeCooldown"), BeyondValidRangeCooldownIn, T->BeyondValidRangeCooldown);
+			Binder.BindInput(TEXT("InputInterruptCooldown"), InputInterruptCooldownIn, T->InputInterruptCooldown);
+			Binder.BindInput(TEXT("MaxCountAfterInputInterrupt"), MaxCountAfterInputInterruptIn, T->MaxCountAfterInputInterrupt);
+			Binder.BindInterpolator(
+				TEXT("RotateInterpolator"),
+				RotateInterp,
+				ResolveInterpolatorTemplate(TEXT("RotateInterpolator"), T->RotateInterpolator.Get()));
+		}
+
+		virtual void OnInitialize() override
+		{
+			RotateInterp.ResetState();
+			BeyondValidRangeCooldownRemaining = 0.f;
+			InputInterruptCooldownRemaining = 0.f;
+			UsedCountAfterInputInterrupt = 0;
+			bInAutoRotate = false;
+			bHasBeenInterrupted = false;
+			bHasWarnedZeroDirection = false;
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const EComposableCameraAutoRotateDirectionMode DirMode = DirectionModeIn.Get(DB);
+			FVector ResolvedDirection = FVector::ZeroVector;
+			if (DirMode == EComposableCameraAutoRotateDirectionMode::Direction)
+			{
+				ResolvedDirection = MainDirectionIn.Get(DB);
+			}
+			else if (DirMode == EComposableCameraAutoRotateDirectionMode::ActorForward)
+			{
+				AActor* EffectivePrimaryActor = ComposableCameraSystem::ResolveActorInput(
+					PrimaryActorSourceIn.Get(DB),
+					PrimaryActorIn.Get(DB),
+					GetOwningPlayerCameraManager(),
+					GetEvaluationContextOwner());
+				if (IsValid(EffectivePrimaryActor))
+				{
+					ResolvedDirection = EffectivePrimaryActor->GetActorForwardVector();
+				}
+			}
+
+			if (ResolvedDirection.IsNearlyZero())
+			{
+				if (!bHasWarnedZeroDirection)
+				{
+					bHasWarnedZeroDirection = true;
+					UE_LOG(LogComposableCameraSystem, Error,
+						TEXT("Reference direction is zero in AutoRotate node (DirectionMode=%d), will not proceed."),
+						static_cast<int32>(DirMode));
+				}
+				return;
+			}
+			bHasWarnedZeroDirection = false;
+
+			const float SafeDT = FMath::Max(0.f, FMath::IsFinite(DeltaTime) ? DeltaTime : 0.f);
+			InputInterruptCooldownRemaining = FMath::Max(InputInterruptCooldownRemaining - SafeDT, 0.f);
+			BeyondValidRangeCooldownRemaining = FMath::Max(BeyondValidRangeCooldownRemaining - SafeDT, 0.f);
+
+			const FRotator MainRotation = UKismetMathLibrary::MakeRotFromX(ResolvedDirection);
+			const FVector2D RawYawRange = YawRangeIn.Get(DB);
+			const FVector2D RawPitchRange = PitchRangeIn.Get(DB);
+			const FVector2D ValidRangeYaw{
+				MainRotation.Yaw + FMath::Min(RawYawRange.X, RawYawRange.Y),
+				MainRotation.Yaw + FMath::Max(RawYawRange.X, RawYawRange.Y)
+			};
+			const FVector2D ValidRangePitch{
+				MainRotation.Pitch + FMath::Min(RawPitchRange.X, RawPitchRange.Y),
+				MainRotation.Pitch + FMath::Max(RawPitchRange.X, RawPitchRange.Y)
+			};
+
+			const bool bInterruptOnInput = bInterruptOnUserInputIn.Get(DB);
+			if (bInterruptOnInput && !CameraRotationInputIn.Get(DB).IsNearlyZero())
+			{
+				InputInterruptCooldownRemaining = FMath::Max(0.f, InputInterruptCooldownIn.Get(DB));
+				bHasBeenInterrupted = true;
+				if (bInAutoRotate)
+				{
+					bInAutoRotate = false;
+					RotateInterp.ResetState();
+				}
+			}
+
+			const bool bYawOnly = bYawOnlyIn.Get(DB);
+			auto [bYawInValidRange, bPitchInValidRange] = CheckValidRange(ValidRangeYaw, ValidRangePitch, OutCameraPose.Rotation);
+			const bool bBeyondValidRange = bYawOnly ? !bYawInValidRange : (!bYawInValidRange || !bPitchInValidRange);
+
+			const int32 MaxCount = MaxCountAfterInputInterruptIn.Get(DB);
+			const bool bInterruptGateOpen = !bInterruptOnInput
+				|| (InputInterruptCooldownRemaining <= 0.f
+					&& (!bHasBeenInterrupted
+						|| MaxCount < 0
+						|| (bInAutoRotate
+							? UsedCountAfterInputInterrupt <= MaxCount
+							: UsedCountAfterInputInterrupt < MaxCount)));
+
+			if (!bBeyondValidRange)
+			{
+				if (bInAutoRotate)
+				{
+					bInAutoRotate = false;
+					RotateInterp.ResetState();
+				}
+				BeyondValidRangeCooldownRemaining = FMath::Max(0.f, BeyondValidRangeCooldownIn.Get(DB));
+			}
+			else if (bInterruptGateOpen && BeyondValidRangeCooldownRemaining <= 0.f)
+			{
+				if (!bInAutoRotate)
+				{
+					bInAutoRotate = true;
+					RotateInterp.ResetState();
+					if (bInterruptOnInput && bHasBeenInterrupted)
+					{
+						++UsedCountAfterInputInterrupt;
+					}
+				}
+
+				const float TargetYaw = bYawInValidRange
+					? static_cast<float>(OutCameraPose.Rotation.Yaw)
+					: ComposableCameraSystem::GetClosestAngleDegree(
+						static_cast<float>(OutCameraPose.Rotation.Yaw),
+						static_cast<float>(ValidRangeYaw[0]),
+						static_cast<float>(ValidRangeYaw[1]));
+				const float TargetPitch = (bYawOnly || bPitchInValidRange)
+					? static_cast<float>(OutCameraPose.Rotation.Pitch)
+					: ComposableCameraSystem::GetClosestAngleDegree(
+						static_cast<float>(OutCameraPose.Rotation.Pitch),
+						static_cast<float>(ValidRangePitch[0]),
+						static_cast<float>(ValidRangePitch[1]));
+
+				const FRotator TargetRotation(TargetPitch, TargetYaw, OutCameraPose.Rotation.Roll);
+				OutCameraPose.Rotation = RotateInterp.Run(DB, OutCameraPose.Rotation, TargetRotation, DeltaTime);
+
+				if ((TargetRotation - OutCameraPose.Rotation).GetNormalized().IsNearlyZero())
+				{
+					bInAutoRotate = false;
+					RotateInterp.ResetState();
+				}
+			}
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraAutoRotateNode, FAutoRotateNodeEvaluator)

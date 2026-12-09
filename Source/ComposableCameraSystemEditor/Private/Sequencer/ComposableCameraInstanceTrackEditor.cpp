@@ -441,42 +441,49 @@ namespace
 class FCameraInstanceSectionInterface : public ISequencerSection
 {
 public:
-	FCameraInstanceSectionInterface(UMovieSceneSection& InSection, TWeakPtr<ISequencer> InSequencer) : Section(InSection), Sequencer(InSequencer) {}
-	virtual UMovieSceneSection* GetSectionObject() override { return &Section; }
+	FCameraInstanceSectionInterface(UMovieSceneSection& InSection, TWeakPtr<ISequencer> InSequencer) : WeakSection(&InSection), Sequencer(InSequencer) {}
+	virtual UMovieSceneSection* GetSectionObject() override { return WeakSection.Get(); }
 	virtual FText GetSectionTitle() const override
 	{
-		return Section.GetTypedOuter<UMovieSceneComposableCameraInstanceParameterTrack>() ? FText::GetEmpty() : LOCTEXT("Interval", "Camera Instance");
+		const UMovieSceneSection* SectionObj = WeakSection.Get();
+		if (!SectionObj) return FText::GetEmpty();
+		return SectionObj->GetTypedOuter<UMovieSceneComposableCameraInstanceParameterTrack>() ? FText::GetEmpty() : LOCTEXT("Interval", "Camera Instance");
 	}
 	virtual int32 OnPaintSection(FSequencerSectionPainter& Painter) const override { return Painter.PaintSectionBackground(); }
 	virtual FReply OnSectionDoubleClicked(const FGeometry&, const FPointerEvent&) override
 	{
-		FComposableCameraShotEditor::OpenForCameraInstance(UMovieSceneComposableCameraInstanceTrack::FindForSection(Section));
+		if (UMovieSceneSection* SectionObj = WeakSection.Get())
+		{
+			FComposableCameraShotEditor::OpenForCameraInstance(UMovieSceneComposableCameraInstanceTrack::FindForSection(*SectionObj));
+		}
 		return FReply::Handled();
 	}
 	virtual FReply OnSectionDoubleClicked(const FGeometry& Geometry, const FPointerEvent& Event, const FGuid&) override
 	{ return OnSectionDoubleClicked(Geometry, Event); }
 	virtual void BuildSectionContextMenu(FMenuBuilder& Menu, const FGuid&) override
 	{
-		TWeakObjectPtr<UMovieSceneComposableCameraInstanceTrack> Track = UMovieSceneComposableCameraInstanceTrack::FindForSection(Section);
+		UMovieSceneSection* SectionObj = WeakSection.Get();
+		if (!SectionObj) return;
+		TWeakObjectPtr<UMovieSceneComposableCameraInstanceTrack> Track = UMovieSceneComposableCameraInstanceTrack::FindForSection(*SectionObj);
 		Menu.AddMenuEntry(LOCTEXT("OpenShot", "Open in Shot Editor"), FText(), FSlateIcon(),
 			FUIAction(FExecuteAction::CreateLambda([Track]() { FComposableCameraShotEditor::OpenForCameraInstance(Track.Get()); })));
-		if (auto* ParameterSection = Cast<UMovieSceneComposableCameraInstanceSection>(&Section);
+		if (auto* ParameterSection = Cast<UMovieSceneComposableCameraInstanceSection>(SectionObj);
 			ParameterSection && ParameterSection->GetTypedOuter<UMovieSceneComposableCameraInstanceParameterTrack>())
 		{
-			TWeakObjectPtr<UMovieSceneComposableCameraInstanceSection> WeakSection = ParameterSection;
+			TWeakObjectPtr<UMovieSceneComposableCameraInstanceSection> WeakParamSection = ParameterSection;
 			TWeakPtr<ISequencer> WeakSequencer = Sequencer;
 			Menu.AddMenuEntry(LOCTEXT("InfiniteParameter", "Make Section Infinite"),
 				LOCTEXT("InfiniteParameterTip", "Remove this parameter section's time bounds, preserving all keys. Activation still controls the camera's active range."), FSlateIcon(),
-				FUIAction(FExecuteAction::CreateLambda([WeakSection, WeakSequencer]()
+				FUIAction(FExecuteAction::CreateLambda([WeakParamSection, WeakSequencer]()
 				{
-					if (const auto Seq = WeakSequencer.Pin(); Seq && WeakSection.IsValid())
-						ComposableCameraSystem::CameraInstanceAuthoring::MakeParameterSectionInfinite(*WeakSection.Get(), *Seq);
+					if (const auto Seq = WeakSequencer.Pin(); Seq && WeakParamSection.IsValid())
+						ComposableCameraSystem::CameraInstanceAuthoring::MakeParameterSectionInfinite(*WeakParamSection.Get(), *Seq);
 				})));
 		}
 	}
 
 private:
-	UMovieSceneSection& Section;
+	TWeakObjectPtr<UMovieSceneSection> WeakSection;
 	TWeakPtr<ISequencer> Sequencer;
 };
 }
@@ -742,11 +749,43 @@ void FComposableCameraInstanceTrackEditor::BuildObjectBindingTrackMenu(FMenuBuil
 		if (!Candidate->RefreshTypeInterface()) return;
 		TArray<FComposableCameraInstanceField> Fields;
 		Candidate->GatherFields(Fields);
+
+		struct FParameterMenuRow
+		{
+			FName Path;
+			FText FullLabel;
+			FString GroupKey;
+			FText LeafLabel;
+		};
+		TArray<FParameterMenuRow> Rows;
+		TArray<FString> GroupOrder;
 		for (const auto& Field : Fields)
 		{
 			if (Field.Type == EComposableCameraInstanceFieldType::Object) continue;
-			const FName Path = Field.Path;
-			Inputs.AddMenuEntry(ComposableCameraSystem::CameraInstanceAuthoring::ParameterLabel(*WeakOwner->Instance, Path), FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([WeakOwner, WeakSeq, Path]()
+			FParameterMenuRow Row;
+			Row.Path = Field.Path;
+			Row.FullLabel = ComposableCameraSystem::CameraInstanceAuthoring::ParameterLabel(*WeakOwner->Instance, Field.Path);
+			const FString LabelStr = Row.FullLabel.ToString();
+			int32 SepIdx = INDEX_NONE;
+			if (LabelStr.FindChar(TEXT('/'), SepIdx))
+			{
+				Row.GroupKey = LabelStr.Left(SepIdx).TrimStartAndEnd();
+				Row.LeafLabel = FText::FromString(LabelStr.Mid(SepIdx + 1).TrimStartAndEnd());
+				if (!Row.GroupKey.IsEmpty())
+				{
+					GroupOrder.AddUnique(Row.GroupKey);
+				}
+			}
+			else
+			{
+				Row.LeafLabel = Row.FullLabel;
+			}
+			Rows.Add(MoveTemp(Row));
+		}
+
+		auto AddRowEntry = [&WeakOwner, &WeakSeq](FMenuBuilder& TargetMenu, FName Path, const FText& Label)
+		{
+			TargetMenu.AddMenuEntry(Label, FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([WeakOwner, WeakSeq, Path]()
 			{
 				const auto Seq = WeakSeq.Pin();
 				if (!WeakOwner.IsValid() || !Seq || Seq->IsReadOnly() || Seq->GetFocusedMovieSceneSequence() != WeakOwner->GetTypedOuter<UMovieSceneSequence>()) return;
@@ -759,6 +798,44 @@ void FComposableCameraInstanceTrackEditor::BuildObjectBindingTrackMenu(FMenuBuil
 				return WeakOwner.IsValid() && Seq && !Seq->IsReadOnly()
 					&& !ComposableCameraSystem::CameraInstanceAuthoring::FindParameterTrack(*WeakOwner.Get(), Path);
 			})));
+		};
+
+		if (Rows.Num() <= 10 || GroupOrder.IsEmpty())
+		{
+			for (const FParameterMenuRow& Row : Rows)
+			{
+				AddRowEntry(Inputs, Row.Path, Row.FullLabel);
+			}
+			return;
+		}
+
+		for (const FParameterMenuRow& Row : Rows)
+		{
+			if (Row.GroupKey.IsEmpty())
+			{
+				AddRowEntry(Inputs, Row.Path, Row.FullLabel);
+			}
+		}
+		for (const FString& Group : GroupOrder)
+		{
+			TArray<TPair<FName, FText>> GroupItems;
+			for (const FParameterMenuRow& Row : Rows)
+			{
+				if (Row.GroupKey == Group)
+				{
+					GroupItems.Emplace(Row.Path, Row.LeafLabel);
+				}
+			}
+			Inputs.AddSubMenu(
+				FText::FromString(Group),
+				FText(),
+				FNewMenuDelegate::CreateLambda([AddRowEntry, GroupItems = MoveTemp(GroupItems)](FMenuBuilder& SubMenu)
+				{
+					for (const TPair<FName, FText>& Item : GroupItems)
+					{
+						AddRowEntry(SubMenu, Item.Key, Item.Value);
+					}
+				}));
 		}
 	}));
 }

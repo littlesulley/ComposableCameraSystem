@@ -194,10 +194,38 @@ namespace UE::ComposableCamera::MeshEditor
 			SubtractPolygon(Subject, SameSurfaceCut, OutPieces);
 		}
 
-		void ResolveCoverage(FResolvedSurfaceCell& Cell, FSurfacePolygon Polygon, int32 LayerIndex,
-			const FVector& Normal, double CellSize)
+		bool HasHigherOrEqualPrecedence(
+			int32 CandidateLayer,
+			int32 CompetitorLayer,
+			TConstArrayView<FComposableCameraMeshLayerDefinition> Layers)
 		{
-			if (Cell.bFullCoverage && Cell.LayerIndex <= LayerIndex)
+			const int32 PrioA = Layers.IsValidIndex(CandidateLayer) ? Layers[CandidateLayer].Priority : MIN_int32;
+			const int32 PrioB = Layers.IsValidIndex(CompetitorLayer) ? Layers[CompetitorLayer].Priority : MIN_int32;
+			if (PrioA != PrioB)
+			{
+				return PrioA > PrioB;
+			}
+			return CandidateLayer <= CompetitorLayer;
+		}
+
+		bool HasStrictlyHigherPrecedence(
+			int32 CandidateLayer,
+			int32 CompetitorLayer,
+			TConstArrayView<FComposableCameraMeshLayerDefinition> Layers)
+		{
+			const int32 PrioA = Layers.IsValidIndex(CandidateLayer) ? Layers[CandidateLayer].Priority : MIN_int32;
+			const int32 PrioB = Layers.IsValidIndex(CompetitorLayer) ? Layers[CompetitorLayer].Priority : MIN_int32;
+			if (PrioA != PrioB)
+			{
+				return PrioA > PrioB;
+			}
+			return CandidateLayer < CompetitorLayer;
+		}
+
+		void ResolveCoverage(FResolvedSurfaceCell& Cell, FSurfacePolygon Polygon, int32 LayerIndex,
+			const FVector& Normal, double CellSize, TConstArrayView<FComposableCameraMeshLayerDefinition> Layers)
+		{
+			if (Cell.bFullCoverage && HasHigherOrEqualPrecedence(Cell.LayerIndex, LayerIndex, Layers))
 			{
 				bool bCovered = true;
 				for (const FVector& Vertex : Polygon)
@@ -211,7 +239,7 @@ namespace UE::ComposableCamera::MeshEditor
 			auto Previous = MoveTemp(Cell.Patches);
 			for (auto& Old : Previous)
 			{
-				if (Old.LayerIndex <= LayerIndex)
+				if (HasHigherOrEqualPrecedence(Old.LayerIndex, LayerIndex, Layers))
 				{
 					FSurfacePieces Next;
 					for (const auto& Piece : Pending) { SubtractSurfaceCoverage(Piece, Normal, Old.LocalVertices, Old.LocalNormal, Next); }
@@ -243,7 +271,7 @@ namespace UE::ComposableCamera::MeshEditor
 			const FResolvedSurfacePatch* Dominant = &Cell.Patches[0];
 			for (const auto& Patch : Cell.Patches)
 			{
-				if (Patch.LayerIndex < Dominant->LayerIndex) { Dominant = &Patch; }
+				if (HasStrictlyHigherPrecedence(Patch.LayerIndex, Dominant->LayerIndex, Layers)) { Dominant = &Patch; }
 			}
 			Cell.LayerIndex = Dominant->LayerIndex;
 			Cell.LocalNormal = Dominant->LocalNormal;
@@ -277,7 +305,8 @@ namespace UE::ComposableCamera::MeshEditor
 		}
 
 		bool RasterizeTriangle(const FVector& A, const FVector& B, const FVector& C, const FVector& Normal,
-			int32 LayerIndex, int32 StartX, int32 EndX, int32 StartY, int32 EndY,
+			int32 LayerIndex, TConstArrayView<FComposableCameraMeshLayerDefinition> Layers,
+			int32 StartX, int32 EndX, int32 StartY, int32 EndY,
 			FResolvedSurfaceVisualization& Visualization, const std::atomic_bool* Cancelled,
 			FVisualizationUpdateStats* Stats = nullptr, const FIntRect* ExcludeCells = nullptr)
 		{
@@ -300,7 +329,7 @@ namespace UE::ComposableCamera::MeshEditor
 					if (PolygonArea(Polygon) <= UE_DOUBLE_SMALL_NUMBER) { continue; }
 					if (const auto* Existing = Visualization.CellsByGrid.Find(Grid))
 					{
-						ResolveCoverage(Visualization.Cells[(*Existing)[0]], MoveTemp(Polygon), LayerIndex, Normal, Visualization.CellSize);
+						ResolveCoverage(Visualization.Cells[(*Existing)[0]], MoveTemp(Polygon), LayerIndex, Normal, Visualization.CellSize, Layers);
 					}
 					else
 					{
@@ -308,7 +337,7 @@ namespace UE::ComposableCamera::MeshEditor
 						Cell.LocalPosition = PlanePosition(A, Normal, (CellX + 0.5) * Visualization.CellSize,
 							(CellY + 0.5) * Visualization.CellSize);
 						Cell.LocalNormal = Normal; Cell.LayerIndex = LayerIndex;
-						ResolveCoverage(Cell, MoveTemp(Polygon), LayerIndex, Normal, Visualization.CellSize);
+						ResolveCoverage(Cell, MoveTemp(Polygon), LayerIndex, Normal, Visualization.CellSize, Layers);
 						const int32 Index = Visualization.Cells.Add(MoveTemp(Cell));
 						Visualization.CellsByGrid.FindOrAdd(Grid).Add(Index);
 					}
@@ -406,8 +435,9 @@ namespace UE::ComposableCamera::MeshEditor
 					/ FMath::Square(OutVisualization.CellSize)));
 			if (bFullRebuild)
 			{
-				OutVisualization.Cells.Reserve(EstimatedGridCellCount);
-				OutVisualization.CellsByGrid.Reserve(EstimatedGridCellCount);
+				const int32 InitialReserve = FMath::Min(EstimatedGridCellCount, FMath::Max(64, TriangleCount * 16));
+				OutVisualization.Cells.Reserve(InitialReserve);
+				OutVisualization.CellsByGrid.Reserve(InitialReserve);
 			}
 			TArray<int32> Candidates;
 			const bool bUseCandidates = SourceIndex && !bFullRebuild && AppendFrom == INDEX_NONE;
@@ -466,7 +496,7 @@ namespace UE::ComposableCamera::MeshEditor
 				if (StartX > EndX || StartY > EndY) { continue; }
 				if (OutStats) { ++OutStats->RasterizedTriangles; }
 
-				if (!RasterizeTriangle(A, B, C, Normal, LayerIndex, StartX, EndX, StartY, EndY,
+				if (!RasterizeTriangle(A, B, C, Normal, LayerIndex, Layers, StartX, EndX, StartY, EndY,
 					OutVisualization, Cancelled, OutStats)) { OutVisualization.Reset(); return; }
 			}
 		}
@@ -622,7 +652,8 @@ namespace UE::ComposableCamera::MeshEditor
 		{
 			Visualization.Reset(); Visualization.CellSize = DesiredCellSize;
 			const int32 EstimatedCells = FMath::Max(1, FMath::CeilToInt(Area / FMath::Square(DesiredCellSize)));
-			Visualization.Cells.Reserve(EstimatedCells); Visualization.CellsByGrid.Reserve(EstimatedCells);
+			const int32 InitialReserve = FMath::Min(EstimatedCells, FMath::Max(64, Data.TriangleLayerIds.Num() * 16));
+			Visualization.Cells.Reserve(InitialReserve); Visualization.CellsByGrid.Reserve(InitialReserve);
 		}
 		else
 		{
@@ -668,7 +699,7 @@ namespace UE::ComposableCamera::MeshEditor
 			}
 			if (S.bRasterizing)
 			{
-				RasterizeTriangle(S.A, S.B, S.C, S.Normal, S.LayerIndex, S.CellX, S.CellX, S.CellY, S.CellY,
+				RasterizeTriangle(S.A, S.B, S.C, S.Normal, S.LayerIndex, Layers, S.CellX, S.CellX, S.CellY, S.CellY,
 					Visualization, nullptr, &S.Stats);
 				if (++S.CellX > S.EndX) { S.CellX = S.StartX; ++S.CellY; }
 				S.bRasterizing = S.CellY <= S.EndY;
@@ -935,7 +966,7 @@ namespace UE::ComposableCamera::MeshEditor
 				for (int32 Index : Bins.FindChecked(Key))
 				{
 					const auto& Triangle = Triangles[Index];
-					if (!RasterizeTriangle(Triangle.A, Triangle.B, Triangle.C, Triangle.Normal, Triangle.Layer,
+					if (!RasterizeTriangle(Triangle.A, Triangle.B, Triangle.C, Triangle.Normal, Triangle.Layer, Layers,
 						FMath::Max(Triangle.Min.X, Cells.Min.X), FMath::Min(Triangle.Max.X, Cells.Max.X - 1),
 						FMath::Max(Triangle.Min.Y, Cells.Min.Y), FMath::Min(Triangle.Max.Y, Cells.Max.Y - 1),
 						Tile, Cancelled, nullptr, Exclude)) { return false; }

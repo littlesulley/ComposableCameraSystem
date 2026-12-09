@@ -91,11 +91,16 @@ bool FComposableCameraPhase4ModifierSnapshotTest::RunTest(const FString& /*Param
 	TStrongObjectPtr<UComposableCameraInstance> Camera(NewObject<UComposableCameraInstance>(GetTransientPackage()));
 	const FComposableCameraParameterBlock EmptyParams;
 	UE::ComposableCameras::ConstructCameraFromTypeAsset(Camera.Get(), TypeAsset.Get(), EmptyParams);
-	if (!TestEqual(TEXT("Camera constructed one runtime FOV node"), Camera->GetCameraNodes().Num(), 1))
+	if (!TestEqual(TEXT("Camera constructed one runtime FOV node slot"), Camera->GetEvaluator().GetNumCameraNodeSlots(), 1))
 	{
 		return false;
 	}
-	UComposableCameraFieldOfViewNode* LiveFovNode = CastChecked<UComposableCameraFieldOfViewNode>(Camera->GetCameraNodes()[0]);
+	TestNull(TEXT("Built-in FOV node runs in Arena with zero DuplicateObject UObject clone"), Camera->GetCameraNodes()[0].Get());
+	FComposableCameraNodeEvaluator* FovEval = Camera->GetEvaluator().GetCameraNodeEvaluator(0);
+	if (!TestNotNull(TEXT("Arena FOV node evaluator exists"), FovEval))
+	{
+		return false;
+	}
 
 	TStrongObjectPtr<UComposableCameraNodeModifierDataAsset> ModAsset(
 		NewObject<UComposableCameraNodeModifierDataAsset>(GetTransientPackage()));
@@ -141,29 +146,42 @@ bool FComposableCameraPhase4ModifierSnapshotTest::RunTest(const FString& /*Param
 		return ClonedNodeCount;
 	};
 
-	auto StepModifierTick = [&RuntimeState, LiveFovNode](float Dt)
+	auto StepModifierTick = [&RuntimeState, &Camera](float Dt)
 	{
 		RuntimeState->BeginCameraTick(Dt);
-		RuntimeState->ApplyForNode(LiveFovNode);
+		RuntimeState->ApplyForNodeIndex(Camera->GetEvaluator(), 0);
 		RuntimeState->EndCameraTick();
+	};
+
+	auto EvaluateCurrentFov = [&FovEval]() -> float
+	{
+		FComposableCameraPose Pose;
+		FovEval->Tick(1.f / 60.f, Pose, Pose);
+		return static_cast<float>(Pose.FieldOfView);
 	};
 
 	TestEqual(TEXT("Zero DuplicateObject camera node clones during Enter"), CountClonedNodeSubobjects(), 0);
 
 	// Mid-enter blend (0.1s / 0.2s -> weight 0.5 -> FOV ~ 90).
 	StepModifierTick(0.1f);
-	TestTrue(TEXT("Mid-enter linear interpolation moves FOV halfway"), FMath::IsNearlyEqual(LiveFovNode->FieldOfView, 90.f, 0.5f));
+	TestTrue(TEXT("Mid-enter linear interpolation moves FOV halfway"), FMath::IsNearlyEqual(EvaluateCurrentFov(), 90.f, 0.5f));
 
 	// Settle to Active (weight 1.0 -> FOV == 110).
 	StepModifierTick(0.15f);
-	TestTrue(TEXT("Settled Active phase applies exact target FOV"), FMath::IsNearlyEqual(LiveFovNode->FieldOfView, 110.f, 0.01f));
+	TestTrue(TEXT("Settled Active phase applies exact target FOV"), FMath::IsNearlyEqual(EvaluateCurrentFov(), 110.f, 0.01f));
 
-	// Steady-state Active early-out: since bTargetApplied is true, mutating LiveFovNode directly without a modifier change
-	// will NOT be overwritten by steady-state Tick(dt), proving ApplyProperty early-outs in steady-state Active.
-	LiveFovNode->FieldOfView = 108.5f;
+	// Steady-state Active early-out: since bTargetApplied is true, mutating the modifier DataBlock slot directly
+	// without a modifier change will NOT be overwritten by steady-state Tick(dt), proving ApplyProperty early-outs.
+	FComposableCameraRuntimeDataBlock* DataBlock = Camera->GetEvaluator().OwnedRuntimeDataBlock.Get();
+	const int32* ModSlotPtr = DataBlock ? DataBlock->ModifierOverrideOffsets.Find(FComposableCameraPinKey{ 0, TEXT("FieldOfView") }) : nullptr;
+	if (!TestNotNull(TEXT("Modifier override slot allocated in DataBlock"), ModSlotPtr))
+	{
+		return false;
+	}
+	DataBlock->WriteValue<float>(*ModSlotPtr, 108.5f);
 	StepModifierTick(0.016f);
-	TestTrue(TEXT("Steady-state Active skips redundant property re-application"), FMath::IsNearlyEqual(LiveFovNode->FieldOfView, 108.5f, 0.01f));
-	LiveFovNode->FieldOfView = 110.f;
+	TestTrue(TEXT("Steady-state Active skips redundant property re-application"), FMath::IsNearlyEqual(EvaluateCurrentFov(), 108.5f, 0.01f));
+	DataBlock->WriteValue<float>(*ModSlotPtr, 110.f);
 
 	// Exit back to baseline (70.0).
 	const ComposableCameraModifier::T_NodeModifier EmptyModifiers;
@@ -171,10 +189,10 @@ bool FComposableCameraPhase4ModifierSnapshotTest::RunTest(const FString& /*Param
 	TestEqual(TEXT("Zero DuplicateObject camera node clones during Exit"), CountClonedNodeSubobjects(), 0);
 
 	StepModifierTick(0.05f);
-	TestTrue(TEXT("Mid-exit linear interpolation blends back toward baseline"), FMath::IsNearlyEqual(LiveFovNode->FieldOfView, 90.f, 0.5f));
+	TestTrue(TEXT("Mid-exit linear interpolation blends back toward baseline"), FMath::IsNearlyEqual(EvaluateCurrentFov(), 90.f, 0.5f));
 
 	StepModifierTick(0.1f);
-	TestTrue(TEXT("Completed Exit restores exact baseline FOV"), FMath::IsNearlyEqual(LiveFovNode->FieldOfView, 70.f, 0.01f));
+	TestTrue(TEXT("Completed Exit restores exact baseline FOV"), FMath::IsNearlyEqual(EvaluateCurrentFov(), 70.f, 0.01f));
 	TestFalse(TEXT("RuntimeState has no active bindings after Exit completes"), RuntimeState->HasBindings());
 	return true;
 }

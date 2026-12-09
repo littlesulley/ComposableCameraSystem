@@ -35,6 +35,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraLockOnAimPointNode
 
 public:
 	UComposableCameraLockOnAimPointNode() { PaletteCategory = TEXT("Pivot"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

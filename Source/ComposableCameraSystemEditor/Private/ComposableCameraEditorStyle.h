@@ -14,6 +14,8 @@ public:
 	FComposableCameraEditorStyle();
 	virtual ~FComposableCameraEditorStyle();
 
+	static void Initialize();
+	static void Shutdown();
 	static TSharedRef<FComposableCameraEditorStyle> Get();
 
 private:

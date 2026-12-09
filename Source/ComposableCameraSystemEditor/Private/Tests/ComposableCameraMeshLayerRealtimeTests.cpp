@@ -760,14 +760,20 @@ bool FComposableCameraMeshResidentLoadingTest::RunTest(const FString&)
 		TestTrue(TEXT("Stroke discard cancels both opening pipelines and restores source"), !Mode.DocumentBuild->HasPending()
 			&& !Mode.OpeningRegionCoverage->HasPending() && !Mode.StrokeCoverage->HasPending()
 			&& Mode.OpeningEditedRegions.IsEmpty() && Mode.Settings->WorkingData.Indices == BeforeCancel.Indices);
-		// Hold both owned workers so an empty, already-current index cannot mask the
+		// Hold all owned workers so an empty, already-current index cannot mask the
 		// fact that opening's index has not arrived yet. Always release before asserting.
+		const int32 PoolWorkers = FMath::Max(1, GetMeshLayerEditPool().GetNumThreads());
 		FEvent* Gate = FPlatformProcess::GetSynchEventFromPool(true); FThreadSafeCounter Started;
 		auto Block = [Gate, &Started]() { Started.Increment(); Gate->Wait(5000); };
-		auto First = AsyncMeshLayerEdit(Block); auto Second = AsyncMeshLayerEdit(Block);
+		TArray<TFuture<void>> HeldTasks;
+		HeldTasks.Reserve(PoolWorkers);
+		for (int32 WorkerIdx = 0; WorkerIdx < PoolWorkers; ++WorkerIdx)
+		{
+			HeldTasks.Add(AsyncMeshLayerEdit(Block));
+		}
 		const double GateDeadline = FPlatformTime::Seconds() + 2;
-		while (Started.GetValue() != 2 && FPlatformTime::Seconds() < GateDeadline) { FPlatformProcess::SleepNoStats(0.001f); }
-		const bool bWorkersHeld = Started.GetValue() == 2;
+		while (Started.GetValue() != PoolWorkers && FPlatformTime::Seconds() < GateDeadline) { FPlatformProcess::SleepNoStats(0.001f); }
+		const bool bWorkersHeld = Started.GetValue() == PoolWorkers;
 		bool bInputRetained = false;
 		if (bWorkersHeld)
 		{
@@ -778,7 +784,9 @@ bool FComposableCameraMeshResidentLoadingTest::RunTest(const FString&)
 			bInputRetained = Mode.Settings->WorkingData.Indices.IsEmpty() && Mode.QueuedStampIndex == 0
 				&& !Mode.StrokeTask && Mode.DocumentBuild->IsResident() && !Mode.bOpeningIndexInstalled;
 		}
-		Gate->Trigger(); First.Wait(); Second.Wait(); FPlatformProcess::ReturnSynchEventToPool(Gate);
+		Gate->Trigger();
+		for (TFuture<void>& Held : HeldTasks) { Held.Wait(); }
+		FPlatformProcess::ReturnSynchEventToPool(Gate);
 		TestTrue(TEXT("Native scheduling gate entered both workers"), bWorkersHeld);
 		TestTrue(TEXT("Empty/current index cannot process Brush before opening index release"), bInputRetained);
 		if (bWorkersHeld)

@@ -151,11 +151,21 @@ FComposableCameraEditorStyle::~FComposableCameraEditorStyle()
 	FSlateStyleRegistry::UnRegisterSlateStyle(*this);
 }
 
-TSharedRef<FComposableCameraEditorStyle> FComposableCameraEditorStyle::Get()
+void FComposableCameraEditorStyle::Initialize()
 {
 	if (!Singleton.IsValid())
 	{
 		Singleton = MakeShareable(new FComposableCameraEditorStyle);
 	}
+}
+
+void FComposableCameraEditorStyle::Shutdown()
+{
+	Singleton.Reset();
+}
+
+TSharedRef<FComposableCameraEditorStyle> FComposableCameraEditorStyle::Get()
+{
+	Initialize();
 	return Singleton.ToSharedRef();
 }

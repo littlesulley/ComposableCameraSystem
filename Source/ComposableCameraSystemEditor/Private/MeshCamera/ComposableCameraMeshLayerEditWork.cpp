@@ -1,5 +1,6 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 #include "MeshCamera/ComposableCameraMeshLayerEditWork.h"
+#include "HAL/PlatformMisc.h"
 
 namespace UE::ComposableCamera::MeshEditor
 {
@@ -10,7 +11,8 @@ namespace UE::ComposableCamera::MeshEditor
 		{
 			check(IsInGameThread());
 			EditPool.Reset(FQueuedThreadPool::Allocate());
-			const bool bCreated = EditPool->Create(2, 0, TPri_Normal, TEXT("CCSMeshEdit"));
+			const int32 NumWorkers = FMath::Clamp(FPlatformMisc::NumberOfWorkerThreadsToSpawn(), 4, 8);
+			const bool bCreated = EditPool->Create(NumWorkers, 0, TPri_Normal, TEXT("CCSMeshEdit"));
 			checkf(bCreated, TEXT("Cannot create Mesh Layer editor work pool"));
 		}
 		return *EditPool;

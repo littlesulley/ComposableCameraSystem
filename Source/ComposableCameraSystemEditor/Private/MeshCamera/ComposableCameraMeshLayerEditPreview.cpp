@@ -756,14 +756,47 @@ namespace UE::ComposableCamera::MeshEditor
 	}
 
 	bool FMeshLayerEditPreview::PublishPreparedRegions(ULevel& Level, const FTransform& Anchor,
-		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers, FPreparedEditPreview&& Prepared)
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers, FPreparedEditPreview&& Prepared,
+		const TSet<FIntPoint>* PreservedRegions)
 	{
 		UWorld* World = Level.GetWorld();
 		if (!World || World->WorldType != EWorldType::Editor || World->IsBeingCleanedUp()
 			|| !GEngine || !GEngine->GeomMaterial || !FMath::IsFinite(Prepared.CellSize) || Prepared.CellSize <= 0.0) { return false; }
 		if (OwnerLevel.Get() != &Level || (CellSize != 0.0 && CellSize != Prepared.CellSize)) { Reset(); }
 		OwnerLevel = &Level; CellSize = Prepared.CellSize;
-		for (auto& Tile : Prepared.Tiles) { if (!PublishPreparedTile(Level, Anchor, Layers, MoveTemp(Tile))) { return false; } }
+		bool bSkippedAny = false;
+		for (auto& Tile : Prepared.Tiles)
+		{
+			if (PreservedRegions && PreservedRegions->Contains(Tile.Tile)) { bSkippedAny = true; continue; }
+			if (!PublishPreparedTile(Level, Anchor, Layers, MoveTemp(Tile))) { return false; }
+		}
+		if (bSkippedAny)
+		{
+			AsyncMeshLayerEdit([Retired = MoveTemp(Prepared)]() mutable { Retired.Tiles.Reset(); });
+		}
+		return true;
+	}
+
+	bool FMeshLayerEditPreview::FinalizeStreamedDocument(ULevel& Level, double InCellSize,
+		const TSet<FIntPoint>& PublishedRegions, const TSet<FIntPoint>& PreservedRegions)
+	{
+		UWorld* World = Level.GetWorld();
+		if (!World || World->WorldType != EWorldType::Editor || World->IsBeingCleanedUp()
+			|| !GEngine || !GEngine->GeomMaterial || !FMath::IsFinite(InCellSize) || InCellSize <= 0.0) { return false; }
+		if (OwnerLevel.Get() != &Level || (CellSize != 0.0 && CellSize != InCellSize)) { Reset(); }
+		CancelUpdate();
+		OwnerLevel = &Level;
+		CellSize = InCellSize;
+		for (auto It = Components.CreateIterator(); It; ++It)
+		{
+			const FIntPoint Region(It.Key().X, It.Key().Y);
+			if (!PublishedRegions.Contains(Region) && !PreservedRegions.Contains(Region))
+			{
+				if (auto* Component = It.Value().Get()) { Component->DestroyComponent(); }
+				It.RemoveCurrent();
+			}
+		}
+		bInitialized = true;
 		return true;
 	}
 
@@ -778,14 +811,37 @@ namespace UE::ComposableCamera::MeshEditor
 		return OwnerLevel.Get() == &Level;
 	}
 
+	namespace
+	{
+		FLinearColor ResolveEditLayerFillColor(const FLinearColor& BaseColor, float OpacityScale)
+		{
+			FLinearColor Result = BaseColor;
+			const float BaseAlpha = FMath::Clamp(Result.A, 0.12f, 0.5f);
+			Result.A = FMath::IsNearlyEqual(OpacityScale, 1.0f)
+				? BaseAlpha
+				: FMath::Clamp(BaseAlpha * OpacityScale, 0.05f, 0.92f);
+			return Result;
+		}
+	}
+
+	void FMeshLayerEditPreview::SetOpacityScale(float InOpacityScale, TConstArrayView<FComposableCameraMeshLayerDefinition> Layers)
+	{
+		const float Clamped = FMath::Clamp(InOpacityScale, 0.1f, 2.0f);
+		if (FMath::IsNearlyEqual(OpacityScale, Clamped))
+		{
+			return;
+		}
+		OpacityScale = Clamped;
+		UpdateLayerAppearance(Layers);
+	}
+
 	void FMeshLayerEditPreview::UpdateLayerAppearance(TConstArrayView<FComposableCameraMeshLayerDefinition> Layers)
 	{
 		for (const auto& Pair : Components)
 		{
 			if (auto* Component = Pair.Value.Get(); Component && Layers.IsValidIndex(Pair.Key.Z))
 			{
-				FLinearColor Color = Layers[Pair.Key.Z].DebugColor; Color.A = FMath::Clamp(Color.A, 0.12f, 0.5f);
-				Component->SetFillColor(Color);
+				Component->SetFillColor(ResolveEditLayerFillColor(Layers[Pair.Key.Z].DebugColor, OpacityScale));
 			}
 		}
 	}
@@ -975,15 +1031,18 @@ namespace UE::ComposableCamera::MeshEditor
 			for (auto& Pair : Work.Geometry)
 			{
 				auto* Component = FindComponent(Pair.Key); const bool bNew = !Component->IsRegistered();
-				FLinearColor Color = Layers[Pair.Key].DebugColor; Color.A = FMath::Clamp(Color.A, 0.12f, 0.5f);
+				const FLinearColor BaseColor = Layers.IsValidIndex(Pair.Key) ? Layers[Pair.Key].DebugColor : FLinearColor::White;
+				const FLinearColor Color = ResolveEditLayerFillColor(BaseColor, OpacityScale);
 				Component->SetGeometry(MoveTemp(Pair.Value.Vertices), MoveTemp(Pair.Value.Indices), Color);
 				if (bNew) { Component->RegisterComponent(); }
 			}
 			for (const auto& Pair : Work.SharedGeometry)
 			{
 				auto* Component = FindComponent(Pair.Key); const bool bNew = !Component->IsRegistered();
-				FLinearColor Color = Pair.Value.bUseLayerColor ? Layers[Pair.Key].DebugColor : Pair.Value.Color;
-				if (Pair.Value.bUseLayerColor) { Color.A = FMath::Clamp(Color.A, 0.12f, 0.5f); }
+				const FLinearColor BaseColor = Layers.IsValidIndex(Pair.Key) ? Layers[Pair.Key].DebugColor : FLinearColor::White;
+				const FLinearColor Color = Pair.Value.bUseLayerColor
+					? ResolveEditLayerFillColor(BaseColor, OpacityScale)
+					: Pair.Value.Color;
 				Component->SetSharedGeometry(Pair.Value.Geometry, Color);
 				if (bNew) { Component->RegisterComponent(); }
 			}

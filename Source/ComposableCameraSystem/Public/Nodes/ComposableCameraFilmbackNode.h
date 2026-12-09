@@ -27,6 +27,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraFilmbackNode
 
 public:
 	UComposableCameraFilmbackNode() { PaletteCategory = TEXT("Optics"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;

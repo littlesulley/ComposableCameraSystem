@@ -21,6 +21,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraReceivePivotActorNode
 
 public:
 	UComposableCameraReceivePivotActorNode() { PaletteCategory = TEXT("Pivot"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	
 public:
 	virtual void OnInitialize_Implementation() override;

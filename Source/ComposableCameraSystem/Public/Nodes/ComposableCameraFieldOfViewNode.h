@@ -17,6 +17,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraFieldOfViewNode
 
 public:
 	UComposableCameraFieldOfViewNode() { PaletteCategory = TEXT("Optics"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

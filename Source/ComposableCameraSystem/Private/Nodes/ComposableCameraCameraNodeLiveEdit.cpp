@@ -12,6 +12,71 @@
 #endif
 
 #if WITH_EDITOR
+namespace
+{
+	static bool ResolveLiveEditSubobjectLeafProperty(
+		const UStruct* RootStruct,
+		const void* RootContainer,
+		const FString& DotPath,
+		FProperty*& OutLeafProperty,
+		const FObjectPropertyBase*& OutDirectOrNestedInstancedParent)
+	{
+		OutLeafProperty = nullptr;
+		OutDirectOrNestedInstancedParent = nullptr;
+		if (!RootStruct || !RootContainer || DotPath.IsEmpty())
+		{
+			return false;
+		}
+
+		TArray<FString> Segments;
+		DotPath.ParseIntoArray(Segments, TEXT("."), /*InCullEmpty=*/true);
+		if (Segments.IsEmpty())
+		{
+			return false;
+		}
+
+		const UStruct* CurrStruct = RootStruct;
+		const void* CurrContainer = RootContainer;
+		for (int32 i = 0; i < Segments.Num(); ++i)
+		{
+			FProperty* Prop = FindFProperty<FProperty>(CurrStruct, FName(*Segments[i]));
+			if (!Prop)
+			{
+				return false;
+			}
+			if (i == Segments.Num() - 1)
+			{
+				OutLeafProperty = Prop;
+				return true;
+			}
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
+			{
+				CurrContainer = StructProp->ContainerPtrToValuePtr<void>(CurrContainer);
+				CurrStruct = StructProp->Struct;
+				continue;
+			}
+			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop))
+			{
+				if (!ObjProp->HasAnyPropertyFlags(CPF_InstancedReference))
+				{
+					return false;
+				}
+				UObject* SubObj = ObjProp->GetObjectPropertyValue_InContainer(CurrContainer);
+				if (!SubObj)
+				{
+					return false;
+				}
+				OutDirectOrNestedInstancedParent = ObjProp;
+				CurrContainer = SubObj;
+				CurrStruct = SubObj->GetClass();
+				continue;
+			}
+			return false;
+		}
+		return false;
+	}
+}
+
 void UComposableCameraCameraNodeBase::CopyLiveEditProperty(FProperty* Property, UObject* Source, UObject* Destination)
 {
 	Property->CopyCompleteValue(Property->ContainerPtrToValuePtr<void>(Destination), Property->ContainerPtrToValuePtr<void>(Source));
@@ -67,17 +132,24 @@ void UComposableCameraCameraNodeBase::SetLiveEditProperty(FProperty* Property, U
 	LiveEditValues->GatherAllPinDeclarations(Pins);
 	for (const FComposableCameraModifierPinOverrideBinding& Root : LiveEditProperties)
 	{
-		const FObjectPropertyBase* Parent = CastField<FObjectPropertyBase>(Root.Property);
-		UObject* Subobject = Parent ? Parent->GetObjectPropertyValue_InContainer(LiveEditValues.Get()) : nullptr;
-		if (!Subobject) continue;
+		if (!Root.Property || !Root.Property->HasAnyPropertyFlags(CPF_InstancedReference | CPF_ContainsInstancedReference))
+		{
+			continue;
+		}
+		const FString RootPrefix = Root.PinName.ToString() + TEXT(".");
 		for (const FComposableCameraNodePinDeclaration& Pin : Pins)
 		{
-			FString ParentName, ChildName;
-			if (!Pin.PinName.ToString().Split(TEXT("."), &ParentName, &ChildName) || FName(*ParentName) != Root.PinName) continue;
-			if (FProperty* Child = FindFProperty<FProperty>(Subobject->GetClass(), FName(*ChildName)))
+			const FString PinStr = Pin.PinName.ToString();
+			if (!PinStr.StartsWith(RootPrefix))
 			{
-				LiveEditPinProperties.Add({ Pin.PinName, Child, Child->GetOffset_ForInternal() });
-				LiveEditSubobjectPins.Add(Pin.PinName, Parent);
+				continue;
+			}
+			FProperty* LeafProp = nullptr;
+			const FObjectPropertyBase* InstancedParent = nullptr;
+			if (ResolveLiveEditSubobjectLeafProperty(LiveEditValues->GetClass(), LiveEditValues.Get(), PinStr, LeafProp, InstancedParent) && LeafProp)
+			{
+				LiveEditPinProperties.Add({ Pin.PinName, LeafProp, LeafProp->GetOffset_ForInternal() });
+				LiveEditSubobjectPins.Add(Pin.PinName, InstancedParent);
 			}
 		}
 	}
@@ -88,16 +160,17 @@ void UComposableCameraCameraNodeBase::RemoveLiveEditProperty(FName Name)
 	if (!bLiveEditValuesApplied)
 	{
 		LiveEditProperties.RemoveAll([Name](const FComposableCameraModifierPinOverrideBinding& Binding) { return Binding.PinName == Name; });
-		const FProperty* Root = FindFProperty<FProperty>(GetClass(), Name);
-		const FObjectPropertyBase* Parent = CastField<FObjectPropertyBase>(Root);
-		LiveEditPinProperties.RemoveAll([this, Name, Parent](const FComposableCameraModifierPinOverrideBinding& Binding)
+		const FString RootPrefix = Name.ToString() + TEXT(".");
+		LiveEditPinProperties.RemoveAll([Name, &RootPrefix](const FComposableCameraModifierPinOverrideBinding& Binding)
 		{
-			const FObjectPropertyBase* const* Found = LiveEditSubobjectPins.Find(Binding.PinName);
-			return Binding.PinName == Name || (Found && *Found == Parent);
+			return Binding.PinName == Name || Binding.PinName.ToString().StartsWith(RootPrefix);
 		});
 		for (auto It = LiveEditSubobjectPins.CreateIterator(); It; ++It)
 		{
-			if (It.Value() == Parent) It.RemoveCurrent();
+			if (It.Key() == Name || It.Key().ToString().StartsWith(RootPrefix))
+			{
+				It.RemoveCurrent();
+			}
 		}
 		if (LiveEditProperties.IsEmpty()) LiveEditValues = nullptr;
 	}

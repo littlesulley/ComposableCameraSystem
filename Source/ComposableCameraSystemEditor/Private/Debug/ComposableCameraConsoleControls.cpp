@@ -90,6 +90,7 @@ TArray<FComposableCameraConsoleControl> FComposableCameraConsoleControls::Discov
 			}
 			if (Control.Name == TEXT("CCS.Debug.Viewport")) Control.Label = TEXT("3D viewport debug");
 			else if (Control.Name == TEXT("CCS.Debug.Panel")) Control.Label = TEXT("Camera HUD");
+			else if (Control.Name == TEXT("CCS.Debug.Panel.Blur")) Control.Label = TEXT("Camera HUD frosted blur");
 			else if (Control.Name == TEXT("CCS.Debug.Viewport.Nodes.All")) Control.Label = TEXT("All node gizmos");
 			else if (Control.Name == TEXT("CCS.Debug.Viewport.Transitions.All")) Control.Label = TEXT("All transition gizmos");
 			else if (Control.Name == TEXT("CCS.Debug.Panel.PoseHistory.Width")) Control.Label = TEXT("Pose history width");

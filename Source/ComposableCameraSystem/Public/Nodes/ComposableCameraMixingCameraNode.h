@@ -101,6 +101,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraMixingCameraNode :
 
 public:
 	UComposableCameraMixingCameraNode() { PaletteCategory = TEXT("Composition"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);

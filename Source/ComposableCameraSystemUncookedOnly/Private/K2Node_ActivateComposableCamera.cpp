@@ -214,8 +214,6 @@ UClass* UK2Node_ActivateComposableCamera::GetExpectedReturnValueClass() const
 
 void UK2Node_ActivateComposableCamera::ExpandNode(FKismetCompilerContext& CompilerContext, UEdGraph* SourceGraph)
 {
-	Super::ExpandNode(CompilerContext, SourceGraph);
-
 	if (!CachedTypeAsset && DynamicParameterPinNames.Num() > 0)
 	{
 		CompilerContext.MessageLog.Error(
@@ -230,6 +228,8 @@ void UK2Node_ActivateComposableCamera::ExpandNode(FKismetCompilerContext& Compil
 	UEdGraphPin* FirstSetterExec = nullptr;
 	UEdGraphPin* LastSetterThen = nullptr;
 	ExpandParameterBlockSetters(CompilerContext, SourceGraph, TempBlockVarPin, FirstSetterExec, LastSetterThen);
+
+	Super::ExpandNode(CompilerContext, SourceGraph);
 
 	UK2Node_CallFunction* ActivateNode =
 		CompilerContext.SpawnIntermediateNode<UK2Node_CallFunction>(this, SourceGraph);

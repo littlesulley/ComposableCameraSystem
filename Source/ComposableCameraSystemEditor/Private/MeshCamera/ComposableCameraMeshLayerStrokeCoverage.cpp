@@ -169,7 +169,9 @@ namespace UE::ComposableCamera::MeshEditor
 		Input->Layers.SetNum(Layers.Num());
 		for (int32 Index = 0; Index < Layers.Num(); ++Index)
 		{
-			Input->Layers[Index].LayerId = Layers[Index].LayerId; Input->Layers[Index].bEnabled = Layers[Index].bEnabled;
+			Input->Layers[Index].LayerId = Layers[Index].LayerId;
+			Input->Layers[Index].bEnabled = Layers[Index].bEnabled;
+			Input->Layers[Index].Priority = Layers[Index].Priority;
 		}
 		TArray<int32> Candidates;
 		FBox2D SnapshotRegion(ForceInit);
@@ -328,28 +330,41 @@ namespace UE::ComposableCamera::MeshEditor
 					}
 
 					TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_EditCheckpointCopy);
-					FResolvedSurfaceVisualization FullCache;
+					FResolvedSurfaceVisualization FullCache = Base->Visualization;
 					FullCache.CellSize = RegionalResult.Cache.CellSize;
 					FullCache.LocalBounds = RegionalResult.Cache.LocalBounds;
 					if (FullCache.LocalBounds.bIsValid && FullCache.CellSize > 0.0)
 					{
-						const int32 EstimatedTotal = Base->Visualization.Cells.Num() + RegionalResult.Cache.Cells.Num();
-						FullCache.Cells.Reserve(EstimatedTotal);
-						FullCache.CellsByGrid.Reserve(EstimatedTotal);
-						const double FullTileSize = FullCache.CellSize * EditPreviewTileCells;
-						for (const FResolvedSurfaceCell& SrcCell : Base->Visualization.Cells)
+						for (const FIntPoint& Tile : TouchedTiles)
 						{
-							if (!Alive->load(std::memory_order_relaxed)) { return FStrokeCoverageResult{}; }
-							const FIntPoint CellTile(
-								FMath::FloorToInt(SrcCell.LocalPosition.X / FullTileSize),
-								FMath::FloorToInt(SrcCell.LocalPosition.Y / FullTileSize));
-							if (TouchedTiles.Contains(CellTile)) { continue; }
-							const FIntPoint Grid(
-								FMath::FloorToInt(SrcCell.LocalPosition.X / FullCache.CellSize),
-								FMath::FloorToInt(SrcCell.LocalPosition.Y / FullCache.CellSize));
-							const int32 NewIdx = FullCache.Cells.Add(SrcCell);
-							FullCache.CellsByGrid.FindOrAdd(Grid).Add(NewIdx);
+							for (int32 LocalCell = 0; LocalCell < EditPreviewTileCells * EditPreviewTileCells; ++LocalCell)
+							{
+								if (!Alive->load(std::memory_order_relaxed)) { return FStrokeCoverageResult{}; }
+								const FIntPoint Grid(
+									Tile.X * EditPreviewTileCells + LocalCell % EditPreviewTileCells,
+									Tile.Y * EditPreviewTileCells + LocalCell / EditPreviewTileCells);
+								auto* Indices = FullCache.CellsByGrid.Find(Grid);
+								if (!Indices) { continue; }
+								while (!Indices->IsEmpty())
+								{
+									const int32 Removed = Indices->Pop(EAllowShrinking::No);
+									const int32 Last = FullCache.Cells.Num() - 1;
+									if (Removed != Last)
+									{
+										const FVector& MovedPos = FullCache.Cells[Last].LocalPosition;
+										const FIntPoint MovedGrid(
+											FMath::FloorToInt(MovedPos.X / FullCache.CellSize),
+											FMath::FloorToInt(MovedPos.Y / FullCache.CellSize));
+										auto& MovedIndices = FullCache.CellsByGrid.FindChecked(MovedGrid);
+										const int32 Slot = MovedIndices.Find(Last);
+										if (Slot != INDEX_NONE) { MovedIndices[Slot] = Removed; }
+									}
+									FullCache.Cells.RemoveAtSwap(Removed, 1, EAllowShrinking::No);
+								}
+								FullCache.CellsByGrid.Remove(Grid);
+							}
 						}
+						FullCache.Cells.Reserve(FullCache.Cells.Num() + RegionalResult.Cache.Cells.Num());
 						for (FResolvedSurfaceCell& UpdatedCell : RegionalResult.Cache.Cells)
 						{
 							if (!Alive->load(std::memory_order_relaxed)) { return FStrokeCoverageResult{}; }

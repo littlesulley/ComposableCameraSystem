@@ -5,8 +5,78 @@
 #include "ComposableCameraSystemModule.h"
 #include "GameFramework/Actor.h"
 
+namespace
+{
+	class FComputePositionBetweenActorsNodeEvaluator
+		: public TComposableCameraNodeEvaluator<UComposableCameraComputePositionBetweenActorsNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> FirstSourceIn;
+		TComposableCameraNodeActorInput<AActor> FirstActorIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> SecondSourceIn;
+		TComposableCameraNodeActorInput<AActor> SecondActorIn;
+		TComposableCameraNodeInput<float> AlphaIn;
+		TComposableCameraNodeInput<float> HeightOffsetIn;
+		TComposableCameraNodeOutput<FVector> PositionOut;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("FirstActorSource"), FirstSourceIn, T->FirstActorSource);
+			Binder.BindActorInput(TEXT("FirstActor"), FirstActorIn, T->FirstActor.Get());
+			Binder.BindEnumInput(TEXT("SecondActorSource"), SecondSourceIn, T->SecondActorSource);
+			Binder.BindActorInput(TEXT("SecondActor"), SecondActorIn, T->SecondActor.Get());
+			Binder.BindInput(TEXT("Alpha"), AlphaIn, T->Alpha);
+			Binder.BindInput(TEXT("HeightOffset"), HeightOffsetIn, T->HeightOffset);
+			Binder.BindOutput(TEXT("Position"), PositionOut);
+		}
+
+		virtual void OnExecuteBeginPlay() override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			AActor* ResolvedFirstActor = ComposableCameraSystem::ResolveActorInput(
+				FirstSourceIn.Get(DB),
+				FirstActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+			AActor* ResolvedSecondActor = ComposableCameraSystem::ResolveActorInput(
+				SecondSourceIn.Get(DB),
+				SecondActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+
+			FVector Position = FVector::ZeroVector;
+			if (IsValid(ResolvedFirstActor) && IsValid(ResolvedSecondActor))
+			{
+				const float ClampedAlpha = FMath::Clamp(AlphaIn.Get(DB), 0.f, 1.f);
+				Position = FMath::Lerp(
+					ResolvedFirstActor->GetActorLocation(),
+					ResolvedSecondActor->GetActorLocation(),
+					ClampedAlpha);
+				Position.Z += HeightOffsetIn.Get(DB);
+			}
+			else
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("ComputePositionBetweenActors: one or both actors are null (First=%s, Second=%s). Outputting zero position."),
+					*GetNameSafe(ResolvedFirstActor),
+					*GetNameSafe(ResolvedSecondActor));
+			}
+
+			PositionOut.Write(DB, Position);
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraComputePositionBetweenActorsNode, FComputePositionBetweenActorsNodeEvaluator)
+
 void UComposableCameraComputePositionBetweenActorsNode::ExecuteBeginPlay()
 {
+	if (HasNativeNodeEvaluator())
+	{
+		Super::ExecuteBeginPlay();
+		return;
+	}
 	ResolveAllInputPins();
 
 	AActor* ResolvedFirstActor = ComposableCameraSystem::ResolveActorInput(

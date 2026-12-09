@@ -62,6 +62,46 @@ void UComposableCameraInstanceData::ApplyInputs(FComposableCameraRuntimeDataBloc
 		if (const int32* Offset = Block.ExposedParameterOffsets.Find(Parameter.ParameterName))
 			UE::ComposableCameras::InstanceInputs::Apply(Camera.Parameters, Parameter.ParameterName, Parameter.PinType, Parameter.StructType, Parameter.EnumType, Block, *Offset);
 	for (const auto& Variable : Camera.TypeAsset->ExposedVariables)
-		if (const int32* Offset = Block.InternalVariableOffsets.Find(Variable.VariableName))
-			UE::ComposableCameras::InstanceInputs::Apply(Camera.Variables, Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType, Block, *Offset);
+	{
+		const int32* Offset = Block.InternalVariableOffsets.Find(Variable.VariableName);
+		if (!Offset) continue;
+		const int32 SlotOff = *Offset;
+		UE::ComposableCameras::InstanceInputs::Apply(Camera.Variables, Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType, Block, SlotOff);
+		if (Variable.bResetEveryFrame)
+		{
+			if (Block.IsStructSlotOffset(SlotOff))
+			{
+				const int32 Idx = Block.GetStructSlotIndex(SlotOff);
+				if (Block.StructSlots.IsValidIndex(Idx) && Block.ResetSeedStructSlots.IsValidIndex(Idx))
+				{
+					const FInstancedStruct& LiveSlot = Block.StructSlots[Idx];
+					FInstancedStruct& ResetSlot = Block.ResetSeedStructSlots[Idx];
+					if (LiveSlot.IsValid() && ResetSlot.IsValid() && LiveSlot.GetScriptStruct() == ResetSlot.GetScriptStruct())
+					{
+						ResetSlot.GetScriptStruct()->CopyScriptStruct(ResetSlot.GetMutableMemory(), LiveSlot.GetMemory());
+					}
+				}
+			}
+			else if (Variable.VariableType == EComposableCameraPinType::Actor)
+			{
+				Block.ResetSeedActorRefs.Add(SlotOff, Block.ReadValue<AActor*>(SlotOff));
+			}
+			else if (Variable.VariableType == EComposableCameraPinType::Object)
+			{
+				Block.ResetSeedObjectRefs.Add(SlotOff, Block.ReadValue<UObject*>(SlotOff));
+			}
+			else if (const auto* Shape = Block.SlotShapes.Find(SlotOff))
+			{
+				if (Shape->Size > 0 && SlotOff >= 0
+					&& SlotOff + Shape->Size <= Block.Storage.Num()
+					&& SlotOff + Shape->Size <= Block.ResetSeedStorage.Num())
+				{
+					FMemory::Memcpy(
+						Block.ResetSeedStorage.GetData() + SlotOff,
+						Block.Storage.GetData() + SlotOff,
+						Shape->Size);
+				}
+			}
+		}
+	}
 }

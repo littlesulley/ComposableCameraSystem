@@ -14,6 +14,7 @@ class UComposableCameraEvaluationTree;
 class UComposableCameraTransitionBase;
 class UComposableCameraTypeAsset;
 class UComposableCameraPatchManager;
+class FComposableCameraTransitionEvaluator;
 struct FComposableCameraParameterBlock;
 
 UCLASS(ClassGroup = ComposableCameraSystem)
@@ -35,10 +36,25 @@ public:
 		const FComposableCameraActivateParams& ActivationParams,
 		FOnCameraFinishConstructed OnPreBeginplayEvent);
 
+	UComposableCameraInstance* ActivateNewCameraWithTransitionEvaluator(
+		AComposableCameraPlayerCameraManager* PlayerCameraManager,
+		TSubclassOf<AComposableCameraCameraBase> CameraClass,
+		TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
+		const FComposableCameraActivateParams& ActivationParams,
+		FOnCameraFinishConstructed OnPreBeginplayEvent);
+
 	UComposableCameraInstance* ActivateNewCameraWithReferenceSource(
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
 		TSubclassOf<AComposableCameraCameraBase> CameraClass,
 		UComposableCameraTransitionBase* TransitionInstance,
+		const FComposableCameraActivateParams& ActivationParams,
+		FOnCameraFinishConstructed OnPreBeginplayEvent,
+		UComposableCameraDirector* SourceDirector);
+
+	UComposableCameraInstance* ActivateNewCameraWithReferenceSourceAndEvaluator(
+		AComposableCameraPlayerCameraManager* PlayerCameraManager,
+		TSubclassOf<AComposableCameraCameraBase> CameraClass,
+		TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
 		const FComposableCameraActivateParams& ActivationParams,
 		FOnCameraFinishConstructed OnPreBeginplayEvent,
 		UComposableCameraDirector* SourceDirector);
@@ -60,6 +76,11 @@ public:
 
 	UComposableCameraInstance* ResumeCurrentCameraWithReferenceSource(
 		UComposableCameraTransitionBase* TransitionInstance,
+		UComposableCameraDirector* SourceDirector,
+		bool bFreezeSourceCamera = false);
+
+	UComposableCameraInstance* ResumeCurrentCameraWithReferenceSourceEvaluator(
+		TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
 		UComposableCameraDirector* SourceDirector,
 		bool bFreezeSourceCamera = false);
 

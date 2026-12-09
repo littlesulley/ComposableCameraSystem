@@ -38,7 +38,8 @@ namespace UE::ComposableCamera::MeshEditor
 	public:
 		/** False for invalid input or an empty candidate set; neither case mutates source. */
 		bool Begin(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& LayerId,
-			const FComposableCameraMeshEraseStamp& Stamp, bool bRememberForShapes, FMeshLayerAuthoringIndex* SourceIndex = nullptr);
+			const FComposableCameraMeshEraseStamp& Stamp, bool bRememberForShapes,
+			FMeshLayerAuthoringIndex* SourceIndex = nullptr, bool bInFreehandOnly = false);
 		bool Advance(FComposableCameraMeshSurfaceAuthoringData& Data, FMeshLayerAuthoringIndex* SourceIndex = nullptr,
 			int32 MaxTriangles = MAX_int32, double TimeBudgetSeconds = 0.0);
 		bool HasChanged() const { return bChanged; }
@@ -62,7 +63,7 @@ namespace UE::ComposableCamera::MeshEditor
 		FBox2D ChangedBounds = FBox2D(ForceInit);
 		FEraseGeometryStats Stats;
 		int32 OriginalTriangleCount = 0, WorkIndex = 0;
-		bool bIndexed = false, bHasShapeIds = false, bRemember = false, bChanged = false, bFinished = true;
+		bool bIndexed = false, bHasShapeIds = false, bRemember = false, bFreehandOnly = false, bChanged = false, bFinished = true;
 	};
 
 	/** Resumable projection. Collision callbacks run only on the caller's thread. */
@@ -146,15 +147,32 @@ namespace UE::ComposableCamera::MeshEditor
 	void BuildCircleOutline(const FVector2D& Center, double Radius, int32 Segments, TArray<FVector2D>& OutOutline);
 	void BuildShapeOutline(const FComposableCameraMeshAuthoredShape& Shape, TArray<FVector2D>& OutOutline);
 	FVector ShapePlanePosition(const FComposableCameraMeshAuthoredShape& Shape, const FVector2D& Point);
+	FVector SampleShapeSurfacePosition(
+		const FComposableCameraMeshSurfaceAuthoringData& Data,
+		const FComposableCameraMeshAuthoredShape& Shape,
+		TConstArrayView<int32> ShapeTriangles,
+		const FVector2D& Point);
 	void AppendShapeGeometry(FComposableCameraMeshSurfaceAuthoringData& Data, const FComposableCameraMeshSurfaceAuthoringData& Added, const FGuid& ShapeId);
 	void RemoveShapeGeometry(FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& ShapeId);
 	FGuid FindShapeOnRay(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& LayerId, const FVector& Origin, const FVector& Direction);
+	FGuid FindShapeOnRayAcrossLayers(
+		const FComposableCameraMeshSurfaceAuthoringData& Data,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers,
+		const FVector& Origin,
+		const FVector& Direction,
+		FGuid* OutLayerId = nullptr);
+	FGuid FindLayerTriangleOnRay(
+		const FComposableCameraMeshSurfaceAuthoringData& Data,
+		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers,
+		const FVector& Origin,
+		const FVector& Direction,
+		bool* bOutIsFreehand = nullptr);
 
 	/** Convex-prism subtraction, preserving interpolated heights and triangle ownership. */
 	bool EraseShapeGeometry(FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& LayerId,
 		const FComposableCameraMeshEraseStamp& Stamp, bool bRememberForShapes = true,
 		FEraseGeometryStats* OutStats = nullptr, FBox2D* OutChangedBounds = nullptr,
-		FMeshLayerAuthoringIndex* SourceIndex = nullptr);
+		FMeshLayerAuthoringIndex* SourceIndex = nullptr, bool bFreehandOnly = false);
 
 	/** Replays retained Shape.Erasures onto rebuilt Shape geometry while pruning stamps superseded by a later enclosing stamp or disjoint from the rebuilt Shape. Returns false only if cancelled via AliveFlag. */
 	bool ReplayAndPruneShapeErasures(

@@ -77,7 +77,7 @@ public:
 
 	/** Simulated ground query world-Z tolerance in cm when hovering floors in Probe mode. */
 	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing", meta = (EditCondition = "Tool == EComposableCameraMeshDrawTool::Probe", EditConditionHides, ClampMin = "0.0", ClampMax = "500.0", UIMax = "50.0", Units = "cm", DisplayName = "Surface Tolerance"))
-	double ProbeSurfaceTolerance = 5.0;
+	double ProbeSurfaceTolerance = 15.0;
 
 	/** Channel used to simulate runtime ground hits in Probe mode. */
 	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing", meta = (EditCondition = "Tool == EComposableCameraMeshDrawTool::Probe", EditConditionHides, DisplayName = "Ground Channel"))
@@ -87,6 +87,18 @@ public:
 	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing", meta = (EditCondition = "Tool == EComposableCameraMeshDrawTool::Probe", EditConditionHides, DisplayName = "Trace Complex Ground"))
 	bool bProbeTraceComplex = false;
 
+	/** Global multiplier on Layer fill translucency in the viewport during editing (1.0 = default [0.12, 0.50] alpha band). */
+	UPROPERTY(EditAnywhere, NonTransactional, AdvancedDisplay, Category = "Drawing", meta = (ClampMin = "0.1", ClampMax = "2.0", UIMin = "0.25", UIMax = "1.8", DisplayName = "Preview Opacity Scale"))
+	double PreviewOpacityScale = 1.0;
+
+	/** Render read-only Mesh Camera Layer previews from other loaded sublevels while editing the current Level. */
+	UPROPERTY(EditAnywhere, NonTransactional, AdvancedDisplay, Category = "Drawing", meta = (DisplayName = "Show Other Loaded Levels"))
+	bool bShowOtherLevels = true;
+
+	/** Draw foreground contour guides for authored Shapes outside Select mode. */
+	UPROPERTY(EditAnywhere, NonTransactional, AdvancedDisplay, Category = "Drawing", meta = (DisplayName = "Show Occluded Wireframe"))
+	bool bShowOccludedWireframe = false;
+
 	/** Finish queued authoring work before options/Layer arrays or their transaction change. */
 	FSimpleDelegate OnBeforeEdit;
 	FSimpleDelegate OnLayerDataChanged;
@@ -94,6 +106,9 @@ public:
 
 	void NormalizeLayers();
 	int32 AddLayer();
+	int32 DuplicateActiveLayer();
+	bool HasActiveLayerGeometry() const;
+	bool ClearActiveLayerGeometry();
 	bool RemoveActiveLayer();
 	bool MoveActiveLayer(int32 Direction);
 	bool SelectLayer(const FGuid& LayerId);

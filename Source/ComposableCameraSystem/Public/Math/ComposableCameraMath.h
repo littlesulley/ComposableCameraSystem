@@ -83,15 +83,25 @@ namespace ComposableCameraSystem
 	/** Apply Slerp to two vectors, no normalization is needed. */
 	inline FVector Slerp(const FVector& Start, const FVector& End, float Alpha)
 	{
-		float StartMag = Start.Length();
-		float EndMag = End.Length();
+		const float StartMag = static_cast<float>(Start.Length());
+		const float EndMag = static_cast<float>(End.Length());
+		const float Mag = FMath::Lerp(StartMag, EndMag, Alpha);
+		if (Mag <= UE_KINDA_SMALL_NUMBER)
+		{
+			return FVector::ZeroVector;
+		}
+		if (StartMag <= UE_KINDA_SMALL_NUMBER)
+		{
+			return End.GetSafeNormal() * Mag;
+		}
+		if (EndMag <= UE_KINDA_SMALL_NUMBER)
+		{
+			return Start.GetSafeNormal() * Mag;
+		}
 
-		FVector StartDirection = Start.GetSafeNormal();
-		FVector EndDirection = End.GetSafeNormal();
-		FVector Direction = SlerpNormalized(StartDirection, EndDirection, Alpha);
-
-		float Mag = FMath::Lerp(StartMag, EndMag, Alpha);
-
+		const FVector StartDirection = Start / StartMag;
+		const FVector EndDirection = End / EndMag;
+		const FVector Direction = SlerpNormalized(StartDirection, EndDirection, Alpha);
 		return Direction * Mag;
 	}
 
@@ -468,38 +478,41 @@ namespace ComposableCameraSystem
 		// No contributions (empty arrays or all zero weights) resolve to zero rotation.
 		FRotator AccumulatedRotation = FRotator::ZeroRotator;
 		float TotalWeight = 0.0f;
+		bool bHasSeed = false;
 
-		for (int i = 0; i < Rotations.Num(); ++i)
+		const int32 Count = FMath::Min(Rotations.Num(), Weights.Num());
+		for (int32 i = 0; i < Count; ++i)
 		{
-			// Mixing preserves missing camera slots and gives them zero weight.
-			// Skip before dividing so leading empty slots cannot compute 0 / 0.
-			if (Weights[i] == 0.f)
+			const float Weight = Weights[i];
+			if (!FMath::IsFinite(Weight) || Weight == 0.f)
 			{
 				continue;
 			}
-			TotalWeight += Weights[i];
 
-			float Alpha = Weights[i] / TotalWeight;
-			FRotator CameraRotation = Rotations[i];
+			const FRotator NormalizedSample(
+				FRotator::NormalizeAxis(Rotations[i].Pitch),
+				FRotator::NormalizeAxis(Rotations[i].Yaw),
+				FRotator::NormalizeAxis(Rotations[i].Roll));
 
-			// On the same side, just interp it!
-			if ((AccumulatedRotation.Yaw >= 0 && CameraRotation.Yaw >= 0) || (AccumulatedRotation.Yaw <= 0 && CameraRotation.Yaw <= 0))
+			TotalWeight += Weight;
+			if (!bHasSeed)
 			{
-				AccumulatedRotation = (1 - Alpha) * AccumulatedRotation + Alpha * CameraRotation;
+				AccumulatedRotation = NormalizedSample;
+				bHasSeed = true;
+				continue;
+			}
+			if (FMath::Abs(TotalWeight) <= UE_KINDA_SMALL_NUMBER)
+			{
+				continue;
 			}
 
-			// Otherwise, should check the angle difference.
-			else
-			{
-				float AngleDifference = AccumulatedRotation.Yaw - CameraRotation.Yaw;
-
-				if (FMath::Abs(AngleDifference) > 180)
-				{
-					AccumulatedRotation.Yaw >= 0 ? AccumulatedRotation.Yaw -= 360 : CameraRotation.Yaw -= 360;
-				}
-
-				AccumulatedRotation = (1 - Alpha) * AccumulatedRotation + Alpha * CameraRotation;
-			}
+			const float Alpha = Weight / TotalWeight;
+			AccumulatedRotation.Pitch = FRotator::NormalizeAxis(
+				AccumulatedRotation.Pitch + Alpha * FRotator::NormalizeAxis(NormalizedSample.Pitch - AccumulatedRotation.Pitch));
+			AccumulatedRotation.Yaw = FRotator::NormalizeAxis(
+				AccumulatedRotation.Yaw + Alpha * FRotator::NormalizeAxis(NormalizedSample.Yaw - AccumulatedRotation.Yaw));
+			AccumulatedRotation.Roll = FRotator::NormalizeAxis(
+				AccumulatedRotation.Roll + Alpha * FRotator::NormalizeAxis(NormalizedSample.Roll - AccumulatedRotation.Roll));
 		}
 
 		return AccumulatedRotation;

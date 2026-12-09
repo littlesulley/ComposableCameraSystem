@@ -13,6 +13,7 @@ class UComposableCameraInstance;
 class UComposableCameraDirector;
 class UComposableCameraPatchManager;
 class FComposableCameraDebugDrawSink;
+class FComposableCameraTransitionEvaluator;
 
 // Forward declaration: inner nodes hold TSharedPtr to tree nodes.
 struct FComposableCameraEvaluationTreeNode;
@@ -138,6 +139,10 @@ struct FComposableCameraEvaluationTreeReferenceLeafNodeWrapper
  */
 struct FComposableCameraEvaluationTreeInnerNodeWrapper
 {
+	/** Primary zero-UObject runtime transition evaluator. */
+	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator;
+
+	/** Optional legacy fallback slot retained only for low-level tests that populate Inner.Transition directly. */
 	TObjectPtr<UComposableCameraTransitionBase> Transition { nullptr };
 	TSharedPtr<FComposableCameraEvaluationTransitionLifetime> TransitionLifetime;
 	TSharedPtr<FComposableCameraEvaluationTreeNode> LeftNode;
@@ -145,6 +150,9 @@ struct FComposableCameraEvaluationTreeInnerNodeWrapper
 
 	/** GFrameCounter at the last time this node's Evaluate advanced the transition. */
 	uint64 LastEvaluatedFrameCounter { MAX_uint64 };
+
+	/** When true, Evaluate returns CachedBlendedPose without advancing Transition or collapsing. */
+	bool bFrozen { false };
 
 	/** Blended pose from the last Evaluate at `LastEvaluatedFrameCounter`. */
 	FComposableCameraPose CachedBlendedPose;
@@ -243,6 +251,7 @@ public:
 	 * only the right subtree survives. Which is the intra-context blend, exactly as expected.
 	 */
 	void OnActivateNewCamera(UComposableCameraInstance* NewCamera, UComposableCameraTransitionBase* Transition, bool bFreezeSourceCamera = false);
+	void OnActivateNewCamera(UComposableCameraInstance* NewCamera, TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator, bool bFreezeSourceCamera = false);
 
 	/**
 	 * Activate a new camera with a snapshot of another context's tree as the
@@ -268,6 +277,11 @@ public:
 	void OnActivateNewCameraWithReferenceSource(
 		UComposableCameraInstance* NewCamera,
 		UComposableCameraTransitionBase* Transition,
+		UComposableCameraDirector* SourceDirector,
+		bool bFreezeSourceCamera = false);
+	void OnActivateNewCameraWithReferenceSource(
+		UComposableCameraInstance* NewCamera,
+		TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
 		UComposableCameraDirector* SourceDirector,
 		bool bFreezeSourceCamera = false);
 
@@ -298,6 +312,10 @@ public:
 	 */
 	void OnResumeCurrentTreeWithReferenceSource(
 		UComposableCameraTransitionBase* Transition,
+		UComposableCameraDirector* SourceDirector,
+		bool bFreezeSourceCamera = false);
+	void OnResumeCurrentTreeWithReferenceSource(
+		TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
 		UComposableCameraDirector* SourceDirector,
 		bool bFreezeSourceCamera = false);
 
@@ -383,7 +401,9 @@ private:
 	 * @return The node that should replace the input node in the tree.
 	 */
 	TSharedPtr<FComposableCameraEvaluationTreeNode> CollapseFinishedTransitions(
-		TSharedPtr<FComposableCameraEvaluationTreeNode> Node, uint64 PruneOperation);
+		const TSharedPtr<FComposableCameraEvaluationTreeNode>& InNode,
+		uint64 PruneOperation,
+		bool bCallerPinsOneExtraRef = false);
 
 	/**
 	 * Recursively set bFrozen on all leaf and reference-leaf nodes in a subtree,

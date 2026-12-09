@@ -39,6 +39,9 @@
 #include "Tests/ComposableCameraMeshLayerTestHarness.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/DefaultValueHelper.h"
+#include "Core/ComposableCameraEvaluator.h"
+#include "Core/ComposableCameraParameterBlock.h"
+#include "Nodes/ComposableCameraBlueprintCameraNode.h"
 #include "Nodes/ComposableCameraCameraOffsetNode.h"
 #include "Nodes/ComposableCameraFieldOfViewNode.h"
 #include "Nodes/ComposableCameraMathNodes.h"
@@ -581,6 +584,129 @@ bool FComposableCameraBatch3EditorUXRegressionTest::RunTest(const FString& Param
 			ActionK2->FindPin(ComposableCameraK2ParameterPins::PinName(TEXT("TargetPosition")), EGPD_Input));
 	}
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FComposableCameraBlueprintNodeImplicitPinsTest,
+	"ComposableCameraSystem.Batch3.Editor.BlueprintNodeInstanceEditableImplicitPins",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraBlueprintNodeImplicitPinsTest::RunTest(const FString& Parameters)
+{
+	UBlueprint* NodeBP = FKismetEditorUtilities::CreateBlueprint(
+		UComposableCameraBlueprintCameraNode::StaticClass(),
+		GetTransientPackage(),
+		FName(TEXT("BP_TestImplicitPinCameraNode")),
+		BPTYPE_Normal,
+		UBlueprint::StaticClass(),
+		UBlueprintGeneratedClass::StaticClass());
+	UTEST_NOT_NULL("NodeBP created", NodeBP);
+
+	FEdGraphPinType DoublePinType;
+	DoublePinType.PinCategory = UEdGraphSchema_K2::PC_Real;
+	DoublePinType.PinSubCategory = UEdGraphSchema_K2::PC_Double;
+
+	// 1. Private variable (Instance Editable = false) must NOT become a pin.
+	UTEST_TRUE("Added PrivateRate variable",
+		FBlueprintEditorUtils::AddMemberVariable(NodeBP, TEXT("PrivateRate"), DoublePinType, TEXT("5.0")));
+	FBlueprintEditorUtils::SetBlueprintOnlyEditableFlag(NodeBP, TEXT("PrivateRate"), /*bNewBlueprintOnly=*/true);
+
+	// 2. Instance Editable variable (Instance Editable = true) MUST auto-declare as an input pin with bDefaultAsPin = true.
+	UTEST_TRUE("Added EditableBoost variable",
+		FBlueprintEditorUtils::AddMemberVariable(NodeBP, TEXT("EditableBoost"), DoublePinType, TEXT("42.5")));
+	FBlueprintEditorUtils::SetBlueprintOnlyEditableFlag(NodeBP, TEXT("EditableBoost"), /*bNewBlueprintOnly=*/false);
+
+	FKismetEditorUtilities::CompileBlueprint(NodeBP);
+	UTEST_EQUAL("NodeBP compiled cleanly", static_cast<int32>(NodeBP->Status), static_cast<int32>(BS_UpToDate));
+	UTEST_NOT_NULL("GeneratedClass valid", NodeBP->GeneratedClass.Get());
+
+	TStrongObjectPtr<UComposableCameraTypeAsset> TypeAsset(NewObject<UComposableCameraTypeAsset>(GetTransientPackage()));
+	UComposableCameraNodeGraph* Graph = NewObject<UComposableCameraNodeGraph>(TypeAsset.Get());
+	Graph->OwningTypeAsset = TypeAsset.Get();
+	TypeAsset->EditorGraph = Graph;
+	GetDefault<UComposableCameraNodeGraphSchema>()->CreateDefaultNodesForGraph(*Graph);
+
+	UComposableCameraCameraNodeBase* BPNodeInstance =
+		NewObject<UComposableCameraCameraNodeBase>(TypeAsset.Get(), NodeBP->GeneratedClass);
+	UTEST_NOT_NULL("BPNodeInstance spawned", BPNodeInstance);
+
+	TArray<FComposableCameraNodePinDeclaration> Decls;
+	BPNodeInstance->GatherAllPinDeclarations(Decls);
+	const FComposableCameraNodePinDeclaration* BoostDecl = Decls.FindByPredicate([](const FComposableCameraNodePinDeclaration& D)
+	{
+		return D.PinName == TEXT("EditableBoost");
+	});
+	const FComposableCameraNodePinDeclaration* PrivateDecl = Decls.FindByPredicate([](const FComposableCameraNodePinDeclaration& D)
+	{
+		return D.PinName == TEXT("PrivateRate");
+	});
+	UTEST_NOT_NULL("Instance Editable variable auto-declared as pin", BoostDecl);
+	UTEST_NULL("Non-Instance-Editable variable excluded from pins", PrivateDecl);
+	UTEST_EQUAL("EditableBoost pin type is Double", static_cast<uint8>(BoostDecl->PinType), static_cast<uint8>(EComposableCameraPinType::Double));
+	UTEST_TRUE("EditableBoost defaults to bDefaultAsPin == true", BoostDecl->bDefaultAsPin);
+
+	// 3. Place on UComposableCameraNodeGraphNode -> verify pin materializes, AsPin toggle works, ExposeParameter works, and runtime auto-resolves into the BP variable!
+	UComposableCameraNodeGraphNode* GraphNode = NewObject<UComposableCameraNodeGraphNode>(Graph);
+	GraphNode->CreateNewGuid();
+	GraphNode->TemplateGuid = FGuid::NewGuid();
+	GraphNode->NodeTemplate = BPNodeInstance;
+	Graph->AddNode(GraphNode, false, false);
+	GraphNode->AllocateDefaultPins();
+
+	UTEST_NOT_NULL("EditableBoost UEdGraphPin materialized on graph node",
+		GraphNode->FindPin(TEXT("EditableBoost"), EGPD_Input));
+	UTEST_NULL("PrivateRate UEdGraphPin absent on graph node",
+		GraphNode->FindPin(TEXT("PrivateRate"), EGPD_Input));
+
+	// Toggle As Pin OFF -> pin disappears; toggle As Pin ON -> pin reappears!
+	GraphNode->SetPinAsPin(TEXT("EditableBoost"), false);
+	GraphNode->ReconstructPins(true);
+	UTEST_NULL("EditableBoost hidden when As Pin is unchecked",
+		GraphNode->FindPin(TEXT("EditableBoost"), EGPD_Input));
+
+	GraphNode->SetPinAsPin(TEXT("EditableBoost"), true);
+	GraphNode->ReconstructPins(true);
+	UTEST_NOT_NULL("EditableBoost restored when As Pin is re-checked",
+		GraphNode->FindPin(TEXT("EditableBoost"), EGPD_Input));
+
+	// Wire Start -> GraphNode, sync, expose EditableBoost, and verify runtime PinCopyOps writes caller parameter straight into the BP UPROPERTY!
+	UComposableCameraStartGraphNode* StartNode = nullptr;
+	for (UEdGraphNode* N : Graph->Nodes)
+	{
+		if (auto* Candidate = Cast<UComposableCameraStartGraphNode>(N))
+		{
+			StartNode = Candidate;
+			break;
+		}
+	}
+	UTEST_NOT_NULL("StartNode found", StartNode);
+	StartNode->Pins[0]->MakeLinkTo(GraphNode->FindPin(UComposableCameraGraphNodeBase::PN_ExecIn, EGPD_Input));
+
+	Graph->SyncToTypeAsset();
+	GraphNode->ExposePinAsParameter(TEXT("EditableBoost"));
+	Graph->SyncToTypeAsset();
+	UTEST_EQUAL("ExposedParameters contains EditableBoost", TypeAsset->ExposedParameters.Num(), 1);
+
+	FComposableCameraParameterBlock CallerParams;
+	CallerParams.SetDouble(TEXT("EditableBoost"), 99.25);
+
+	FComposableCameraEvaluator Eval;
+	Eval.BindContext(nullptr, GetTransientPackage());
+	Eval.BuildFromTypeAsset(TypeAsset.Get(), CallerParams);
+	Eval.BeginPlayEvaluator();
+	const FComposableCameraPose OutPose = Eval.TickEvaluator(0.016f);
+	(void)OutPose;
+
+	UComposableCameraCameraNodeBase* RuntimeBPNode = Eval.GetMutableCameraNodeUObject(0);
+	UTEST_NOT_NULL("Blueprint node wrapped by FLegacyUObjectCameraNodeEvaluator", RuntimeBPNode);
+	const FDoubleProperty* BoostProp = FindFProperty<FDoubleProperty>(RuntimeBPNode->GetClass(), TEXT("EditableBoost"));
+	UTEST_NOT_NULL("FDoubleProperty found on runtime BP node", BoostProp);
+	UTEST_TRUE("Runtime PinCopyOps resolved exposed parameter 99.25 straight into BP member variable",
+		FMath::IsNearlyEqual(BoostProp->GetPropertyValue_InContainer(RuntimeBPNode), 99.25, 1e-4));
+
+	Eval.StopEvaluation();
+	Eval.TeardownNodes();
 	return true;
 }
 

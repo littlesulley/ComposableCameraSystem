@@ -5,38 +5,32 @@
 #include "CoreMinimal.h"
 
 /**
- * Runtime in-viewport debug panel for the Composable Camera System.
+ * Runtime in-viewport frosted-glass debug HUD for the Composable Camera System.
  *
- * Toggled via the `CCS.Debug.Panel 0|1` console variable. When enabled,
- * paints a multi-region HUD overlay showing, from top to bottom:
- *   1. Current Pose    . Position / rotation / FOV / aspect
- *   2. Context Stack & Evaluation Tree
- *   3. Running Camera  . Class, tag, lifetime, nodes, parameters, variables
- *   4. Actions
- *   5. Modifiers       . Target groups, winner state, scope, blend
- *   6. Patches         . Lifecycle, source, progress, expiration
- *   7. Warnings        . Recent captured logs, when present
- *   8. Legend          . Active viewport gizmo colors, when present
- * Regions are paged with `CCS.Debug.Panel.Page` when viewport height is
- * insufficient. A single oversized region is clipped to the panel bounds.
+ * Toggled via `CCS.Debug.Panel 0|1` (and `CCS.Debug.Panel.PoseHistory 0|1` for
+ * the right-side pose-history sparklines). When enabled, mounts a lightweight
+ * hit-test-invisible `SLeafWidget` overlay onto each active `UGameViewportClient`
+ * and paints floating rounded frosted-glass islands directly in `OnPaint`:
+ *   1. Current Pose              — Tabular Pos / Rot / FOV / Aspect (+ Lens when active)
+ *   2. Context Stack & BlendTree — Live context stack + binary evaluation tree with inline S-curves
+ *   3. Running Camera · Nodes    — Unified execution-order node list, pin outputs, and variables
+ *   4. Active Overlays           — Active Actions, Modifiers, Patches, and Warnings (auto-hidden when empty)
+ *   5. Gizmo Legend              — Active 3D viewport gizmo color swatches (when `CCS.Debug.Viewport` is on)
  *
- * Rendering goes through UDebugDrawService's "Game" channel with a static
- * delegate registered at module startup. While disabled the draw function
- * only performs a CVar read and early-outs, so there is no meaningful cost.
+ * Automatically flows overflow islands into a second column on short viewports,
+ * falling back to `CCS.Debug.Panel.Page` pagination on ultra-compact screens.
+ * Frosted background blur can be toggled independently via `CCS.Debug.Panel.Blur 0|1`.
  *
- * Data sources are the same public read-only accessors already used by
- * AComposableCameraPlayerCameraManager::DisplayDebug (showdebug camera).
- * The existing showdebug path is preserved. This panel is additive.
- *
- * Lifecycle is module-owned: FComposableCameraSystemModule::StartupModule
- * calls Initialize(); ShutdownModule calls Shutdown().
+ * When disabled (`CCS.Debug.Panel 0` and `CCS.Debug.Panel.PoseHistory 0`), no Slate
+ * widgets remain mounted in the viewport overlay, incurring zero Prepass or Paint cost.
+ * Stripped completely in Shipping builds (`#if !UE_BUILD_SHIPPING`).
  */
 class COMPOSABLECAMERASYSTEM_API FComposableCameraDebugPanel
 {
 public:
-	/** Register the UDebugDrawService delegate. Idempotent. */
+	/** Install the viewport overlay lifecycle hook. Idempotent. */
 	static void Initialize();
 
-	/** Unregister the UDebugDrawService delegate. Idempotent. */
+	/** Remove all mounted viewport overlays and unregister hooks. Idempotent. */
 	static void Shutdown();
 };

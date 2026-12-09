@@ -7,6 +7,7 @@
 AComposableCameraImpulseBox::AComposableCameraImpulseBox()
 {
 	BoxComponent = CreateDefaultSubobject<UBoxComponent>(TEXT("BoxComponent"));
+	RootComponent = BoxComponent;
 	BoxComponent->SetGenerateOverlapEvents(true);
 	BoxComponent->OnComponentBeginOverlap.AddDynamic(this, &IComposableCameraImpulseShapeInterface::BindToOnComponentBeginOverlap);
 	BoxComponent->OnComponentEndOverlap.AddDynamic(this, &IComposableCameraImpulseShapeInterface::BindToOnComponentEndOverlap);

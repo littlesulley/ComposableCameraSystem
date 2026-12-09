@@ -3,6 +3,7 @@
 #include "MeshCamera/ComposableCameraMeshLayerModeToolkit.h"
 
 #include "Editor.h"
+#include "DataAssets/ComposableCameraMeshProfile.h"
 #include "MeshCamera/ComposableCameraMeshLayerEdMode.h"
 #include "MeshCamera/ComposableCameraMeshLayerToolSettings.h"
 #include "IDetailsView.h"
@@ -20,6 +21,7 @@
 #include "PropertyEditorModule.h"
 #include "UObject/UnrealType.h"
 #include "Styling/AppStyle.h"
+#include "Styling/CoreStyle.h"
 #include "Brushes/SlateRoundedBoxBrush.h"
 #include "Toolkits/AssetEditorModeUILayer.h"
 #include "Widgets/Colors/SColorBlock.h"
@@ -33,6 +35,7 @@
 #include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Layout/SSeparator.h"
 #include "Widgets/SBoxPanel.h"
+#include "Widgets/SNullWidget.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Views/STableRow.h"
 
@@ -85,42 +88,82 @@ namespace
 				else if (Pinned->GetToolMode() == EComposableCameraMeshToolMode::Probe) { Heading = LOCTEXT("ProbeOptions", "Probe Options"); }
 			}
 			IDetailCategoryBuilder& Category = Builder.EditCategory(TEXT("Drawing"), Heading);
-			if (Settings.IsValid() && Settings->GetToolMode() == EComposableCameraMeshToolMode::Select)
+			if (Settings.IsValid() && Settings->GetToolMode() == EComposableCameraMeshToolMode::Draw)
+			{
+				const TWeakPtr<FComposableCameraMeshLayerModeToolkit> WeakToolkit = Toolkit;
+				Category.AddCustomRow(LOCTEXT("DrawType", "Drawing Type"))
+				.NameContent()
+				[
+					SNew(STextBlock)
+					.Text(LOCTEXT("DrawType", "Drawing Type"))
+					.ToolTipText(LOCTEXT("DrawTypeTooltip", "Choose Brush (B), Rectangle (R), Circle (O), or Polygon (G) while in Draw mode."))
+					.Font(IDetailLayoutBuilder::GetDetailFont())
+				]
+				.ValueContent()
+				.MinDesiredWidth(125.0f)
+				[
+					SNew(SComboButton)
+					.OnGetMenuContent_Lambda([WeakToolkit]() -> TSharedRef<SWidget>
+					{
+						const auto Pinned = WeakToolkit.Pin();
+						return Pinned ? Pinned->BuildDrawToolMenu() : SNullWidget::NullWidget;
+					})
+					.ToolTipText_Lambda([WeakToolkit]()
+					{
+						const auto Pinned = WeakToolkit.Pin();
+						const auto* ModePtr = Pinned ? static_cast<FComposableCameraMeshLayerEdMode*>(Pinned->GetEditorMode()) : nullptr;
+						const auto* ToolSettings = ModePtr ? ModePtr->GetSettings() : nullptr;
+						return FComposableCameraMeshLayerEdMode::GetToolInstructions(
+							ToolSettings ? ToolSettings->GetDrawTool() : EComposableCameraMeshDrawTool::Brush);
+					})
+					.ButtonContent()
+					[
+						SNew(STextBlock)
+						.Font(IDetailLayoutBuilder::GetDetailFont())
+						.Text_Lambda([WeakToolkit]()
+						{
+							const auto Pinned = WeakToolkit.Pin();
+							const auto* ModePtr = Pinned ? static_cast<FComposableCameraMeshLayerEdMode*>(Pinned->GetEditorMode()) : nullptr;
+							const auto* ToolSettings = ModePtr ? ModePtr->GetSettings() : nullptr;
+							return ToolSettings
+								? StaticEnum<EComposableCameraMeshDrawTool>()->GetDisplayNameTextByValue(static_cast<int64>(ToolSettings->GetDrawTool()))
+								: FText::GetEmpty();
+						})
+					]
+				];
+			}
+			else if (Settings.IsValid() && Settings->GetToolMode() == EComposableCameraMeshToolMode::Select)
 			{
 				const TWeakPtr<FComposableCameraMeshLayerModeToolkit> WeakToolkit = Toolkit;
 				Category.AddCustomRow(LOCTEXT("DeleteShape", "Delete Selected Shape"))
-				.NameContent().MinDesiredWidth(MeshActionWidth).MaxDesiredWidth(MeshActionWidth).HAlign(HAlign_Left)
+				.WholeRowContent()
 				[
-					SNew(SBox).WidthOverride(MeshActionWidth).HeightOverride(MeshActionHeight)
+					SNew(SBox)
+					.Padding(0.0f, 2.0f)
+					.HeightOverride(MeshActionHeight)
 					[
-					SNew(SButton)
-					.HAlign(HAlign_Center).VAlign(VAlign_Center)
-					.ContentPadding(FMargin(4.0f, 0.0f))
-					.Text(LOCTEXT("DeleteShape", "Delete Selected Shape"))
-					.ToolTipText(LOCTEXT("DeleteShapeTooltip", "Delete the selected Shape and its coverage (Delete).\nCtrl+Z restores it; Ctrl+Y reapplies deletion."))
-					.IsEnabled_Lambda([WeakToolkit]()
-					{
-						const auto Pinned = WeakToolkit.Pin();
-						const auto* Mode = Pinned ? static_cast<FComposableCameraMeshLayerEdMode*>(Pinned->GetEditorMode()) : nullptr;
-						return Mode && Mode->HasSelectedShape();
-					})
-					.OnClicked_Lambda([WeakToolkit]()
-					{
-						const auto Pinned = WeakToolkit.Pin();
-						auto* Mode = Pinned ? static_cast<FComposableCameraMeshLayerEdMode*>(Pinned->GetEditorMode()) : nullptr;
-						if (Mode) { Mode->DeleteSelectedShape(); }
-						return FReply::Handled();
-					})
+						SNew(SButton)
+						.HAlign(HAlign_Center).VAlign(VAlign_Center)
+						.ContentPadding(FMargin(8.0f, 0.0f))
+						.Text(LOCTEXT("DeleteShape", "Delete Selected Shape"))
+						.ToolTipText(LOCTEXT("DeleteShapeTooltip", "Delete the selected Shape and its coverage (Delete).\nCtrl+Z restores it; Ctrl+Y reapplies deletion."))
+						.IsEnabled_Lambda([WeakToolkit]()
+						{
+							const auto Pinned = WeakToolkit.Pin();
+							const auto* Mode = Pinned ? static_cast<FComposableCameraMeshLayerEdMode*>(Pinned->GetEditorMode()) : nullptr;
+							return Mode && Mode->HasSelectedShape();
+						})
+						.OnClicked_Lambda([WeakToolkit]()
+						{
+							const auto Pinned = WeakToolkit.Pin();
+							auto* Mode = Pinned ? static_cast<FComposableCameraMeshLayerEdMode*>(Pinned->GetEditorMode()) : nullptr;
+							if (Mode) { Mode->DeleteSelectedShape(); }
+							return FReply::Handled();
+						})
 					]
 				];
 				const auto GridProperty = Builder.GetProperty(GET_MEMBER_NAME_CHECKED(UComposableCameraMeshLayerToolSettings, ShapeGridSize));
-				FDetailWidgetRow& GridRow = Category.AddProperty(GridProperty).CustomWidget();
-				GridRow.NameContent()[GridProperty->CreatePropertyNameWidget()];
-				GridRow.ValueContent().MinDesiredWidth(MeshActionWidth).MaxDesiredWidth(MeshActionWidth).HAlign(HAlign_Left)
-				[
-					SNew(SBox).WidthOverride(MeshActionWidth).HeightOverride(MeshActionHeight)
-					[GridProperty->CreatePropertyValueWidget()]
-				];
+				Category.AddProperty(GridProperty);
 			}
 		}
 	private:
@@ -194,6 +237,29 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 			.AutoHeight()
 			.Padding(0.0f, 0.0f, 0.0f, 4.0f)
 			[
+				SNew(SBorder)
+				.BorderImage(FAppStyle::GetBrush("ToolPanel.DarkGroupBorder"))
+				.BorderBackgroundColor(FLinearColor(0.55f, 0.22f, 0.05f, 0.85f))
+				.Padding(FMargin(6.0f, 4.0f))
+				.Visibility_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode && Pinned->Mode->IsTargetLevelLocked()
+						? EVisibility::Visible
+						: EVisibility::Collapsed;
+				})
+				[
+					SNew(STextBlock)
+					.AutoWrapText(true)
+					.Text(LOCTEXT("TargetLevelLockedBanner", "Target Level is locked in the Levels window. Unlock it to Apply or Save."))
+					.Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
+					.ColorAndOpacity(FLinearColor(1.0f, 0.85f, 0.45f))
+				]
+			]
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(0.0f, 0.0f, 0.0f, 4.0f)
+			[
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot()
 				.FillWidth(1.0f)
@@ -201,12 +267,12 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 				[
 					SNew(STextBlock)
 					.Text(LOCTEXT("LayersHeading", "Layers"))
-					.ToolTipText(LOCTEXT("LayersTooltip", "Select a Layer row to draw or edit its coverage.\nHigher rows display above lower rows."))
+					.ToolTipText(LOCTEXT("LayersTooltip", "Select a Layer row to draw or edit its coverage.\nPrecedence follows Priority descending, then row order (higher rows tie-break above lower rows)."))
 					.Font(FAppStyle::GetFontStyle("DetailsView.CategoryFontStyle"))
 				]
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
-				.Padding(2.0f, 0.0f)
+				.Padding(1.5f, 0.0f)
 				[
 					SNew(SButton)
 					.Text(LOCTEXT("AddLayer", "Add"))
@@ -215,31 +281,50 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 				]
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
-				.Padding(2.0f, 0.0f)
+				.Padding(1.5f, 0.0f)
 				[
 					SNew(SButton)
-					.Text(LOCTEXT("DeleteLayer", "Delete"))
+					.Text(LOCTEXT("DuplicateLayer", "Dup"))
+					.ToolTipText(LOCTEXT("DuplicateLayerTooltip", "Duplicate the selected Layer's settings, Profile, and ParameterOverrides into a new Layer."))
+					.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleDuplicateLayerClicked)
+				]
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				.Padding(1.5f, 0.0f)
+				[
+					SNew(SButton)
+					.Text(LOCTEXT("ClearLayer", "Clear"))
+					.ToolTipText(LOCTEXT("ClearLayerTooltip", "Clear all painted triangles and Shapes in the selected Layer (works even on the last Layer). Ctrl+Z restores it."))
+					.IsEnabled(this, &FComposableCameraMeshLayerModeToolkit::CanClearActiveLayer)
+					.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleClearLayerClicked)
+				]
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				.Padding(1.5f, 0.0f)
+				[
+					SNew(SButton)
+					.Text(LOCTEXT("DeleteLayer", "Del"))
 					.ToolTipText(LOCTEXT("DeleteLayerTooltip", "Delete the selected Layer and its coverage. Ctrl+Z restores it."))
 					.IsEnabled(this, &FComposableCameraMeshLayerModeToolkit::CanDeleteActiveLayer)
 					.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleDeleteLayerClicked)
 				]
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
-				.Padding(2.0f, 0.0f)
+				.Padding(1.5f, 0.0f)
 				[
 					SNew(SButton)
 					.Text(LOCTEXT("MoveLayerUp", "Up"))
-					.ToolTipText(LOCTEXT("MoveLayerUpTooltip", "Move the selected Layer above the previous row. Higher rows display on top."))
+					.ToolTipText(LOCTEXT("MoveLayerUpTooltip", "Move the selected Layer above the previous row (tie-breaker for equal Priority)."))
 					.IsEnabled(this, &FComposableCameraMeshLayerModeToolkit::CanMoveActiveLayer, -1)
 					.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleMoveLayerClicked, -1)
 				]
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
-				.Padding(2.0f, 0.0f)
+				.Padding(1.5f, 0.0f)
 				[
 					SNew(SButton)
-					.Text(LOCTEXT("MoveLayerDown", "Down"))
-					.ToolTipText(LOCTEXT("MoveLayerDownTooltip", "Move the selected Layer below the next row. Higher rows display on top."))
+					.Text(LOCTEXT("MoveLayerDown", "Dn"))
+					.ToolTipText(LOCTEXT("MoveLayerDownTooltip", "Move the selected Layer below the next row (tie-breaker for equal Priority)."))
 					.IsEnabled(this, &FComposableCameraMeshLayerModeToolkit::CanMoveActiveLayer, 1)
 					.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleMoveLayerClicked, 1)
 				]
@@ -315,6 +400,24 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 			]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
+			.Padding(0.0f, 4.0f, 0.0f, 4.0f)
+			[
+				SNew(STextBlock)
+				.Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+				.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+				.ToolTipText_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode ? Pinned->Mode->GetDocumentInfoText() : FText::GetEmpty();
+				})
+				.Text_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode ? Pinned->Mode->GetCompactSummaryText() : FText::GetEmpty();
+				})
+			]
+			+ SVerticalBox::Slot()
+			.AutoHeight()
 			.HAlign(HAlign_Left)
 			[
 				SNew(SHorizontalBox)
@@ -328,11 +431,12 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 						.HAlign(HAlign_Center).VAlign(VAlign_Center)
 						.ContentPadding(FMargin(4.0f, 0.0f))
 						.Text(LOCTEXT("Apply", "Apply"))
-						.ToolTipText(LOCTEXT("ApplyTooltip", "Apply Mesh Camera Layer working data to the Level's StorageActor and mark packages dirty (automatically invoked before Ctrl+S and Play-In-Editor)."))
+						.ToolTipText(LOCTEXT("ApplyTooltip", "Flush pending shapes and apply Mesh Camera Layer working data to the Level's StorageActor (automatically invoked on mode exit, Ctrl+S, and Play-In-Editor)."))
 						.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
 						{
 							const auto Pinned = WeakToolkit.Pin();
-							return Pinned && Pinned->Mode && Pinned->Mode->IsDirty() && !Pinned->Mode->IsCreatingShapes();
+							return Pinned && Pinned->Mode && !Pinned->Mode->IsTargetLevelLocked()
+								&& (Pinned->Mode->IsDirty() || Pinned->Mode->IsCreatingShapes());
 						})
 						.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleApplyClicked)
 					]
@@ -350,13 +454,14 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 						.ToolTipText_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
 						{
 							const auto Pinned = WeakToolkit.Pin();
-							return FText::Format(LOCTEXT("SaveTooltip", "Apply and save mesh camera Layers and coverage to disk.\n\n{0}"),
+							return FText::Format(LOCTEXT("SaveTooltip", "Flush pending shapes, apply to Level, and save packages to disk.\n\n{0}"),
 								Pinned && Pinned->Mode ? Pinned->Mode->GetDocumentInfoText() : FText::GetEmpty());
 						})
 						.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
 						{
 							const auto Pinned = WeakToolkit.Pin();
-							return Pinned && Pinned->Mode && Pinned->Mode->IsDirty() && !Pinned->Mode->IsCreatingShapes();
+							return Pinned && Pinned->Mode && !Pinned->Mode->IsTargetLevelLocked()
+								&& (Pinned->Mode->IsDirty() || Pinned->Mode->IsCreatingShapes());
 						})
 						.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleSaveClicked)
 					]
@@ -453,25 +558,36 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildDrawToolMenu()
 {
 	FMenuBuilder Menu(true, nullptr);
 	const TWeakPtr<FComposableCameraMeshLayerModeToolkit> WeakToolkit = SharedThis(this);
-	for (EComposableCameraMeshDrawTool Tool : { EComposableCameraMeshDrawTool::Brush,
-		EComposableCameraMeshDrawTool::Rectangle, EComposableCameraMeshDrawTool::Circle, EComposableCameraMeshDrawTool::Polygon })
+	for (EComposableCameraMeshDrawTool ToolValue : {
+		EComposableCameraMeshDrawTool::Brush,
+		EComposableCameraMeshDrawTool::Rectangle,
+		EComposableCameraMeshDrawTool::Circle,
+		EComposableCameraMeshDrawTool::Polygon })
 	{
-		Menu.AddMenuEntry(StaticEnum<EComposableCameraMeshDrawTool>()->GetDisplayNameTextByValue(static_cast<int64>(Tool)),
-			FComposableCameraMeshLayerEdMode::GetToolInstructions(Tool), FSlateIcon(), FUIAction(
-				FExecuteAction::CreateLambda([WeakToolkit, Tool]()
+		Menu.AddMenuEntry(
+			StaticEnum<EComposableCameraMeshDrawTool>()->GetDisplayNameTextByValue(static_cast<int64>(ToolValue)),
+			FComposableCameraMeshLayerEdMode::GetToolInstructions(ToolValue),
+			FSlateIcon(),
+			FUIAction(
+				FExecuteAction::CreateLambda([WeakToolkit, ToolValue]()
 				{
 					const auto Pinned = WeakToolkit.Pin();
 					if (Pinned && Pinned->Mode && Pinned->Mode->GetSettings())
 					{
 						Pinned->Mode->ResetInteraction();
-						Pinned->Mode->GetSettings()->SetDrawTool(Tool);
+						Pinned->Mode->GetSettings()->SetDrawTool(ToolValue);
 						Pinned->RefreshSelectionDetails();
 					}
-				}), FCanExecuteAction(), FIsActionChecked::CreateLambda([WeakToolkit, Tool]()
+				}),
+				FCanExecuteAction(),
+				FIsActionChecked::CreateLambda([WeakToolkit, ToolValue]()
 				{
 					const auto Pinned = WeakToolkit.Pin();
-					return Pinned && Pinned->Mode && Pinned->Mode->GetSettings() && Pinned->Mode->GetSettings()->GetDrawTool() == Tool;
-				})), NAME_None, EUserInterfaceActionType::RadioButton);
+					return Pinned && Pinned->Mode && Pinned->Mode->GetSettings()
+						&& Pinned->Mode->GetSettings()->GetDrawTool() == ToolValue;
+				})),
+			NAME_None,
+			EUserInterfaceActionType::RadioButton);
 	}
 	return Menu.MakeWidget();
 }
@@ -492,7 +608,7 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildToolPanel()
 			.UniformPadding(FMargin(12.0f, 6.0f))
 			+ SSegmentedControl<EComposableCameraMeshToolMode>::Slot(EComposableCameraMeshToolMode::Draw)
 				.Text(LOCTEXT("DrawMode", "Draw"))
-				.ToolTip(LOCTEXT("DrawModeTooltip", "Draw coverage in the selected Layer. Choose Brush, Rectangle, Circle or Polygon below.\nCtrl+Z / Ctrl+Y undo / redo."))
+				.ToolTip(LOCTEXT("DrawModeTooltip", "Draw coverage in the selected Layer (Hotkey: 1). Choose Brush (B), Rectangle (R), Circle (O), or Polygon (G) in Draw Options."))
 			+ SSegmentedControl<EComposableCameraMeshToolMode>::Slot(EComposableCameraMeshToolMode::Select)
 				.Text(LOCTEXT("SelectMode", "Select"))
 				.ToolTip(FComposableCameraMeshLayerEdMode::GetToolInstructions(EComposableCameraMeshDrawTool::Select))
@@ -503,41 +619,7 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildToolPanel()
 				.Text(LOCTEXT("ProbeMode", "Probe"))
 				.ToolTip(FComposableCameraMeshLayerEdMode::GetToolInstructions(EComposableCameraMeshDrawTool::Probe))
 		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 6.0f, 0.0f, 0.0f)
-		[
-			SNew(SHorizontalBox)
-			.Visibility_Lambda([WeakToolkit]()
-			{
-				const auto Pinned = WeakToolkit.Pin();
-				return Pinned && Pinned->Mode && Pinned->Mode->GetSettings() && Pinned->Mode->GetSettings()->GetToolMode() == EComposableCameraMeshToolMode::Draw
-					? EVisibility::Visible : EVisibility::Collapsed;
-			})
-			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
-			[
-				SNew(STextBlock).Text(LOCTEXT("DrawType", "Drawing Type"))
-			]
-			+ SHorizontalBox::Slot().FillWidth(1.0f)
-			[
-				SNew(SComboButton)
-				.OnGetMenuContent(this, &FComposableCameraMeshLayerModeToolkit::BuildDrawToolMenu)
-				.ToolTipText_Lambda([WeakToolkit]()
-				{
-					const auto Pinned = WeakToolkit.Pin();
-					const auto* Settings = Pinned && Pinned->Mode ? Pinned->Mode->GetSettings() : nullptr;
-					return FComposableCameraMeshLayerEdMode::GetToolInstructions(Settings ? Settings->GetDrawTool() : EComposableCameraMeshDrawTool::Brush);
-				})
-				.ButtonContent()
-				[
-					SNew(STextBlock).Text_Lambda([WeakToolkit]()
-					{
-						const auto Pinned = WeakToolkit.Pin();
-						const auto* Settings = Pinned && Pinned->Mode ? Pinned->Mode->GetSettings() : nullptr;
-						return Settings ? StaticEnum<EComposableCameraMeshDrawTool>()->GetDisplayNameTextByValue(static_cast<int64>(Settings->GetDrawTool())) : FText::GetEmpty();
-					})
-				]
-			]
-		]
-		+ SVerticalBox::Slot().AutoHeight()
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.0f, 4.0f, 0.0f, 0.0f)
 		[
 			ToolDetailsView.ToSharedRef()
 		]
@@ -730,15 +812,9 @@ TSharedRef<ITableRow> FComposableCameraMeshLayerModeToolkit::GenerateLayerRow(
 	FLayerListItem Item,
 	const TSharedRef<STableViewBase>& OwnerTable)
 {
-	const FComposableCameraMeshLayerDefinition* Layer = FindLayer(Item);
-	const FLinearColor LayerColor = Layer ? Layer->DebugColor : FLinearColor::Transparent;
-	const FText LayerName = Layer ? FText::FromName(Layer->Name) : FText::GetEmpty();
-	const ECheckBoxState EnabledState = Layer && Layer->bEnabled
-		? ECheckBoxState::Checked
-		: ECheckBoxState::Unchecked;
-
+	const TWeakPtr<FComposableCameraMeshLayerModeToolkit> WeakToolkit = SharedThis(this);
 	return SNew(STableRow<FLayerListItem>, OwnerTable)
-		.Padding(FMargin(4.0f, 2.0f))
+		.Padding(FMargin(4.0f, 2.5f))
 		[
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot()
@@ -747,7 +823,15 @@ TSharedRef<ITableRow> FComposableCameraMeshLayerModeToolkit::GenerateLayerRow(
 			.Padding(0.0f, 0.0f, 6.0f, 0.0f)
 			[
 				SNew(SColorBlock)
-				.Color(LayerColor)
+				.Color_Lambda([WeakToolkit, Item]() -> FLinearColor
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					const FComposableCameraMeshLayerDefinition* Layer = Pinned ? Pinned->FindLayer(Item) : nullptr;
+					if (!Layer) { return FLinearColor::Transparent; }
+					FLinearColor Swatch = Layer->DebugColor;
+					Swatch.A = 1.0f;
+					return Swatch;
+				})
 				.Size(FVector2D(14.0f, 14.0f))
 			]
 			+ SHorizontalBox::Slot()
@@ -756,7 +840,12 @@ TSharedRef<ITableRow> FComposableCameraMeshLayerModeToolkit::GenerateLayerRow(
 			.Padding(0.0f, 0.0f, 6.0f, 0.0f)
 			[
 				SNew(SCheckBox)
-				.IsChecked(EnabledState)
+				.IsChecked_Lambda([WeakToolkit, Item]() -> ECheckBoxState
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					const FComposableCameraMeshLayerDefinition* Layer = Pinned ? Pinned->FindLayer(Item) : nullptr;
+					return (Layer && Layer->bEnabled) ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+				})
 				.ToolTipText(LOCTEXT("LayerEnabledTooltip", "Enable this Layer for preview and runtime queries."))
 				.OnCheckStateChanged(
 					this,
@@ -768,7 +857,38 @@ TSharedRef<ITableRow> FComposableCameraMeshLayerModeToolkit::GenerateLayerRow(
 			.VAlign(VAlign_Center)
 			[
 				SNew(STextBlock)
-				.Text(LayerName)
+				.Text_Lambda([WeakToolkit, Item]() -> FText
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					const FComposableCameraMeshLayerDefinition* Layer = Pinned ? Pinned->FindLayer(Item) : nullptr;
+					return Layer ? FText::FromName(Layer->Name) : FText::GetEmpty();
+				})
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			.VAlign(VAlign_Center)
+			.Padding(6.0f, 0.0f, 2.0f, 0.0f)
+			[
+				SNew(STextBlock)
+				.Font(FAppStyle::GetFontStyle("PropertyWindow.NormalFont"))
+				.ColorAndOpacity_Lambda([WeakToolkit, Item]() -> FSlateColor
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					const FComposableCameraMeshLayerDefinition* Layer = Pinned ? Pinned->FindLayer(Item) : nullptr;
+					return (Layer && !IsValid(Layer->Profile))
+						? FSlateColor(FLinearColor(0.95f, 0.72f, 0.25f))
+						: FSlateColor::UseSubduedForeground();
+				})
+				.Text_Lambda([WeakToolkit, Item]() -> FText
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					const FComposableCameraMeshLayerDefinition* Layer = Pinned ? Pinned->FindLayer(Item) : nullptr;
+					if (!Layer) { return FText::GetEmpty(); }
+					const FString ProfileLabel = IsValid(Layer->Profile)
+						? Layer->Profile->GetName()
+						: TEXT("No Profile");
+					return FText::FromString(FString::Printf(TEXT("[P%d] %s"), Layer->Priority, *ProfileLabel));
+				})
 			]
 		];
 }
@@ -829,6 +949,28 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleAddLayerClicked()
 	return FReply::Handled();
 }
 
+FReply FComposableCameraMeshLayerModeToolkit::HandleDuplicateLayerClicked()
+{
+	ReleaseActiveLayerDetails();
+	if (UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr)
+	{
+		Settings->DuplicateActiveLayer();
+		RefreshLayerItems();
+	}
+	return FReply::Handled();
+}
+
+FReply FComposableCameraMeshLayerModeToolkit::HandleClearLayerClicked()
+{
+	ReleaseActiveLayerDetails();
+	if (UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr)
+	{
+		Settings->ClearActiveLayerGeometry();
+		RefreshLayerItems();
+	}
+	return FReply::Handled();
+}
+
 FReply FComposableCameraMeshLayerModeToolkit::HandleDeleteLayerClicked()
 {
 	ReleaseActiveLayerDetails();
@@ -874,6 +1016,12 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleDiscardClicked()
 	ReleaseActiveLayerDetails();
 	if (!Mode || !Mode->DiscardWorkingData()) { RefreshLayerItems(); }
 	return FReply::Handled();
+}
+
+bool FComposableCameraMeshLayerModeToolkit::CanClearActiveLayer() const
+{
+	const UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr;
+	return Settings && Settings->HasActiveLayerGeometry();
 }
 
 bool FComposableCameraMeshLayerModeToolkit::CanDeleteActiveLayer() const

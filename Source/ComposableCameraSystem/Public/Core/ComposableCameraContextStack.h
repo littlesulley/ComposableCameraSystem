@@ -12,6 +12,7 @@ class UComposableCameraDirector;
 class UComposableCameraInstance;
 class UComposableCameraTransitionBase;
 class UComposableCameraTransitionDataAsset;
+class FComposableCameraTransitionEvaluator;
 class AComposableCameraPlayerCameraManager;
 struct FComposableCameraEvaluationTreeNode;
 
@@ -121,6 +122,12 @@ public:
 		UComposableCameraTransitionBase* TransitionInstance,
 		const FComposableCameraActivateParams& ActivationParams = FComposableCameraActivateParams());
 
+	void PopContextWithTransitionEvaluator(
+		FName ContextName,
+		AComposableCameraPlayerCameraManager* PlayerCameraManager,
+		TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator,
+		const FComposableCameraActivateParams& ActivationParams = FComposableCameraActivateParams());
+
 	/**
 	 * Pop the active (top) context. Used by TerminateCurrentCamera.
 	 * Cannot pop the base context if it is the last one remaining.
@@ -151,6 +158,13 @@ public:
 
 	/** True when the base context is currently at the top of the stack. */
 	bool IsBaseContextActive() const { return Entries.Num() == 1 || (Entries.Num() > 0 && Entries.Last().bIsBase); }
+
+	/**
+	 * Find the lowest non-base context currently above all contexts in OwnedContexts
+	 * whose ContextName is NOT in OwnedContexts (e.g. an active Cutscene or external gameplay override).
+	 * Returns NAME_None when no external non-base context sits above OwnedContexts.
+	 */
+	FName FindLowestExternalContextAbove(TConstArrayView<FName> OwnedContexts) const;
 
 	/**
 	 * Evaluate the active context for this frame.
@@ -214,5 +228,6 @@ private:
 		AComposableCameraPlayerCameraManager* PlayerCameraManager,
 		UComposableCameraTransitionDataAsset* TransitionOverride,
 		const FComposableCameraActivateParams& ActivationParams = FComposableCameraActivateParams(),
-		UComposableCameraTransitionBase* DirectTransitionInstance = nullptr);
+		UComposableCameraTransitionBase* DirectTransitionInstance = nullptr,
+		TSharedPtr<FComposableCameraTransitionEvaluator> DirectTransitionEvaluator = nullptr);
 };

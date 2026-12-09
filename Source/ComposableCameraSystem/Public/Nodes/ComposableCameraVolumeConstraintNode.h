@@ -91,6 +91,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraVolumeConstraintNode
 
 public:
 	UComposableCameraVolumeConstraintNode() { PaletteCategory = TEXT("Collision & Occlusion"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

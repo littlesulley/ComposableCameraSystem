@@ -33,10 +33,19 @@ namespace
 TSet<TWeakObjectPtr<UComposableCameraCompositionFramingNode>>
 GComposableCameraFramingActiveSet;
 
+TSet<const FComposableCameraCompositionFramingNodeEvaluator*>
+GComposableCameraFramingActiveEvaluators;
+
 const TSet<TWeakObjectPtr<UComposableCameraCompositionFramingNode>>&
 UComposableCameraCompositionFramingNode::GetActiveInstances()
 {
 	return GComposableCameraFramingActiveSet;
+}
+
+const TSet<const FComposableCameraCompositionFramingNodeEvaluator*>&
+FComposableCameraCompositionFramingNodeEvaluator::GetActiveEvaluators()
+{
+	return GComposableCameraFramingActiveEvaluators;
 }
 
 void UComposableCameraCompositionFramingNode::PruneStaleActiveInstances()
@@ -583,3 +592,373 @@ void UComposableCameraCompositionFramingNode::DrawNodeDebug(FComposableCameraDeb
 	}
 }
 #endif
+
+// ============================================================================
+// FComposableCameraCompositionFramingNodeEvaluator
+// ============================================================================
+
+FComposableCameraCompositionFramingNodeEvaluator::FComposableCameraCompositionFramingNodeEvaluator()
+{
+	SetEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects);
+}
+
+FComposableCameraCompositionFramingNodeEvaluator::~FComposableCameraCompositionFramingNodeEvaluator()
+{
+#if !UE_BUILD_SHIPPING
+	GComposableCameraFramingActiveEvaluators.Remove(this);
+#endif
+}
+
+void FComposableCameraCompositionFramingNodeEvaluator::OnInitialize()
+{
+	const auto* T = GetNodeTemplate();
+	PrimaryShot = T ? T->Shot : FComposableCameraShot{};
+	bDrivenBySequencer = false;
+	bHasSecondaryShot = false;
+	ActiveBlendTransition = nullptr;
+	ActiveBlendAlpha = 0.0f;
+
+	for (FComposableCameraShotTarget& Target : PrimaryShot.Targets)
+	{
+		if (Target.BoundsShape == EShotTargetBoundsShape::AutoFromComponentBounds)
+		{
+			Target.RefreshAutoBoundsCache();
+		}
+	}
+
+	LocalFrameCounter = 0;
+	bLastTickWasUnresolved = false;
+	LastUnresolvedTargetCount = INDEX_NONE;
+	bHasLastPrimaryOutputPose = false;
+	bHasLastSecondaryOutputPose = false;
+	LastPrimaryDistance = -1.f;
+	LastSecondaryDistance = -1.f;
+	LastPrimaryFOV = -1.f;
+	LastSecondaryFOV = -1.f;
+	LastPrimaryRoll = TNumericLimits<float>::Max();
+	LastSecondaryRoll = TNumericLimits<float>::Max();
+
+#if !UE_BUILD_SHIPPING
+	GComposableCameraFramingActiveEvaluators.Add(this);
+#endif
+}
+
+void FComposableCameraCompositionFramingNodeEvaluator::OnEvaluationStopped()
+{
+#if !UE_BUILD_SHIPPING
+	GComposableCameraFramingActiveEvaluators.Remove(this);
+#endif
+	ActiveBlendTransition = nullptr;
+	bHasSecondaryShot = false;
+}
+
+void FComposableCameraCompositionFramingNodeEvaluator::OnTeardown()
+{
+	OnEvaluationStopped();
+}
+
+void FComposableCameraCompositionFramingNodeEvaluator::OnAddReferencedObjects(FReferenceCollector& Collector)
+{
+	Collector.AddReferencedObject(ActiveBlendTransition);
+}
+
+#if WITH_EDITOR
+void FComposableCameraCompositionFramingNodeEvaluator::OnLiveEditRefresh(FName /*PropertyName*/)
+{
+	if (!bDrivenBySequencer)
+	{
+		if (const auto* T = GetNodeTemplate())
+		{
+			PrimaryShot = T->Shot;
+			for (FComposableCameraShotTarget& Target : PrimaryShot.Targets)
+			{
+				if (Target.BoundsShape == EShotTargetBoundsShape::AutoFromComponentBounds)
+				{
+					Target.RefreshAutoBoundsCache();
+				}
+			}
+		}
+	}
+}
+#endif
+
+void FComposableCameraCompositionFramingNodeEvaluator::SetActiveShotsFromSequencer(
+	const FComposableCameraShot& InPrimaryShot,
+	const FComposableCameraShot* InSecondaryShot,
+	UComposableCameraTransitionDataAsset* InTransition,
+	float InAlpha,
+	bool bPrimaryChanged,
+	bool bPrimaryWasPreviousSecondary,
+	bool bSecondaryChanged)
+{
+	bDrivenBySequencer = true;
+	const bool bWillBeInBlend = (InSecondaryShot != nullptr && InTransition != nullptr);
+
+	if (bPrimaryChanged)
+	{
+		if (bPrimaryWasPreviousSecondary && bHasLastSecondaryOutputPose)
+		{
+			LastPrimaryOutputPosition = LastSecondaryOutputPosition;
+			LastPrimaryOutputRotation = LastSecondaryOutputRotation;
+			LastPrimaryDistance = LastSecondaryDistance;
+			LastPrimaryFOV = LastSecondaryFOV;
+			LastPrimaryRoll = LastSecondaryRoll;
+			bHasLastPrimaryOutputPose = true;
+		}
+		else
+		{
+			bHasLastPrimaryOutputPose = false;
+			LastPrimaryDistance = -1.f;
+			LastPrimaryFOV = -1.f;
+			LastPrimaryRoll = TNumericLimits<float>::Max();
+		}
+	}
+
+	if (bWillBeInBlend && bSecondaryChanged)
+	{
+		bHasLastSecondaryOutputPose = false;
+		LastSecondaryDistance = -1.f;
+		LastSecondaryFOV = -1.f;
+		LastSecondaryRoll = TNumericLimits<float>::Max();
+	}
+
+	PrimaryShot = InPrimaryShot;
+
+	if (bWillBeInBlend)
+	{
+		SecondaryShot = *InSecondaryShot;
+		bHasSecondaryShot = true;
+		ActiveBlendTransition = InTransition;
+		ActiveBlendAlpha = FMath::Clamp(InAlpha, 0.0f, 1.0f);
+	}
+	else
+	{
+		bHasSecondaryShot = false;
+		ActiveBlendTransition = nullptr;
+		ActiveBlendAlpha = 0.0f;
+		bHasLastSecondaryOutputPose = false;
+		LastSecondaryDistance = -1.f;
+		LastSecondaryFOV = -1.f;
+		LastSecondaryRoll = TNumericLimits<float>::Max();
+	}
+}
+
+void FComposableCameraCompositionFramingNodeEvaluator::OnTick(
+	float DeltaTime,
+	const FComposableCameraPose& CurrentCameraPose,
+	FComposableCameraPose& OutCameraPose)
+{
+	using namespace ComposableCameraSystem::ShotSolver;
+
+	const int32 RefreshSnapshot = LocalFrameCounter;
+	RefreshShotBoundsCaches(PrimaryShot, RefreshSnapshot);
+
+	FShotSolveContext Context;
+	Context.ViewportAspectRatio = (ExternalAspectRatioOverride > 0.f)
+		? ExternalAspectRatioOverride
+		: UE::ComposableCameras::GetEffectiveViewportAspectRatio(GetOwningPlayerCameraManager());
+
+	const float UpstreamFOV = static_cast<float>(CurrentCameraPose.GetEffectiveFieldOfView());
+	Context.PreviousFrameFOV =
+		(UpstreamFOV > 0.f)
+			? UpstreamFOV
+			: ((PrimaryShot.Lens.FOVMode == EShotFOVMode::Manual) ? PrimaryShot.Lens.ManualFOV : 79.f);
+
+	FShotPriorPose PrimaryPrior;
+	const FShotPriorPose* PrimaryPriorPtr = nullptr;
+	if (bHasLastPrimaryOutputPose)
+	{
+		PrimaryPrior.Position = LastPrimaryOutputPosition;
+		PrimaryPrior.Rotation = LastPrimaryOutputRotation;
+		PrimaryPrior.LastDistance = LastPrimaryDistance;
+		PrimaryPrior.LastFOV = LastPrimaryFOV;
+		PrimaryPrior.LastRoll = LastPrimaryRoll;
+		PrimaryPriorPtr = &PrimaryPrior;
+	}
+
+	Context.bLogWarnings = !bLastTickWasUnresolved || LastUnresolvedTargetCount != PrimaryShot.Targets.Num();
+	const FShotSolveResult PrimaryResult = SolveShot(PrimaryShot, Context, PrimaryPriorPtr, DeltaTime);
+
+	if (!PrimaryResult.bValid)
+	{
+		const bool bShouldEmitDetailedWarn =
+			!bLastTickWasUnresolved
+			|| LastUnresolvedTargetCount != PrimaryShot.Targets.Num();
+		if (bShouldEmitDetailedWarn)
+		{
+			const UObject* OwnerObj = GetEvaluationContextOwner();
+			const UObject* OwnerObjOuter = OwnerObj ? OwnerObj->GetOuter() : nullptr;
+			FString TargetsDump;
+			if (PrimaryShot.Targets.Num() == 0)
+			{
+				TargetsDump = TEXT("Targets[] is EMPTY (Shot has no targets -SingleTarget anchor mode will fail with TargetIndex out of range)");
+			}
+			else
+			{
+				for (int32 i = 0; i < PrimaryShot.Targets.Num(); ++i)
+				{
+					const FComposableCameraTargetInfo& T = PrimaryShot.Targets[i].Target;
+					AActor* Resolved = T.ResolveActor();
+					const FString PathStr = T.Actor.ToSoftObjectPath().ToString();
+					const UWorld* ResolvedWorld = Resolved ? Resolved->GetWorld() : nullptr;
+					const TCHAR* WorldTypeStr = TEXT("<none>");
+					if (ResolvedWorld)
+					{
+						switch (ResolvedWorld->WorldType)
+						{
+						case EWorldType::Editor:        WorldTypeStr = TEXT("Editor");        break;
+						case EWorldType::EditorPreview: WorldTypeStr = TEXT("EditorPreview"); break;
+						case EWorldType::PIE:           WorldTypeStr = TEXT("PIE");           break;
+						case EWorldType::Game:          WorldTypeStr = TEXT("Game");          break;
+						case EWorldType::GamePreview:   WorldTypeStr = TEXT("GamePreview");   break;
+						default: break;
+						}
+					}
+					TargetsDump += FString::Printf(
+						TEXT("\n    Targets[%d]: SoftPath='%s' Resolved=%s%s%s"),
+						i,
+						*PathStr,
+						Resolved ? *Resolved->GetName() : TEXT("<null>"),
+						Resolved ? *FString::Printf(TEXT(" (in %s world)"), WorldTypeStr) : TEXT(""),
+						T.bUseBoneAsPivot ? *FString::Printf(TEXT(" Bone='%s'"), *T.BoneName.ToString()) : TEXT(""));
+				}
+			}
+
+			const TCHAR* AnchorModeStr = TEXT("?");
+			switch (PrimaryShot.Placement.PlacementAnchor.Mode)
+			{
+			case EShotAnchorMode::SingleTarget:          AnchorModeStr = TEXT("SingleTarget"); break;
+			case EShotAnchorMode::WeightedWorldCentroid: AnchorModeStr = TEXT("WeightedWorldCentroid"); break;
+			case EShotAnchorMode::FixedWorldPosition:    AnchorModeStr = TEXT("FixedWorldPosition"); break;
+			}
+
+			UE_LOG(LogComposableCameraSystem, Warning,
+				TEXT("CompositionFramingNode: Primary SolveShot FAILED on '%s' (outer='%s'). "
+				     "PlacementAnchor.Mode=%s, TargetIndex=%d, Targets.Num()=%d.%s\n"
+				     "  -> Camera will fall back to upstream pose."),
+				OwnerObj ? *OwnerObj->GetName() : TEXT("<no owner>"),
+				OwnerObjOuter ? *OwnerObjOuter->GetName() : TEXT("<none>"),
+				AnchorModeStr,
+				PrimaryShot.Placement.PlacementAnchor.TargetIndex,
+				PrimaryShot.Targets.Num(),
+				*TargetsDump);
+		}
+		bLastTickWasUnresolved = true;
+		LastUnresolvedTargetCount = PrimaryShot.Targets.Num();
+		SetLastTickFramingFailed(true);
+		OutCameraPose = CurrentCameraPose;
+		++LocalFrameCounter;
+		return;
+	}
+
+	bLastTickWasUnresolved = false;
+	LastUnresolvedTargetCount = INDEX_NONE;
+	SetLastTickFramingFailed(false);
+
+	FComposableCameraPose PrimaryPose;
+	ApplySolverResultToPose(PrimaryResult, CurrentCameraPose, PrimaryPose);
+
+	LastPrimaryOutputPosition = PrimaryResult.CameraPosition;
+	LastPrimaryOutputRotation = PrimaryResult.CameraRotation;
+	LastPrimaryDistance = PrimaryResult.EffectiveDistance;
+	LastPrimaryFOV = PrimaryResult.FieldOfView;
+	LastPrimaryRoll = PrimaryResult.CameraRotation.Roll;
+	bHasLastPrimaryOutputPose = true;
+
+	UComposableCameraTransitionBase* TransInst =
+		(bHasSecondaryShot && ActiveBlendTransition)
+			? ActiveBlendTransition->Transition.Get()
+			: nullptr;
+
+	if (TransInst)
+	{
+		RefreshShotBoundsCaches(SecondaryShot, RefreshSnapshot);
+
+		FShotPriorPose SecondaryPrior;
+		const FShotPriorPose* SecondaryPriorPtr = nullptr;
+		if (bHasLastSecondaryOutputPose)
+		{
+			SecondaryPrior.Position = LastSecondaryOutputPosition;
+			SecondaryPrior.Rotation = LastSecondaryOutputRotation;
+			SecondaryPrior.LastDistance = LastSecondaryDistance;
+			SecondaryPrior.LastFOV = LastSecondaryFOV;
+			SecondaryPrior.LastRoll = LastSecondaryRoll;
+			SecondaryPriorPtr = &SecondaryPrior;
+		}
+
+		FShotSolveContext SecondaryContext = Context;
+		SecondaryContext.bLogWarnings = false;
+		const FShotSolveResult SecondaryResult = SolveShot(SecondaryShot, SecondaryContext, SecondaryPriorPtr, DeltaTime);
+		if (SecondaryResult.bValid)
+		{
+			FComposableCameraPose SecondaryPose;
+			ApplySolverResultToPose(SecondaryResult, CurrentCameraPose, SecondaryPose);
+
+			LastSecondaryOutputPosition = SecondaryResult.CameraPosition;
+			LastSecondaryOutputRotation = SecondaryResult.CameraRotation;
+			LastSecondaryDistance = SecondaryResult.EffectiveDistance;
+			LastSecondaryFOV = SecondaryResult.FieldOfView;
+			LastSecondaryRoll = SecondaryResult.CameraRotation.Roll;
+			bHasLastSecondaryOutputPose = true;
+
+			const float EasedAlpha = FMath::Clamp(TransInst->GetBlendWeightAt(ActiveBlendAlpha), 0.0f, 1.0f);
+			OutCameraPose = PrimaryPose;
+			OutCameraPose.BlendBy(SecondaryPose, EasedAlpha);
+			++LocalFrameCounter;
+			return;
+		}
+	}
+
+	OutCameraPose = PrimaryPose;
+	++LocalFrameCounter;
+}
+
+#if !UE_BUILD_SHIPPING
+void FComposableCameraCompositionFramingNodeEvaluator::OnDrawDebug(
+	FComposableCameraDebugDrawSink& Draw,
+	bool /*bViewerIsOutsideCamera*/) const
+{
+	if (CVarShowCompositionFramingGizmo.GetValueOnGameThread() == 0
+		&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+		&& !Draw.ShouldForceDrawAllNodeGizmos())
+	{
+		return;
+	}
+
+	constexpr uint8 KForeground = 1;
+
+	FVector PlacementAnchorPos;
+	if (PrimaryShot.Placement.PlacementAnchor.ResolveWorldPosition(PrimaryShot.Targets, PlacementAnchorPos))
+	{
+		Draw.DrawSphere(
+			PlacementAnchorPos, /*Radius=*/12.f,
+			FComposableCameraViewportDebugColors::CompositionFramingPlacement(),
+			/*Alpha=*/120, KForeground, /*bSolid=*/true,
+			/*Segments=*/16, /*Thickness=*/0.0f, TEXT("Shot Placement"));
+	}
+	FVector AimAnchorPos;
+	if (PrimaryShot.Aim.AimAnchor.ResolveWorldPosition(PrimaryShot.Targets, AimAnchorPos))
+	{
+		Draw.DrawSphere(
+			AimAnchorPos, /*Radius=*/10.f,
+			FComposableCameraViewportDebugColors::CompositionFramingAim(),
+			/*Alpha=*/120, KForeground, /*bSolid=*/true,
+			/*Segments=*/16, /*Thickness=*/0.0f, TEXT("Shot Aim"));
+	}
+
+	for (const FComposableCameraShotTarget& T : PrimaryShot.Targets)
+	{
+		FVector Pivot;
+		if (T.Target.ResolveWorldPoint(Pivot))
+		{
+			Draw.DrawSphere(
+				Pivot, /*Radius=*/6.f,
+				FComposableCameraViewportDebugColors::CompositionFramingTarget(),
+				/*Alpha=*/100, KForeground, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Shot Target"));
+		}
+	}
+}
+#endif
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraCompositionFramingNode, FComposableCameraCompositionFramingNodeEvaluator)

@@ -3,9 +3,71 @@
 #include "Nodes/ComposableCameraComputeDistanceToActorNode.h"
 
 #include "ComposableCameraSystemModule.h"
+#include "GameFramework/Actor.h"
+
+namespace
+{
+	class FComputeDistanceToActorNodeEvaluator
+		: public TComposableCameraNodeEvaluator<UComposableCameraComputeDistanceToActorNode>
+	{
+		TComposableCameraNodeActorInput<AActor> ActorAIn;
+		TComposableCameraNodeActorInput<AActor> ActorBIn;
+		TComposableCameraNodeOutput<float> DistanceOut;
+		TComposableCameraNodeOutput<FVector> DirectionOut;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			Binder.BindActorInput<AActor>(TEXT("ActorA"), ActorAIn, nullptr);
+			Binder.BindActorInput<AActor>(TEXT("ActorB"), ActorBIn, nullptr);
+			Binder.BindOutput(TEXT("Distance"), DistanceOut);
+			Binder.BindOutput(TEXT("Direction"), DirectionOut);
+		}
+
+		virtual void OnExecuteBeginPlay() override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			AActor* ActorA = ActorAIn.Get(DB);
+			AActor* ActorB = ActorBIn.Get(DB);
+
+			float Distance = 0.f;
+			FVector Direction = FVector::ForwardVector;
+
+			if (IsValid(ActorA) && IsValid(ActorB))
+			{
+				const FVector Delta = ActorB->GetActorLocation() - ActorA->GetActorLocation();
+				Distance = static_cast<float>(Delta.Size());
+				Direction = Distance > UE_KINDA_SMALL_NUMBER
+					? Delta / Distance
+					: FVector::ForwardVector;
+			}
+			else
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("ComputeDistanceToActor: one or both actors are null (A=%s, B=%s). Outputting defaults."),
+					IsValid(ActorA) ? *ActorA->GetName() : TEXT("null/invalid"),
+					IsValid(ActorB) ? *ActorB->GetName() : TEXT("null/invalid"));
+			}
+
+			DistanceOut.Write(DB, Distance);
+			DirectionOut.Write(DB, Direction);
+
+			UE_LOG(LogComposableCameraSystem, Verbose,
+				TEXT("ComputeDistanceToActor: distance=%.1f, direction=(%s)"),
+				Distance, *Direction.ToString());
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraComputeDistanceToActorNode, FComputeDistanceToActorNodeEvaluator)
 
 void UComposableCameraComputeDistanceToActorNode::ExecuteBeginPlay()
 {
+	if (HasNativeNodeEvaluator())
+	{
+		Super::ExecuteBeginPlay();
+		return;
+	}
 	AActor* ActorA = GetInputPinValue<AActor*>("ActorA");
 	AActor* ActorB = GetInputPinValue<AActor*>("ActorB");
 

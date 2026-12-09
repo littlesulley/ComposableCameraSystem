@@ -57,6 +57,12 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraDynamicDeocclusionTransition :
 	GENERATED_BODY()
 
 public:
+	virtual bool HasNativeTransitionEvaluator() const override { return GetClass() == StaticClass(); }
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const override;
+
 	virtual void OnBeginPlay_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 	virtual FComposableCameraPose OnEvaluate_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 
@@ -64,6 +70,7 @@ public:
 	// offsets on top. The timing curve IS the driving transition's.
 	// Falls back to linear when DrivingTransition is unset.
 	virtual float GetBlendWeightAt(float NormalizedTime) const override;
+	virtual void CopyRuntimeStateTo(UComposableCameraTransitionBase* Target) const override;
 
 #if !UE_BUILD_SHIPPING
 	// Gated on `CCS.Debug.Viewport.Transitions.DynamicDeocclusion`.

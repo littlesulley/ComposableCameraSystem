@@ -30,15 +30,22 @@ public:
 	virtual void Init(const TSharedPtr<IToolkitHost>& InitToolkitHost) override;
 	void RefreshDocument();
 	void RefreshSelectionDetails();
+	TSharedRef<SWidget> BuildDrawToolMenu();
 	void ClearMode() { Mode = nullptr; }
+
+#if WITH_DEV_AUTOMATION_TESTS
+	void InitializeDetailsViewsForTesting() { InitializeDetailsViews(); }
+	TSharedRef<SWidget> BuildToolPanelForTesting() { return BuildToolPanel(); }
+	void HandleToolModeChangedForTesting(EComposableCameraMeshToolMode NewMode) { HandleToolModeChanged(NewMode); }
+	TSharedPtr<IDetailsView>& GetLayerDetailsViewForTesting() { return LayerDetailsView; }
+	TSharedPtr<IDetailsView>& GetShapeDetailsViewForTesting() { return ShapeDetailsView; }
+	TSharedPtr<IDetailsView>& GetToolDetailsViewForTesting() { return ToolDetailsView; }
+#endif
 
 protected:
 	virtual void RequestModeUITabs() override;
 
 private:
-	friend class FComposableCameraMeshSelectionDetailsRefreshTest;
-	friend class FComposableCameraMeshToolPanelsTest;
-	friend class FComposableCameraMeshToolSliderTest;
 	using FLayerListItem = TSharedPtr<FGuid>;
 
 	TSharedRef<SDockTab> SpawnPrimaryTab(const FSpawnTabArgs& Args);
@@ -49,7 +56,6 @@ private:
 	void RefreshActiveLayerDetails();
 	void InitializeDetailsViews();
 	TSharedRef<SWidget> BuildToolPanel();
-	TSharedRef<SWidget> BuildDrawToolMenu();
 	void HandleToolModeChanged(EComposableCameraMeshToolMode NewMode);
 	const FComposableCameraMeshLayerDefinition* FindLayer(FLayerListItem Item) const;
 	TSharedRef<ITableRow> GenerateLayerRow(
@@ -59,11 +65,14 @@ private:
 	void HandleLayerEnabledChanged(ECheckBoxState NewState, FLayerListItem Item);
 
 	FReply HandleAddLayerClicked();
+	FReply HandleDuplicateLayerClicked();
+	FReply HandleClearLayerClicked();
 	FReply HandleDeleteLayerClicked();
 	FReply HandleMoveLayerClicked(int32 Direction);
 	FReply HandleApplyClicked();
 	FReply HandleSaveClicked();
 	FReply HandleDiscardClicked();
+	bool CanClearActiveLayer() const;
 	bool CanDeleteActiveLayer() const;
 	bool CanMoveActiveLayer(int32 Direction) const;
 

@@ -29,6 +29,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraRelativeFixedPoseNode : public
 
 public:
 	UComposableCameraRelativeFixedPoseNode() { PaletteCategory = TEXT("Position"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;

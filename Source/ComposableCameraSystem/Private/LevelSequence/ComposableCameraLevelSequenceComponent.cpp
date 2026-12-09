@@ -16,6 +16,7 @@
 #include "EditorHooks/EditorHooks.h"
 #include "GameFramework/Actor.h"
 #include "IMovieScenePlayer.h"
+#include "LevelSequence/ComposableCameraExposedBagUtils.h"
 #include "LevelSequenceActor.h"
 #include "LevelSequencePlayer.h"
 #include "MovieScene/MovieSceneComposableCameraPatchSection.h"
@@ -33,6 +34,8 @@
 
 namespace
 {
+	TSet<TWeakObjectPtr<UComposableCameraLevelSequenceComponent>> GRegisteredLSComponents;
+
 	bool IsRuntimeSequencePlayerOwningActor(
 		IMovieScenePlayer& Player,
 		AActor& Actor,
@@ -82,9 +85,15 @@ UComposableCameraLevelSequenceComponent::UComposableCameraLevelSequenceComponent
 	//     OnRegister falls back to FindComponentByClass on the owning Actor.
 }
 
+const TSet<TWeakObjectPtr<UComposableCameraLevelSequenceComponent>>& UComposableCameraLevelSequenceComponent::GetRegisteredComponents()
+{
+	return GRegisteredLSComponents;
+}
+
 void UComposableCameraLevelSequenceComponent::OnRegister()
 {
 	Super::OnRegister();
+	GRegisteredLSComponents.Add(this);
 
 	// Fallback CineCamera lookup for arbitrary-Actor hosts (BlueprintSpawnableComponent).
 	// AComposableCameraLevelSequenceActor pre-assigns OutputCineCameraComponent
@@ -111,6 +120,7 @@ void UComposableCameraLevelSequenceComponent::OnRegister()
 
 void UComposableCameraLevelSequenceComponent::OnUnregister()
 {
+	GRegisteredLSComponents.Remove(this);
 	// Editor-world counterpart to EndPlay. Sequencer Spawnable actors live in
 	// the editor preview world (and in various transient worlds during asset
 	// save / cook). Those worlds never invoke BeginPlay ->the actor's EndPlay
@@ -132,6 +142,12 @@ void UComposableCameraLevelSequenceComponent::EndPlay(const EEndPlayReason::Type
 	DestroyInternalCamera();
 	bHasCameraInstanceInitialTransform = false;
 	Super::EndPlay(EndPlayReason);
+}
+
+void UComposableCameraLevelSequenceComponent::BeginDestroy()
+{
+	GRegisteredLSComponents.Remove(this);
+	Super::BeginDestroy();
 }
 
 void UComposableCameraLevelSequenceComponent::TickComponent(
@@ -276,23 +292,37 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 	if (InternalEvaluator->OwnedRuntimeDataBlock) Values.ApplyInputs(*InternalEvaluator->OwnedRuntimeDataBlock);
 	if (Values.bComposition)
 	{
-		UComposableCameraCompositionFramingNode* Framing = CachedFramingNode.Get();
-		if (!Framing)
+		const float EffectiveAspect = UE::ComposableCameras::GetEffectiveAspectRatioForCineCamera(OutputCineCameraComponent);
+		if (!CachedFramingEvaluator)
 		{
-			for (UComposableCameraCameraNodeBase* Node : InternalEvaluator->CameraNodes)
+			CachedFramingEvaluator = InternalEvaluator->FindCameraNodeEvaluatorOfClass<FComposableCameraCompositionFramingNodeEvaluator>(
+				UComposableCameraCompositionFramingNode::StaticClass());
+		}
+		if (CachedFramingEvaluator)
+		{
+			CachedFramingEvaluator->SetExternalAspectRatioOverride(EffectiveAspect);
+			CachedFramingEvaluator->SetActiveShotsFromSequencer(Values.Shot, nullptr, nullptr, 0.f, bReset);
+		}
+		else
+		{
+			UComposableCameraCompositionFramingNode* Framing = CachedFramingNode.Get();
+			if (!Framing)
 			{
-				if (auto* Found = Cast<UComposableCameraCompositionFramingNode>(Node))
+				for (UComposableCameraCameraNodeBase* Node : InternalEvaluator->CameraNodes)
 				{
-					Framing = Found;
-					CachedFramingNode = Found;
-					break;
+					if (auto* Found = Cast<UComposableCameraCompositionFramingNode>(Node))
+					{
+						Framing = Found;
+						CachedFramingNode = Found;
+						break;
+					}
 				}
 			}
-		}
-		if (Framing)
-		{
-			Framing->SetExternalAspectRatioOverride(UE::ComposableCameras::GetEffectiveAspectRatioForCineCamera(OutputCineCameraComponent));
-			Framing->SetActiveShotsFromSequencer(Values.Shot, nullptr, nullptr, 0.f, bReset);
+			if (Framing)
+			{
+				Framing->SetExternalAspectRatioOverride(EffectiveAspect);
+				Framing->SetActiveShotsFromSequencer(Values.Shot, nullptr, nullptr, 0.f, bReset);
+			}
 		}
 	}
 	// A render frame can contain several MovieScene subframe samples.
@@ -341,7 +371,7 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 			ReusableEvaluationBlock.Reserve(TypeAssetReference.TypeAsset->ExposedParameters.Num()
 				+ TypeAssetReference.TypeAsset->ExposedVariables.Num());
 		}
-		TypeAssetReference.BuildParameterBlock(ReusableEvaluationBlock);
+		TypeAssetReference.BuildParameterBlock(ReusableEvaluationBlock, &LastAppliedVariablesSnapshot);
 		TypeAssetReference.TypeAsset->ApplyParameterInputs(*InternalEvaluator->OwnedRuntimeDataBlock, ReusableEvaluationBlock);
 	}
 
@@ -465,6 +495,15 @@ void UComposableCameraLevelSequenceComponent::EnsureInternalCamera()
 
 	FComposableCameraParameterBlock Block;
 	TypeAssetReference.BuildParameterBlock(Block);
+	LastAppliedVariablesSnapshot.Reset();
+	for (const FComposableCameraInternalVariable& Var : TypeAsset->ExposedVariables)
+	{
+		if (!Var.VariableName.IsNone())
+		{
+			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
+				TypeAssetReference.Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, LastAppliedVariablesSnapshot);
+		}
+	}
 
 	TSharedRef<FComposableCameraEvaluator> NewEvaluator = MakeShared<FComposableCameraEvaluator>();
 	NewEvaluator->ForcePoses(SpawnTransform);
@@ -487,7 +526,9 @@ void UComposableCameraLevelSequenceComponent::NotifyTypeAssetExternallyChanged()
 
 void UComposableCameraLevelSequenceComponent::ReleaseInternalEvaluatorOnly()
 {
+	CachedFramingEvaluator = nullptr;
 	CachedFramingNode.Reset();
+	LastAppliedVariablesSnapshot.Reset();
 	if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(InternalEvaluator))
 	{
 		if (!IsGarbageCollecting())

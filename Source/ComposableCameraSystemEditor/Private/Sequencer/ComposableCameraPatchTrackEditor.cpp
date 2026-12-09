@@ -292,19 +292,19 @@ void FComposableCameraPatchTrackEditor::HandleAddPatchTrackMenuEntryExecute()
 // FComposableCameraPatchSectionInterface 
 
 FComposableCameraPatchSectionInterface::FComposableCameraPatchSectionInterface(UMovieSceneSection& InSection, TWeakPtr<ISequencer> InSequencer)
-	: Section(InSection)
+	: WeakSection(&InSection)
 	, WeakSequencer(InSequencer)
 {
 }
 
 UMovieSceneSection* FComposableCameraPatchSectionInterface::GetSectionObject()
 {
-	return &Section;
+	return WeakSection.Get();
 }
 
 FText FComposableCameraPatchSectionInterface::GetSectionTitle() const
 {
-	const UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(&Section);
+	const UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(WeakSection.Get());
 	if (!PatchSection || !PatchSection->PatchAsset)
 	{
 		return LOCTEXT("EmptyPatchSection", "<empty>");
@@ -321,7 +321,7 @@ int32 FComposableCameraPatchSectionInterface::OnPaintSection(FSequencerSectionPa
 {
 	int32 LayerId = Painter.PaintSectionBackground();
 
-	const UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(&Section);
+	const UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(WeakSection.Get());
 	if (!PatchSection || !PatchSection->PatchAsset)
 	{
 		return LayerId;
@@ -662,7 +662,7 @@ namespace
 
 void FComposableCameraPatchSectionInterface::GatherParameterEntries(bool bIsVariables, TArray<FParameterMenuEntry>& OutEntries) const
 {
-	UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(&Section);
+	UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(WeakSection.Get());
 	if (!PatchSection || !PatchSection->PatchAsset)
 	{
 		return;
@@ -720,7 +720,7 @@ void FComposableCameraPatchSectionInterface::GatherParameterEntries(bool bIsVari
 void FComposableCameraPatchSectionInterface::PromoteParameterToChannel(FParameterMenuEntry Entry)
 {
 	TSharedPtr<ISequencer> SequencerPtr = WeakSequencer.Pin();
-	UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(&Section);
+	UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(WeakSection.Get());
 	if (!SequencerPtr.IsValid() || !PatchSection)
 	{
 		return;
@@ -773,7 +773,7 @@ void FComposableCameraPatchSectionInterface::PromoteParameterToChannel(FParamete
 
 bool FComposableCameraPatchSectionInterface::CanPromoteParameter(FParameterMenuEntry Entry) const
 {
-	return WeakSequencer.IsValid() && !Entry.bAlreadyKeyed;
+	return WeakSequencer.IsValid() && WeakSection.IsValid() && !Entry.bAlreadyKeyed;
 }
 
 #undef LOCTEXT_NAMESPACE

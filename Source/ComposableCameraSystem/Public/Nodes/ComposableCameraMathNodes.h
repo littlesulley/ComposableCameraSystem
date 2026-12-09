@@ -42,6 +42,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraScalarMathNode : public UCompo
 {
 	GENERATED_BODY()
 public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -61,6 +62,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraClampNode : public UComposable
 {
 	GENERATED_BODY()
 public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InputParameters")
@@ -76,6 +78,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraRemapNode : public UComposable
 {
 	GENERATED_BODY()
 public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InputParameters")
@@ -98,6 +101,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraLerpNode : public UComposableC
 {
 	GENERATED_BODY()
 public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InputParameters")
@@ -115,6 +119,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraCurveSampleNode : public UComp
 {
 	GENERATED_BODY()
 public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InputParameters")
@@ -131,6 +136,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraSelectNode : public UComposabl
 {
 	GENERATED_BODY()
 public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InputParameters")
@@ -147,6 +153,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraFloatToDoubleNode : public UCo
 	GENERATED_BODY()
 public:
 	UComposableCameraFloatToDoubleNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InputParameters")
@@ -160,6 +167,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraDoubleToFloatNode : public UCo
 {
 	GENERATED_BODY()
 public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "InputParameters")
@@ -183,6 +191,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraCompareNode : public UComposab
 	GENERATED_BODY()
 public:
 	UComposableCameraCompareNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -213,6 +222,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraBooleanLogicNode : public UCom
 	GENERATED_BODY()
 public:
 	UComposableCameraBooleanLogicNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -232,6 +242,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraIsValidActorNode : public UCom
 	GENERATED_BODY()
 public:
 	UComposableCameraIsValidActorNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -257,6 +268,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraVectorMathNode : public UCompo
 	GENERATED_BODY()
 public:
 	UComposableCameraVectorMathNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -278,6 +290,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraScalarDamperNode : public UCom
 {
 	GENERATED_BODY()
 public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnInitialize_Implementation() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
@@ -298,6 +311,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraVectorDamperNode : public UCom
 	GENERATED_BODY()
 public:
 	UComposableCameraVectorDamperNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnInitialize_Implementation() override;
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
@@ -320,6 +334,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraMakeVectorNode : public UCompo
 	GENERATED_BODY()
 public:
 	UComposableCameraMakeVectorNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 
@@ -339,6 +354,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraBreakVectorNode : public UComp
 	GENERATED_BODY()
 public:
 	UComposableCameraBreakVectorNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 	virtual void OnTickNode_Implementation(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override;
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 

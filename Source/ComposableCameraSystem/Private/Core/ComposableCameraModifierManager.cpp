@@ -203,17 +203,21 @@ void UComposableCameraModifierManager::RemoveModifier(UComposableCameraNodeModif
 DECLARE_CYCLE_STAT(TEXT("ModifierManager UpdateEffective"), STAT_CCS_ModifierManager_UpdateEffectiveModifiers, STATGROUP_CCS);
 
 FComposableCameraModifierUpdateResult
-UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffectiveModifiers(UComposableCameraInstance* Camera)
+UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffectiveModifiers(
+	UComposableCameraInstance* Camera,
+	bool bCommitToEvaluator)
 {
 	if (!Camera)
 	{
 		return FComposableCameraModifierUpdateResult{};
 	}
-	return UpdateEffectiveModifiers(Camera->GetEvaluator());
+	return UpdateEffectiveModifiers(Camera->GetEvaluator(), bCommitToEvaluator);
 }
 
 FComposableCameraModifierUpdateResult
-UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffectiveModifiers(FComposableCameraEvaluator& Evaluator)
+UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffectiveModifiers(
+	FComposableCameraEvaluator& Evaluator,
+	bool bCommitToEvaluator)
 {
 	SCOPE_CYCLE_COUNTER(STAT_CCS_ModifierManager_UpdateEffectiveModifiers);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_ModifierManager_UpdateEffectiveModifiers);
@@ -228,7 +232,7 @@ UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffective
 	TArray<T_NodeClass> RemovalKeys;
 	for (const auto& NodeModifier : NewEffectiveModifiers)
 	{
-		if (!Evaluator.GetNodeByClass(NodeModifier.Key))
+		if (!Evaluator.HasCameraNodeOfClass(NodeModifier.Key))
 		{
 			RemovalKeys.Add(NodeModifier.Key);
 		}
@@ -368,7 +372,10 @@ UComposableCameraModifierManager::FComposableCameraModifierData::UpdateEffective
 	}
 
 	EffectiveModifiers = NewEffectiveModifiers;
-	Evaluator.AppliedEffectiveModifiers = MoveTemp(NewEffectiveModifiers);
+	if (bCommitToEvaluator)
+	{
+		Evaluator.AppliedEffectiveModifiers = MoveTemp(NewEffectiveModifiers);
+	}
 	
 	return Result;
 }

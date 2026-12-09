@@ -9,9 +9,11 @@
 #include "K2Node_AssignmentStatement.h"
 #include "K2Node_CallFunction.h"
 #include "K2Node_CustomEvent.h"
+#include "K2Node_IfThenElse.h"
 #include "K2Node_TemporaryVariable.h"
 #include "KismetCompiler.h"
 #include "Kismet/BlueprintAsyncActionBase.h"
+#include "Kismet/KismetSystemLibrary.h"
 
 #include "AsyncActions/AsyncPlayCutsceneSequence.h"
 #include "DataAssets/ComposableCameraTransitionDataAsset.h"
@@ -119,6 +121,17 @@ FSlateIcon UK2Node_PlayCutsceneSequence::GetIconAndTint(FLinearColor& OutColor) 
 	return FSlateIcon(FAppStyle::GetAppStyleSetName(), "ClassIcon.LevelSequenceActor");
 }
 
+bool UK2Node_PlayCutsceneSequence::IsCompatibleWithGraph(const UEdGraph* TargetGraph) const
+{
+	bool bIsCompatible = false;
+	if (TargetGraph && TargetGraph->GetSchema())
+	{
+		const EGraphType GraphType = TargetGraph->GetSchema()->GetGraphType(TargetGraph);
+		bIsCompatible = (GraphType == GT_Ubergraph || GraphType == GT_Macro);
+	}
+	return bIsCompatible && Super::IsCompatibleWithGraph(TargetGraph);
+}
+
 // Menu Actions 
 
 void UK2Node_PlayCutsceneSequence::GetMenuActions(FBlueprintActionDatabaseRegistrar& ActionRegistrar) const
@@ -208,7 +221,7 @@ void UK2Node_PlayCutsceneSequence::ExpandNode(FKismetCompilerContext& CompilerCo
 	UK2Node_CustomEvent* OnFinishedEvent =
 		CompilerContext.SpawnIntermediateNode<UK2Node_CustomEvent>(this, SourceGraph);
 	OnFinishedEvent->CustomFunctionName =
-		FName(*FString::Printf(TEXT("OnCutsceneFinished_%s"), *NodeGuid.ToString()));
+		FName(*FString::Printf(TEXT("OnCutsceneFinished_%s"), *CompilerContext.GetGuid(this)));
 	OnFinishedEvent->AllocateDefaultPins();
 
 	// Move the OnFinished exec output pin links to the custom event's Then pin.
@@ -243,7 +256,7 @@ void UK2Node_PlayCutsceneSequence::ExpandNode(FKismetCompilerContext& CompilerCo
 		UK2Node_CustomEvent* OnCancelledEvent =
 			CompilerContext.SpawnIntermediateNode<UK2Node_CustomEvent>(this, SourceGraph);
 		OnCancelledEvent->CustomFunctionName =
-			FName(*FString::Printf(TEXT("OnCutsceneCancelled_%s"), *NodeGuid.ToString()));
+			FName(*FString::Printf(TEXT("OnCutsceneCancelled_%s"), *CompilerContext.GetGuid(this)));
 		OnCancelledEvent->AllocateDefaultPins();
 
 		CompilerContext.MovePinLinksToIntermediate(
@@ -286,15 +299,36 @@ void UK2Node_PlayCutsceneSequence::ExpandNode(FKismetCompilerContext& CompilerCo
 
 	CompilerContext.MovePinLinksToIntermediate(*CutsceneActionPin, *ProxyVarPin);
 
-	// Step 7: Wire the execution chain 
+	// Step 7: Guard against null Proxy before binding delegates / calling Activate, then wire execution chain
 	//
-	// ExecIn -> CallFactory -> AssignProxy -> AddDelegate(s) -> CallActivate -> ThenOut
+	// ExecIn -> CallFactory -> AssignProxy -> IsValid(Proxy)?
+	//                                            |-- True  -> AddDelegate(s) -> CallActivate -> ThenOut
+	//                                            |-- False -> ThenOut
+	UK2Node_CallFunction* IsValidFuncNode =
+		CompilerContext.SpawnIntermediateNode<UK2Node_CallFunction>(this, SourceGraph);
+	IsValidFuncNode->SetFromFunction(UKismetSystemLibrary::StaticClass()->FindFunctionByName(
+		GET_FUNCTION_NAME_CHECKED(UKismetSystemLibrary, IsValid)));
+	IsValidFuncNode->AllocateDefaultPins();
+	ProxyVarPin->MakeLinkTo(IsValidFuncNode->FindPinChecked(TEXT("Object")));
+
+	UK2Node_IfThenElse* ValidateProxyNode =
+		CompilerContext.SpawnIntermediateNode<UK2Node_IfThenElse>(this, SourceGraph);
+	ValidateProxyNode->AllocateDefaultPins();
+	IsValidFuncNode->GetReturnValuePin()->MakeLinkTo(ValidateProxyNode->GetConditionPin());
 
 	CompilerContext.MovePinLinksToIntermediate(*ExecPin, *CallFactory->GetExecPin());
 	CallFactory->GetThenPin()->MakeLinkTo(AssignProxy->GetExecPin());
-	AssignProxy->GetThenPin()->MakeLinkTo(AddDelegateNode->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
+	AssignProxy->GetThenPin()->MakeLinkTo(ValidateProxyNode->GetExecPin());
+	ValidateProxyNode->GetThenPin()->MakeLinkTo(AddDelegateNode->FindPinChecked(UEdGraphSchema_K2::PN_Execute));
 	LastDelegateThenPin->MakeLinkTo(CallActivate->GetExecPin());
 	CompilerContext.MovePinLinksToIntermediate(*ThenPin, *CallActivate->GetThenPin());
+	for (UEdGraphPin* DownstreamExec : CallActivate->GetThenPin()->LinkedTo)
+	{
+		if (DownstreamExec)
+		{
+			ValidateProxyNode->GetElsePin()->MakeLinkTo(DownstreamExec);
+		}
+	}
 
 	// Clean up this node from the graph.
 	BreakAllNodeLinks();

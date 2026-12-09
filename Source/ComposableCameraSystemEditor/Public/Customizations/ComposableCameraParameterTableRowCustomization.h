@@ -14,6 +14,7 @@ class IPropertyHandle;
 class IPropertyUtilities;
 class IStructureDetailsView;
 class UComposableCameraActionTypeAsset;
+class UComposableCameraMeshProfile;
 class UComposableCameraTypeAsset;
 class UEnum;
 class UScriptStruct;
@@ -105,6 +106,7 @@ private:
 	TSharedPtr<IPropertyUtilities> PropertyUtilities;
 
 	FDelegateHandle AssetChangedDelegateHandle;
+	TWeakObjectPtr<UComposableCameraMeshProfile> WatchedMeshProfile;
 	TWeakObjectPtr<UComposableCameraTypeAsset> WatchedTypeAsset;
 	TWeakObjectPtr<UComposableCameraActionTypeAsset> WatchedActionAsset;
 

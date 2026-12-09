@@ -55,3 +55,32 @@ void UComposableCameraExposureNode::GetPinDeclarations_Implementation(
 		OutPins.Add(Pin);
 	}
 }
+
+namespace
+{
+	class FExposureNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraExposureNode>
+	{
+		TComposableCameraNodeInput<float> ISOIn;
+		TComposableCameraNodeInput<float> ShutterSpeedIn;
+		TComposableCameraNodeInput<float> ExposureBlendWeightIn;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("ISO"), ISOIn, T->ISO);
+			Binder.BindInput(TEXT("ShutterSpeed"), ShutterSpeedIn, T->ShutterSpeed);
+			Binder.BindInput(TEXT("ExposureBlendWeight"), ExposureBlendWeightIn, T->ExposureBlendWeight);
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			OutCameraPose.ISO = FMath::Max(ISOIn.Get(DB), 1.f);
+			OutCameraPose.ShutterSpeed = FMath::Max(ShutterSpeedIn.Get(DB), 1.f);
+			OutCameraPose.ExposureBlendWeight = FMath::Clamp(ExposureBlendWeightIn.Get(DB), 0.f, 1.f);
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraExposureNode, FExposureNodeEvaluator)

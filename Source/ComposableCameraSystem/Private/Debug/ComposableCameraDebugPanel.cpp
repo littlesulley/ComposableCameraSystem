@@ -5,241 +5,597 @@
 
 #if !UE_BUILD_SHIPPING
 
-#include "CanvasItem.h"
-#include "ComposableCameraSystemModule.h"
+#include "Brushes/SlateRoundedBoxBrush.h"
+#include "Containers/Ticker.h"
 #include "Core/ComposableCameraContextStack.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
-#include "Debug/DebugDrawService.h"
-#include "Engine/Canvas.h"
+#include "Debug/ComposableCameraPoseHistoryData.h"
 #include "Engine/Engine.h"
-#include "Engine/GameInstance.h"
 #include "Engine/GameViewportClient.h"
-#include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
+#include "Fonts/FontMeasure.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
-#include "SceneInterface.h"
-#include "SceneView.h"
-#include "Slate/SceneViewport.h"
-#include "Utils/ComposableCameraDebugFormatUtils.h"
-#include "Widgets/SViewport.h"
+#include "HAL/PlatformMisc.h"
+#include "Rendering/DrawElements.h"
+#include "Rendering/RenderingCommon.h"
+#include "Rendering/SlateRenderer.h"
+#include "Styling/CoreStyle.h"
+#include "Styling/WidgetStyle.h"
+#include "Widgets/SLeafWidget.h"
+#include "Widgets/SWindow.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#endif
 
 namespace ComposableCameraDebugPanelPrivate
 {
-	// ---- Primitive helpers --------------------------------------------
-	void DrawFilledRect(UCanvas* Canvas, const FVector2D& Pos, const FVector2D& Size, const FLinearColor& Color)
+	namespace
 	{
-		FCanvasTileItem Tile(Pos, Size, Color);
-		Tile.BlendMode = SE_BLEND_Translucent;
-		Canvas->DrawItem(Tile);
-	}
-
-	void DrawBorder(UCanvas* Canvas, const FVector2D& Pos, const FVector2D& Size, const FLinearColor& Color, float Thickness)
-	{
-		FCanvasBoxItem Box(Pos, Size);
-		Box.SetColor(Color);
-		Box.LineThickness = Thickness;
-		Canvas->DrawItem(Box);
-	}
-
-	/** Measure a string's pixel width in the given font. Empty string ->0. */
-	float MeasureTextWidth(UCanvas* Canvas, UFont* Font, const FString& Text)
-	{
-		if (Text.IsEmpty()) { return 0.f; }
-		float XL = 0.f, YL = 0.f;
-		Canvas->StrLen(Font, Text, XL, YL);
-		return XL;
-	}
-
-	/** Draw text at (X, Y), truncating with "..." if it would exceed MaxX pixels
-	 *  on the right. Uses a binary search over the input string length so long
-	 *  strings converge in O(log n * StrLen). Degenerate case (MaxX too narrow
-	 *  even for "...") silently drops the line. */
-	float DrawTextLineClipped(UCanvas* Canvas, UFont* Font, const FString& InText,
-		float X, float Y, float MaxX, const FLinearColor& Color)
-	{
-		const float MaxWidth = MaxX - X;
-		if (MaxWidth <= 0.f || InText.IsEmpty())
+		struct FPanelSharedBrushes
 		{
-			return Y + KLineH;
+			FSlateRoundedBoxBrush IslandBlur  { FLinearColor::FromSRGBColor(FColor(18, 24, 36, 143)), KIslandRadius, FLinearColor::FromSRGBColor(FColor(255, 255, 255, 38)), 1.0f };
+			FSlateRoundedBoxBrush IslandSolid { FLinearColor::FromSRGBColor(FColor(14, 19, 29, 214)), KIslandRadius, FLinearColor::FromSRGBColor(FColor(255, 255, 255, 42)), 1.0f };
+			FSlateRoundedBoxBrush Well        { FLinearColor::White, 4.5f };
+			FSlateRoundedBoxBrush DominantWell{ FLinearColor::FromSRGBColor(FColor( 52, 211, 153, 36)), 4.5f, FLinearColor::FromSRGBColor(FColor( 52, 211, 153, 72)), 1.0f };
+			FSlateRoundedBoxBrush WarnWell    { FLinearColor::FromSRGBColor(FColor(251, 191,  36, 38)), 4.5f, FLinearColor::FromSRGBColor(FColor(251, 191,  36, 77)), 1.0f };
+			FSlateRoundedBoxBrush ErrorWell   { FLinearColor::FromSRGBColor(FColor(239,  68,  68, 46)), 4.5f, FLinearColor::FromSRGBColor(FColor(248, 113, 113, 92)), 1.0f };
+			FSlateRoundedBoxBrush Capsule     { FLinearColor::White };
+		};
+
+		const FPanelSharedBrushes& GetBrushes()
+		{
+			static const FPanelSharedBrushes Brushes;
+			return Brushes;
+		}
+	}
+
+	int32 DrawGlassIsland(const FPanelPaintCtx& Ctx, const FVector2D& Pos, const FVector2D& Size)
+	{
+		if (Size.X <= 0.f || Size.Y <= 0.f)
+		{
+			return Ctx.BaseLayer;
 		}
 
-		const float FullWidth = MeasureTextWidth(Canvas, Font, InText);
-		FString Text = InText;
-		if (FullWidth > MaxWidth)
+		const FGeometry IslandGeom = Ctx.Geom.MakeChild(Size, FSlateLayoutTransform(Pos));
+		int32 NextLayer = Ctx.BaseLayer;
+
+		if (Ctx.bEnableBlur && FPlatformMisc::SupportsBackbufferSampling())
 		{
-			static const TCHAR* Ellipsis = TEXT("...");
-			const float EllipsisWidth = MeasureTextWidth(Canvas, Font, Ellipsis);
-			if (EllipsisWidth >= MaxWidth)
+			constexpr FSlateBlurParams BlurParams = ComputeSlateBlurParams(12.0f);
+			static_assert((BlurParams.KernelSize % 2) == 1 && BlurParams.KernelSize >= 3 && BlurParams.KernelSize <= 251,
+				"MakePostProcessBlur requires an odd KernelSize in [3, 251] to stay in-bounds in AddSlatePostProcessBlurPass.");
+
+			const FSlateRect ViewportRenderRect = Ctx.Geom.GetRenderBoundingRect();
+			const FSlateRect ClippedRenderRect = IslandGeom.GetRenderBoundingRect().IntersectionWith(ViewportRenderRect);
+			const FVector2D RenderSize = ClippedRenderRect.GetSize();
+			if (ClippedRenderRect.IsValid() && RenderSize.X > 1.0f && RenderSize.Y > 1.0f)
 			{
-				return Y + KLineH; // not enough room for anything meaningful
-			}
-			// Binary search: longest prefix that still fits with "..." appended.
-			int32 Lo = 0;
-			int32 Hi = InText.Len();
-			while (Lo < Hi)
-			{
-				const int32 Mid = (Lo + Hi + 1) / 2;
-				const FString Candidate = InText.Left(Mid) + Ellipsis;
-				if (MeasureTextWidth(Canvas, Font, Candidate) <= MaxWidth)
+				const int32 RTWidth = BlurParams.DownsampleAmount > 0
+					? FMath::DivideAndRoundUp(FMath::RoundToInt32(RenderSize.X), BlurParams.DownsampleAmount)
+					: FMath::RoundToInt32(RenderSize.X);
+				const int32 RTHeight = BlurParams.DownsampleAmount > 0
+					? FMath::DivideAndRoundUp(FMath::RoundToInt32(RenderSize.Y), BlurParams.DownsampleAmount)
+					: FMath::RoundToInt32(RenderSize.Y);
+				if (RTWidth > 0 && RTHeight > 0)
 				{
-					Lo = Mid;
-				}
-				else
-				{
-					Hi = Mid - 1;
+					const FPaintGeometry BlurPaintGeom(
+						ClippedRenderRect.GetTopLeft(),
+						RenderSize,
+						IslandGeom.GetAccumulatedLayoutTransform().GetScale());
+
+					Ctx.OutElements.PushClip(FSlateClippingZone(IslandGeom));
+					FSlateDrawElement::MakePostProcessBlur(
+						Ctx.OutElements,
+						NextLayer,
+						BlurPaintGeom,
+						FVector4f(
+							static_cast<float>(BlurParams.KernelSize),
+							BlurParams.ComputedStrength,
+							static_cast<float>(RTWidth),
+							static_cast<float>(RTHeight)),
+						BlurParams.DownsampleAmount,
+						FVector4f(KIslandRadius * IslandGeom.Scale));
+					Ctx.OutElements.PopClip();
+					++NextLayer;
 				}
 			}
-			Text = InText.Left(Lo) + Ellipsis;
 		}
 
-		FCanvasTextItem Item(FVector2D(X, Y), FText::FromString(Text), Font, Color);
-		Item.EnableShadow(FLinearColor::Black);
-		Canvas->DrawItem(Item);
-		return Y + KLineH;
+		const FSlateRoundedBoxBrush& CardBrush = Ctx.bEnableBlur ? GetBrushes().IslandBlur : GetBrushes().IslandSolid;
+		FSlateDrawElement::MakeBox(
+			Ctx.OutElements,
+			NextLayer,
+			IslandGeom.ToPaintGeometry(),
+			&CardBrush,
+			ESlateDrawEffect::None,
+			CardBrush.GetTint(FWidgetStyle()));
+
+		return NextLayer + 1;
 	}
 
+	void DrawRoundedWell(const FPanelPaintCtx& Ctx, int32 Layer, const FVector2D& Pos, const FVector2D& Size, const FLinearColor& FillColor)
+	{
+		if (Size.X <= 0.f || Size.Y <= 0.f) { return; }
+		FSlateDrawElement::MakeBox(
+			Ctx.OutElements,
+			Layer,
+			Ctx.Geom.ToPaintGeometry(Size, FSlateLayoutTransform(Pos)),
+			&GetBrushes().Well,
+			ESlateDrawEffect::None,
+			FillColor);
+	}
+
+	void DrawDominantWell(const FPanelPaintCtx& Ctx, int32 Layer, const FVector2D& Pos, const FVector2D& Size)
+	{
+		if (Size.X <= 0.f || Size.Y <= 0.f) { return; }
+		const FSlateRoundedBoxBrush& Brush = GetBrushes().DominantWell;
+		FSlateDrawElement::MakeBox(
+			Ctx.OutElements,
+			Layer,
+			Ctx.Geom.ToPaintGeometry(Size, FSlateLayoutTransform(Pos)),
+			&Brush,
+			ESlateDrawEffect::None,
+			Brush.GetTint(FWidgetStyle()));
+	}
+
+	void DrawWarnWell(const FPanelPaintCtx& Ctx, int32 Layer, const FVector2D& Pos, const FVector2D& Size)
+	{
+		if (Size.X <= 0.f || Size.Y <= 0.f) { return; }
+		const FSlateRoundedBoxBrush& Brush = GetBrushes().WarnWell;
+		FSlateDrawElement::MakeBox(
+			Ctx.OutElements,
+			Layer,
+			Ctx.Geom.ToPaintGeometry(Size, FSlateLayoutTransform(Pos)),
+			&Brush,
+			ESlateDrawEffect::None,
+			Brush.GetTint(FWidgetStyle()));
+	}
+
+	void DrawErrorWell(const FPanelPaintCtx& Ctx, int32 Layer, const FVector2D& Pos, const FVector2D& Size)
+	{
+		if (Size.X <= 0.f || Size.Y <= 0.f) { return; }
+		const FSlateRoundedBoxBrush& Brush = GetBrushes().ErrorWell;
+		FSlateDrawElement::MakeBox(
+			Ctx.OutElements,
+			Layer,
+			Ctx.Geom.ToPaintGeometry(Size, FSlateLayoutTransform(Pos)),
+			&Brush,
+			ESlateDrawEffect::None,
+			Brush.GetTint(FWidgetStyle()));
+	}
+
+	void DrawPill(const FPanelPaintCtx& Ctx, int32 Layer, const FVector2D& Pos, const FVector2D& Size, const FLinearColor& FillColor)
+	{
+		if (Size.X <= 0.f || Size.Y <= 0.f) { return; }
+		FSlateDrawElement::MakeBox(
+			Ctx.OutElements,
+			Layer,
+			Ctx.Geom.ToPaintGeometry(Size, FSlateLayoutTransform(Pos)),
+			&GetBrushes().Capsule,
+			ESlateDrawEffect::None,
+			FillColor);
+	}
+
+	void DrawDot(const FPanelPaintCtx& Ctx, int32 Layer, const FVector2D& Center, float Radius, const FLinearColor& Color, bool bGlow)
+	{
+		if (Radius <= 0.f) { return; }
+		if (bGlow)
+		{
+			const float HaloR = Radius * 2.1f;
+			DrawPill(Ctx, Layer, Center - FVector2D(HaloR, HaloR), FVector2D(HaloR * 2.f, HaloR * 2.f),
+				Color.CopyWithNewOpacity(Color.A * 0.24f));
+		}
+		DrawPill(Ctx, Layer, Center - FVector2D(Radius, Radius), FVector2D(Radius * 2.f, Radius * 2.f), Color);
+	}
+
+	void DrawRect(const FPanelPaintCtx& Ctx, int32 Layer, const FVector2D& Pos, const FVector2D& Size, const FLinearColor& Color)
+	{
+		if (Size.X <= 0.f || Size.Y <= 0.f) { return; }
+		FSlateDrawElement::MakeBox(
+			Ctx.OutElements,
+			Layer,
+			Ctx.Geom.ToPaintGeometry(Size, FSlateLayoutTransform(Pos)),
+			FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")),
+			ESlateDrawEffect::None,
+			Color);
+	}
+
+	void DrawProgressBar(const FPanelPaintCtx& Ctx, int32 Layer, const FVector2D& Pos, const FVector2D& Size, float Progress01, const FLinearColor& FillColor)
+	{
+		if (Size.X <= 0.f || Size.Y <= 0.f) { return; }
+		DrawPill(Ctx, Layer, Pos, Size, FLinearColor(1.f, 1.f, 1.f, 0.10f));
+		const float Clamped = FMath::Clamp(Progress01, 0.f, 1.f);
+		if (Clamped > 0.01f)
+		{
+			const float FillW = FMath::Max(Size.Y, Size.X * Clamped);
+			DrawPill(Ctx, Layer, Pos, FVector2D(FMath::Min(Size.X, FillW), Size.Y), FillColor);
+		}
+	}
+
+	float MeasureTextWidth(const FPanelPaintCtx& Ctx, const FString& Text, const FSlateFontInfo& Font)
+	{
+		if (Text.IsEmpty())
+		{
+			return 0.f;
+		}
+		return static_cast<float>(Ctx.FontMeasure.Measure(Text, Font).X);
+	}
+
+	void DrawTextClipped(
+		const FPanelPaintCtx& Ctx,
+		int32 Layer,
+		const FString& InText,
+		const FSlateFontInfo& Font,
+		float X,
+		float Y,
+		float MaxRightX,
+		const FLinearColor& Color)
+	{
+		const float MaxWidth = MaxRightX - X;
+		if (MaxWidth <= 2.f || InText.IsEmpty())
+		{
+			return;
+		}
+
+		const FStringView View(InText);
+		const int32 LastFitIdx = Ctx.FontMeasure.FindLastWholeCharacterIndexBeforeOffset(
+			View, Font, FMath::FloorToInt(MaxWidth));
+		if (LastFitIdx == View.Len() - 1)
+		{
+			// Fast zero-alloc path: entire string fits.
+			FSlateDrawElement::MakeText(
+				Ctx.OutElements,
+				Layer,
+				Ctx.Geom.ToPaintGeometry(FVector2D(MaxWidth, KRowH), FSlateLayoutTransform(FVector2D(X, Y + 1.f))),
+				InText,
+				Font,
+				ESlateDrawEffect::None,
+				Color);
+			return;
+		}
+
+		static const FString Ellipsis = TEXT("…");
+		const float EllipsisW = MeasureTextWidth(Ctx, Ellipsis, Font);
+		if (EllipsisW >= MaxWidth)
+		{
+			return;
+		}
+
+		const int32 PrefixLastIdx = Ctx.FontMeasure.FindLastWholeCharacterIndexBeforeOffset(
+			View, Font, FMath::FloorToInt(MaxWidth - EllipsisW));
+		const FString Clipped = (PrefixLastIdx >= 0)
+			? (InText.Left(PrefixLastIdx + 1) + Ellipsis)
+			: Ellipsis;
+
+		FSlateDrawElement::MakeText(
+			Ctx.OutElements,
+			Layer,
+			Ctx.Geom.ToPaintGeometry(FVector2D(MaxWidth, KRowH), FSlateLayoutTransform(FVector2D(X, Y + 1.f))),
+			Clipped,
+			Font,
+			ESlateDrawEffect::None,
+			Color);
+	}
+
+	float DrawTextRightAligned(
+		const FPanelPaintCtx& Ctx,
+		int32 Layer,
+		const FString& InText,
+		const FSlateFontInfo& Font,
+		float MinLeftX,
+		float RightX,
+		float Y,
+		const FLinearColor& Color)
+	{
+		if (InText.IsEmpty() || RightX <= MinLeftX + 2.f)
+		{
+			return RightX;
+		}
+		const float TextW = MeasureTextWidth(Ctx, InText, Font);
+		const float DrawX = FMath::Max(MinLeftX, RightX - TextW);
+		DrawTextClipped(Ctx, Layer, InText, Font, DrawX, Y, RightX + 1.f, Color);
+		return DrawX;
+	}
+
+	void DrawInlineCurveSparkline(
+		const FPanelPaintCtx& Ctx,
+		int32 Layer,
+		const FVector2D& Pos,
+		const FVector2D& Size,
+		TConstArrayView<float> Samples,
+		float Progress01,
+		const FLinearColor& AccentColor)
+	{
+		const int32 NumPts = Samples.Num();
+		if (NumPts < 2 || Size.X <= 4.f || Size.Y <= 3.f)
+		{
+			return;
+		}
+
+		const float ClampedProgress = FMath::Clamp(Progress01, 0.f, 1.f);
+		const float ProgressX = Pos.X + Size.X * ClampedProgress;
+		const float BottomY = Pos.Y + Size.Y;
+		const int32 SegCount = NumPts - 1;
+		const float SegW = Size.X / static_cast<float>(SegCount);
+
+		auto SampleY = [&](float SampleVal) -> float
+		{
+			return BottomY - FMath::Clamp(SampleVal, 0.f, 1.f) * (Size.Y - 1.f);
+		};
+
+		// 1. Gradient area-under-curve fill up to ProgressX
+		if (ClampedProgress > 0.005f)
+		{
+			const FSlateResourceHandle WhiteHandle =
+				FCoreStyle::Get().GetBrush(TEXT("WhiteBrush"))->GetRenderingResource();
+			if (WhiteHandle.IsValid())
+			{
+				const FSlateRenderTransform& RenderXform = Ctx.Geom.GetAccumulatedRenderTransform();
+				const FColor TopFill = AccentColor.CopyWithNewOpacity(0.34f).ToFColor(true);
+				const FColor BotFill = AccentColor.CopyWithNewOpacity(0.03f).ToFColor(true);
+
+				TArray<FSlateVertex> Verts;
+				TArray<SlateIndex> Indices;
+				Verts.Reserve(SegCount * 4 + 4);
+				Indices.Reserve(SegCount * 6 + 6);
+
+				auto AddTrapezoid = [&](float X0, float Y0, float X1, float Y1)
+				{
+					const SlateIndex Base = static_cast<SlateIndex>(Verts.Num());
+					Verts.Add(FSlateVertex::Make<ESlateVertexRounding::Disabled>(RenderXform, FVector2f(X0, Y0), FVector2f::ZeroVector, TopFill));
+					Verts.Add(FSlateVertex::Make<ESlateVertexRounding::Disabled>(RenderXform, FVector2f(X1, Y1), FVector2f::ZeroVector, TopFill));
+					Verts.Add(FSlateVertex::Make<ESlateVertexRounding::Disabled>(RenderXform, FVector2f(X1, BottomY), FVector2f::ZeroVector, BotFill));
+					Verts.Add(FSlateVertex::Make<ESlateVertexRounding::Disabled>(RenderXform, FVector2f(X0, BottomY), FVector2f::ZeroVector, BotFill));
+					Indices.Add(Base + 0); Indices.Add(Base + 1); Indices.Add(Base + 2);
+					Indices.Add(Base + 0); Indices.Add(Base + 2); Indices.Add(Base + 3);
+				};
+
+				for (int32 i = 0; i < SegCount; ++i)
+				{
+					const float X0 = Pos.X + i * SegW;
+					const float X1 = Pos.X + (i + 1) * SegW;
+					if (X0 >= ProgressX)
+					{
+						break;
+					}
+					const float Y0 = SampleY(Samples[i]);
+					const float Y1 = SampleY(Samples[i + 1]);
+					if (X1 <= ProgressX + 0.01f)
+					{
+						AddTrapezoid(X0, Y0, X1, Y1);
+					}
+					else
+					{
+						const float T = (ProgressX - X0) / FMath::Max(1e-4f, X1 - X0);
+						AddTrapezoid(X0, Y0, ProgressX, FMath::Lerp(Y0, Y1, T));
+					}
+				}
+
+				if (Verts.Num() > 0)
+				{
+					FSlateDrawElement::MakeCustomVerts(
+						Ctx.OutElements, Layer, WhiteHandle, Verts, Indices, nullptr, 0, 0);
+				}
+			}
+		}
+
+		// 2. Full curve track + reached curve highlight (GPU-antialiased MakeLines)
+		TArray<FVector2f> FullPts;
+		TArray<FVector2f> ReachedPts;
+		FullPts.Reserve(NumPts);
+		ReachedPts.Reserve(NumPts + 1);
+
+		FVector2D PlayheadPos(Pos.X, SampleY(Samples[0]));
+		for (int32 i = 0; i < NumPts; ++i)
+		{
+			const float X = Pos.X + i * SegW;
+			const float Y = SampleY(Samples[i]);
+			FullPts.Emplace(X, Y);
+
+			if (X <= ProgressX + 0.01f)
+			{
+				ReachedPts.Emplace(X, Y);
+				PlayheadPos = FVector2D(X, Y);
+			}
+			else if (i > 0 && (Pos.X + (i - 1) * SegW) < ProgressX)
+			{
+				const float PrevX = Pos.X + (i - 1) * SegW;
+				const float PrevY = SampleY(Samples[i - 1]);
+				const float T = (ProgressX - PrevX) / FMath::Max(1e-4f, X - PrevX);
+				const float InterpY = FMath::Lerp(PrevY, Y, T);
+				ReachedPts.Emplace(ProgressX, InterpY);
+				PlayheadPos = FVector2D(ProgressX, InterpY);
+			}
+		}
+
+		const FPaintGeometry RootPaintGeom = Ctx.Geom.ToPaintGeometry();
+		FSlateDrawElement::MakeLines(
+			Ctx.OutElements, Layer + 1, RootPaintGeom, MoveTemp(FullPts),
+			ESlateDrawEffect::None, FLinearColor(1.f, 1.f, 1.f, 0.22f), true, 1.2f);
+		if (ReachedPts.Num() >= 2)
+		{
+			FSlateDrawElement::MakeLines(
+				Ctx.OutElements, Layer + 2, RootPaintGeom, MoveTemp(ReachedPts),
+				ESlateDrawEffect::None, AccentColor, true, 1.6f);
+		}
+
+		// 3. Playhead dot
+		DrawDot(Ctx, Layer + 3, PlayheadPos, 2.2f, AccentColor, false);
+	}
+
+	FString MakeShortCameraNodeName(const UClass* NodeClass)
+	{
+		if (!NodeClass)
+		{
+			return TEXT("(NullNode)");
+		}
+		FString Name = FName::NameToDisplayString(NodeClass->GetName(), false);
+		Name.RemoveFromStart(TEXT("Composable Camera "));
+		Name.RemoveFromEnd(TEXT(" Camera Node"));
+		Name.RemoveFromEnd(TEXT(" Node"));
+		Name.TrimStartAndEndInline();
+		return Name;
+	}
+
+	FString MakeShortTransitionLabel(const FString& InLabel)
+	{
+		FString Clean = InLabel;
+		Clean.RemoveFromStart(TEXT("ComposableCamera"));
+		Clean.RemoveFromStart(TEXT("Composable Camera "));
+		Clean.RemoveFromEnd(TEXT("Transition"));
+		Clean.RemoveFromEnd(TEXT(" Transition"));
+		Clean.TrimStartAndEndInline();
+		return Clean.IsEmpty() ? InLabel : Clean;
+	}
+
+	FString SanitizeDebugDisplayValue(FString InValue)
+	{
+		// Strip WorldPartition / OFPA generated `_C_UAID_...` or `_UAID_...` actor suffixes
+		int32 UaidIdx = InValue.Find(TEXT("_C_UAID_"), ESearchCase::CaseSensitive);
+		if (UaidIdx != INDEX_NONE)
+		{
+			InValue.LeftInline(UaidIdx);
+		}
+		else
+		{
+			UaidIdx = InValue.Find(TEXT("_UAID_"), ESearchCase::CaseSensitive);
+			if (UaidIdx != INDEX_NONE)
+			{
+				InValue.LeftInline(UaidIdx);
+			}
+		}
+		return InValue;
+	}
 } // namespace ComposableCameraDebugPanelPrivate
 
 using namespace ComposableCameraDebugPanelPrivate;
 
 namespace
 {
-	// ---- Console variables ---------------------------------------------
+	// ---- Console variables (preserve exact names & types for ConsoleControls) ----
 	static TAutoConsoleVariable<int32> CVarPanelEnabled(
 		TEXT("CCS.Debug.Panel"),
 		0,
-		TEXT("Toggle the in-viewport debug panel for ComposableCameraSystem.\n")
-		TEXT("  0: disabled (draw delegate early-outs)\n")
-		TEXT("  1: enabled (panel drawn every frame on every local viewport)"),
+		TEXT("Toggle the in-viewport frosted-glass debug panel for ComposableCameraSystem.\n")
+		TEXT("  0: disabled (no Slate overlay mounted)\n")
+		TEXT("  1: enabled"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<bool> CVarPanelBlur(
+		TEXT("CCS.Debug.Panel.Blur"),
+		true,
+		TEXT("Toggle Slate background blur behind CCS debug HUD cards.\n")
+		TEXT("  false: solid translucent cards (use when profiling strict GPU frame times)\n")
+		TEXT("  true:  frosted-glass blur enabled (default)"),
 		ECVF_Default);
 
 	static TAutoConsoleVariable<float> CVarPanelWidth(
 		TEXT("CCS.Debug.Panel.Width"),
-		0.32f,
-		TEXT("Fraction of screen width occupied by the panel (clamped to 0.15-0.60)."),
+		0.27f,
+		TEXT("Fraction of viewport width occupied by each debug panel column (clamped to 0.15-0.60)."),
 		ECVF_Default);
 
 	static TAutoConsoleVariable<int32> CVarPanelPage(
 		TEXT("CCS.Debug.Panel.Page"),
 		0,
-		TEXT("Zero-based page of debug regions when the panel exceeds viewport height."),
+		TEXT("Zero-based page index when debug islands exceed two-column viewport capacity."),
 		ECVF_Default);
 
 	static TAutoConsoleVariable<int32> CVarPanelLegend(
 		TEXT("CCS.Debug.Panel.Legend"),
 		1,
-		TEXT("Show the color legend region at the bottom of the debug panel.\n")
-		TEXT("  0: legend region always hidden\n")
-		TEXT("  1: legend shown when at least one viewport debug CVar\n")
-		TEXT("     (CCS.Debug.Viewport.*) is enabled. Lists a color swatch\n")
-		TEXT("     and label for each currently-drawing gizmo so the user\n")
-		TEXT("     can match screen colors to node/transition names."),
+		TEXT("Show active 3D viewport gizmo color swatches when CCS.Debug.Viewport is enabled."),
 		ECVF_Default);
 
 	static TAutoConsoleVariable<int32> CVarPanelWarnings(
 		TEXT("CCS.Debug.Panel.Warnings"),
 		1,
-		TEXT("Show the Warnings region listing the most recent\n")
-		TEXT("LogComposableCamera* warnings / errors captured by\n")
-		TEXT("FComposableCameraLogCapture.\n")
-		TEXT("  0: region always hidden\n")
-		TEXT("  1: region shown when at least one entry is in the ring buffer\n")
-		TEXT("     (entries age off naturally as new warnings arrive)."),
+		TEXT("Show recent LogComposableCamera* warnings and errors in the Active Overlays card."),
 		ECVF_Default);
 
 	static TAutoConsoleVariable<int32> CVarPanelPatches(
 		TEXT("CCS.Debug.Panel.Patches"),
 		1,
-		TEXT("Show the Patches region listing every active CameraPatch on the\n")
-		TEXT("active context's Director and every Sequencer patch overlay.\n")
-		TEXT("Each structured card shows source, phase, layer, Alpha/Time\n")
-		TEXT("progress, and enabled expiration rules.\n")
-		TEXT("  0: region always hidden\n")
-		TEXT("  1: region always shown (uses '(None Tracked)' when empty)."),
+		TEXT("Show active Director, Global, and Sequencer camera patches in the Active Overlays card."),
 		ECVF_Default);
 
-	// ---- Module state --------------------------------------------------
-	// Delegate handles for the two debug panels live down near the
-	// `Initialize`/`Shutdown` implementation so the dual-channel
-	// (Game + Editor) registration scheme is co-located with its
-	// dedup wrapper. See the big comment block above `Initialize`.
-
-	// ---- Pose History panel CVars --------------------------------------
 	static TAutoConsoleVariable<int32> CVarPoseHistoryEnabled(
 		TEXT("CCS.Debug.Panel.PoseHistory"),
 		0,
-		TEXT("Toggle the right-side Pose History panel.\n")
-		TEXT("  0: disabled (draw delegate early-outs)\n")
-		TEXT("  1: enabled. Draws 6 sparkline rows (Pos.X/Y/Z, Rot.P/Y/R)\n")
-		TEXT("     showing the last ~2 seconds of pose history, plus a\n")
-		TEXT("     mouse-hover scrub cursor that pops a tooltip with the\n")
-		TEXT("     pose at the hovered frame."),
+		TEXT("Toggle the right-side Pose History sparkline card.\n")
+		TEXT("  0: disabled\n")
+		TEXT("  1: enabled (6 sparkline rows with mouse-hover scrub preview)"),
 		ECVF_Default);
 
 	static TAutoConsoleVariable<float> CVarPoseHistoryWidth(
 		TEXT("CCS.Debug.Panel.PoseHistory.Width"),
-		0.28f,
-		TEXT("Fraction of screen width occupied by the Pose History panel\n")
-		TEXT("(clamped to 0.15-0.50)."),
+		0.23f,
+		TEXT("Fraction of viewport width occupied by the Pose History card (clamped to 0.15-0.50)."),
 		ECVF_Default);
 
-
-	// Find a ComposableCamera PCM. `UDebugDrawService::Draw`'s PC parameter is
-	// nullptr on some call paths in UE 5.6 (the World-less `Draw(Flags, Canvas)`
-	// overload, and some editor-PIE timings), so we fall back to scanning world
-	// contexts for a PIE/Game world and grabbing its first local PC.
-	static AComposableCameraPlayerCameraManager* ResolveDebugPanelPCM(UCanvas* Canvas, APlayerController* DelegatePC)
+	float ResolveTopSafeMargin()
 	{
-		if (DelegatePC)
+#if WITH_EDITOR
+		if (GEditor && GEditor->bIsSimulatingInEditor)
 		{
-			if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(DelegatePC->PlayerCameraManager))
-			{
-				return PCM;
-			}
+			// Clear UE 5.6's floating Level Editor viewport toolbar pills during F8 Eject / Simulate.
+			return KEditorToolbarTopMargin;
 		}
-		if (!GEngine) { return nullptr; }
+#endif
+		return KOuterMargin;
+	}
 
-		// Multi-client PIE / split-screen: resolve the exact UWorld and local player
-		// owning this Canvas->SceneView before falling back to global world iteration.
-		if (Canvas && Canvas->SceneView)
+	AComposableCameraPlayerCameraManager* ResolvePCMForViewport(const UGameViewportClient* GVC)
+	{
+		if (GVC)
 		{
-			const FSceneView* SV = Canvas->SceneView;
-			UWorld* ViewWorld = (SV->Family && SV->Family->Scene) ? SV->Family->Scene->GetWorld() : nullptr;
-			if (ViewWorld && (ViewWorld->WorldType == EWorldType::PIE || ViewWorld->WorldType == EWorldType::Game))
+			if (UWorld* World = GVC->GetWorld())
 			{
-				if (SV->PlayerIndex != INDEX_NONE)
+				if (!World->bIsTearingDown && (World->WorldType == EWorldType::PIE || World->WorldType == EWorldType::Game))
 				{
-					if (ULocalPlayer* LP = GEngine->GetLocalPlayerFromControllerId(ViewWorld, SV->PlayerIndex))
+					if (GEngine)
 					{
-						if (LP->PlayerController)
+						if (APlayerController* FirstLocalPC = GEngine->GetFirstLocalPlayerController(World))
 						{
-							if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(LP->PlayerController->PlayerCameraManager))
+							if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(FirstLocalPC->PlayerCameraManager))
 							{
 								return PCM;
 							}
 						}
 					}
-				}
-				if (APlayerController* ViewPC = ViewWorld->GetFirstPlayerController())
-				{
-					if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(ViewPC->PlayerCameraManager))
+					if (APlayerController* PC = World->GetFirstPlayerController())
 					{
-						return PCM;
+						if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager))
+						{
+							return PCM;
+						}
 					}
 				}
 			}
 		}
 
+		if (!GEngine)
+		{
+			return nullptr;
+		}
+
 		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
 		{
 			UWorld* World = Ctx.World();
-			if (!World) { continue; }
-			if (Ctx.WorldType != EWorldType::PIE && Ctx.WorldType != EWorldType::Game) { continue; }
-			if (APlayerController* LocalPC = World->GetFirstPlayerController())
+			if (!World || World->bIsTearingDown)
 			{
-				if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(LocalPC->PlayerCameraManager))
+				continue;
+			}
+			if (Ctx.WorldType != EWorldType::PIE && Ctx.WorldType != EWorldType::Game)
+			{
+				continue;
+			}
+			if (APlayerController* PC = World->GetFirstPlayerController())
+			{
+				if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager))
 				{
 					return PCM;
 				}
@@ -248,977 +604,624 @@ namespace
 		return nullptr;
 	}
 
-	// True if we're currently running a world where a PCM is expected to
-	// exist: PIE (incl. F8-ejected PIE, which keeps the PIE world alive)
-	// or a standalone Game world. Returns false in editor-idle state, so
-	// the "no PCM found" banner in the main panel can stay silent when
-	// the delegate fires via the `"Editor"` debug-draw channel while PIE
-	// isn't running. Before dual-channel registration, this was never
-	// ambiguous (the `"Game"` channel only fired when a game world was
-	// active); adding the `"Editor"` channel made the distinction matter.
-	static bool HasPIEOrGameWorld()
+	// =====================================================================
+	// Per-viewport SLeafWidget overlay (zero child widgets, direct OnPaint)
+	// =====================================================================
+	class SComposableCameraDebugOverlay final : public SLeafWidget
 	{
-		if (!GEngine) { return false; }
-		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+	public:
+		SLATE_BEGIN_ARGS(SComposableCameraDebugOverlay)
 		{
-			if (Ctx.WorldType == EWorldType::PIE || Ctx.WorldType == EWorldType::Game)
+			_Visibility = EVisibility::HitTestInvisible;
+		}
+			SLATE_ARGUMENT(UGameViewportClient*, GameViewportClient)
+		SLATE_END_ARGS()
+
+		void Construct(const FArguments& InArgs)
+		{
+			WeakGVC = InArgs._GameViewportClient;
+			SetCanTick(false);
+		}
+
+		virtual FVector2D ComputeDesiredSize(float) const override
+		{
+			return FVector2D::ZeroVector;
+		}
+
+		virtual int32 OnPaint(
+			const FPaintArgs& Args,
+			const FGeometry& AllottedGeometry,
+			const FSlateRect& MyCullingRect,
+			FSlateWindowElementList& OutDrawElements,
+			int32 LayerId,
+			const FWidgetStyle& InWidgetStyle,
+			bool bParentEnabled) const override
+		{
+			const bool bDrawMain = CVarPanelEnabled.GetValueOnGameThread() != 0;
+			const bool bDrawHistory = CVarPoseHistoryEnabled.GetValueOnGameThread() != 0;
+			if ((!bDrawMain && !bDrawHistory) || !FSlateApplication::IsInitialized())
 			{
-				if (Ctx.World())
-				{
-					return true;
-				}
+				return LayerId;
 			}
-		}
-		return false;
-	}
 
-	// -----------------------------------------------------------------
-	// Pose History panel (right-side, independent of main panel).
-	//
-	// 6 sparkline rows stacked vertically: Pos.X / Pos.Y / Pos.Z / Rot.P
-	// / Rot.Y / Rot.R. Time axis is shared across all rows (left = oldest
-	// of the ~2-second ring buffer, right = current frame). Each row
-	// auto-normalizes its y-axis to its own min/max over the visible
-	// window, so a 1 deg-yaw jitter and a 500-unit position spike both look
-	// equally tall. Sparklines are about SHAPE, not absolute scale.
-	//
-	// Context-change markers: whenever two adjacent entries have
-	// different ContextName, a thin vertical line crosses all six rows
-	// at that position. Helps correlate pose spikes with context pushes.
-	//
-	// Mouse hover: when the mouse is inside the sparkline block, draw a
-	// vertical cursor at the hovered frame's X position + a tooltip
-	// block to the right (or left, if it would clip) showing the pose
-	// values at that frame. No cursor when mouse is outside. Default
-	// state is static sparklines only.
-	// -----------------------------------------------------------------
-	static constexpr float KPoseHistoryRowH       = 22.f; // per-sparkline row height
-	static constexpr float KPoseHistoryLabelW     = 52.f; // left column for "Pos.X" / "Rot.Y" label
-	static constexpr float KPoseHistoryValueW     = 60.f; // right column for current numeric value
-	static constexpr int32 KPoseHistoryNumRows    = 6;
-
-	static const FLinearColor CPoseHistoryLine    (0.95f, 0.88f, 0.55f, 0.95f); // warm curve
-	static const FLinearColor CPoseHistoryBaseline(0.55f, 0.50f, 0.65f, 0.35f); // zero-line underlay
-	static const FLinearColor CPoseHistoryContext (0.60f, 1.00f, 0.90f, 0.60f); // context-switch marker
-	static const FLinearColor CPoseHistoryCursor  (1.00f, 0.60f, 0.20f, 0.95f); // hover cursor
-
-	/** One sparkline row descriptor. Resolves an entry to the scalar
-	 *  value that row tracks, plus knows how to format that scalar as a
-	 *  display string. `Format` is a `TFunction` (not a printf-style
-	 *  format string) because UE 5.6's `FString::Printf` requires a
-	 *  `consteval` format literal. Runtime `const TCHAR*` variables are
-	 *  rejected at compile time. Keeping the format call inside each
-	 *  lambda keeps the literal visible to the compile-time check while
-	 *  still letting per-row specs pick different widths (Position rows
-	 *  use `%8.1f`, Rotation rows use `%+7.1f`). */
-	struct FSparklineSpec
-	{
-		const TCHAR* Label;
-		TFunction<float(const FComposableCameraPoseHistoryEntry&)> Extract;
-		TFunction<FString(float)> Format;
-	};
-
-	/** Draw one sparkline row into a pre-computed rect.
-	 *  @param RowRect     Outer bounds of the row (label + plot + value).
-	 *  @param PlotLeft    Left X of the plot area.
-	 *  @param PlotRight   Right X of the plot area.
-	 *  @param History     Chronological history, oldest first.
-	 *  @param Spec        Which scalar this row visualises.
-	 *  @param HoverIdxOrNeg1  History index the mouse is over, or -1. */
-	static void DrawSparklineRow(
-		UCanvas* Canvas,
-		UFont* BodyFont,
-		const FVector2D& RowPos,
-		float RowW,
-		float PlotLeft,
-		float PlotRight,
-		const TArray<FComposableCameraPoseHistoryEntry>& History,
-		const FSparklineSpec& Spec,
-		int32 HoverIdxOrNeg1)
-	{
-		const float RowY    = RowPos.Y;
-		const float PlotW   = FMath::Max(2.f, PlotRight - PlotLeft);
-		const float PlotTop = RowY + 2.f;
-		const float PlotBot = RowY + KPoseHistoryRowH - 2.f;
-		const float PlotH   = FMath::Max(4.f, PlotBot - PlotTop);
-
-		// Label column.
-		DrawTextLineClipped(Canvas, BodyFont, Spec.Label,
-			RowPos.X + 4.f, RowY + 4.f,
-			RowPos.X + KPoseHistoryLabelW - 4.f, CLabel);
-
-		if (History.Num() < 2)
-		{
-			// Not enough samples to draw a line. Just skip the plot,
-			// keep the label visible so the layout doesn't jump on
-			// startup while the ring warms up.
-			return;
-		}
-
-		// Compute min/max over the history for this row's scalar.
-		float MinV = FLT_MAX, MaxV = -FLT_MAX;
-		for (const FComposableCameraPoseHistoryEntry& E : History)
-		{
-			const float V = Spec.Extract(E);
-			MinV = FMath::Min(MinV, V);
-			MaxV = FMath::Max(MaxV, V);
-		}
-		// Guard against flat-line rows. Avoid zero range so we don't
-		// divide by zero; if all samples are equal, show a centered line.
-		float Range = MaxV - MinV;
-		if (Range < 1e-5f)
-		{
-			Range = 1.f;
-			MinV -= 0.5f;
-		}
-
-		// Baseline (min-value horizontal line) for context. Looks like
-		// a faint floor under the curve.
-		DrawFilledRect(Canvas,
-			FVector2D(PlotLeft, PlotBot - 1.f),
-			FVector2D(PlotW, 1.f),
-			CPoseHistoryBaseline);
-
-		// Draw the polyline.
-		const int32 N = History.Num();
-		auto MapToXY = [&](int32 Idx) -> FVector2D
-		{
-			const float NormX = static_cast<float>(Idx) / static_cast<float>(N - 1);
-			const float V     = Spec.Extract(History[Idx]);
-			const float NormY = (V - MinV) / Range;  // 0..1 (0 = MinV at bottom)
-			return FVector2D(PlotLeft + NormX * PlotW, PlotBot - NormY * PlotH);
-		};
-
-		// Two-pass fake AA: wider translucent halo + crisp opaque core.
-		// FCanvasLineItem has no native AA, stacking the halo hides stair-stepping.
-		const FLinearColor HaloColor =
-			CPoseHistoryLine.CopyWithNewOpacity(CPoseHistoryLine.A * 0.35f);
-
-		FVector2D Prev = MapToXY(0);
-		for (int32 i = 1; i < N; ++i)
-		{
-			const FVector2D Cur = MapToXY(i);
-
-			FCanvasLineItem Halo(Prev, Cur);
-			Halo.SetColor(HaloColor);
-			Halo.LineThickness = 2.6f;
-			Canvas->DrawItem(Halo);
-
-			FCanvasLineItem Core(Prev, Cur);
-			Core.SetColor(CPoseHistoryLine);
-			Core.LineThickness = 1.0f;
-			Canvas->DrawItem(Core);
-
-			Prev = Cur;
-		}
-
-		// Context-switch markers. Thin vertical lines wherever adjacent
-		// entries' ContextName differs. Drawn in muted teal so they don't
-		// compete with the curve.
-		for (int32 i = 1; i < N; ++i)
-		{
-			if (History[i].ContextName != History[i - 1].ContextName)
+			FSlateRenderer* Renderer = FSlateApplication::Get().GetRenderer();
+			if (!Renderer)
 			{
-				const float NormX = static_cast<float>(i) / static_cast<float>(N - 1);
-				const float MarkerX = PlotLeft + NormX * PlotW;
-				DrawFilledRect(Canvas,
-					FVector2D(MarkerX, PlotTop),
-					FVector2D(1.f, PlotH),
-					CPoseHistoryContext);
+				return LayerId;
 			}
-		}
 
-		// Hover cursor: a vertical line at the hovered frame. Tooltip is
-		// drawn once outside this row (across all 6 rows); this function
-		// only draws the cursor portion that lives in THIS row.
-		if (HoverIdxOrNeg1 >= 0 && HoverIdxOrNeg1 < N)
-		{
-			const float NormX = static_cast<float>(HoverIdxOrNeg1) / static_cast<float>(N - 1);
-			const float CursorX = PlotLeft + NormX * PlotW;
-			DrawFilledRect(Canvas,
-				FVector2D(CursorX, PlotTop),
-				FVector2D(1.f, PlotH),
-				CPoseHistoryCursor);
-		}
-
-		// Right-column current numeric value. Read from the newest
-		// entry (or the hovered one if scrubbing).
-		const FComposableCameraPoseHistoryEntry& DisplayEntry =
-			(HoverIdxOrNeg1 >= 0 && HoverIdxOrNeg1 < N)
-			? History[HoverIdxOrNeg1]
-			: History.Last();
-		const FString ValueStr = Spec.Format(Spec.Extract(DisplayEntry));
-		DrawTextLineClipped(Canvas, BodyFont, ValueStr,
-			PlotRight + 4.f, RowY + 4.f,
-			RowPos.X + RowW - 4.f, CValue);
-	}
-
-	/**
-	 * Resolve the mouse cursor's position in `Canvas`-local pixel coords,
-	 * or return false if there's no meaningful answer.
-	 *
-	 * Why not `PlayerController::GetMousePosition`:
-	 *   `UDebugDrawService` broadcasts delegates with PC = nullptr
-	 *   (engine hardcodes it in `MulticastDelegate.Broadcast(Canvas, nullptr)`).
-	 *   The PC path can still be tried via the PCM's owning controller,
-	 *   but in game mode with the cursor captured, `GetMousePosition`
-	 *   returns false even though the OS cursor has a position. We need
-	 *   a path that works whether the cursor is captured or released.
-	 *
-	 * Strategy:
-	 *   1. If Slate is initialized AND the game viewport widget has a
-	 *      valid cached geometry, use `FSlateApplication::GetCursorPos()`
-	 *      (absolute screen coords) and `Geom.AbsoluteToLocal` (handles
-	 *      DPI + window chrome offset). This works in PIE both possessed
-	 *      and F8-ejected.
-	 *   2. Scale the widget-local position by `Canvas->SizeX / WidgetSize`
-	 *      to get Canvas-pixel coords (Canvas pixel space and widget-
-	 *      local space differ by the DPI / rendering scale factor).
-	 *   3. Reject positions outside the widget bounds. A cursor that
-	 *      left the viewport shouldn't show as "hovering frame N".
-	 */
-	static bool ResolveMouseCanvasPos(UCanvas* Canvas, const AComposableCameraPlayerCameraManager* PCM, float& OutX, float& OutY)
-	{
-		if (!Canvas || !FSlateApplication::IsInitialized()) { return false; }
-
-		UWorld* PCMWorld = PCM ? PCM->GetWorld() : nullptr;
-		UGameViewportClient* GVC = (PCMWorld && PCMWorld->GetGameViewport())
-			? PCMWorld->GetGameViewport()
-			: (GEngine ? GEngine->GameViewport.Get() : nullptr);
-		if (!GVC) { return false; }
-
-		TSharedPtr<SViewport> ViewportWidget = GVC->GetGameViewportWidget();
-		if (!ViewportWidget.IsValid()) { return false; }
-
-		const FGeometry Geom = ViewportWidget->GetCachedGeometry();
-		const FVector2D WidgetSize = Geom.GetLocalSize();
-		if (WidgetSize.X <= 0.f || WidgetSize.Y <= 0.f) { return false; }
-
-		const FVector2D ScreenPos = FSlateApplication::Get().GetCursorPos();
-		const FVector2D LocalPos  = Geom.AbsoluteToLocal(ScreenPos);
-
-		if (LocalPos.X < 0.f || LocalPos.Y < 0.f ||
-			LocalPos.X > WidgetSize.X || LocalPos.Y > WidgetSize.Y)
-		{
-			return false;
-		}
-
-		// Widget-local is in pre-render-scale pixels; Canvas->SizeX is the
-		// backbuffer pixel dimension. They match exactly at DPI=1 and
-		// scale=1, and differ proportionally otherwise. Compute the ratio
-		// rather than assume.
-		const double ScaleX = static_cast<double>(Canvas->SizeX) / static_cast<double>(WidgetSize.X);
-		const double ScaleY = static_cast<double>(Canvas->SizeY) / static_cast<double>(WidgetSize.Y);
-		OutX = static_cast<float>(LocalPos.X * ScaleX);
-		OutY = static_cast<float>(LocalPos.Y * ScaleY);
-		return true;
-	}
-
-	static void DrawPoseHistoryPanel(UCanvas* Canvas, APlayerController* PC)
-	{
-		if (CVarPoseHistoryEnabled.GetValueOnGameThread() == 0) { return; }
-		if (!Canvas || Canvas->SizeX <= 0 || Canvas->SizeY <= 0) { return; }
-
-		AComposableCameraPlayerCameraManager* PCM = ResolveDebugPanelPCM(Canvas, PC);
-		if (!PCM) { return; }
-
-		TArray<FComposableCameraPoseHistoryEntry> History;
-		PCM->GetPoseHistory(History);
-
-		UFont* HeaderFont = GEngine ? GEngine->GetMediumFont() : nullptr;
-		UFont* BodyFont   = GEngine ? GEngine->GetSmallFont()  : nullptr;
-		if (!HeaderFont || !BodyFont) { return; }
-
-		// Layout: right-anchored panel. Width from CVar, height from row
-		// count + title + padding. Panel sits mirrored from the main one.
-		const float ScreenW = static_cast<float>(Canvas->SizeX);
-		const float PanelW  = FMath::Clamp(CVarPoseHistoryWidth.GetValueOnGameThread(), 0.15f, 0.50f) * ScreenW;
-		const float PanelH  = KTitleBarH + KPadding * 2.f + KPoseHistoryRowH * KPoseHistoryNumRows;
-		const float PanelX  = ScreenW - PanelW - KMargin;
-		const float PanelY  = KMargin;
-
-		// Panel backdrop + border (same visual vocabulary as the main panel).
-		DrawFilledRect(Canvas, FVector2D(PanelX, PanelY), FVector2D(PanelW, PanelH), CPanelBG);
-		DrawBorder    (Canvas, FVector2D(PanelX, PanelY), FVector2D(PanelW, PanelH), CBorder, 1.5f);
-
-		// Title bar.
-		DrawFilledRect(Canvas,
-			FVector2D(PanelX + KPadding, PanelY + KPadding),
-			FVector2D(PanelW - 2.f * KPadding, KTitleBarH), CTitleBG);
-
-		// Header text shows the elapsed window (e.g. "Pose History (1.87s, 112 frames)")
-		// so users know the sparklines' time span at a glance. When the
-		// `CCS.Debug.Panel.PoseHistory.Freeze` CVar is on, append a
-		// `[FROZEN]` tag so the reader immediately understands why the
-		// sparklines aren't scrolling.
-		const bool bFrozen = AComposableCameraPlayerCameraManager::IsPoseHistoryFrozen();
-		FString TitleStr = TEXT("Pose History");
-		if (History.Num() >= 2)
-		{
-			const float Span = History.Last().GameTime - History[0].GameTime;
-			TitleStr = FString::Printf(TEXT("Pose History  (%.2fs, %d frames)"), Span, History.Num());
-		}
-		if (bFrozen)
-		{
-			TitleStr += TEXT("  [FROZEN]");
-		}
-		// Frozen title renders in the same accent the pose-history cursor
-		// uses (warm orange) so the frozen state visually matches the
-		// vertical cursor line the user gets while hovering. Makes the
-		// "this panel is holding its contents" affordance obvious.
-		DrawTextLineClipped(Canvas, HeaderFont, TitleStr,
-			PanelX + KPadding + 4.f, PanelY + KPadding + 2.f,
-			PanelX + PanelW - KPadding, bFrozen ? CPoseHistoryCursor : CTitle);
-
-		// Compute plot-area bounds once; shared across all 6 rows.
-		const float RowsLeft   = PanelX + KPadding;
-		const float RowsRight  = PanelX + PanelW - KPadding;
-		const float PlotLeft   = RowsLeft + KPoseHistoryLabelW;
-		const float PlotRight  = RowsRight - KPoseHistoryValueW;
-		const float RowW       = RowsRight - RowsLeft;
-		const float RowsTopY   = PanelY + KPadding + KTitleBarH;
-
-		// Resolve mouse-hover frame index. Uses a Slate-based fallback
-		// (see `ResolveMouseCanvasPos`) because the PlayerController
-		// passed to our DebugDrawService callback is always nullptr:
-		// engine broadcasts delegates with `PC=nullptr`. So we can't
-		// rely on `PC->GetMousePosition`. The Slate path works in both
-		// possessed PIE (when mouse is released via Shift+F1 or UI input
-		// mode) and F8-ejected PIE (mouse naturally released).
-		int32 HoverIdx = -1;
-		float MouseX = 0.f, MouseY = 0.f;
-		if (ResolveMouseCanvasPos(Canvas, PCM, MouseX, MouseY) && History.Num() >= 2)
-		{
-			const float RowsBottomY = RowsTopY + KPoseHistoryRowH * KPoseHistoryNumRows;
-			const bool bMouseInPlot =
-				MouseX >= PlotLeft && MouseX <= PlotRight &&
-				MouseY >= RowsTopY  && MouseY <= RowsBottomY;
-			if (bMouseInPlot)
+			// Normalize away SGameLayerManager's UMG SDPIScaler so small docked PIE viewports
+			// render at crisp 1:1 monitor DPI instead of shrinking text via UUserInterfaceSettings.
+			const SWindow* PaintWindow = OutDrawElements.GetPaintWindow();
+			const float WindowDPIScale = PaintWindow
+				? PaintWindow->GetDPIScaleFactor()
+				: 1.0f;
+			const float InvUMGScale = FMath::Clamp(
+				WindowDPIScale / FMath::Max(0.05f, AllottedGeometry.Scale),
+				0.25f,
+				4.0f);
+			const FVector2D ViewSize = AllottedGeometry.GetLocalSize() / InvUMGScale;
+			if (ViewSize.X < 80.f || ViewSize.Y < 60.f)
 			{
-				const float NormX = (MouseX - PlotLeft) / FMath::Max(1.f, PlotRight - PlotLeft);
-				HoverIdx = FMath::Clamp(
-					FMath::RoundToInt(NormX * static_cast<float>(History.Num() - 1)),
-					0, History.Num() - 1);
+				return LayerId;
 			}
-		}
+			const FGeometry LogicalGeom = AllottedGeometry.MakeChild(
+				ViewSize,
+				FSlateLayoutTransform(InvUMGScale));
 
-		// Six sparkline specs. Two formatter lambdas. Position values
-		// up to ~99999.9 use `%8.1f`, rotations span -180..+180 so
-		// `%+7.1f` gives a signed 7-wide column. Both lambdas embed the
-		// format literal inline so UE 5.6's consteval format check
-		// accepts them (stored as TFunction in the spec; a runtime
-		// `const TCHAR*` would not compile).
-		const auto FormatPos = [](float V) -> FString { return FString::Printf(TEXT("%8.1f"), V); };
-		const auto FormatRot = [](float V) -> FString { return FString::Printf(TEXT("%+7.1f"), V); };
+			const UGameViewportClient* GVC = WeakGVC.Get();
+			AComposableCameraPlayerCameraManager* PCM = ResolvePCMForViewport(GVC);
+			const float TopMargin = ResolveTopSafeMargin();
 
-		const FSparklineSpec Specs[KPoseHistoryNumRows] = {
-			{ TEXT("Pos.X"), [](const FComposableCameraPoseHistoryEntry& E){ return static_cast<float>(E.Position.X);    }, FormatPos },
-			{ TEXT("Pos.Y"), [](const FComposableCameraPoseHistoryEntry& E){ return static_cast<float>(E.Position.Y);    }, FormatPos },
-			{ TEXT("Pos.Z"), [](const FComposableCameraPoseHistoryEntry& E){ return static_cast<float>(E.Position.Z);    }, FormatPos },
-			{ TEXT("Rot.P"), [](const FComposableCameraPoseHistoryEntry& E){ return static_cast<float>(E.Rotation.Pitch); }, FormatRot },
-			{ TEXT("Rot.Y"), [](const FComposableCameraPoseHistoryEntry& E){ return static_cast<float>(E.Rotation.Yaw);   }, FormatRot },
-			{ TEXT("Rot.R"), [](const FComposableCameraPoseHistoryEntry& E){ return static_cast<float>(E.Rotation.Roll);  }, FormatRot },
-		};
-
-		for (int32 Row = 0; Row < KPoseHistoryNumRows; ++Row)
-		{
-			const FVector2D RowPos(RowsLeft, RowsTopY + Row * KPoseHistoryRowH);
-			DrawSparklineRow(Canvas, BodyFont, RowPos, RowW, PlotLeft, PlotRight,
-				History, Specs[Row], HoverIdx);
-		}
-
-		// Tooltip (hover only). Placed to the LEFT of the cursor if there's
-		// room, else to the right. Keeps it from clipping outside the
-		// panel at the right edge.
-		if (HoverIdx >= 0)
-		{
-			const FComposableCameraPoseHistoryEntry& E = History[HoverIdx];
-			const float Now = History.Last().GameTime;
-			const float Ago = Now - E.GameTime;
-
-			const TArray<FString> Lines = {
-				FString::Printf(TEXT("  t  -%.3fs"), Ago),
-				FString::Printf(TEXT("  Pos  %.1f, %.1f, %.1f"), E.Position.X, E.Position.Y, E.Position.Z),
-				FString::Printf(TEXT("  Rot  %+.1f, %+.1f, %+.1f"), E.Rotation.Pitch, E.Rotation.Yaw, E.Rotation.Roll),
-				FString::Printf(TEXT("  FOV  %.1f"), E.FOVDegrees),
-				FString::Printf(TEXT("  Ctx  %s"), *E.ContextName.ToString()),
+			FPanelPaintCtx Ctx{
+				LogicalGeom,
+				OutDrawElements,
+				Renderer->GetFontMeasureService().Get(),
+				FCoreStyle::GetDefaultFontStyle("Regular", 8),
+				FCoreStyle::GetDefaultFontStyle("Bold", 8),
+				FCoreStyle::GetDefaultFontStyle("Mono", 8),
+				LayerId,
+				CVarPanelBlur.GetValueOnGameThread()
 			};
 
-			// Measure the widest line for BG sizing.
-			float MaxLineW = 0.f;
-			for (const FString& L : Lines)
+			if (!PCM)
 			{
-				MaxLineW = FMath::Max(MaxLineW, MeasureTextWidth(Canvas, BodyFont, L));
+				UWorld* OwningWorld = GVC ? GVC->GetWorld() : nullptr;
+				if (bDrawMain && OwningWorld && !OwningWorld->bIsTearingDown
+					&& (OwningWorld->WorldType == EWorldType::PIE || OwningWorld->WorldType == EWorldType::Game))
+				{
+					const FString ErrMsg = TEXT("CCS.Debug.Panel: no AComposableCameraPlayerCameraManager in active world.");
+					const float ErrW = FMath::Min(ViewSize.X - KOuterMargin * 2.f, MeasureTextWidth(Ctx, ErrMsg, Ctx.SansFont) + KCardPadX * 2.f + 16.f);
+					const FVector2D ErrPos(KOuterMargin, TopMargin);
+					const FVector2D ErrSize(FMath::Max(120.f, ErrW), KCardPadY * 2.f + KRowH);
+					const int32 ContentLayer = DrawGlassIsland(Ctx, ErrPos, ErrSize);
+					DrawErrorWell(Ctx, ContentLayer, ErrPos + FVector2D(3.f, 3.f), ErrSize - FVector2D(6.f, 6.f));
+					DrawDot(Ctx, ContentLayer + 1, FVector2D(ErrPos.X + KCardPadX + 3.f, ErrPos.Y + ErrSize.Y * 0.5f), 3.f, CAccentError, false);
+					DrawTextClipped(Ctx, ContentLayer + 1, ErrMsg, Ctx.SansFont,
+						ErrPos.X + KCardPadX + 12.f, ErrPos.Y + KCardPadY, ErrPos.X + ErrSize.X - KCardPadX, CTextPrimary);
+					return ContentLayer + 2;
+				}
+				return LayerId;
 			}
-			const float TooltipW  = MaxLineW + 2.f * KPadding;
-			const float TooltipH  = KLineH * Lines.Num() + 2.f * KPadding;
 
-			// Position tooltip at the cursor. Prefer to the right; flip
-			// if it'd overflow the panel.
-			const float CursorScreenX = PlotLeft +
-				static_cast<float>(HoverIdx) / static_cast<float>(FMath::Max(1, History.Num() - 1)) *
-				(PlotRight - PlotLeft);
-			float TooltipX = CursorScreenX + 8.f;
-			if (TooltipX + TooltipW > PanelX + PanelW - KPadding)
+			int32 MaxLayer = LayerId;
+			float RightHistoryLeftEdge = ViewSize.X - KOuterMargin;
+
+			if (bDrawHistory)
 			{
-				TooltipX = CursorScreenX - 8.f - TooltipW;
+				MaxLayer = FMath::Max(MaxLayer, PaintPoseHistoryCard(Ctx, PCM, ViewSize, TopMargin, RightHistoryLeftEdge));
 			}
-			const float TooltipY = FMath::Clamp(MouseY - TooltipH * 0.5f,
-				RowsTopY, RowsTopY + KPoseHistoryRowH * KPoseHistoryNumRows - TooltipH);
-
-			DrawFilledRect(Canvas, FVector2D(TooltipX, TooltipY),
-				FVector2D(TooltipW, TooltipH),
-				FLinearColor(0.05f, 0.05f, 0.08f, 0.90f));
-			DrawBorder    (Canvas, FVector2D(TooltipX, TooltipY),
-				FVector2D(TooltipW, TooltipH), CBorder, 1.f);
-			for (int32 i = 0; i < Lines.Num(); ++i)
+			if (bDrawMain)
 			{
-				DrawTextLineClipped(Canvas, BodyFont, Lines[i],
-					TooltipX + KPadding, TooltipY + KPadding + i * KLineH,
-					TooltipX + TooltipW - KPadding, CValue);
+				MaxLayer = FMath::Max(MaxLayer, PaintMainIslands(Ctx, PCM, ViewSize, TopMargin, RightHistoryLeftEdge));
 			}
-		}
-	}
 
-	// -----------------------------------------------------------------
-	// Layout driver.
-	// Computes each region's content lines once, then runs two passes:
-	//   1. height pass: sum region heights, decide panel height.
-	//   2. draw pass:   paint panel BG, then per-region title bar + body.
-	// -----------------------------------------------------------------
-	static void DrawPanel(UCanvas* Canvas, APlayerController* PC)
-	{
-		if (CVarPanelEnabled.GetValueOnGameThread() == 0) { return; }
-		if (!Canvas || Canvas->SizeX <= 0 || Canvas->SizeY <= 0) { return; }
-
-		// One-time trace. If this line never fires in the log, the delegate
-		// is not being called at all (show-flag / registration / module-load
-		// timing problem). If it fires but no panel appears, the downstream
-		// PCM / rendering path is at fault.
-		static bool bLoggedFirstFire = false;
-		if (!bLoggedFirstFire)
-		{
-			bLoggedFirstFire = true;
-			UE_LOG(LogComposableCameraSystem, Log,
-				TEXT("CCS.Debug.Panel: draw delegate fired for the first time (Canvas=%dx%d, PC=%s)."),
-				Canvas->SizeX, Canvas->SizeY,
-				PC ? *PC->GetName() : TEXT("nullptr"));
+			return MaxLayer;
 		}
 
-		AComposableCameraPlayerCameraManager* PCM = ResolveDebugPanelPCM(Canvas, PC);
-		if (!PCM)
+	private:
+		enum class EIslandKind : uint8
 		{
-			// In editor-idle (no PIE/Game world) the `"Editor"` channel
-			// still fires our delegate each frame. That's expected, not
-			// an error. Staying silent here keeps the editor viewport
-			// clean while still giving us a visible red banner when PIE
-			// IS running but the PCM genuinely isn't wired up (a real
-			// setup bug worth surfacing).
-			if (!HasPIEOrGameWorld()) { return; }
-
-			// PIE / Game world exists but no CCS PCM found. Surface the
-			// problem visibly. The banner disappears the moment a CCS PCM
-			// comes online.
-			UFont* BodyFont = GEngine ? GEngine->GetSmallFont() : nullptr;
-			if (!BodyFont) { return; }
-			const FString Text = TEXT("CCS.Debug.Panel: no AComposableCameraPlayerCameraManager found in PIE / Game world.");
-			const FVector2D Pos(KMargin, KMargin);
-			const FVector2D Size(720.f, 22.f);
-			DrawFilledRect(Canvas, Pos, Size, FLinearColor(0.3f, 0.05f, 0.05f, 0.85f));
-			DrawBorder    (Canvas, Pos, Size, FLinearColor(0.9f, 0.4f, 0.4f, 0.9f), 1.f);
-			DrawTextLineClipped(Canvas, BodyFont, Text, Pos.X + KPadding, Pos.Y + 4.f,
-				Pos.X + Size.X - KPadding, FLinearColor(1.f, 0.8f, 0.8f, 1.f));
-			return;
-		}
-
-		FPanelCtx Ctx;
-		Ctx.Canvas     = Canvas;
-		Ctx.PCM        = PCM;
-		Ctx.HeaderFont = GEngine->GetMediumFont();
-		Ctx.BodyFont   = GEngine->GetSmallFont();
-		if (!Ctx.HeaderFont || !Ctx.BodyFont) { return; }
-
-		// Build the structured Context-Stack snapshot once per frame. This is
-		// the data source for the Stack & Tree region. Structured fields
-		// enable progress bars, indent stems, and dominant-leaf highlighting
-		// that cannot be expressed through the line-based Lines path.
-		FComposableCameraContextStackSnapshot StackSnapshot;
-		if (const UComposableCameraContextStack* Stack = PCM->GetContextStack())
-		{
-			Stack->BuildDebugSnapshot(StackSnapshot);
-		}
-
-		// Build the legend rows once so we know whether to include the
-		// region at all. Empty legend ->no region, no wasted title bar.
-		// Gated by CCS.Debug.Panel.Legend (default on): zeroing it hides
-		// the legend unconditionally even when gizmos are active.
-		TArray<TPair<FString, FLinearColor>> LegendTransRows;
-		TArray<TPair<FString, FLinearColor>> LegendNodeRows;
-		const bool bWantLegend = CVarPanelLegend.GetValueOnGameThread() != 0;
-		if (bWantLegend)
-		{
-			BuildLegendRows(Ctx, StackSnapshot, LegendTransRows, LegendNodeRows);
-		}
-		const float LegendH = bWantLegend
-			? ComputeLegendBodyHeight(LegendTransRows, LegendNodeRows)
-			: 0.f;
-		const bool bHasLegend = LegendH > 0.f;
-
-		// Build the warnings region's lines up front so we know whether
-		// there are any entries worth showing. Gated by
-		// CCS.Debug.Panel.Warnings (default on): zeroing hides unconditionally.
-		FRegionLines WarningsRegion;
-		bool bHasWarnings = false;
-		if (CVarPanelWarnings.GetValueOnGameThread() != 0)
-		{
-			bHasWarnings = BuildWarningsLines(WarningsRegion);
-		}
-
-		// Build all region descriptors up front.
-		// Region order (top->bottom): pose / stack / running camera /
-		// actions / modifiers / patches / warnings / legend. Patches sits next
-		// to its sibling "what's affecting the camera" data (Actions, Modifiers).
-		// Warnings sits above Legend so "something is wrong" gets more screen
-		// weight than "here's the color key".
-		const bool bWantPatches = CVarPanelPatches.GetValueOnGameThread() != 0;
-		const int32 NumRegions = 5
-			+ (bWantPatches ? 1 : 0)
-			+ (bHasWarnings ? 1 : 0)
-			+ (bHasLegend ? 1 : 0);
-		TArray<FRegionLines, TInlineAllocator<9>> Regions;
-		Regions.SetNum(NumRegions);
-		BuildPoseGroups         (Ctx, Regions[0]);
-
-		// Region[1]: Context Stack & Evaluation Tree (structured, not text).
-		Regions[1].Title            = TEXT("Context Stack & Evaluation Tree");
-		Regions[1].bIsStackAndTree  = true;
-		Regions[1].StackBodyHeight  = ComputeStackBodyHeight(StackSnapshot);
-
-		BuildRunningCameraLines (Ctx, Regions[2]);
-		BuildActionsLines       (Ctx, Regions[3]);
-		BuildModifiersLines     (Ctx, Regions[4]);
-
-		int32 NextRegionIdx = 5;
-		if (bWantPatches)
-		{
-			BuildPatchesLines(Ctx, Regions[NextRegionIdx++]);
-		}
-		if (bHasWarnings)
-		{
-			Regions[NextRegionIdx++] = MoveTemp(WarningsRegion);
-		}
-		if (bHasLegend)
-		{
-			Regions[NextRegionIdx].Title            = TEXT("Legend");
-			Regions[NextRegionIdx].bIsLegend        = true;
-			Regions[NextRegionIdx].LegendBodyHeight = LegendH;
-			++NextRegionIdx;
-		}
-
-		// Layout: left-aligned panel, width = clamped CVar fraction of screen width.
-		const float ScreenW = static_cast<float>(Canvas->SizeX);
-		const float ScreenH = static_cast<float>(Canvas->SizeY);
-		const float PanelW  = FMath::Clamp(CVarPanelWidth.GetValueOnGameThread(), 0.15f, 0.60f) * ScreenW;
-		const float PanelX  = KMargin;
-		float       PanelY  = KMargin;
-
-		// Height pass. Structured regions use their pre-computed body height.
-		auto RegionBodyH = [](const FRegionLines& R) -> float
-		{
-			float RawH;
-			if (R.bIsStackAndTree)      { RawH = R.StackBodyHeight; }
-			else if (R.bIsLegend)       { RawH = R.LegendBodyHeight; }
-			else if (R.bIsPose)         { RawH = R.PoseBodyHeight; }
-			else if (R.bIsActions)      { RawH = R.ActionsBodyHeight; }
-			else if (R.bIsPatches)      { RawH = R.PatchesBodyHeight; }
-			else if (R.bIsModifiers)    { RawH = R.ModifiersBodyHeight; }
-			else                        { RawH = R.Lines.Num() * KLineH; }
-			return RawH + KPadding * 2.f;
+			Pose,
+			Stack,
+			RunningCamera,
+			Modifiers,
+			Overlays,
+			Legend
 		};
 
-		float TotalH = 0.f;
-		for (const FRegionLines& R : Regions)
+		struct FIslandEntry
 		{
-			TotalH += KTitleBarH + RegionBodyH(R) + KInterRegionGap;
+			EIslandKind Kind = EIslandKind::Pose;
+			float Height = 0.f;
+		};
+
+		struct FPlacedIsland
+		{
+			EIslandKind Kind = EIslandKind::Pose;
+			FVector2D Pos = FVector2D::ZeroVector;
+			float Height = 0.f;
+			float ClipHeight = 0.f;
+		};
+
+		int32 PaintMainIslands(
+			const FPanelPaintCtx& Ctx,
+			const AComposableCameraPlayerCameraManager* PCM,
+			const FVector2D& ViewSize,
+			float TopMargin,
+			float RightLimitX) const
+		{
+			static FPoseIslandSnapshot ScratchPose;
+			static FComposableCameraContextStackSnapshot ScratchStack;
+			static FRunningCameraIslandSnapshot ScratchCamera;
+			static FModifiersIslandSnapshot ScratchModifiers;
+			static FOverlaysIslandSnapshot ScratchOverlays;
+			static TArray<FLegendSwatchRow> ScratchLegend;
+
+			// 1. Capture frame snapshots into reusable buffers
+			BuildPoseIsland(PCM, ScratchPose);
+
+			ScratchStack.Contexts.Reset();
+			ScratchStack.LiveStackDepth = 0;
+			ScratchStack.PendingDestroyCount = 0;
+			if (const UComposableCameraContextStack* Stack = PCM->GetContextStack())
+			{
+				Stack->BuildDebugSnapshot(ScratchStack);
+			}
+
+			BuildRunningCameraIsland(PCM, ScratchCamera);
+			BuildModifiersIsland(PCM, ScratchModifiers);
+			BuildOverlaysIsland(
+				PCM,
+				CVarPanelPatches.GetValueOnGameThread() != 0,
+				CVarPanelWarnings.GetValueOnGameThread() != 0,
+				ScratchOverlays);
+
+			ScratchLegend.Reset();
+			if (CVarPanelLegend.GetValueOnGameThread() != 0)
+			{
+				BuildLegendSwatches(PCM, ScratchStack, ScratchLegend);
+			}
+
+			const float DesiredW = FMath::Clamp(CVarPanelWidth.GetValueOnGameThread(), 0.15f, 0.60f) * ViewSize.X;
+			const float ColumnW = FMath::Clamp(DesiredW, FMath::Min(310.f, ViewSize.X - 2.f * KOuterMargin), ViewSize.X - 2.f * KOuterMargin);
+
+			TArray<FIslandEntry, TInlineAllocator<6>> Islands;
+			Islands.Add({ EIslandKind::Pose, ComputePoseIslandHeight(ScratchPose) });
+			Islands.Add({ EIslandKind::Stack, ComputeStackIslandHeight(ScratchStack) });
+			Islands.Add({ EIslandKind::RunningCamera, ComputeRunningCameraIslandHeight(ScratchCamera) });
+			if (!ScratchModifiers.IsEmpty())
+			{
+				Islands.Add({ EIslandKind::Modifiers, ComputeModifiersIslandHeight(ScratchModifiers) });
+			}
+			if (!ScratchOverlays.IsEmpty())
+			{
+				Islands.Add({ EIslandKind::Overlays, ComputeOverlaysIslandHeight(ScratchOverlays) });
+			}
+			const float LegendH = ComputeLegendIslandHeight(ScratchLegend, ColumnW, Ctx);
+			if (LegendH > 0.f)
+			{
+				Islands.Add({ EIslandKind::Legend, LegendH });
+			}
+
+			// 2. Pack islands into Column 0, auto-overflowing to Column 1 if vertical height is tight,
+			//    and falling back to CVarPanelPage pagination only if all allowed columns fill up.
+			const float MaxBottomY = ViewSize.Y - KOuterMargin;
+			const bool bCanUseSecondCol = (KOuterMargin + ColumnW * 2.f + KColumnGap) <= (RightLimitX - KColumnGap);
+			const int32 MaxColsPerPage = bCanUseSecondCol ? 2 : 1;
+
+			struct FPageSlice
+			{
+				TArray<FPlacedIsland, TInlineAllocator<6>> Placed;
+			};
+			TArray<FPageSlice, TInlineAllocator<4>> Pages;
+			Pages.AddDefaulted();
+
+			int32 CurCol = 0;
+			float CurY = TopMargin;
+
+			for (const FIslandEntry& Isl : Islands)
+			{
+				const bool bColHasItems = (CurY > TopMargin + 0.5f);
+				if (bColHasItems && (CurY + Isl.Height > MaxBottomY))
+				{
+					++CurCol;
+					CurY = TopMargin;
+					if (CurCol >= MaxColsPerPage)
+					{
+						Pages.AddDefaulted();
+						CurCol = 0;
+					}
+				}
+
+				const float ColX = KOuterMargin + CurCol * (ColumnW + KColumnGap);
+				const float AvailH = FMath::Max(32.f, MaxBottomY - CurY);
+				Pages.Last().Placed.Add({
+					Isl.Kind,
+					FVector2D(ColX, CurY),
+					Isl.Height,
+					FMath::Min(Isl.Height, AvailH)
+				});
+
+				CurY += FMath::Min(Isl.Height, AvailH) + KIslandGap;
+			}
+
+			const int32 SelectedPage = FMath::Clamp(CVarPanelPage.GetValueOnGameThread(), 0, Pages.Num() - 1);
+			const FPageSlice& ActivePage = Pages[SelectedPage];
+
+			// 3. Paint active page islands
+			int32 OutLayer = Ctx.BaseLayer;
+			for (const FPlacedIsland& Item : ActivePage.Placed)
+			{
+				const bool bNeedsClip = Item.Height > Item.ClipHeight + 0.5f;
+				if (bNeedsClip)
+				{
+					const FGeometry ClipGeom = Ctx.Geom.MakeChild(
+						FVector2D(ColumnW, Item.ClipHeight),
+						FSlateLayoutTransform(Item.Pos));
+					Ctx.OutElements.PushClip(FSlateClippingZone(ClipGeom));
+				}
+
+				switch (Item.Kind)
+				{
+				case EIslandKind::Pose:
+					PaintPoseIsland(Ctx, ScratchPose, Item.Pos, ColumnW);
+					break;
+				case EIslandKind::Stack:
+					PaintStackIsland(Ctx, ScratchStack, Item.Pos, ColumnW);
+					break;
+				case EIslandKind::RunningCamera:
+					PaintRunningCameraIsland(Ctx, ScratchCamera, Item.Pos, ColumnW);
+					break;
+				case EIslandKind::Modifiers:
+					PaintModifiersIsland(Ctx, ScratchModifiers, Item.Pos, ColumnW);
+					break;
+				case EIslandKind::Overlays:
+					PaintOverlaysIsland(Ctx, ScratchOverlays, Item.Pos, ColumnW);
+					break;
+				case EIslandKind::Legend:
+					PaintLegendIsland(Ctx, ScratchLegend, Item.Pos, ColumnW);
+					break;
+				}
+
+				if (bNeedsClip)
+				{
+					Ctx.OutElements.PopClip();
+				}
+				OutLayer = FMath::Max(OutLayer, Ctx.BaseLayer + 6);
+			}
+
+			// Optional compact page badge if ultra-short viewport required >1 page
+			if (Pages.Num() > 1)
+			{
+				const FString PageStr = FString::Printf(TEXT("Page %d/%d · CCS.Debug.Panel.Page"), SelectedPage + 1, Pages.Num());
+				const float PillW = MeasureTextWidth(Ctx, PageStr, Ctx.MonoFont) + 16.f;
+				const FVector2D PillPos(KOuterMargin, ViewSize.Y - KOuterMargin - 18.f);
+				const int32 PillLayer = DrawGlassIsland(Ctx, PillPos, FVector2D(PillW, 18.f));
+				DrawTextClipped(Ctx, PillLayer, PageStr, Ctx.MonoFont,
+					PillPos.X + 8.f, PillPos.Y + 1.5f, PillPos.X + PillW - 6.f, CAccentBlendText);
+				OutLayer = FMath::Max(OutLayer, PillLayer + 1);
+			}
+
+			return OutLayer;
 		}
-		if (TotalH > 0.f) { TotalH -= KInterRegionGap; } // trim trailing gap
-		const float MaxH = ScreenH - 2.f * KMargin;
-		if (MaxH < KTitleBarH + KPadding * 2.f) { return; }
-		const bool bNeedsPages = TotalH + KPadding * 2.f > MaxH;
-		const float FooterH = bNeedsPages ? KLineH + 2.f : 0.f;
-		const float PageBudget = MaxH - KPadding * 2.f - FooterH;
-		if (PageBudget < KTitleBarH + KPadding * 2.f) { return; }
-		TArray<TPair<int32, int32>, TInlineAllocator<9>> Pages;
-		int32 PageStart = 0;
-		float PageUsedH = 0.f;
-		for (int32 RegionIndex = 0; RegionIndex < Regions.Num(); ++RegionIndex)
+
+		int32 PaintPoseHistoryCard(
+			const FPanelPaintCtx& Ctx,
+			const AComposableCameraPlayerCameraManager* PCM,
+			const FVector2D& ViewSize,
+			float TopMargin,
+			float& OutLeftEdgeX) const
 		{
-			const float RegionH = KTitleBarH + RegionBodyH(Regions[RegionIndex]);
-			const float NeededH = PageUsedH > 0.f
-				? RegionH + KInterRegionGap : RegionH;
-			if (PageUsedH > 0.f && PageUsedH + NeededH > PageBudget)
-			{
-				Pages.Add(TPair<int32, int32>(PageStart, RegionIndex));
-				PageStart = RegionIndex;
-				PageUsedH = 0.f;
-			}
-			PageUsedH += PageUsedH > 0.f
-				? RegionH + KInterRegionGap : RegionH;
-		}
-		Pages.Add(TPair<int32, int32>(PageStart, Regions.Num()));
-		const int32 SelectedPage = FMath::Clamp(
-			CVarPanelPage.GetValueOnGameThread(), 0, Pages.Num() - 1);
-		const TPair<int32, int32> Page = Pages[SelectedPage];
-		float SelectedContentH = 0.f;
-		for (int32 RegionIndex = Page.Key; RegionIndex < Page.Value; ++RegionIndex)
-		{
-			if (SelectedContentH > 0.f) { SelectedContentH += KInterRegionGap; }
-			SelectedContentH += KTitleBarH + RegionBodyH(Regions[RegionIndex]);
-		}
-		const bool bPageClipped = SelectedContentH > PageBudget;
-		const float PanelH = FMath::Min(
-			SelectedContentH + KPadding * 2.f + FooterH, MaxH);
+			static TArray<FComposableCameraPoseHistoryEntry> ScratchHistory;
+			static TArray<FVector2f> ScratchSparkPts;
 
-		// Panel backdrop + outer border.
-		DrawFilledRect(Canvas, FVector2D(PanelX, PanelY), FVector2D(PanelW, PanelH), CPanelBG);
-		DrawBorder    (Canvas, FVector2D(PanelX, PanelY), FVector2D(PanelW, PanelH), CBorder, 1.5f);
+			ScratchHistory.Reset();
+			PCM->GetPoseHistory(ScratchHistory);
 
-		// Draw pass.
-		float CursorY = PanelY + KPadding;
-		const float RegionX = PanelX + KPadding;
-		const float RegionW = PanelW - 2.f * KPadding;
+			constexpr int32 KNumRows = 6;
+			constexpr float KSparkRowH = 16.f;
+			constexpr float KGroupGap = 5.f;
 
-		for (int32 RegionIndex = Page.Key; RegionIndex < Page.Value; ++RegionIndex)
-		{
-			const FRegionLines& R = Regions[RegionIndex];
-			const float BodyH = RegionBodyH(R);
-			const float RemainingH = PanelY + PanelH - KPadding - FooterH - CursorY;
-			const float RegionH = FMath::Min(KTitleBarH + BodyH, RemainingH);
+			const float DesiredW = FMath::Clamp(CVarPoseHistoryWidth.GetValueOnGameThread(), 0.15f, 0.50f) * ViewSize.X;
+			const float CardW = FMath::Clamp(DesiredW, FMath::Min(270.f, ViewSize.X - 2.f * KOuterMargin), ViewSize.X - 2.f * KOuterMargin);
+			const float CardH = KCardPadY * 2.f + KHeaderH + KNumRows * KSparkRowH + KGroupGap;
+			const FVector2D CardPos(ViewSize.X - CardW - KOuterMargin, TopMargin);
+			OutLeftEdgeX = CardPos.X;
 
-			// Clip if we're out of vertical room.
-			if (RegionH < KTitleBarH) { break; }
+			const int32 Layer = DrawGlassIsland(Ctx, CardPos, FVector2D(CardW, CardH));
 
-			// Title bar only. The content area below reads straight through
-			// the outer panel BG (single-layer translucency, game stays visible).
-			DrawFilledRect(Canvas, FVector2D(RegionX, CursorY), FVector2D(RegionW, KTitleBarH), CTitleBG);
-			DrawTextLineClipped(Canvas, Ctx.HeaderFont, R.Title,
-				RegionX + KPadding, CursorY + 2.f,
-				RegionX + RegionW - KPadding, CTitle);
+			const float InnerLeft = CardPos.X + KCardPadX;
+			const float InnerRight = CardPos.X + CardW - KCardPadX;
+			const float PlotLeft = InnerLeft + 16.f;
+			const float PlotRight = InnerRight - 54.f;
+			const float PlotW = FMath::Max(12.f, PlotRight - PlotLeft);
+			const float RowsTopY = CardPos.Y + KCardPadY + KHeaderH;
 
-			// Region border (outline only -1px, negligible coverage).
-			DrawBorder(Canvas, FVector2D(RegionX, CursorY), FVector2D(RegionW, RegionH), CBorder, 1.f);
+			// Mouse scrub resolution directly in logical Slate space (never overlaps right-side numbers!)
+			int32 HoverIdx = INDEX_NONE;
+			if (ScratchHistory.Num() >= 2)
+			{
+				const FVector2D LocalMouse = Ctx.Geom.AbsoluteToLocal(FSlateApplication::Get().GetCursorPos());
+				const float RowsBottomY = RowsTopY + KNumRows * KSparkRowH + KGroupGap;
+				if (LocalMouse.X >= PlotLeft && LocalMouse.X <= PlotRight
+					&& LocalMouse.Y >= RowsTopY && LocalMouse.Y <= RowsBottomY)
+				{
+					const float NormX = (LocalMouse.X - PlotLeft) / PlotW;
+					HoverIdx = FMath::Clamp(
+						FMath::RoundToInt(NormX * static_cast<float>(ScratchHistory.Num() - 1)),
+						0,
+						ScratchHistory.Num() - 1);
+				}
+			}
 
-			// Body: structured tree, legend, or flat text lines.
-			const FVector2D BodyPos(RegionX + KPadding, CursorY + KTitleBarH + KPadding);
-			const FVector2D BodySize(RegionW - 2.f * KPadding,
-				FMath::Max(0.f, RegionH - KTitleBarH - 2.f * KPadding));
-			if (BodySize.Y < KLineH)
+			// Header: left title + right inline scrub readout (or window span / [FROZEN])
+			const bool bFrozen = AComposableCameraPlayerCameraManager::IsPoseHistoryFrozen();
+			FString HeaderRight;
+			FLinearColor HeaderRightColor = CTextDim;
+			if (HoverIdx != INDEX_NONE)
 			{
-				CursorY += RegionH + KInterRegionGap;
-				continue;
-			}
-			if (R.bIsStackAndTree)
-			{
-				DrawStackAndTreeStructured(Ctx, StackSnapshot, BodyPos, BodySize);
-			}
-			else if (R.bIsLegend)
-			{
-				DrawLegendStructured(Ctx, LegendTransRows, LegendNodeRows, BodyPos, BodySize);
-			}
-			else if (R.bIsPose)
-			{
-				DrawPoseStructured(Ctx, R, BodyPos, BodySize);
-			}
-			else if (R.bIsActions)
-			{
-				DrawActionsStructured(
-					Ctx, R.ActionSnapshot, BodyPos, BodySize);
-			}
-			else if (R.bIsPatches)
-			{
-				DrawPatchesStructured(Ctx, R.PatchSnapshots, BodyPos, BodySize);
-			}
-			else if (R.bIsModifiers)
-			{
-				DrawModifiersStructured(Ctx, R.ModifierSnapshot, BodyPos, BodySize);
+				const FComposableCameraPoseHistoryEntry& Hovered = ScratchHistory[HoverIdx];
+				const float Ago = FMath::Max(0.f, ScratchHistory.Last().GameTime - Hovered.GameTime);
+				HeaderRight = FString::Printf(TEXT("-%.2fs · %.0f° · %s"),
+					Ago, Hovered.FOVDegrees, *Hovered.ContextName.ToString());
+				HeaderRightColor = CAccentBlendText;
 			}
 			else
 			{
-				const float MaxBodyY = BodyPos.Y + BodySize.Y;
-				const float BodyRightX = BodyPos.X + BodySize.X;
-				const bool bRunningCamera = R.Title == TEXT("Running Camera");
-				const bool bWarnings = R.Title.StartsWith(TEXT("Warnings"));
-
-				// Two-pass render with per-group Value-column alignment.
-				//
-				// Rationale: the Running Camera region mixes a short basic-info
-				// block ("Class" / "Tag" / "Life") with a Data Block section
-				// whose labels are much longer ("Exposed params", "Internal
-				// vars"), plus Parameters / Variables with arbitrarily long
-				// user-defined names. A single region-wide MaxLabelPx would
-				// push "Class"' value far to the right to make room for the
-				// longest Parameter name. Visually ugly. So we break rows
-				// into GROUPS separated by full-line rows (empty Label:
-				// section headers / placeholders / list items), compute
-				// MaxLabelPx per group, and align only within each group.
-				// Proportional font means pixel-measure is the only way to get
-				// clean alignment; padding labels with spaces at build time
-				// aligns on monospace only.
-				//
-				// `RowValueX[i]` stores the Value-column X for row i. Full-
-				// line rows get `BodyPos.X` (they render unindented across
-				// the whole body).
-				constexpr float KLabelValueGap = 10.f;
-				TArray<float, TInlineAllocator<64>> RowValueX;
-				RowValueX.SetNum(R.Lines.Num());
-
-				int32 GroupStart = 0;
-				float GroupMaxLabelPx = 0.f;
-				auto FlushGroup = [&](int32 EndExclusive)
+				if (ScratchHistory.Num() >= 2)
 				{
-					const float VX = (GroupMaxLabelPx > 0.f)
-						? BodyPos.X + GroupMaxLabelPx + KLabelValueGap
-						: BodyPos.X;
-					for (int32 j = GroupStart; j < EndExclusive; ++j)
-					{
-						RowValueX[j] = VX;
-					}
-					GroupStart = EndExclusive + 1;
-					GroupMaxLabelPx = 0.f;
-				};
-				for (int32 i = 0; i < R.Lines.Num(); ++i)
-				{
-					const FPanelLine& L = R.Lines[i];
-					if (L.Label.IsEmpty())
-					{
-						FlushGroup(i);
-						RowValueX[i] = BodyPos.X;
-					}
-					else
-					{
-						GroupMaxLabelPx = FMath::Max(GroupMaxLabelPx,
-							MeasureTextWidth(Canvas, Ctx.BodyFont, L.Label));
-					}
+					const float Span = ScratchHistory.Last().GameTime - ScratchHistory[0].GameTime;
+					HeaderRight = FString::Printf(TEXT("%.1fs · %df"), Span, ScratchHistory.Num());
 				}
-				if (GroupStart < R.Lines.Num())
+				else
 				{
-					FlushGroup(R.Lines.Num());
+					HeaderRight = TEXT("warming");
 				}
-
-				float LineY = BodyPos.Y;
-				for (int32 i = 0; i < R.Lines.Num(); ++i)
+				if (bFrozen)
 				{
-					if (LineY + KLineH > MaxBodyY) { break; }
-					const FPanelLine& L = R.Lines[i];
-					const bool bSection = bRunningCamera
-						&& L.Label.IsEmpty() && L.Value.StartsWith(TEXT("-- "));
-					const bool bNode = bRunningCamera
-						&& L.Label.IsEmpty() && L.Value.StartsWith(TEXT("  ["));
-					if (bSection || bNode || bWarnings)
-					{
-						DrawFilledRect(Canvas, FVector2D(BodyPos.X, LineY),
-							FVector2D(BodySize.X, KLineH),
-							bWarnings
-								? FLinearColor(0.42f, 0.08f, 0.08f, 0.14f)
-								: FLinearColor(0.12f, 0.22f, 0.34f, 0.18f));
-						if (bWarnings)
-						{
-							DrawFilledRect(Canvas, FVector2D(BodyPos.X, LineY + 1.f),
-								FVector2D(2.f, KLineH - 2.f), L.Color);
-						}
-					}
-					if (L.Label.IsEmpty())
-					{
-						FString Display = L.Value;
-						if (bSection)
-						{
-							Display.RemoveFromStart(TEXT("-- "));
-							Display.RemoveFromEnd(TEXT(" --"));
-						}
-						DrawTextLineClipped(Canvas, Ctx.BodyFont, Display,
-							BodyPos.X + (bSection || bNode ? 6.f : 0.f),
-							LineY, BodyRightX - 4.f, L.Color);
-					}
-					else
-					{
-						const float VX = RowValueX[i];
-						DrawTextLineClipped(Canvas, Ctx.BodyFont, L.Label,
-							BodyPos.X + (bWarnings ? 6.f : 0.f), LineY,
-							VX - 3.f, bWarnings ? L.Color : CLabel);
-						DrawTextLineClipped(Canvas, Ctx.BodyFont, L.Value,
-							VX, LineY, BodyRightX - 4.f,
-							bWarnings ? CNeutral : L.Color);
-					}
-					LineY += KLineH;
+					HeaderRight += TEXT(" · FROZEN");
+					HeaderRightColor = CAccentBlendText;
 				}
 			}
 
-			CursorY += RegionH + KInterRegionGap;
+			const float HeaderRightStart = DrawTextRightAligned(Ctx, Layer, HeaderRight, Ctx.MonoFont,
+				InnerLeft + 84.f, InnerRight, CardPos.Y + KCardPadY, HeaderRightColor);
+			DrawTextClipped(Ctx, Layer, TEXT("Pose History"), Ctx.SansBoldFont,
+				InnerLeft, CardPos.Y + KCardPadY, HeaderRightStart - 6.f, bFrozen ? CAccentBlendText : CTextMuted);
+
+			struct FHistoryRowSpec
+			{
+				const TCHAR* AxisLabel;
+				FLinearColor StrokeColor;
+				double (*Extract)(const FComposableCameraPoseHistoryEntry&);
+				bool bIsAngle;
+			};
+
+			static const FHistoryRowSpec Specs[KNumRows] = {
+				{ TEXT("X"), CAccentSkyText,  [](const FComposableCameraPoseHistoryEntry& E) { return E.Position.X; },     false },
+				{ TEXT("Y"), CAccentSkyText,  [](const FComposableCameraPoseHistoryEntry& E) { return E.Position.Y; },     false },
+				{ TEXT("Z"), CAccentSkyText,  [](const FComposableCameraPoseHistoryEntry& E) { return E.Position.Z; },     false },
+				{ TEXT("P"), CAccentLiveText, [](const FComposableCameraPoseHistoryEntry& E) { return E.Rotation.Pitch; }, true  },
+				{ TEXT("Y"), CAccentLiveText, [](const FComposableCameraPoseHistoryEntry& E) { return E.Rotation.Yaw; },   true  },
+				{ TEXT("R"), CAccentLiveText, [](const FComposableCameraPoseHistoryEntry& E) { return E.Rotation.Roll; },  true  }
+			};
+
+			const FPaintGeometry RootPaintGeom = Ctx.Geom.ToPaintGeometry();
+			const int32 N = ScratchHistory.Num();
+
+			for (int32 Row = 0; Row < KNumRows; ++Row)
+			{
+				if (Row == 3)
+				{
+					const float DivY = RowsTopY + 3 * KSparkRowH + 2.f;
+					DrawRect(Ctx, Layer, FVector2D(InnerLeft, DivY), FVector2D(InnerRight - InnerLeft, 1.f), CDivider);
+				}
+
+				const float RowY = RowsTopY + Row * KSparkRowH + (Row >= 3 ? KGroupGap : 0.f);
+				const float PlotTop = RowY + 2.5f;
+				const float PlotBot = RowY + KSparkRowH - 2.5f;
+				const float PlotH = FMath::Max(4.f, PlotBot - PlotTop);
+				const FHistoryRowSpec& Spec = Specs[Row];
+
+				DrawTextClipped(Ctx, Layer, Spec.AxisLabel, Ctx.MonoFont, InnerLeft, RowY, PlotLeft - 2.f, CTextMuted);
+
+				if (N >= 2)
+				{
+					double MinV = DBL_MAX;
+					double MaxV = -DBL_MAX;
+					for (const FComposableCameraPoseHistoryEntry& E : ScratchHistory)
+					{
+						const double V = Spec.Extract(E);
+						MinV = FMath::Min(MinV, V);
+						MaxV = FMath::Max(MaxV, V);
+					}
+					double Range = MaxV - MinV;
+					const bool bFlat = Range < 0.05;
+					if (Range < 1e-5)
+					{
+						Range = 1.0;
+						MinV -= 0.5;
+					}
+
+					// Context-switch vertical ticks
+					for (int32 i = 1; i < N; ++i)
+					{
+						if (ScratchHistory[i].ContextName != ScratchHistory[i - 1].ContextName)
+						{
+							const float SwitchX = PlotLeft + (static_cast<float>(i) / static_cast<float>(N - 1)) * PlotW;
+							DrawRect(Ctx, Layer, FVector2D(SwitchX, PlotTop), FVector2D(1.f, PlotH), FLinearColor(1.f, 1.f, 1.f, 0.22f));
+						}
+					}
+
+					// Antialiased sparkline polyline
+					ScratchSparkPts.Reset();
+					ScratchSparkPts.Reserve(N);
+					for (int32 i = 0; i < N; ++i)
+					{
+						const float X = PlotLeft + (static_cast<float>(i) / static_cast<float>(N - 1)) * PlotW;
+						const float NormY = static_cast<float>((Spec.Extract(ScratchHistory[i]) - MinV) / Range);
+						const float Y = PlotBot - NormY * PlotH;
+						ScratchSparkPts.Emplace(X, Y);
+					}
+
+					FSlateDrawElement::MakeLines(
+						Ctx.OutElements,
+						Layer + 1,
+						RootPaintGeom,
+						ScratchSparkPts,
+						ESlateDrawEffect::None,
+						bFlat ? CTextDim : Spec.StrokeColor,
+						true,
+						1.4f);
+
+					if (HoverIdx != INDEX_NONE)
+					{
+						const FVector2f HoveredPt = ScratchSparkPts[HoverIdx];
+						DrawRect(Ctx, Layer + 2, FVector2D(HoveredPt.X, PlotTop), FVector2D(1.f, PlotH),
+							CAccentBlend.CopyWithNewOpacity(0.70f));
+						DrawDot(Ctx, Layer + 3, FVector2D(HoveredPt.X, HoveredPt.Y), 2.3f, CAccentBlend, false);
+					}
+
+					const FComposableCameraPoseHistoryEntry& ReadoutEntry =
+						(HoverIdx != INDEX_NONE) ? ScratchHistory[HoverIdx] : ScratchHistory.Last();
+					const double DisplayVal = Spec.Extract(ReadoutEntry);
+					const FString ValStr = Spec.bIsAngle
+						? FString::Printf(TEXT("%+.1f°"), DisplayVal)
+						: FString::Printf(TEXT("%.0f"), DisplayVal);
+					DrawTextRightAligned(Ctx, Layer + 1, ValStr, Ctx.MonoFont,
+						PlotRight + 4.f, InnerRight, RowY,
+						(HoverIdx != INDEX_NONE) ? CAccentBlendText : CTextPrimary);
+				}
+			}
+
+			return Layer + 4;
 		}
-		if (bNeedsPages)
+
+		TWeakObjectPtr<UGameViewportClient> WeakGVC;
+	};
+
+	// =====================================================================
+	// Viewport overlay lifecycle manager (zero widgets mounted when off)
+	// =====================================================================
+	struct FMountedOverlayEntry
+	{
+		TWeakObjectPtr<UGameViewportClient> ViewportClient;
+		TSharedPtr<SComposableCameraDebugOverlay> Widget;
+	};
+
+	TArray<FMountedOverlayEntry> GMountedOverlays;
+	FTSTicker::FDelegateHandle GOverlaySyncTickerHandle;
+
+	void UnmountAllOverlays()
+	{
+		if (FSlateApplication::IsInitialized() && !IsEngineExitRequested())
 		{
-			const FString Footer = FString::Printf(
-				TEXT("Page %d/%d  |  CCS.Debug.Panel.Page %d-%d%s"),
-				SelectedPage + 1, Pages.Num(), 0, Pages.Num() - 1,
-				bPageClipped ? TEXT("  |  block clipped") : TEXT(""));
-			DrawTextLineClipped(Canvas, Ctx.BodyFont, Footer,
-				PanelX + KPadding * 2.f,
-				PanelY + PanelH - KPadding - FooterH + 1.f,
-				PanelX + PanelW - KPadding * 2.f, CLabel);
+			for (FMountedOverlayEntry& Entry : GMountedOverlays)
+			{
+				if (UGameViewportClient* GVC = Entry.ViewportClient.Get())
+				{
+					if (Entry.Widget.IsValid())
+					{
+						GVC->RemoveViewportWidgetContent(Entry.Widget.ToSharedRef());
+					}
+				}
+			}
 		}
+		GMountedOverlays.Empty();
+	}
+
+	bool TickSyncDebugOverlays(float /*DeltaTime*/)
+	{
+		const bool bWantAny =
+			CVarPanelEnabled.GetValueOnGameThread() != 0 ||
+			CVarPoseHistoryEnabled.GetValueOnGameThread() != 0;
+
+		if (!bWantAny)
+		{
+			if (!GMountedOverlays.IsEmpty())
+			{
+				UnmountAllOverlays();
+			}
+			return true;
+		}
+
+		if (!GEngine || !FSlateApplication::IsInitialized() || IsEngineExitRequested())
+		{
+			return true;
+		}
+
+		// Sweep stale or detached viewports (e.g. after PIE stop / DetachViewportClient)
+		for (int32 i = GMountedOverlays.Num() - 1; i >= 0; --i)
+		{
+			UGameViewportClient* GVC = GMountedOverlays[i].ViewportClient.Get();
+			const TSharedPtr<SComposableCameraDebugOverlay>& Widget = GMountedOverlays[i].Widget;
+			const UWorld* World = GVC ? GVC->GetWorld() : nullptr;
+			const bool bStillValid = IsValid(GVC)
+				&& GVC->GetWindow().IsValid()
+				&& World && !World->bIsTearingDown
+				&& Widget.IsValid()
+				&& Widget->GetParentWidget().IsValid();
+
+			if (!bStillValid)
+			{
+				if (IsValid(GVC) && Widget.IsValid())
+				{
+					GVC->RemoveViewportWidgetContent(Widget.ToSharedRef());
+				}
+				GMountedOverlays.RemoveAtSwap(i);
+			}
+		}
+
+		// Attach overlay to any active PIE / Game viewport not yet tracked
+		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+		{
+			if (Ctx.WorldType != EWorldType::PIE && Ctx.WorldType != EWorldType::Game)
+			{
+				continue;
+			}
+			UWorld* World = Ctx.World();
+			UGameViewportClient* GVC = Ctx.GameViewport;
+			if (!World || World->bIsTearingDown || !IsValid(GVC) || !GVC->GetWindow().IsValid())
+			{
+				continue;
+			}
+
+			const bool bAlreadyMounted = GMountedOverlays.ContainsByPredicate(
+				[GVC](const FMountedOverlayEntry& Entry) { return Entry.ViewportClient.Get() == GVC; });
+			if (bAlreadyMounted)
+			{
+				continue;
+			}
+
+			TSharedRef<SComposableCameraDebugOverlay> NewOverlay =
+				SNew(SComposableCameraDebugOverlay)
+				.GameViewportClient(GVC);
+			GVC->AddViewportWidgetContent(NewOverlay, /*ZOrder=*/1000);
+			GMountedOverlays.Add({ GVC, NewOverlay });
+		}
+
+		return true;
 	}
 } // anonymous namespace
 
-// ---------------------------------------------------------------------
-// Dual-channel registration + per-(frame, FCanvas) dedup.
-//
-// Problem: `UDebugDrawService::Register(TEXT("Game"), ...)` only fires
-// when the active viewport's `FEngineShowFlags.Game` is on. That's the
-// runtime case (PIE Selected Viewport, packaged game). When the user
-// presses F8 in PIE, the viewport swaps to an editor-style viewport
-// whose ShowFlags have `Game = false` and `Editor = true`, so the
-// "Game"-channel delegate stops firing and our debug panels disappear.
-//
-// Solution: register each panel's draw delegate twice. Once on
-// `"Game"` and once on `"Editor"`.
-//
-// Why the dedup key must be `FCanvas*`, not `UCanvas*`:
-//   `UDebugDrawService` reuses a SINGLE `UCanvas` transient singleton
-//   (`FindObject<UCanvas>(GetTransientPackage(), TEXT("DebugCanvasObject"))`)
-//   for every draw call, re-`Init`-ing it per call with the current
-//   viewport's `FCanvas*` and `FSceneView*`. So the `UCanvas*` pointer
-//   is IDENTICAL across every viewport's draw, which would make a
-//   `UCanvas*`-keyed dedup treat all viewports as "same canvas" and
-//   skip every call after the first one in a frame.
-//
-//   The underlying `FCanvas*` (stored in `UCanvas::Canvas`) does differ
-//   per viewport draw. Each viewport renders with its own FCanvas on
-//   the stack for that render pass. That's the right dedup axis.
-//
-// Flicker symptom this fixed: in F8-ejected PIE, the hidden game
-// viewport and the visible editor viewport each issue their own
-// `UDebugDrawService::Draw` call per frame. With a `UCanvas*`-keyed
-// dedup, the first call in a frame (whichever viewport happened to
-// draw first) "claimed" the frame and every subsequent call skipped.
-// If the Game-channel call fired first (drawing on the invisible
-// canvas) the user saw nothing that frame. When the mouse moved, Slate
-// invalidated widgets at irregular intervals and re-ordered viewport
-// draws, flipping which viewport got the frame's one draw. Visible /
-// invisible alternation->per-frame flicker tied to mouse motion.
-// Same-frame + same-FCanvas hits (both ShowFlags on for one viewport
-// in a transient state) are the legitimate dedup case.
-//
-// Dedup is per-panel (two independent state pairs) so the main panel
-// and pose-history panel can't mask each other's re-entry.
-//
-// Namespace-anonymous globals are fine here because the module
-// Initialize / Shutdown own their full lifecycle. No GC tracking,
-// no serialization.
-// ---------------------------------------------------------------------
-namespace
-{
-	FDelegateHandle GMainPanelGameHandle;
-	FDelegateHandle GMainPanelEditorHandle;
-	FDelegateHandle GPoseHistoryGameHandle;
-	FDelegateHandle GPoseHistoryEditorHandle;
-
-	uint64            GLastMainPanelFrame      = 0;
-	const FCanvas*    GLastMainPanelCanvas     = nullptr;
-	uint64            GLastPoseHistoryFrame    = 0;
-	const FCanvas*    GLastPoseHistoryCanvas   = nullptr;
-
-	/** Per-viewport canvas identity key. `UCanvas` is a reused singleton
-	 *  (see big comment above) but `UCanvas::Canvas` is the underlying
-	 *  `FCanvas*` for THIS draw call's viewport, which is what we actually
-	 *  want to dedup on. */
-	static const FCanvas* GetDedupCanvasKey(const UCanvas* Canvas)
-	{
-		return Canvas ? Canvas->Canvas : nullptr;
-	}
-
-	/** Dedup wrapper for the main context-stack panel. See the big comment
-	 *  above for why the dedup key is (frame, FCanvas*) and not just frame. */
-	void DrawPanel_Dedup(UCanvas* Canvas, APlayerController* PC)
-	{
-		const uint64 Frame = GFrameCounter;
-		const FCanvas* CanvasKey = GetDedupCanvasKey(Canvas);
-		if (Frame == GLastMainPanelFrame && CanvasKey == GLastMainPanelCanvas) { return; }
-		GLastMainPanelFrame  = Frame;
-		GLastMainPanelCanvas = CanvasKey;
-		DrawPanel(Canvas, PC);
-	}
-
-	/** Dedup wrapper for the right-side pose-history panel. */
-	void DrawPoseHistoryPanel_Dedup(UCanvas* Canvas, APlayerController* PC)
-	{
-		const uint64 Frame = GFrameCounter;
-		const FCanvas* CanvasKey = GetDedupCanvasKey(Canvas);
-		if (Frame == GLastPoseHistoryFrame && CanvasKey == GLastPoseHistoryCanvas) { return; }
-		GLastPoseHistoryFrame  = Frame;
-		GLastPoseHistoryCanvas = CanvasKey;
-		DrawPoseHistoryPanel(Canvas, PC);
-	}
-}
-
-// ---------------------------------------------------------------------
-// Public lifecycle.
-// Called from the runtime module's StartupModule / ShutdownModule.
-// ---------------------------------------------------------------------
 void FComposableCameraDebugPanel::Initialize()
 {
-	// Main context-stack + modifier + logs panel. Dual-channel.
-	if (!GMainPanelGameHandle.IsValid())
+	if (!GOverlaySyncTickerHandle.IsValid())
 	{
-		GMainPanelGameHandle = UDebugDrawService::Register(
-			TEXT("Game"),
-			FDebugDrawDelegate::CreateStatic(&DrawPanel_Dedup));
-	}
-	if (!GMainPanelEditorHandle.IsValid())
-	{
-		GMainPanelEditorHandle = UDebugDrawService::Register(
-			TEXT("Editor"),
-			FDebugDrawDelegate::CreateStatic(&DrawPanel_Dedup));
-	}
-
-	// Pose History panel. Also dual-channel. Registered separately so
-	// `CCS.Debug.Panel` and `CCS.Debug.Panel.PoseHistory` CVars toggle
-	// independently: either panel can be on without the other.
-	if (!GPoseHistoryGameHandle.IsValid())
-	{
-		GPoseHistoryGameHandle = UDebugDrawService::Register(
-			TEXT("Game"),
-			FDebugDrawDelegate::CreateStatic(&DrawPoseHistoryPanel_Dedup));
-	}
-	if (!GPoseHistoryEditorHandle.IsValid())
-	{
-		GPoseHistoryEditorHandle = UDebugDrawService::Register(
-			TEXT("Editor"),
-			FDebugDrawDelegate::CreateStatic(&DrawPoseHistoryPanel_Dedup));
+		GOverlaySyncTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateStatic(&TickSyncDebugOverlays));
 	}
 }
 
 void FComposableCameraDebugPanel::Shutdown()
 {
-	if (GMainPanelGameHandle.IsValid())
+	if (GOverlaySyncTickerHandle.IsValid())
 	{
-		UDebugDrawService::Unregister(GMainPanelGameHandle);
-		GMainPanelGameHandle.Reset();
+		FTSTicker::GetCoreTicker().RemoveTicker(GOverlaySyncTickerHandle);
+		GOverlaySyncTickerHandle.Reset();
 	}
-	if (GMainPanelEditorHandle.IsValid())
-	{
-		UDebugDrawService::Unregister(GMainPanelEditorHandle);
-		GMainPanelEditorHandle.Reset();
-	}
-	if (GPoseHistoryGameHandle.IsValid())
-	{
-		UDebugDrawService::Unregister(GPoseHistoryGameHandle);
-		GPoseHistoryGameHandle.Reset();
-	}
-	if (GPoseHistoryEditorHandle.IsValid())
-	{
-		UDebugDrawService::Unregister(GPoseHistoryEditorHandle);
-		GPoseHistoryEditorHandle.Reset();
-	}
+	UnmountAllOverlays();
 }
 
 #else // UE_BUILD_SHIPPING

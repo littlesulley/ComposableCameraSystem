@@ -136,6 +136,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraCameraNodeBase
 	: public UObject
 {
 	GENERATED_BODY()
+	friend class FLegacyUObjectCameraNodeEvaluator;
 
 public:
 	// --- Editor Metadata -------------------------------------------------
@@ -155,6 +156,23 @@ public:
 
 	virtual void PostInitProperties() override;
 	virtual UWorld* GetWorld() const override;
+
+	// --- Node-Level Evaluator Construction -------------------------------
+
+	/** True when this node instance is a Blueprint subclass overriding lifecycle hooks and therefore requires FLegacyUObjectCameraNodeEvaluator. */
+	bool UsesBlueprintNodeEvaluator() const
+	{
+		return bHasBlueprintInitOverride || bHasBlueprintFirstTickOverride || bHasBlueprintTickOverride || !GetClass()->HasAnyClassFlags(CLASS_Native);
+	}
+
+	/** Overridden to true on native C++ node classes migrated to FComposableCameraNodeEvaluator. */
+	virtual bool HasNativeNodeEvaluator() const { return false; }
+
+	/** Byte size and alignment required to construct this node's FComposableCameraNodeEvaluator in Arena storage. */
+	virtual FComposableCameraNodeEvaluatorSizeInfo GetNodeEvaluatorSizeInfo() const;
+
+	/** Construct this node's runtime evaluator inside Builder.Storage (zero UObject duplication for native C++ nodes). */
+	virtual FComposableCameraNodeEvaluator* BuildNodeEvaluator(FComposableCameraNodeEvaluatorBuilder& Builder) const;
 
 	void Initialize(UComposableCameraInstance* InOwningCamera, AComposableCameraPlayerCameraManager* InPlayerCameraManager);
 	void InitializeForEvaluator(
@@ -325,8 +343,12 @@ public:
 	/** Returns true when a PCM modifier already owns this field for this camera instance. */
 	bool HasModifierOverrideFieldOffset(int32 FieldOffset) const;
 
-	/** Clear one-shot modifier ownership records when resetting node properties back to template defaults. */
-	void ClearModifierOverrideFieldOffsets() { ModifierOverrideFieldOffsets.Reset(); }
+	/** Clear one-shot and in-place modifier ownership records when resetting node properties back to template defaults. */
+	void ClearModifierOverrideFieldOffsets()
+	{
+		ModifierOverrideFieldOffsets.Reset();
+		InPlaceModifierPinOverrides.Reset();
+	}
 
 	/**
 	 * Register a modifier override with both property and pin identity.
@@ -397,9 +419,19 @@ private:
 
 	/** Cached once at construction/init so native C++ nodes call _Implementation
 	 *  directly via vtable instead of UHT's per-frame FindFunctionChecked + ProcessEvent. */
+	bool bHasBlueprintInitOverride = false;
 	bool bHasBlueprintFirstTickOverride = false;
 	bool bHasBlueprintTickOverride = false;
 	void CacheBlueprintDispatchFlags();
+
+	/** Lazy standalone evaluator allocated ONLY when unit-test / legacy C++ code calls TickNode() directly on a standalone UObject outside FComposableCameraEvaluator. Null on all TypeAsset templates. */
+	TUniquePtr<FComposableCameraNodeEvaluatorStorage> StandaloneEvaluatorStorage;
+	FComposableCameraNodeEvaluator* StandaloneNodeEvaluator = nullptr;
+
+protected:
+	FComposableCameraNodeEvaluator* EnsureStandaloneNodeEvaluator();
+
+private:
 
 	/**
 	 * Field offsets protected from per-frame pin auto-resolution by the active
@@ -434,6 +466,7 @@ private:
 #endif
 
 	/** Auto-iterate all Instanced UPROPERTY fields and declare their child pins. */
+	void AutoDeclareBlueprintPropertyPins(TArray<FComposableCameraNodePinDeclaration>& OutPins) const;
 	void AutoDeclareSubobjectPins(TArray<FComposableCameraNodePinDeclaration>& OutPins) const;
 	void DeclareSubobjectPins(
 		FName SubobjectPropertyName,
@@ -1086,3 +1119,31 @@ void UComposableCameraCameraNodeBase::SetInternalVariable(FName VariableName, co
 		RuntimeDataBlock->WriteInternalVariable<T>(VariableName, Value);
 	}
 }
+
+/**
+ * Place inside a native UComposableCameraCameraNodeBase / UComposableCameraComputeNodeBase
+ * subclass declaration (public section) and pair with COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR
+ * in its .cpp file so the concrete F*NodeEvaluator class can remain private to the translation unit.
+ */
+#define COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR() \
+	virtual bool HasNativeNodeEvaluator() const override; \
+	virtual FComposableCameraNodeEvaluatorSizeInfo GetNodeEvaluatorSizeInfo() const override; \
+	virtual FComposableCameraNodeEvaluator* BuildNodeEvaluator(FComposableCameraNodeEvaluatorBuilder& Builder) const override;
+
+#define COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(NodeClass, EvaluatorClass) \
+	bool NodeClass::HasNativeNodeEvaluator() const \
+	{ \
+		return !UsesBlueprintNodeEvaluator() && GetClass() == NodeClass::StaticClass(); \
+	} \
+	FComposableCameraNodeEvaluatorSizeInfo NodeClass::GetNodeEvaluatorSizeInfo() const \
+	{ \
+		return (UsesBlueprintNodeEvaluator() || GetClass() != NodeClass::StaticClass()) \
+			? Super::GetNodeEvaluatorSizeInfo() \
+			: FComposableCameraNodeEvaluatorSizeInfo::For<EvaluatorClass>(); \
+	} \
+	FComposableCameraNodeEvaluator* NodeClass::BuildNodeEvaluator(FComposableCameraNodeEvaluatorBuilder& Builder) const \
+	{ \
+		return (UsesBlueprintNodeEvaluator() || GetClass() != NodeClass::StaticClass()) \
+			? Super::BuildNodeEvaluator(Builder) \
+			: Builder.Build<EvaluatorClass>(this); \
+	}

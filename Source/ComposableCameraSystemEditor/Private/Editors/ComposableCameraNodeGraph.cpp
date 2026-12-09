@@ -234,11 +234,16 @@ bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
 		if (GraphNode->bIsComputeNode)
 		{
 			int32 Idx = INDEX_NONE;
-			if (const int32* Found = GraphNode->TemplateGuid.IsValid() ? ComputeGuidToIndex.Find(GraphNode->TemplateGuid) : nullptr)
+			if (GraphNode->TemplateGuid.IsValid())
 			{
-				Idx = *Found;
+				if (const int32* Found = ComputeGuidToIndex.Find(GraphNode->TemplateGuid);
+					Found && !HydratedComputeIndices.Contains(*Found))
+				{
+					Idx = *Found;
+				}
 			}
-			else if (OwningTypeAsset->ComputeNodeTemplates.IsValidIndex(GraphNode->NodeIndex) && !HydratedComputeIndices.Contains(GraphNode->NodeIndex))
+			else if (OwningTypeAsset->ComputeNodeTemplates.IsValidIndex(GraphNode->NodeIndex)
+				&& !HydratedComputeIndices.Contains(GraphNode->NodeIndex))
 			{
 				Idx = GraphNode->NodeIndex;
 			}
@@ -261,11 +266,16 @@ bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
 		else
 		{
 			int32 Idx = INDEX_NONE;
-			if (const int32* Found = GraphNode->TemplateGuid.IsValid() ? CameraGuidToIndex.Find(GraphNode->TemplateGuid) : nullptr)
+			if (GraphNode->TemplateGuid.IsValid())
 			{
-				Idx = *Found;
+				if (const int32* Found = CameraGuidToIndex.Find(GraphNode->TemplateGuid);
+					Found && !HydratedCameraIndices.Contains(*Found))
+				{
+					Idx = *Found;
+				}
 			}
-			else if (OwningTypeAsset->NodeTemplates.IsValidIndex(GraphNode->NodeIndex) && !HydratedCameraIndices.Contains(GraphNode->NodeIndex))
+			else if (OwningTypeAsset->NodeTemplates.IsValidIndex(GraphNode->NodeIndex)
+				&& !HydratedCameraIndices.Contains(GraphNode->NodeIndex))
 			{
 				Idx = GraphNode->NodeIndex;
 			}

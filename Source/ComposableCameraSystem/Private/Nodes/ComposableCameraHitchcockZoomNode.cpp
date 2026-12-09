@@ -92,6 +92,7 @@ void UComposableCameraHitchcockZoomNode::OnTickNode_Implementation(
 	const FVector UpstreamPos = OutCameraPose.Position;
 
 	// --- First-tick capture ----------------------------------------------
+	bool bJustCapturedThisTick = false;
 	if (!bHasCapturedInitialState)
 	{
 		const double Dist = FVector::Distance(UpstreamPos, TargetPoint);
@@ -110,12 +111,6 @@ void UComposableCameraHitchcockZoomNode::OnTickNode_Implementation(
 
 		InitialDistance = Dist;
 
-		// Resolve the baseline FOV from either the explicit override (when
-		// the camera type asset has no upstream FOV-writing node and the
-		// author wants to specify the effect's starting FOV directly) or
-		// from the upstream pose. Sentinel <= 0 means "use upstream",
-		// same convention as LensNode's FocusDistance and the pose's
-		// FieldOfView / FocalLength fields.
 		const double BaselineFOV = (InitialFOVOverride > 0.f)
 			? static_cast<double>(InitialFOVOverride)
 			: OutCameraPose.GetEffectiveFieldOfView();
@@ -124,16 +119,16 @@ void UComposableCameraHitchcockZoomNode::OnTickNode_Implementation(
 		const double HalfFOVRad = FMath::DegreesToRadians(InitialFOVDegrees * 0.5);
 		LockConstant = InitialDistance * FMath::Tan(HalfFOVRad);
 		bHasCapturedInitialState = true;
-
-		// Fall through: first-tick output is InitialFOV / InitialDistance
-		// exactly, because at NormalizedTime = 0 the additive curves
-		// evaluate to 0 delta. No seam at t=0.
+		bJustCapturedThisTick = true;
 	}
 
-	// --- NormalizedTime (Once-only, clamps at 1) -------------------------
-	ElapsedTime += DeltaTime;
+	// --- NormalizedTime (Once-only, clamps at [0, 1]) --------------------
+	if (!bJustCapturedThisTick)
+	{
+		ElapsedTime = FMath::Max(0.f, ElapsedTime + (FMath::IsFinite(DeltaTime) ? DeltaTime : 0.f));
+	}
 	const double NormalizedTime = Duration > UE_KINDA_SMALL_NUMBER
-		? FMath::Min<double>(ElapsedTime / Duration, 1.0)
+		? FMath::Clamp<double>(ElapsedTime / Duration, 0.0, 1.0)
 		: 1.0;
 
 	// --- Solve FOV + Distance from the chosen driver ---------------------
@@ -178,17 +173,14 @@ void UComposableCameraHitchcockZoomNode::OnTickNode_Implementation(
 	// --- User-facing distance clamp (safety rail for pathological curves) ---
 	if (bClampCameraDistance)
 	{
-		const double Clamped = FMath::Clamp(
-			Distance,
-			static_cast<double>(CameraDistanceClamp.Min),
-			static_cast<double>(CameraDistanceClamp.Max));
+		const double RawLo = FMath::IsFinite(CameraDistanceClamp.Min) ? static_cast<double>(CameraDistanceClamp.Min) : MinSafeDistance;
+		const double RawHi = FMath::IsFinite(CameraDistanceClamp.Max) ? static_cast<double>(CameraDistanceClamp.Max) : RawLo;
+		const double SafeLo = FMath::Max<double>(MinSafeDistance, FMath::Min(RawLo, RawHi));
+		const double SafeHi = FMath::Max<double>(SafeLo, FMath::Max(RawLo, RawHi));
+		const double Clamped = FMath::Clamp(Distance, SafeLo, SafeHi);
 
 		if (!FMath::IsNearlyEqual(Clamped, Distance))
 		{
-			// When the clamp bites, re-derive FOV from the new distance
-			// so the lock invariant still holds for the post-clamp pose.
-			// Without this re-derivation the subject size would drift
-			// when the clamp is engaged.
 			Distance = Clamped;
 			const double HalfFOVRad = FMath::Atan(LockConstant / Distance);
 			FOVDegrees = FMath::Clamp(
@@ -516,3 +508,298 @@ void UComposableCameraHitchcockZoomNode::DrawNodeDebug(FComposableCameraDebugDra
 	}
 }
 #endif
+
+namespace
+{
+	class FHitchcockZoomNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraHitchcockZoomNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> PivotActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> PivotActorIn;
+		TComposableCameraNodeInput<bool> bUseBoneForDetectionIn;
+		TComposableCameraNodeInput<FName> BoneNameIn;
+		TComposableCameraNodeInput<float> PivotZOffsetIn;
+		TComposableCameraNodeInput<float> InitialFOVOverrideIn;
+		TComposableCameraNodeEnumInput<EComposableCameraHitchcockZoomDriver> DriverIn;
+		TComposableCameraNodeObjectInput<UCurveFloat> FOVDeltaCurveIn;
+		TComposableCameraNodeObjectInput<UCurveFloat> DistanceDeltaCurveIn;
+		TComposableCameraNodeInput<float> DurationIn;
+		TComposableCameraNodeInput<bool> bEnableIn;
+		TComposableCameraNodeInput<bool> bClampCameraDistanceIn;
+		TComposableCameraNodeStructInput<FFloatInterval> CameraDistanceClampIn;
+
+		float ElapsedTime = 0.f;
+		double InitialDistance = 0.0;
+		double InitialFOVDegrees = 0.0;
+		double LockConstant = 0.0;
+		bool bHasCapturedInitialState = false;
+		bool bHasWarnedMissingPivot = false;
+		bool bHasWarnedNearTarget = false;
+
+		TWeakObjectPtr<USkeletalMeshComponent> CachedSkeletalMesh;
+		TWeakObjectPtr<AActor> CachedPivotActor;
+		FName CachedBoneName = NAME_None;
+
+#if !UE_BUILD_SHIPPING
+		FVector DebugTargetPoint = FVector::ZeroVector;
+		FVector DebugCameraPosition = FVector::ZeroVector;
+		FRotator DebugCameraRotation = FRotator::ZeroRotator;
+		double DebugCurrentFOV = 0.0;
+		bool bDebugDrivenThisTick = false;
+#endif
+
+		bool ResolveTarget(const FComposableCameraRuntimeDataBlock* DB, FVector& OutTargetPoint)
+		{
+			AActor* EffectivePivotActor = ComposableCameraSystem::ResolveActorInput(
+				PivotActorSourceIn.Get(DB),
+				PivotActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+			if (!IsValid(EffectivePivotActor))
+			{
+				return false;
+			}
+
+			const bool bUseBone = bUseBoneForDetectionIn.Get(DB);
+			const FName Bone = BoneNameIn.Get(DB);
+			if (bUseBone && !Bone.IsNone())
+			{
+				if (CachedPivotActor.Get() != EffectivePivotActor
+					|| CachedBoneName != Bone
+					|| !CachedSkeletalMesh.IsValid())
+				{
+					CachedPivotActor = EffectivePivotActor;
+					CachedBoneName = Bone;
+					CachedSkeletalMesh.Reset();
+
+					TArray<USkeletalMeshComponent*, TInlineAllocator<4>> SkelComps;
+					EffectivePivotActor->GetComponents<USkeletalMeshComponent>(SkelComps);
+					for (USkeletalMeshComponent* Skel : SkelComps)
+					{
+						if (IsValid(Skel) && Skel->DoesSocketExist(Bone))
+						{
+							CachedSkeletalMesh = Skel;
+							break;
+						}
+					}
+				}
+
+				if (USkeletalMeshComponent* Skel = CachedSkeletalMesh.Get(); IsValid(Skel) && Skel->DoesSocketExist(Bone))
+				{
+					OutTargetPoint = Skel->GetSocketLocation(Bone);
+					return true;
+				}
+			}
+
+			OutTargetPoint = EffectivePivotActor->GetActorLocation() + FVector(0.f, 0.f, PivotZOffsetIn.Get(DB));
+			return true;
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("PivotActorSource"), PivotActorSourceIn, T->PivotActorSource);
+			Binder.BindActorInput(TEXT("PivotActor"), PivotActorIn, T->PivotActor.Get());
+			Binder.BindInput(TEXT("bUseBoneForDetection"), bUseBoneForDetectionIn, T->bUseBoneForDetection);
+			Binder.BindInput(TEXT("BoneName"), BoneNameIn, T->BoneName);
+			Binder.BindInput(TEXT("PivotZOffset"), PivotZOffsetIn, T->PivotZOffset);
+			Binder.BindInput(TEXT("InitialFOVOverride"), InitialFOVOverrideIn, T->InitialFOVOverride);
+			Binder.BindEnumInput(TEXT("Driver"), DriverIn, T->Driver);
+			Binder.BindObjectInput(TEXT("FOVDeltaCurve"), FOVDeltaCurveIn, T->FOVDeltaCurve.Get());
+			Binder.BindObjectInput(TEXT("DistanceDeltaCurve"), DistanceDeltaCurveIn, T->DistanceDeltaCurve.Get());
+			Binder.BindInput(TEXT("Duration"), DurationIn, T->Duration);
+			Binder.BindInput(TEXT("bEnable"), bEnableIn, T->bEnable);
+			Binder.BindInput(TEXT("bClampCameraDistance"), bClampCameraDistanceIn, T->bClampCameraDistance);
+			Binder.BindStructInput(TEXT("CameraDistanceClamp"), CameraDistanceClampIn, &T->CameraDistanceClamp);
+		}
+
+		virtual void OnInitialize() override
+		{
+			ElapsedTime = 0.f;
+			InitialDistance = 0.0;
+			InitialFOVDegrees = 0.0;
+			LockConstant = 0.0;
+			bHasCapturedInitialState = false;
+			bHasWarnedMissingPivot = false;
+			bHasWarnedNearTarget = false;
+			CachedSkeletalMesh.Reset();
+			CachedPivotActor.Reset();
+			CachedBoneName = NAME_None;
+#if !UE_BUILD_SHIPPING
+			bDebugDrivenThisTick = false;
+#endif
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+#if !UE_BUILD_SHIPPING
+			bDebugDrivenThisTick = false;
+			DebugCameraPosition = OutCameraPose.Position;
+			DebugCameraRotation = OutCameraPose.Rotation;
+#endif
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			if (!bEnableIn.Get(DB))
+			{
+				return;
+			}
+
+			FVector TargetPoint;
+			if (!ResolveTarget(DB, TargetPoint))
+			{
+				if (!bHasWarnedMissingPivot)
+				{
+					bHasWarnedMissingPivot = true;
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("HitchcockZoomNode: resolved PivotActor is null on '%s'; pass-through this tick."),
+						*GetNameSafe(GetNodeTemplate()));
+				}
+				return;
+			}
+			bHasWarnedMissingPivot = false;
+
+			const FVector UpstreamPos = OutCameraPose.Position;
+			bool bJustCapturedThisTick = false;
+			if (!bHasCapturedInitialState)
+			{
+				const double Dist = FVector::Distance(UpstreamPos, TargetPoint);
+				if (Dist < MinSafeDistance)
+				{
+					if (!bHasWarnedNearTarget)
+					{
+						bHasWarnedNearTarget = true;
+						UE_LOG(LogComposableCameraSystem, Warning,
+							TEXT("HitchcockZoomNode: camera is within %.2f units of the target on first tick; waiting for upstream to settle."),
+							MinSafeDistance);
+					}
+					return;
+				}
+				bHasWarnedNearTarget = false;
+
+				InitialDistance = Dist;
+				const float OverrideFOV = InitialFOVOverrideIn.Get(DB);
+				const double BaselineFOV = (OverrideFOV > 0.f)
+					? static_cast<double>(OverrideFOV)
+					: OutCameraPose.GetEffectiveFieldOfView();
+				InitialFOVDegrees = FMath::Clamp<double>(BaselineFOV, MinSafeFOVDegrees, MaxSafeFOVDegrees);
+				LockConstant = InitialDistance * FMath::Tan(FMath::DegreesToRadians(InitialFOVDegrees * 0.5));
+				bHasCapturedInitialState = true;
+				bJustCapturedThisTick = true;
+			}
+
+			if (!bJustCapturedThisTick)
+			{
+				ElapsedTime = FMath::Max(0.f, ElapsedTime + (FMath::IsFinite(DeltaTime) ? DeltaTime : 0.f));
+			}
+			const float DurationVal = DurationIn.Get(DB);
+			const double NormalizedTime = DurationVal > UE_KINDA_SMALL_NUMBER
+				? FMath::Clamp<double>(ElapsedTime / DurationVal, 0.0, 1.0)
+				: 1.0;
+
+			double FOVDegrees = InitialFOVDegrees;
+			double Distance = InitialDistance;
+
+			switch (DriverIn.Get(DB))
+			{
+			case EComposableCameraHitchcockZoomDriver::FromFOVDelta:
+			{
+				UCurveFloat* FOVCurve = FOVDeltaCurveIn.Get(DB);
+				const double FOVDelta = IsValid(FOVCurve)
+					? static_cast<double>(FOVCurve->GetFloatValue(static_cast<float>(NormalizedTime)))
+					: 0.0;
+				FOVDegrees = FMath::Clamp(InitialFOVDegrees + FOVDelta, MinSafeFOVDegrees, MaxSafeFOVDegrees);
+				const double TanHalf = FMath::Tan(FMath::DegreesToRadians(FOVDegrees * 0.5));
+				Distance = LockConstant / FMath::Max<double>(TanHalf, UE_KINDA_SMALL_NUMBER);
+				break;
+			}
+			case EComposableCameraHitchcockZoomDriver::FromDistanceDelta:
+			{
+				UCurveFloat* DistCurve = DistanceDeltaCurveIn.Get(DB);
+				const double DistDelta = IsValid(DistCurve)
+					? static_cast<double>(DistCurve->GetFloatValue(static_cast<float>(NormalizedTime)))
+					: 0.0;
+				Distance = FMath::Max(InitialDistance + DistDelta, MinSafeDistance);
+				const double HalfFOVRad = FMath::Atan(LockConstant / Distance);
+				FOVDegrees = FMath::Clamp(FMath::RadiansToDegrees(HalfFOVRad * 2.0), MinSafeFOVDegrees, MaxSafeFOVDegrees);
+				break;
+			}
+			}
+
+			if (bClampCameraDistanceIn.Get(DB))
+			{
+				FFloatInterval ScratchClamp;
+				const FFloatInterval& ClampRange = CameraDistanceClampIn.GetRef(DB, ScratchClamp);
+				const double RawLo = FMath::IsFinite(ClampRange.Min) ? static_cast<double>(ClampRange.Min) : MinSafeDistance;
+				const double RawHi = FMath::IsFinite(ClampRange.Max) ? static_cast<double>(ClampRange.Max) : RawLo;
+				const double SafeLo = FMath::Max<double>(MinSafeDistance, FMath::Min(RawLo, RawHi));
+				const double SafeHi = FMath::Max<double>(SafeLo, FMath::Max(RawLo, RawHi));
+				const double Clamped = FMath::Clamp(Distance, SafeLo, SafeHi);
+
+				if (!FMath::IsNearlyEqual(Clamped, Distance))
+				{
+					Distance = Clamped;
+					const double HalfFOVRad = FMath::Atan(LockConstant / Distance);
+					FOVDegrees = FMath::Clamp(FMath::RadiansToDegrees(HalfFOVRad * 2.0), MinSafeFOVDegrees, MaxSafeFOVDegrees);
+				}
+			}
+
+			FVector Direction = (UpstreamPos - TargetPoint).GetSafeNormal();
+			if (Direction.IsNearlyZero())
+			{
+				Direction = OutCameraPose.Rotation.Vector();
+				if (Direction.IsNearlyZero())
+				{
+					Direction = FVector::ForwardVector;
+				}
+			}
+
+			OutCameraPose.Position = TargetPoint + Direction * Distance;
+			OutCameraPose.FieldOfView = static_cast<float>(FOVDegrees);
+			OutCameraPose.FocalLength = -1.f;
+
+#if !UE_BUILD_SHIPPING
+			DebugTargetPoint = TargetPoint;
+			DebugCameraPosition = OutCameraPose.Position;
+			DebugCameraRotation = OutCameraPose.Rotation;
+			DebugCurrentFOV = FOVDegrees;
+			bDebugDrivenThisTick = true;
+#endif
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (CVarShowHitchcockZoomGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+			if (!bDebugDrivenThisTick)
+			{
+				return;
+			}
+
+			const FColor HitchcockColor = FComposableCameraViewportDebugColors::HitchcockZoom();
+			Draw.DrawSphere(DebugTargetPoint, /*Radius=*/8.f, HitchcockColor,
+				/*Alpha=*/160, /*DepthPriority=*/0, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Hitchcock Target"));
+			Draw.DrawSphere(DebugCameraPosition, /*Radius=*/8.f, HitchcockColor,
+				/*Alpha=*/120, /*DepthPriority=*/0, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Hitchcock Camera"));
+
+			if (bViewerIsOutsideCamera)
+			{
+				Draw.DrawLine(DebugTargetPoint, DebugCameraPosition, HitchcockColor, /*Thickness=*/1.0f, /*DepthPriority=*/0);
+				constexpr float FrustumScale = 50.f;
+				FComposableCameraTracePose Pose;
+				Pose.Location = DebugCameraPosition;
+				Pose.Rotation = DebugCameraRotation;
+				Pose.FieldOfView = static_cast<float>(DebugCurrentFOV);
+				Draw.DrawCameraFrustum(Pose, HitchcockColor, /*DepthPriority=*/0, FrustumScale);
+			}
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraHitchcockZoomNode, FHitchcockZoomNodeEvaluator)

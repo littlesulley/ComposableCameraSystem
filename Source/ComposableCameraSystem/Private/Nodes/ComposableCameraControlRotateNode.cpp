@@ -179,6 +179,18 @@ void UComposableCameraControlRotateNode::GetPinDeclarations_Implementation(TArra
 
 	{
 		FComposableCameraNodePinDeclaration PinDecl;
+		PinDecl.PinName = TEXT("RotateAction");
+		PinDecl.DisplayName = NSLOCTEXT("UComposableCameraControlRotateNode", "RotateAction", "Rotate Action");
+		PinDecl.Direction = EComposableCameraPinDirection::Input;
+		PinDecl.PinType = EComposableCameraPinType::Object;
+		PinDecl.bRequired = false;
+		PinDecl.bDefaultAsPin = false;
+		PinDecl.Tooltip = NSLOCTEXT("UComposableCameraControlRotateNode", "RotateActionTip", "Enhanced Input Action controlling 2D camera rotation.");
+		OutPins.Add(PinDecl);
+	}
+
+	{
+		FComposableCameraNodePinDeclaration PinDecl;
 		PinDecl.PinName = TEXT("HorizontalSpeed");
 		PinDecl.DisplayName = NSLOCTEXT("UComposableCameraControlRotateNode", "HorizontalSpeed", "Horizontal Speed");
 		PinDecl.Direction = EComposableCameraPinDirection::Input;
@@ -341,3 +353,189 @@ void UComposableCameraControlRotateNode::ApplyAcceleration(float DeltaTime, cons
 	double Increment = ComposableCameraSystem::SimpleExpDamp(DeltaTime, static_cast<float>(DampTime), ThisFrameRotationInput - LastFrameRotationInput);
 	ThisFrameRotationInput = LastFrameRotationInput + Increment;
 }
+
+namespace
+{
+	class FControlRotateNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraControlRotateNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> RotationInputActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> RotationInputActorIn;
+		TComposableCameraNodeObjectInput<UInputAction> RotateActionIn;
+		TComposableCameraNodeInput<float> HorizontalSpeedIn;
+		TComposableCameraNodeInput<float> VerticalSpeedIn;
+		TComposableCameraNodeInput<FVector2D> HorizontalDampingIn;
+		TComposableCameraNodeInput<FVector2D> VerticalDampingIn;
+		TComposableCameraNodeInput<bool> bInvertPitchIn;
+		TComposableCameraNodeInput<bool> bScaleByDeltaTimeIn;
+		TComposableCameraNodeInput<float> InputDeadZoneIn;
+		TComposableCameraNodeInput<float> ResponseExponentIn;
+		TComposableCameraNodeInput<float> TurnAroundDampingMultiplierIn;
+		TComposableCameraNodeInput<float> AimAssistSlowdownIn;
+		TComposableCameraNodeOutput<FVector2D> CameraRotationInputOut;
+
+		TWeakObjectPtr<UEnhancedInputComponent> CachedInputComponent;
+		TWeakObjectPtr<AActor> LastBoundInputActor;
+		TWeakObjectPtr<UInputAction> LastBoundAction;
+		FVector2D LastFrameCameraRotationInput = FVector2D::ZeroVector;
+
+		void EnsureInputBinding(AActor* EffectiveActor, UInputAction* ActiveAction)
+		{
+			const bool bActorChanged = LastBoundInputActor.Get() != EffectiveActor;
+			const bool bActionChanged = LastBoundAction.Get() != ActiveAction;
+			const bool bComponentDead = !CachedInputComponent.IsValid();
+			if (!bActorChanged && !bActionChanged && !bComponentDead)
+			{
+				return;
+			}
+
+			CachedInputComponent.Reset();
+			LastBoundInputActor = EffectiveActor;
+			LastBoundAction = ActiveAction;
+
+			if (!IsValid(EffectiveActor) || !IsValid(ActiveAction))
+			{
+				return;
+			}
+
+			UEnhancedInputComponent* EIC = Cast<UEnhancedInputComponent>(EffectiveActor->InputComponent);
+			if (!EIC)
+			{
+				UE_LOG(LogComposableCameraSystem, Warning,
+					TEXT("ControlRotate: actor '%s' has no UEnhancedInputComponent."),
+					*EffectiveActor->GetName());
+				return;
+			}
+
+			CachedInputComponent = EIC;
+			EIC->BindActionValue(ActiveAction);
+		}
+
+		static void ApplyAxisAcceleration(
+			float DeltaTime,
+			const FVector2D& Damping,
+			float TurnAroundMult,
+			double& InOutThisFrame,
+			double LastFrame)
+		{
+			double DampTime = FMath::Abs(InOutThisFrame) > FMath::Abs(LastFrame) ? Damping.X : Damping.Y;
+			if (InOutThisFrame * LastFrame < -UE_DOUBLE_SMALL_NUMBER)
+			{
+				const double SafeTurnMult = FMath::Clamp(
+					static_cast<double>(FMath::IsFinite(TurnAroundMult) ? TurnAroundMult : 1.f),
+					0.05,
+					1.0);
+				DampTime *= SafeTurnMult;
+			}
+			const double Increment = ComposableCameraSystem::SimpleExpDamp(
+				DeltaTime, static_cast<float>(DampTime), InOutThisFrame - LastFrame);
+			InOutThisFrame = LastFrame + Increment;
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("RotationInputActorSource"), RotationInputActorSourceIn, T->RotationInputActorSource);
+			Binder.BindActorInput(TEXT("RotationInputActor"), RotationInputActorIn, T->RotationInputActor.Get());
+			Binder.BindObjectInput(TEXT("RotateAction"), RotateActionIn, T->RotateAction.Get());
+			Binder.BindInput(TEXT("HorizontalSpeed"), HorizontalSpeedIn, T->HorizontalSpeed);
+			Binder.BindInput(TEXT("VerticalSpeed"), VerticalSpeedIn, T->VerticalSpeed);
+			Binder.BindInput(TEXT("HorizontalDamping"), HorizontalDampingIn, T->HorizontalDamping);
+			Binder.BindInput(TEXT("VerticalDamping"), VerticalDampingIn, T->VerticalDamping);
+			Binder.BindInput(TEXT("bInvertPitch"), bInvertPitchIn, T->bInvertPitch);
+			Binder.BindInput(TEXT("bScaleByDeltaTime"), bScaleByDeltaTimeIn, T->bScaleByDeltaTime);
+			Binder.BindInput(TEXT("InputDeadZone"), InputDeadZoneIn, T->InputDeadZone);
+			Binder.BindInput(TEXT("ResponseExponent"), ResponseExponentIn, T->ResponseExponent);
+			Binder.BindInput(TEXT("TurnAroundDampingMultiplier"), TurnAroundDampingMultiplierIn, T->TurnAroundDampingMultiplier);
+			Binder.BindInput(TEXT("AimAssistSlowdown"), AimAssistSlowdownIn, T->AimAssistSlowdown);
+			Binder.BindOutput(TEXT("CameraRotationInput"), CameraRotationInputOut);
+		}
+
+		virtual void OnInitialize() override
+		{
+			LastFrameCameraRotationInput = FVector2D::ZeroVector;
+			CachedInputComponent.Reset();
+			LastBoundInputActor.Reset();
+			LastBoundAction.Reset();
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			AActor* EffectiveActor = ComposableCameraSystem::ResolveActorInput(
+				RotationInputActorSourceIn.Get(DB),
+				RotationInputActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+			UInputAction* ActiveAction = RotateActionIn.Get(DB);
+			EnsureInputBinding(EffectiveActor, ActiveAction);
+
+			FVector2D RawInput = FVector2D::ZeroVector;
+			if (UEnhancedInputComponent* EIC = CachedInputComponent.Get(); EIC && IsValid(ActiveAction))
+			{
+				RawInput = EIC->GetBoundActionValue(ActiveAction).Get<FVector2D>();
+			}
+
+			OutCameraPose = CurrentCameraPose;
+			FVector2D RateInput = RawInput;
+
+			const float RawDeadZone = InputDeadZoneIn.Get(DB);
+			const double SafeDeadZone = FMath::Clamp(static_cast<double>(FMath::IsFinite(RawDeadZone) ? RawDeadZone : 0.f), 0.0, 0.95);
+			if (SafeDeadZone > 0.0)
+			{
+				const double Mag = RateInput.Length();
+				if (Mag <= SafeDeadZone)
+				{
+					RateInput = FVector2D::ZeroVector;
+				}
+				else
+				{
+					const double RescaledMag = (Mag - SafeDeadZone) / (1.0 - SafeDeadZone);
+					RateInput = (RateInput / Mag) * RescaledMag;
+				}
+			}
+
+			const float RawExp = ResponseExponentIn.Get(DB);
+			const double SafeExponent = FMath::Clamp(static_cast<double>(FMath::IsFinite(RawExp) ? RawExp : 1.f), 0.1, 5.0);
+			if (!FMath::IsNearlyEqual(SafeExponent, 1.0))
+			{
+				const double Mag = RateInput.Length();
+				if (Mag > UE_DOUBLE_SMALL_NUMBER)
+				{
+					RateInput = (RateInput / Mag) * FMath::Pow(Mag, SafeExponent);
+				}
+			}
+
+			if (bInvertPitchIn.Get(DB))
+			{
+				RateInput.Y = -RateInput.Y;
+			}
+
+			const float RawAimScale = AimAssistSlowdownIn.Get(DB);
+			const double SafeAimScale = FMath::Clamp(static_cast<double>(FMath::IsFinite(RawAimScale) ? RawAimScale : 1.f), 0.0, 2.0);
+			RateInput.X *= HorizontalSpeedIn.Get(DB) * SafeAimScale;
+			RateInput.Y *= VerticalSpeedIn.Get(DB) * SafeAimScale;
+
+			const float TurnMult = TurnAroundDampingMultiplierIn.Get(DB);
+			ApplyAxisAcceleration(DeltaTime, HorizontalDampingIn.Get(DB), TurnMult, RateInput.X, LastFrameCameraRotationInput.X);
+			ApplyAxisAcceleration(DeltaTime, VerticalDampingIn.Get(DB), TurnMult, RateInput.Y, LastFrameCameraRotationInput.Y);
+			LastFrameCameraRotationInput = RateInput;
+
+			const double FrameScale = bScaleByDeltaTimeIn.Get(DB) ? (static_cast<double>(FMath::Max(0.f, DeltaTime)) * 60.0) : 1.0;
+			const double DeltaYaw = RateInput.X * FrameScale;
+			const double DeltaPitch = RateInput.Y * FrameScale;
+
+			const double NewPitch = FMath::Clamp(
+				FRotator::NormalizeAxis(CurrentCameraPose.Rotation.Pitch) + DeltaPitch,
+				-89.9,
+				89.9);
+			const double NewYaw = FRotator::NormalizeAxis(CurrentCameraPose.Rotation.Yaw + DeltaYaw);
+			const double PreservedRoll = FRotator::NormalizeAxis(CurrentCameraPose.Rotation.Roll);
+			OutCameraPose.Rotation = FRotator(NewPitch, NewYaw, PreservedRoll);
+
+			CameraRotationInputOut.Write(DB, FVector2D(DeltaYaw, DeltaPitch));
+		}
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraControlRotateNode, FControlRotateNodeEvaluator)

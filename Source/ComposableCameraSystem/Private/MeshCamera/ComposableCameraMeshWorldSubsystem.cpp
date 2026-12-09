@@ -784,6 +784,21 @@ void UComposableCameraMeshWorldSubsystem::UpdatePlayerLayers(
 						break;
 					}
 				}
+				// If no higher-priority Mesh Layer sits above this one, still respect any active external
+				// non-base context (such as a Cutscene or pushed override) so entering a Mesh Layer mid-cutscene
+				// inserts underneath the Cutscene instead of hijacking the camera, then seamlessly takes over on pop.
+				if (InsertBelowContextName.IsNone())
+				{
+					TArray<FName, TInlineAllocator<8>> OwnedMeshContexts;
+					for (const FActiveLayerState& ActiveLayer : State.ActiveLayers)
+					{
+						if (!ActiveLayer.OwnedCameraContextName.IsNone())
+						{
+							OwnedMeshContexts.Add(ActiveLayer.OwnedCameraContextName);
+						}
+					}
+					InsertBelowContextName = Stack->FindLowestExternalContextAbove(OwnedMeshContexts);
+				}
 			}
 
 			EnterLayer(State, CameraManager, CurrentLayer, InsertActiveIndex, InsertBelowContextName);

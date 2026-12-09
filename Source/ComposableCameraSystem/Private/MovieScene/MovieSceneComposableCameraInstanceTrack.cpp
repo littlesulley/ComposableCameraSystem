@@ -8,6 +8,8 @@
 #include "MovieScene/MovieSceneComposableCameraInstanceParameterTrack.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
+#include "UObject/LinkerLoad.h"
+#include "UObject/UnrealType.h"
 
 bool UMovieSceneComposableCameraInstanceTrack::IsInMovieScene() const
 {
@@ -70,19 +72,52 @@ UMovieSceneComposableCameraInstanceTrack::UMovieSceneComposableCameraInstanceTra
 void UMovieSceneComposableCameraInstanceTrack::PostLoad()
 {
 	Super::PostLoad();
-	if (HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+#if WITH_EDITOR
+	if (HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) || !IsInGameThread())
 	{
 		return;
 	}
 	if (UMovieScene* Scene = GetTypedOuter<UMovieScene>())
 	{
-		Scene->ConditionalPostLoad();
 		RepairConsolidatedMigratedCameraCuts(*Scene);
 	}
+#endif
 }
 
 bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraCuts(UMovieScene& Scene)
 {
+#if !WITH_EDITOR
+	(void)Scene;
+	return false;
+#else
+	if (!IsInGameThread()
+		|| Scene.HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject)
+		|| Scene.IsReadOnly())
+	{
+		return false;
+	}
+
+	auto EnsurePreloadedAndPostLoaded = [](UObject* Obj) -> bool
+	{
+		if (!Obj)
+		{
+			return false;
+		}
+		if (Obj->HasAnyFlags(RF_NeedLoad))
+		{
+			if (FLinkerLoad* Linker = Obj->GetLinker())
+			{
+				Linker->Preload(Obj);
+			}
+		}
+		if (Obj->HasAnyFlags(RF_NeedLoad))
+		{
+			return false;
+		}
+		Obj->ConditionalPostLoad();
+		return true;
+	};
+
 	static TSet<const UMovieScene*> ActiveSceneRepairs;
 	if (ActiveSceneRepairs.Contains(&Scene))
 	{
@@ -94,12 +129,16 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 		ActiveSceneRepairs.Remove(&Scene);
 	};
 
-	auto* Cuts = Cast<UMovieSceneCameraCutTrack>(Scene.GetCameraCutTrack());
-	if (!Cuts)
+	if (!EnsurePreloadedAndPostLoaded(&Scene))
 	{
 		return false;
 	}
-	Cuts->ConditionalPostLoad();
+
+	auto* Cuts = Cast<UMovieSceneCameraCutTrack>(Scene.GetCameraCutTrack());
+	if (!Cuts || !EnsurePreloadedAndPostLoaded(Cuts))
+	{
+		return false;
+	}
 
 	const TArray<UMovieSceneSection*> CutSectionsSnapshot = Cuts->GetAllSections();
 	TSet<FMovieSceneObjectBindingID> ReferencedCutBindings;
@@ -109,24 +148,37 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 		{
 			continue;
 		}
-		BaseSec->ConditionalPostLoad();
+		if (!EnsurePreloadedAndPostLoaded(BaseSec))
+		{
+			return false;
+		}
 		if (const auto* CutSec = Cast<UMovieSceneCameraCutSection>(BaseSec); CutSec && CutSec->IsActive())
 		{
 			ReferencedCutBindings.Add(CutSec->GetCameraBindingID());
 		}
 	}
 
+	bool bPreloadFailed = false;
 	TArray<UMovieSceneComposableCameraInstanceTrack*> AllInstanceTracks;
-	auto CollectTrack = [&AllInstanceTracks](UMovieSceneTrack* Track)
+	auto CollectTrack = [&AllInstanceTracks, &EnsurePreloadedAndPostLoaded, &bPreloadFailed](UMovieSceneTrack* Track)
 	{
+		if (bPreloadFailed)
+		{
+			return;
+		}
 		if (auto* InstanceTrack = Cast<UMovieSceneComposableCameraInstanceTrack>(Track))
 		{
-			InstanceTrack->ConditionalPostLoad();
+			if (!EnsurePreloadedAndPostLoaded(InstanceTrack))
+			{
+				bPreloadFailed = true;
+				return;
+			}
 			for (UMovieSceneSection* Sec : InstanceTrack->GetAllSections())
 			{
-				if (Sec)
+				if (Sec && !EnsurePreloadedAndPostLoaded(Sec))
 				{
-					Sec->ConditionalPostLoad();
+					bPreloadFailed = true;
+					return;
 				}
 			}
 			AllInstanceTracks.Add(InstanceTrack);
@@ -144,10 +196,29 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 		}
 	}
 
-	if (AllInstanceTracks.Num() < 2)
+	if (bPreloadFailed || AllInstanceTracks.Num() < 2)
 	{
 		return false;
 	}
+
+	const bool bDeterministicCook = IsRunningCookCommandlet();
+	const FGuid SceneSeedSignature = Scene.GetSignature();
+	const FGuid CutsSeedSignature = Cuts->GetSignature();
+	uint32 DeterministicSerial = 1u;
+	auto ApplyDeterministicSignatureIfCooking = [bDeterministicCook](UMovieSceneSignedObject* SignedObj, const FGuid& Seed, uint32 SaltA, uint32 SaltB)
+	{
+		if (!bDeterministicCook || !SignedObj)
+		{
+			return;
+		}
+		static FStructProperty* SignatureProp = FindFProperty<FStructProperty>(
+			UMovieSceneSignedObject::StaticClass(), TEXT("Signature"));
+		if (SignatureProp)
+		{
+			const FGuid SaltGuid(SaltA, SaltB, 0xCC510001u, 0xCC520002u);
+			*SignatureProp->ContainerPtrToValuePtr<FGuid>(SignedObj) = FGuid::Combine(Seed, SaltGuid);
+		}
+	};
 
 	auto GetSingleFiniteUnmanagedSection = [](UMovieSceneComposableCameraInstanceTrack* Track) -> UMovieSceneSection*
 	{
@@ -288,10 +359,12 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 					? DuplicateObject<UMovieSceneCameraCutSection>(Frag, Cuts)
 					: nullptr;
 				SetRemainderRange(*Frag, Remainders[0], ConsolidatedRange);
+				ApplyDeterministicSignatureIfCooking(Frag, CutsSeedSignature, 0x1000u, DeterministicSerial++);
 				NextFragments.Add(Frag);
 				if (Right)
 				{
 					SetRemainderRange(*Right, Remainders[1], ConsolidatedRange);
+					ApplyDeterministicSignatureIfCooking(Right, CutsSeedSignature, 0x2000u, DeterministicSerial++);
 					Cuts->AddSection(*Right);
 					NextFragments.Add(Right);
 				}
@@ -301,9 +374,16 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 			auto* NewCut = CastChecked<UMovieSceneCameraCutSection>(Cuts->CreateNewSection());
 			NewCut->SetRange(Slice.Range);
 			NewCut->SetCameraBindingID(Slice.Track->OutputBinding);
+			ApplyDeterministicSignatureIfCooking(
+				NewCut,
+				FGuid::Combine(CutsSeedSignature, Slice.Track->GetSignature()),
+				static_cast<uint32>(Slice.Range.GetLowerBoundValue().Value),
+				static_cast<uint32>(Slice.Range.GetUpperBoundValue().Value));
 			Cuts->AddSection(*NewCut);
+			const FGuid TrackSeedSignature = Slice.Track->GetSignature();
 			Slice.Track->ManagedCut = NewCut;
 			Slice.Track->MarkAsChanged();
+			ApplyDeterministicSignatureIfCooking(Slice.Track, TrackSeedSignature, 0x3000u, DeterministicSerial++);
 			ReferencedCutBindings.Add(Slice.Track->OutputBinding);
 		}
 	}
@@ -320,8 +400,11 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 		Cuts->SetIsAutoManagingSections(bAutoArrange);
 		Cuts->MarkAsChanged();
 		Scene.MarkAsChanged();
+		ApplyDeterministicSignatureIfCooking(Cuts, CutsSeedSignature, 0x4000u, DeterministicSerial++);
+		ApplyDeterministicSignatureIfCooking(&Scene, SceneSeedSignature, 0x5000u, DeterministicSerial++);
 	}
 	return bAnyRepaired;
+#endif
 }
 
 void UMovieSceneComposableCameraInstanceTrack::AddSection(UMovieSceneSection& Section)

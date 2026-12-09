@@ -12,6 +12,7 @@
 #include "ComposableCameraLevelSequenceComponent.generated.h"
 
 class UCineCameraComponent;
+class FComposableCameraCompositionFramingNodeEvaluator;
 class UComposableCameraCompositionFramingNode;
 class UComposableCameraTransitionDataAsset;
 class UComposableCameraInstanceData;
@@ -150,6 +151,7 @@ public:
 	virtual void OnRegister() override;
 	virtual void OnUnregister() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void BeginDestroy() override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 #if WITH_EDITOR
@@ -230,6 +232,9 @@ public:
 	 *  populated so the renderer can prefix "[Seq]" / suffix "on Actor". */
 	void BuildSequencerPatchSnapshot(TArray<struct FComposableCameraPatchSnapshot>& OutPatches) const;
 
+	/** Active registered LS components (game-thread only), avoiding GetObjectsOfClass scans in debug inspectors. */
+	static const TSet<TWeakObjectPtr<UComposableCameraLevelSequenceComponent>>& GetRegisteredComponents();
+
 	// --- Sequencer Shot Override (driven by Shot TrackInstance) -----------
 	//
 	// Per-frame the Shot track's TrackInstance::OnAnimate walks its in-range
@@ -255,7 +260,13 @@ private:
 	UPROPERTY(Transient)
 	FComposableCameraParameterBlock ReusableEvaluationBlock;
 
-	/** Cached first CompositionFramingNode on InternalEvaluator->CameraNodes (invalidated with InternalEvaluator). */
+	/** Snapshot of last-applied Variables bag values so un-animated persistent ExposedVariables keep graph mutations across ticks. */
+	UPROPERTY(Transient)
+	FComposableCameraParameterBlock LastAppliedVariablesSnapshot;
+
+	/** Cached first CompositionFramingNodeEvaluator in InternalEvaluator's Arena (invalidated with InternalEvaluator). */
+	FComposableCameraCompositionFramingNodeEvaluator* CachedFramingEvaluator = nullptr;
+	/** Legacy UObject fallback framing node cache. */
 	TWeakObjectPtr<UComposableCameraCompositionFramingNode> CachedFramingNode;
 	// Stable cold-start seed, independent of the previous evaluated output transform.
 	FTransform CameraInstanceInitialTransform = FTransform::Identity;

@@ -15,7 +15,6 @@
 #include "Modifiers/ComposableCameraModifierRuntimeState.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
-#include "Serialization/ArchiveReplaceObjectRef.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
@@ -32,116 +31,184 @@ DECLARE_CYCLE_STAT(TEXT("Evaluator TickEvaluator"), STAT_CCS_Evaluator_TickEvalu
 
 namespace
 {
-	void DeepCloneNestedInstancedSubobjects(FProperty* RootProperty, UObject* Dst, const UObject* Src)
+	void WritePropertyToDataBlockOverrideSlot(
+		FComposableCameraRuntimeDataBlock& DataBlock,
+		TMap<FComposableCameraPinKey, int32>& TargetOverrideMap,
+		int32 RuntimeNodeIndex,
+		const FComposableCameraNodePinDeclaration& Pin,
+		const FProperty* Property,
+		const void* ContainerPtr)
 	{
-		TMap<UObject*, UObject*> Replacements;
-		UObject* MutableSrc = const_cast<UObject*>(Src);
-		Replacements.Add(MutableSrc, Dst);
-
-		for (TPropertyValueIterator<FObjectPropertyBase> It(Dst->GetClass(), MutableSrc); It; ++It)
-		{
-			if (!It.Key()->HasAnyPropertyFlags(CPF_InstancedReference))
-			{
-				continue;
-			}
-			TArray<const FProperty*> Chain;
-			It.GetPropertyChain(Chain);
-			if (Chain.IsEmpty() || Chain.Last() != RootProperty)
-			{
-				continue;
-			}
-			UObject* Child = It.Key()->GetObjectPropertyValue(It.Value());
-			if (!Child || !Child->IsIn(MutableSrc) || Replacements.Contains(Child))
-			{
-				continue;
-			}
-
-			TMap<UObject*, UObject*> Created;
-			FObjectDuplicationParameters Params = InitStaticDuplicateObjectParams(
-				Child,
-				Dst,
-				MakeUniqueObjectName(Dst, Child->GetClass(), Child->GetFName()));
-			Params.FlagMask &= ~(RF_Public | RF_Standalone | RF_ArchetypeObject | RF_Transactional);
-			Params.ApplyFlags |= Dst->GetMaskedFlags(RF_PropagateToSubObjects);
-			Params.DuplicationSeed = Replacements;
-			Params.CreatedObjects = &Created;
-			UObject* Copy = StaticDuplicateObjectEx(Params);
-			Replacements.Append(Created);
-			Replacements.Add(Child, Copy);
-		}
-
-		FArchiveReplaceObjectRef<UObject> ReplaceRoot(
-			Dst,
-			Replacements,
-			EArchiveReplaceObjectFlags::IgnoreOuterRef | EArchiveReplaceObjectFlags::IgnoreArchetypeRef);
-		FArchiveReplaceObjectRef<UObject> ReplaceChildren(
-			Dst,
-			Replacements,
-			EArchiveReplaceObjectFlags::IgnoreOuterRef | EArchiveReplaceObjectFlags::IgnoreArchetypeRef);
-	}
-
-	void ResetAuthoredPropertiesInPlace(UObject* Dst, const UObject* Src, const UClass* StopAtBaseClass)
-	{
-		if (!Dst || !Src || Dst->GetClass() != Src->GetClass())
+		if (!Property || !ContainerPtr || Pin.PinType == EComposableCameraPinType::Delegate)
 		{
 			return;
 		}
 
-		for (TFieldIterator<FProperty> It(Dst->GetClass()); It; ++It)
+		const int32 SlotOffset = DataBlock.GetOrAllocateOverrideSlot(
+			TargetOverrideMap,
+			FComposableCameraPinKey{ RuntimeNodeIndex, Pin.PinName },
+			Pin.PinType,
+			Pin.StructType);
+		if (SlotOffset < 0)
 		{
-			FProperty* Prop = *It;
-			const UClass* OwnerClass = Prop->GetOwnerClass();
-			if (!OwnerClass || OwnerClass == UObject::StaticClass()
-				|| (StopAtBaseClass && StopAtBaseClass->IsChildOf(OwnerClass)))
-			{
-				continue;
-			}
+			return;
+		}
 
-			const bool bIsBlueprintOwner = !OwnerClass->HasAnyClassFlags(CLASS_Native);
-			if (Prop->HasAnyPropertyFlags(CPF_Transient | CPF_Deprecated)
-				|| (!bIsBlueprintOwner && !Prop->HasAnyPropertyFlags(CPF_Edit | CPF_BlueprintVisible | CPF_BlueprintAssignable)))
+		const void* ValuePtr = Property->ContainerPtrToValuePtr<void>(ContainerPtr);
+		switch (Pin.PinType)
+		{
+		case EComposableCameraPinType::Bool:
+			if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Property))
 			{
-				continue;
-			}
-
-			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop);
-				ObjProp && ObjProp->HasAnyPropertyFlags(CPF_InstancedReference))
-			{
-				for (int32 ArrayIdx = 0; ArrayIdx < Prop->ArrayDim; ++ArrayIdx)
+				if (SlotOffset + 1 <= DataBlock.Storage.Num())
 				{
-					void* DstAddr = Prop->ContainerPtrToValuePtr<void>(Dst, ArrayIdx);
-					const void* SrcAddr = Prop->ContainerPtrToValuePtr<void>(Src, ArrayIdx);
-					UObject* DstSub = ObjProp->GetObjectPropertyValue(DstAddr);
-					const UObject* SrcSub = ObjProp->GetObjectPropertyValue(SrcAddr);
-					if (DstSub && SrcSub && DstSub->GetClass() == SrcSub->GetClass())
-					{
-						ResetAuthoredPropertiesInPlace(DstSub, SrcSub, nullptr);
-					}
-					else if (!SrcSub)
-					{
-						ObjProp->SetObjectPropertyValue(DstAddr, nullptr);
-					}
-					else
-					{
-						UObject* ClonedSub = DuplicateObject<UObject>(SrcSub, Dst);
-						ObjProp->SetObjectPropertyValue(DstAddr, ClonedSub);
-					}
+					DataBlock.Storage.GetData()[SlotOffset] = BoolProp->GetPropertyValue(ValuePtr) ? 1u : 0u;
 				}
-				continue;
+			}
+			break;
+		case EComposableCameraPinType::Enum:
+		{
+			int64 Canonical = 0;
+			if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Property))
+			{
+				if (const FNumericProperty* Underlying = EnumProp->GetUnderlyingProperty())
+				{
+					Canonical = Underlying->GetSignedIntPropertyValue(ValuePtr);
+				}
+			}
+			else if (const FNumericProperty* NumProp = CastField<FNumericProperty>(Property))
+			{
+				Canonical = NumProp->GetSignedIntPropertyValue(ValuePtr);
+			}
+			if (SlotOffset + static_cast<int32>(sizeof(int64)) <= DataBlock.Storage.Num())
+			{
+				FMemory::Memcpy(DataBlock.Storage.GetData() + SlotOffset, &Canonical, sizeof(int64));
+			}
+			break;
+		}
+		case EComposableCameraPinType::Actor:
+			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property))
+			{
+				DataBlock.WriteValue<AActor*>(SlotOffset, Cast<AActor>(ObjProp->GetObjectPropertyValue(ValuePtr)));
+			}
+			break;
+		case EComposableCameraPinType::Object:
+			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property))
+			{
+				DataBlock.WriteValue<UObject*>(SlotOffset, ObjProp->GetObjectPropertyValue(ValuePtr));
+			}
+			break;
+		case EComposableCameraPinType::Struct:
+			if (DataBlock.IsStructSlotOffset(SlotOffset))
+			{
+				if (FInstancedStruct* Dst = DataBlock.TryGetStructSlotMutable(SlotOffset, Pin.StructType))
+				{
+					Dst->GetScriptStruct()->CopyScriptStruct(Dst->GetMutableMemory(), ValuePtr);
+				}
+			}
+			else
+			{
+				const int32 Size = Property->GetSize();
+				if (Size > 0 && SlotOffset + Size <= DataBlock.Storage.Num())
+				{
+					FMemory::Memcpy(DataBlock.Storage.GetData() + SlotOffset, ValuePtr, Size);
+				}
+			}
+			break;
+		default:
+		{
+			const int32 Size = Property->GetSize();
+			if (Size > 0 && SlotOffset + Size <= DataBlock.Storage.Num())
+			{
+				FMemory::Memcpy(DataBlock.Storage.GetData() + SlotOffset, ValuePtr, Size);
+			}
+			break;
+		}
+		}
+	}
+
+	bool ResolvePropertyPathRecursive(
+		const UStruct* CurrentStruct,
+		const void* CurrentContainer,
+		const FString& DottedPath,
+		const FProperty*& OutLeafProperty,
+		const void*& OutLeafContainer,
+		int32& OutTopLevelFieldOffset)
+	{
+		OutLeafProperty = nullptr;
+		OutLeafContainer = nullptr;
+		OutTopLevelFieldOffset = INDEX_NONE;
+		if (!CurrentStruct || !CurrentContainer || DottedPath.IsEmpty())
+		{
+			return false;
+		}
+
+		TArray<FString> Segments;
+		DottedPath.ParseIntoArray(Segments, TEXT("."), /*InCullEmpty=*/true);
+		if (Segments.IsEmpty())
+		{
+			return false;
+		}
+
+		const UStruct* IterStruct = CurrentStruct;
+		const void* IterContainer = CurrentContainer;
+
+		for (int32 SegIdx = 0; SegIdx < Segments.Num(); ++SegIdx)
+		{
+			const FProperty* Prop = FindFProperty<FProperty>(IterStruct, FName(*Segments[SegIdx]));
+			if (!Prop)
+			{
+				return false;
+			}
+			if (SegIdx == 0)
+			{
+				OutTopLevelFieldOffset = Prop->GetOffset_ForInternal();
 			}
 
-			Prop->CopyCompleteValue_InContainer(Dst, Src);
-			if (Prop->HasAnyPropertyFlags(CPF_ContainsInstancedReference))
+			if (SegIdx == Segments.Num() - 1)
 			{
-				DeepCloneNestedInstancedSubobjects(Prop, Dst, Src);
+				if (!Prop->HasAnyPropertyFlags(CPF_Edit))
+				{
+					return false;
+				}
+				OutLeafProperty = Prop;
+				OutLeafContainer = IterContainer;
+				return true;
+			}
+
+			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop))
+			{
+				const UObject* SubObj = ObjProp->GetObjectPropertyValue(ObjProp->ContainerPtrToValuePtr<void>(IterContainer));
+				if (!SubObj)
+				{
+					return false;
+				}
+				IterStruct = SubObj->GetClass();
+				IterContainer = SubObj;
+			}
+			else if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
+			{
+				if (!StructProp->Struct)
+				{
+					return false;
+				}
+				IterStruct = StructProp->Struct;
+				IterContainer = StructProp->ContainerPtrToValuePtr<void>(IterContainer);
+			}
+			else
+			{
+				return false;
 			}
 		}
+		return false;
 	}
 
 	void ReseedDataBlockFromCompiledLayout(
 		FComposableCameraRuntimeDataBlock& DataBlock,
 		const FComposableCameraCompiledLayout& Layout)
 	{
+		DataBlock.ModifierOverrideOffsets.Reset();
+		DataBlock.TotalSize = Layout.SeedStorageWithVariables.Num();
 		DataBlock.Storage = Layout.SeedStorageWithVariables;
 
 		if (DataBlock.StructSlots.Num() == Layout.SeedStructSlotsWithVariables.Num())
@@ -173,6 +240,14 @@ namespace
 		{
 			const TObjectPtr<UObject>* Seeded = Layout.SeedObjectRefsWithVariables.Find(Pair.Key);
 			Pair.Value = Seeded ? *Seeded : nullptr;
+		}
+
+		if (!Layout.PerFrameVariableResetOps.IsEmpty())
+		{
+			DataBlock.ResetSeedStorage = Layout.SeedStorageWithVariables;
+			DataBlock.ResetSeedStructSlots = Layout.SeedStructSlotsWithVariables;
+			DataBlock.ResetSeedObjectRefs = Layout.SeedObjectRefsWithVariables;
+			DataBlock.ResetSeedActorRefs.Reset();
 		}
 
 		DataBlock.RefreshAllReferenceSlots();
@@ -210,6 +285,25 @@ namespace
 			}
 		}
 	}
+
+	FORCEINLINE bool HasTargetedActionForClass(
+		const TArray<TWeakObjectPtr<UComposableCameraActionBase>>& Actions,
+		const UClass* NodeClass)
+	{
+		if (Actions.IsEmpty() || !NodeClass)
+		{
+			return false;
+		}
+		for (const TWeakObjectPtr<UComposableCameraActionBase>& Weak : Actions)
+		{
+			const UComposableCameraActionBase* Action = Weak.Get();
+			if (IsValid(Action) && Action->TargetNodeClass == NodeClass)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 }
 
 FComposableCameraEvaluator::~FComposableCameraEvaluator()
@@ -222,6 +316,12 @@ FComposableCameraEvaluator::~FComposableCameraEvaluator()
 		}
 		TeardownNodes();
 	}
+	CameraNodeEvaluators.Reset();
+	ComputeNodeEvaluators.Reset();
+	PreTickNodeEvaluators.Reset();
+	PostTickNodeEvaluators.Reset();
+	GCReferencedNodeEvaluators.Reset();
+	NodeEvaluatorStorage.DestroyObjects(/*bFreeMemory=*/true);
 }
 
 UObject* FComposableCameraEvaluator::ResolveSubobjectOuter() const
@@ -256,6 +356,93 @@ void FComposableCameraEvaluator::RefreshCameraTags()
 	CameraTagsTraceName = CameraTags.IsEmpty()
 		? FString(TEXT("(none)"))
 		: CameraTags.ToStringSimple();
+}
+
+void FComposableCameraEvaluator::RebuildEvaluatorLists()
+{
+	PreTickNodeEvaluators.Reset();
+	PostTickNodeEvaluators.Reset();
+	GCReferencedNodeEvaluators.Reset();
+	PreTickNodes.Reset();
+	PostTickNodes.Reset();
+
+	for (FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
+	{
+		if (!NodeEval)
+		{
+			continue;
+		}
+		if (NodeEval->HasEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::WantsPreTick))
+		{
+			PreTickNodeEvaluators.Add(NodeEval);
+			if (UComposableCameraCameraNodeBase* LegacyObj = NodeEval->GetMutableUObjectNode())
+			{
+				PreTickNodes.Add(LegacyObj);
+			}
+		}
+		if (NodeEval->HasEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::WantsPostTick))
+		{
+			PostTickNodeEvaluators.Add(NodeEval);
+			if (UComposableCameraCameraNodeBase* LegacyObj = NodeEval->GetMutableUObjectNode())
+			{
+				PostTickNodes.Add(LegacyObj);
+			}
+		}
+		if (NodeEval->HasEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects))
+		{
+			GCReferencedNodeEvaluators.Add(NodeEval);
+		}
+	}
+
+	for (FComposableCameraNodeEvaluator* ComputeEval : ComputeNodeEvaluators)
+	{
+		if (ComputeEval && ComputeEval->HasEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects))
+		{
+			GCReferencedNodeEvaluators.Add(ComputeEval);
+		}
+	}
+}
+
+FComposableCameraNodeEvaluator* FComposableCameraEvaluator::EnsureCameraNodeEvaluatorForSlot(int32 NodeIndex)
+{
+	if (CameraNodeEvaluators.IsValidIndex(NodeIndex) && CameraNodeEvaluators[NodeIndex])
+	{
+		return CameraNodeEvaluators[NodeIndex];
+	}
+	if (!SourceTypeAsset || !SourceTypeAsset->NodeTemplates.IsValidIndex(NodeIndex))
+	{
+		return nullptr;
+	}
+	const UComposableCameraCameraNodeBase* Template = SourceTypeAsset->NodeTemplates[NodeIndex].Get();
+	if (!Template)
+	{
+		return nullptr;
+	}
+
+	if (!CameraNodeEvaluators.IsValidIndex(NodeIndex))
+	{
+		CameraNodeEvaluators.SetNumZeroed(SourceTypeAsset->NodeTemplates.Num());
+	}
+	if (!CameraNodes.IsValidIndex(NodeIndex))
+	{
+		CameraNodes.SetNumZeroed(SourceTypeAsset->NodeTemplates.Num());
+	}
+
+	FComposableCameraNodeEvaluatorBuilder Builder(
+		NodeEvaluatorStorage,
+		this,
+		ResolveSubobjectOuter(),
+		NodeIndex,
+		/*bInWrapExisting=*/false);
+	FComposableCameraNodeEvaluator* Built = Template->BuildNodeEvaluator(Builder);
+	CameraNodeEvaluators[NodeIndex] = Built;
+	CameraNodes[NodeIndex] = Built ? Built->GetMutableUObjectNode() : nullptr;
+	if (Built)
+	{
+		Built->Initialize();
+	}
+	RebuildEvaluatorLists();
+	return Built;
 }
 
 void FComposableCameraEvaluator::BuildFromTypeAsset(
@@ -294,6 +481,11 @@ void FComposableCameraEvaluator::BuildFromTypeAsset(
 	SourceParameterBlock = ParameterBlock;
 	bDefaultPreserveCameraPose = TypeAsset->bDefaultPreserveCameraPose;
 
+	CameraNodeEvaluators.Reset();
+	ComputeNodeEvaluators.Reset();
+	PreTickNodeEvaluators.Reset();
+	PostTickNodeEvaluators.Reset();
+	GCReferencedNodeEvaluators.Reset();
 	CameraNodes.Empty();
 	ComputeNodes.Empty();
 	ComputeNodeTemplateIndices.Empty();
@@ -303,126 +495,139 @@ void FComposableCameraEvaluator::BuildFromTypeAsset(
 	UObject* NodeOuter = ResolveSubobjectOuter();
 	TSharedRef<const FComposableCameraCompiledLayout> LayoutRef = TypeAsset->GetCompiledLayout();
 
-	CameraNodes.SetNum(TypeAsset->NodeTemplates.Num());
-	for (int32 i = 0; i < TypeAsset->NodeTemplates.Num(); ++i)
+	OwnedRuntimeDataBlock = MakeUnique<FComposableCameraRuntimeDataBlock>();
+	TypeAsset->InstantiateCompiledDataBlock(*OwnedRuntimeDataBlock, ParameterBlock, &CompiledLayout);
+
+	const int32 NumCameraTemplates = TypeAsset->NodeTemplates.Num();
+	const int32 NumComputeTemplates = TypeAsset->ComputeNodeTemplates.Num();
+	NodeEvaluatorStorage.ReserveSingleSlab(
+		LayoutRef->NodeEvaluatorArenaBytes,
+		LayoutRef->NodeEvaluatorMaxAlignment,
+		NumCameraTemplates + NumComputeTemplates);
+
+	CameraNodeEvaluators.SetNumZeroed(NumCameraTemplates);
+	CameraNodes.SetNumZeroed(NumCameraTemplates);
+
+	for (int32 i = 0; i < NumCameraTemplates; ++i)
 	{
-		UComposableCameraCameraNodeBase* Template = TypeAsset->NodeTemplates[i];
+		const UComposableCameraCameraNodeBase* Template = TypeAsset->NodeTemplates[i].Get();
 		if (!Template)
 		{
-			CameraNodes[i] = nullptr;
 			continue;
 		}
 		if (LayoutRef->bFilterOrphanCameraNodes
 			&& LayoutRef->ActiveCameraNodeMask.IsValidIndex(i)
 			&& !LayoutRef->ActiveCameraNodeMask[i])
 		{
-			CameraNodes[i] = nullptr;
+			continue;
+		}
+		if (LayoutRef->LoweredInlineMathNodeMask.IsValidIndex(i)
+			&& LayoutRef->LoweredInlineMathNodeMask[i])
+		{
+			// Stateless lowered math nodes execute directly from LayoutRef->MathPayloads on DataBlock bytes
+			// with zero NodeEvaluator and zero UObject instantiation.
 			continue;
 		}
 
-		const FName DesiredName = !FindObjectFast<UObject>(NodeOuter, Template->GetFName())
-			? Template->GetFName()
-			: MakeUniqueObjectName(NodeOuter, Template->GetClass(), Template->GetFName());
-		UComposableCameraCameraNodeBase* NodeInstance =
-			DuplicateObject<UComposableCameraCameraNodeBase>(Template, NodeOuter, DesiredName);
-		if (!NodeInstance)
-		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("FComposableCameraEvaluator::BuildFromTypeAsset: Failed to duplicate node template %d (%s)."),
-				i, *Template->GetClass()->GetName());
-		}
-		CameraNodes[i] = NodeInstance;
+		FComposableCameraNodeEvaluatorBuilder Builder(NodeEvaluatorStorage, this, NodeOuter, i, /*bInWrapExisting=*/false);
+		FComposableCameraNodeEvaluator* NodeEval = Template->BuildNodeEvaluator(Builder);
+		CameraNodeEvaluators[i] = NodeEval;
+		CameraNodes[i] = NodeEval ? NodeEval->GetMutableUObjectNode() : nullptr;
 	}
 
-	ComputeNodes.SetNum(TypeAsset->ComputeNodeTemplates.Num());
-	ComputeNodeTemplateIndices.SetNum(TypeAsset->ComputeNodeTemplates.Num());
-	for (int32 i = 0; i < TypeAsset->ComputeNodeTemplates.Num(); ++i)
+	const int32 ComputeNodeIndexBase = NumCameraTemplates;
+	TArray<FComposableCameraNodeEvaluator*> RawComputeEvaluators;
+	TArray<TObjectPtr<UComposableCameraComputeNodeBase>> RawComputeLegacyNodes;
+	RawComputeEvaluators.SetNumZeroed(NumComputeTemplates);
+	RawComputeLegacyNodes.SetNumZeroed(NumComputeTemplates);
+	ComputeNodeTemplateIndices.SetNum(NumComputeTemplates);
+
+	for (int32 i = 0; i < NumComputeTemplates; ++i)
 	{
 		ComputeNodeTemplateIndices[i] = i;
-		UComposableCameraComputeNodeBase* Template = TypeAsset->ComputeNodeTemplates[i];
+		const UComposableCameraComputeNodeBase* Template = TypeAsset->ComputeNodeTemplates[i].Get();
 		if (!Template)
 		{
-			ComputeNodes[i] = nullptr;
 			continue;
 		}
 		if (LayoutRef->bFilterOrphanComputeNodes
 			&& LayoutRef->ActiveComputeNodeMask.IsValidIndex(i)
 			&& !LayoutRef->ActiveComputeNodeMask[i])
 		{
-			ComputeNodes[i] = nullptr;
 			continue;
 		}
 
-		const FName DesiredName = !FindObjectFast<UObject>(NodeOuter, Template->GetFName())
-			? Template->GetFName()
-			: MakeUniqueObjectName(NodeOuter, Template->GetClass(), Template->GetFName());
-		UComposableCameraComputeNodeBase* NodeInstance =
-			DuplicateObject<UComposableCameraComputeNodeBase>(Template, NodeOuter, DesiredName);
-		if (!NodeInstance)
-		{
-			UE_LOG(LogComposableCameraSystem, Warning,
-				TEXT("FComposableCameraEvaluator::BuildFromTypeAsset: Failed to duplicate compute node template %d (%s)."),
-				i, *Template->GetClass()->GetName());
-		}
-		ComputeNodes[i] = NodeInstance;
-	}
-
-	OwnedRuntimeDataBlock = MakeUnique<FComposableCameraRuntimeDataBlock>();
-	TypeAsset->InstantiateCompiledDataBlock(*OwnedRuntimeDataBlock, ParameterBlock, &CompiledLayout);
-	TypeAsset->ApplyDelegateBindings(CameraNodes, ParameterBlock);
-
-	FComposableCameraRuntimeDataBlock* DataBlock = OwnedRuntimeDataBlock.Get();
-	for (int32 i = 0; i < CameraNodes.Num(); ++i)
-	{
-		if (CameraNodes[i])
-		{
-			CameraNodes[i]->SetRuntimeDataBlock(DataBlock, i);
-			CameraNodes[i]->SetCompiledPinSlices(
-				LayoutRef->GetPinCopyOpsForNode(i),
-				LayoutRef->GetOutputPinsForNode(i));
-		}
-	}
-
-	const int32 ComputeNodeIndexBase = TypeAsset->NodeTemplates.Num();
-	for (int32 i = 0; i < ComputeNodes.Num(); ++i)
-	{
-		if (ComputeNodes[i])
-		{
-			const int32 RuntimeIdx = ComputeNodeIndexBase + i;
-			ComputeNodes[i]->SetRuntimeDataBlock(DataBlock, RuntimeIdx);
-			ComputeNodes[i]->SetCompiledPinSlices(
-				LayoutRef->GetPinCopyOpsForNode(RuntimeIdx),
-				LayoutRef->GetOutputPinsForNode(RuntimeIdx));
-		}
+		const int32 RuntimeIdx = ComputeNodeIndexBase + i;
+		FComposableCameraNodeEvaluatorBuilder Builder(NodeEvaluatorStorage, this, NodeOuter, RuntimeIdx, /*bInWrapExisting=*/false);
+		FComposableCameraNodeEvaluator* NodeEval = Template->BuildNodeEvaluator(Builder);
+		RawComputeEvaluators[i] = NodeEval;
+		RawComputeLegacyNodes[i] = NodeEval ? Cast<UComposableCameraComputeNodeBase>(NodeEval->GetMutableUObjectNode()) : nullptr;
 	}
 
 	if (TypeAsset->ComputeFullExecChain.Num() == 0
 		&& TypeAsset->ComputeExecutionOrder.Num() > 0
-		&& ComputeNodes.Num() > 0)
+		&& NumComputeTemplates > 0)
 	{
-		TArray<TObjectPtr<UComposableCameraComputeNodeBase>> Reordered;
+		TArray<FComposableCameraNodeEvaluator*> ReorderedEvals;
+		TArray<TObjectPtr<UComposableCameraComputeNodeBase>> ReorderedLegacy;
 		TArray<int32> ReorderedIndices;
-		Reordered.Reserve(ComputeNodes.Num());
-		ReorderedIndices.Reserve(ComputeNodes.Num());
+		ReorderedEvals.Reserve(NumComputeTemplates);
+		ReorderedLegacy.Reserve(NumComputeTemplates);
+		ReorderedIndices.Reserve(NumComputeTemplates);
+		TBitArray<> Added(false, NumComputeTemplates);
+
 		for (const int32 AuthorIdx : TypeAsset->ComputeExecutionOrder)
 		{
-			if (ComputeNodes.IsValidIndex(AuthorIdx))
+			if (RawComputeEvaluators.IsValidIndex(AuthorIdx) && !Added[AuthorIdx])
 			{
-				Reordered.Add(ComputeNodes[AuthorIdx]);
+				Added[AuthorIdx] = true;
+				ReorderedEvals.Add(RawComputeEvaluators[AuthorIdx]);
+				ReorderedLegacy.Add(RawComputeLegacyNodes[AuthorIdx]);
 				ReorderedIndices.Add(AuthorIdx);
 			}
 		}
-		for (int32 OrigIdx = 0; OrigIdx < ComputeNodes.Num(); ++OrigIdx)
+		for (int32 OrigIdx = 0; OrigIdx < NumComputeTemplates; ++OrigIdx)
 		{
-			UComposableCameraComputeNodeBase* Node = ComputeNodes[OrigIdx];
-			if (Node && !Reordered.Contains(Node))
+			if (!Added[OrigIdx] && RawComputeEvaluators[OrigIdx])
 			{
-				Reordered.Add(Node);
+				Added[OrigIdx] = true;
+				ReorderedEvals.Add(RawComputeEvaluators[OrigIdx]);
+				ReorderedLegacy.Add(RawComputeLegacyNodes[OrigIdx]);
 				ReorderedIndices.Add(OrigIdx);
 			}
 		}
-		ComputeNodes = MoveTemp(Reordered);
+		ComputeNodeEvaluators = MoveTemp(ReorderedEvals);
+		ComputeNodes = MoveTemp(ReorderedLegacy);
 		ComputeNodeTemplateIndices = MoveTemp(ReorderedIndices);
+	}
+	else
+	{
+		ComputeNodeEvaluators = MoveTemp(RawComputeEvaluators);
+		ComputeNodes = MoveTemp(RawComputeLegacyNodes);
+	}
+
+	TypeAsset->ApplyDelegateBindingsToEvaluator(
+		OwnedRuntimeDataBlock.Get(),
+		CameraNodes,
+		ComputeNodes,
+		ComputeNodeTemplateIndices,
+		ParameterBlock,
+		/*bWarnOnMissingRequired=*/true);
+
+	// Wire pins before PreInitializeNodeCallback so legacy modifiers inspecting pin bindings find DataBlock attached.
+	for (FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
+	{
+		if (NodeEval)
+		{
+			NodeEval->BindPins();
+		}
+	}
+	for (FComposableCameraNodeEvaluator* ComputeEval : ComputeNodeEvaluators)
+	{
+		if (ComputeEval)
+		{
+			ComputeEval->BindPins();
+		}
 	}
 
 	PreInitializeNodeCallback(*this);
@@ -430,7 +635,7 @@ void FComposableCameraEvaluator::BuildFromTypeAsset(
 
 	if (TypeAsset->EnterTransition && !EnterTransition)
 	{
-		EnterTransition = DuplicateObject<UComposableCameraTransitionBase>(TypeAsset->EnterTransition, NodeOuter);
+		EnterTransition = TypeAsset->EnterTransition;
 	}
 
 	LastTickedFrameCounter = MAX_uint64;
@@ -473,6 +678,11 @@ void FComposableCameraEvaluator::BuildFromCameraClass(TSubclassOf<AComposableCam
 		LensViewConfig.AspectRatioAxisConstraint = Comp->AspectRatioAxisConstraint;
 	}
 
+	CameraNodeEvaluators.Reset();
+	ComputeNodeEvaluators.Reset();
+	PreTickNodeEvaluators.Reset();
+	PostTickNodeEvaluators.Reset();
+	GCReferencedNodeEvaluators.Reset();
 	CameraNodes.Empty(CDO->CameraNodes.Num());
 	ComputeNodes.Empty(CDO->ComputeNodes.Num());
 	ComputeNodeTemplateIndices.Reset();
@@ -484,29 +694,54 @@ void FComposableCameraEvaluator::BuildFromCameraClass(TSubclassOf<AComposableCam
 	SourceCameraClass = CameraClass.Get();
 	bDefaultPreserveCameraPose = CDO->bDefaultPreserveCameraPose;
 
+	uint32 TotalBytes = 0;
+	uint32 MaxAlign = 32;
+	auto AccumSize = [&](const UComposableCameraCameraNodeBase* T)
+	{
+		if (T)
+		{
+			const FComposableCameraNodeEvaluatorSizeInfo Info = T->GetNodeEvaluatorSizeInfo();
+			const uint32 A = FMath::Max<uint32>(Info.Alignment, 1u);
+			MaxAlign = FMath::Max(MaxAlign, FMath::RoundUpToPowerOfTwo(A));
+			TotalBytes = Align(TotalBytes, A) + FMath::Max<uint32>(Info.Size, 1u);
+		}
+	};
+	for (const UComposableCameraCameraNodeBase* T : CDO->CameraNodes) { AccumSize(T); }
+	for (const UComposableCameraComputeNodeBase* T : CDO->ComputeNodes) { AccumSize(T); }
+
+	NodeEvaluatorStorage.ReserveSingleSlab(TotalBytes, MaxAlign, CDO->CameraNodes.Num() + CDO->ComputeNodes.Num());
 	UObject* NodeOuter = ResolveSubobjectOuter();
 
-	for (const UComposableCameraCameraNodeBase* Template : CDO->CameraNodes)
+	CameraNodeEvaluators.SetNumZeroed(CDO->CameraNodes.Num());
+	CameraNodes.SetNumZeroed(CDO->CameraNodes.Num());
+	for (int32 i = 0; i < CDO->CameraNodes.Num(); ++i)
 	{
-		CameraNodes.Add(Template
-			? DuplicateObject<UComposableCameraCameraNodeBase>(Template, NodeOuter)
-			: nullptr);
-	}
-	for (const UComposableCameraComputeNodeBase* Template : CDO->ComputeNodes)
-	{
-		ComputeNodes.Add(Template
-			? DuplicateObject<UComposableCameraComputeNodeBase>(Template, NodeOuter)
-			: nullptr);
+		if (const UComposableCameraCameraNodeBase* Template = CDO->CameraNodes[i])
+		{
+			FComposableCameraNodeEvaluatorBuilder Builder(NodeEvaluatorStorage, this, NodeOuter, i, /*bInWrapExisting=*/false);
+			FComposableCameraNodeEvaluator* NodeEval = Template->BuildNodeEvaluator(Builder);
+			CameraNodeEvaluators[i] = NodeEval;
+			CameraNodes[i] = NodeEval ? NodeEval->GetMutableUObjectNode() : nullptr;
+		}
 	}
 
-	if (CDO->EnterTransition)
+	const int32 ComputeBase = CDO->CameraNodes.Num();
+	ComputeNodeEvaluators.SetNumZeroed(CDO->ComputeNodes.Num());
+	ComputeNodes.SetNumZeroed(CDO->ComputeNodes.Num());
+	ComputeNodeTemplateIndices.SetNum(CDO->ComputeNodes.Num());
+	for (int32 i = 0; i < CDO->ComputeNodes.Num(); ++i)
 	{
-		EnterTransition = DuplicateObject<UComposableCameraTransitionBase>(CDO->EnterTransition, NodeOuter);
+		ComputeNodeTemplateIndices[i] = i;
+		if (const UComposableCameraComputeNodeBase* Template = CDO->ComputeNodes[i])
+		{
+			FComposableCameraNodeEvaluatorBuilder Builder(NodeEvaluatorStorage, this, NodeOuter, ComputeBase + i, /*bInWrapExisting=*/false);
+			FComposableCameraNodeEvaluator* NodeEval = Template->BuildNodeEvaluator(Builder);
+			ComputeNodeEvaluators[i] = NodeEval;
+			ComputeNodes[i] = NodeEval ? Cast<UComposableCameraComputeNodeBase>(NodeEval->GetMutableUObjectNode()) : nullptr;
+		}
 	}
-	else
-	{
-		EnterTransition = nullptr;
-	}
+
+	EnterTransition = CDO->EnterTransition;
 
 	InitializeNodes();
 	LastTickedFrameCounter = MAX_uint64;
@@ -516,33 +751,76 @@ void FComposableCameraEvaluator::BuildFromCameraClass(TSubclassOf<AComposableCam
 
 void FComposableCameraEvaluator::InitializeNodes()
 {
-	PreTickNodes.Reset();
-	PostTickNodes.Reset();
-	UComposableCameraInstance* OwnerInstance = GetOwningCameraInstance();
-
-	for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+	// Support ad-hoc C++ unit tests that populate `CameraNodes` / `ComputeNodes` directly
+	// (`Camera->GetCameraNodes().Add(Node); Camera->Initialize(PCM);`) without BuildFromTypeAsset / BuildFromCameraClass.
+	if (!SourceTypeAsset && !SourceCameraClass)
 	{
-		if (Node)
+		const bool bNeedsAdHocWrap =
+			(CameraNodeEvaluators.Num() != CameraNodes.Num() || ComputeNodeEvaluators.Num() != ComputeNodes.Num());
+		if (bNeedsAdHocWrap)
 		{
-			Node->InitializeForEvaluator(this, OwnerInstance, CameraManager.Get());
-			if (Node->WantsPreTick())
+			uint32 TotalBytes = 0;
+			uint32 MaxAlign = 32;
+			auto AccumAdHoc = [&](const UComposableCameraCameraNodeBase* N)
 			{
-				PreTickNodes.Add(Node);
+				if (N)
+				{
+					const FComposableCameraNodeEvaluatorSizeInfo Info = N->GetNodeEvaluatorSizeInfo();
+					const uint32 A = FMath::Max<uint32>(Info.Alignment, 1u);
+					MaxAlign = FMath::Max(MaxAlign, FMath::RoundUpToPowerOfTwo(A));
+					TotalBytes = Align(TotalBytes, A) + FMath::Max<uint32>(Info.Size, 1u);
+				}
+			};
+			for (const UComposableCameraCameraNodeBase* N : CameraNodes) { AccumAdHoc(N); }
+			for (const UComposableCameraComputeNodeBase* N : ComputeNodes) { AccumAdHoc(N); }
+
+			NodeEvaluatorStorage.ReserveSingleSlab(TotalBytes, MaxAlign, CameraNodes.Num() + ComputeNodes.Num());
+			UObject* NodeOuter = ResolveSubobjectOuter();
+
+			CameraNodeEvaluators.SetNumZeroed(CameraNodes.Num());
+			for (int32 i = 0; i < CameraNodes.Num(); ++i)
+			{
+				if (UComposableCameraCameraNodeBase* ExistingNode = CameraNodes[i].Get())
+				{
+					// Wrap ad-hoc caller UObjects in FLegacyUObjectCameraNodeEvaluator in-place so unit tests
+					// mutating or inspecting `Result.Node->MyField` directly observe live changes.
+					FComposableCameraNodeEvaluatorBuilder Builder(NodeEvaluatorStorage, this, NodeOuter, i, /*bInWrapExisting=*/true);
+					CameraNodeEvaluators[i] = Builder.Build<FLegacyUObjectCameraNodeEvaluator>(ExistingNode, ExistingNode, NodeOuter, /*bWrapExistingInPlace=*/true);
+				}
 			}
-			if (Node->WantsPostTick())
+
+			const int32 ComputeBase = CameraNodes.Num();
+			ComputeNodeEvaluators.SetNumZeroed(ComputeNodes.Num());
+			for (int32 i = 0; i < ComputeNodes.Num(); ++i)
 			{
-				PostTickNodes.Add(Node);
+				if (UComposableCameraComputeNodeBase* ExistingCompute = ComputeNodes[i].Get())
+				{
+					FComposableCameraNodeEvaluatorBuilder Builder(NodeEvaluatorStorage, this, NodeOuter, ComputeBase + i, /*bInWrapExisting=*/true);
+					ComputeNodeEvaluators[i] = Builder.Build<FLegacyUObjectCameraNodeEvaluator>(ExistingCompute, ExistingCompute, NodeOuter, /*bWrapExistingInPlace=*/true);
+				}
 			}
 		}
 	}
 
-	for (UComposableCameraComputeNodeBase* ComputeNode : ComputeNodes)
+	for (FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
 	{
-		if (ComputeNode)
+		if (NodeEval)
 		{
-			ComputeNode->InitializeForEvaluator(this, OwnerInstance, CameraManager.Get());
+			NodeEval->AssignIdentity(NodeEval->GetTemplateNode(), this, NodeEval->GetRuntimeNodeIndex());
+			NodeEval->Initialize();
 		}
 	}
+
+	for (FComposableCameraNodeEvaluator* ComputeEval : ComputeNodeEvaluators)
+	{
+		if (ComputeEval)
+		{
+			ComputeEval->AssignIdentity(ComputeEval->GetTemplateNode(), this, ComputeEval->GetRuntimeNodeIndex());
+			ComputeEval->Initialize();
+		}
+	}
+
+	RebuildEvaluatorLists();
 }
 
 void FComposableCameraEvaluator::BeginPlayEvaluator()
@@ -556,9 +834,9 @@ void FComposableCameraEvaluator::BeginPlayEvaluator()
 			switch (Step.Kind)
 			{
 			case EComposableCameraCompiledStepKind::CameraNode:
-				if (ComputeNodes.IsValidIndex(Step.NodeIndex) && ComputeNodes[Step.NodeIndex])
+				if (ComputeNodeEvaluators.IsValidIndex(Step.NodeIndex) && ComputeNodeEvaluators[Step.NodeIndex])
 				{
-					ComputeNodes[Step.NodeIndex]->ExecuteBeginPlay();
+					ComputeNodeEvaluators[Step.NodeIndex]->ExecuteBeginPlay();
 				}
 				break;
 			case EComposableCameraCompiledStepKind::CopyPodSlot:
@@ -601,13 +879,181 @@ void FComposableCameraEvaluator::BeginPlayEvaluator()
 	}
 	else
 	{
-		for (UComposableCameraComputeNodeBase* ComputeNode : ComputeNodes)
+		for (FComposableCameraNodeEvaluator* ComputeEval : ComputeNodeEvaluators)
 		{
-			if (ComputeNode)
+			if (ComputeEval)
 			{
-				ComputeNode->ExecuteBeginPlay();
+				ComputeEval->ExecuteBeginPlay();
 			}
 		}
+	}
+}
+
+void FComposableCameraEvaluator::ApplyOneShotModifiersToSlot(
+	int32 NodeIndex,
+	const ComposableCameraModifier::T_PropertyModifier& PropertyModifiers,
+	bool bApplyNodeTemplateModifiers,
+	bool bApplyLegacyBlueprintModifiers)
+{
+	const UComposableCameraCameraNodeBase* TemplateNode = GetCameraNodeTemplate(NodeIndex);
+	if (!TemplateNode)
+	{
+		return;
+	}
+
+	// Materialize evaluator if a lowered inline-math node is targeted by an active modifier.
+	FComposableCameraNodeEvaluator* NodeEval = GetCameraNodeEvaluator(NodeIndex);
+	if (!NodeEval && SourceTypeAsset)
+	{
+		NodeEval = EnsureCameraNodeEvaluatorForSlot(NodeIndex);
+	}
+	UComposableCameraCameraNodeBase* MutableNode = GetMutableCameraNodeUObject(NodeIndex);
+
+	if (MutableNode)
+	{
+		if (const ComposableCameraModifier::FModifierEntry* WholeNodeModifier =
+			PropertyModifiers.Find(NAME_None))
+		{
+			if (WholeNodeModifier->Modifier
+				&& WholeNodeModifier->Asset
+				&& WholeNodeModifier->Asset->ApplyMode == EComposableCameraModifierApplyMode::ReactivateCamera
+				&& bApplyLegacyBlueprintModifiers)
+			{
+				WholeNodeModifier->Modifier->ApplyModifierToNode(MutableNode);
+			}
+			return;
+		}
+
+		if (!bApplyNodeTemplateModifiers)
+		{
+			return;
+		}
+		for (const auto& PropertyModifier : PropertyModifiers)
+		{
+			const ComposableCameraModifier::FModifierEntry& Entry = PropertyModifier.Value;
+			if (!PropertyModifier.Key.IsNone()
+				&& Entry.Modifier
+				&& Entry.Asset
+				&& Entry.Asset->ApplyMode == EComposableCameraModifierApplyMode::ReactivateCamera)
+			{
+				Entry.Modifier->ApplyModifierPropertyToNode(MutableNode, PropertyModifier.Key);
+			}
+		}
+		return;
+	}
+
+	// Native FComposableCameraNodeEvaluator path: apply overrides into OwnedRuntimeDataBlock->ModifierOverrideOffsets
+	// and InstancedSubobjectOverrides with zero UObject retention.
+	if (!NodeEval)
+	{
+		return;
+	}
+
+	if (!OwnedRuntimeDataBlock)
+	{
+		OwnedRuntimeDataBlock = MakeUnique<FComposableCameraRuntimeDataBlock>();
+	}
+	FComposableCameraRuntimeDataBlock& DataBlock = *OwnedRuntimeDataBlock;
+
+	if (const ComposableCameraModifier::FModifierEntry* WholeNodeModifier =
+		PropertyModifiers.Find(NAME_None))
+	{
+		if (WholeNodeModifier->Modifier
+			&& WholeNodeModifier->Asset
+			&& WholeNodeModifier->Asset->ApplyMode == EComposableCameraModifierApplyMode::ReactivateCamera
+			&& bApplyLegacyBlueprintModifiers)
+		{
+			TStrongObjectPtr<UComposableCameraCameraNodeBase> Scratch(
+				DuplicateObject<UComposableCameraCameraNodeBase>(TemplateNode, GetTransientPackage()));
+			if (Scratch.IsValid())
+			{
+				Scratch->SetFlags(RF_Transient);
+				Scratch->ClearFlags(RF_Public | RF_Standalone | RF_Transactional);
+				WholeNodeModifier->Modifier->ApplyModifierToNode(Scratch.Get());
+
+				TArray<FComposableCameraNodePinDeclaration> AllPins;
+				TemplateNode->GatherAllPinDeclarations(AllPins);
+				for (const FComposableCameraNodePinDeclaration& Pin : AllPins)
+				{
+					if (Pin.Direction != EComposableCameraPinDirection::Input
+						|| DataBlock.InputPinSourceOffsets.Contains(FComposableCameraPinKey{ NodeIndex, Pin.PinName }))
+					{
+						continue;
+					}
+					const FProperty* LeafProp = nullptr;
+					const void* ScratchContainer = nullptr;
+					const void* BaseContainer = nullptr;
+					int32 TopOffset = INDEX_NONE;
+					if (ResolvePropertyPathRecursive(Scratch->GetClass(), Scratch.Get(), Pin.PinName.ToString(), LeafProp, ScratchContainer, TopOffset)
+						&& ResolvePropertyPathRecursive(TemplateNode->GetClass(), TemplateNode, Pin.PinName.ToString(), LeafProp, BaseContainer, TopOffset)
+						&& LeafProp)
+					{
+						const void* NewVal = LeafProp->ContainerPtrToValuePtr<void>(ScratchContainer);
+						const void* OldVal = LeafProp->ContainerPtrToValuePtr<void>(BaseContainer);
+						if (!LeafProp->Identical(NewVal, OldVal))
+						{
+							WritePropertyToDataBlockOverrideSlot(DataBlock, DataBlock.ModifierOverrideOffsets, NodeIndex, Pin, LeafProp, ScratchContainer);
+						}
+					}
+				}
+				NodeEval->BindPins();
+			}
+		}
+		return;
+	}
+
+	if (!bApplyNodeTemplateModifiers)
+	{
+		return;
+	}
+
+	bool bModifiedAny = false;
+	for (const auto& PropertyModifier : PropertyModifiers)
+	{
+		const FName PropName = PropertyModifier.Key;
+		const ComposableCameraModifier::FModifierEntry& Entry = PropertyModifier.Value;
+		if (PropName.IsNone()
+			|| !Entry.Modifier
+			|| !Entry.Modifier->NodeTemplate
+			|| Entry.Modifier->NodeTemplate->GetClass() != TemplateNode->GetClass()
+			|| !Entry.Asset
+			|| Entry.Asset->ApplyMode != EComposableCameraModifierApplyMode::ReactivateCamera)
+		{
+			continue;
+		}
+
+		const FProperty* Prop = FindFProperty<FProperty>(TemplateNode->GetClass(), PropName);
+		if (!UComposableCameraModifierBase::IsNodePropertyOverridable(Prop))
+		{
+			continue;
+		}
+
+		if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop);
+			ObjProp && ObjProp->HasAnyPropertyFlags(CPF_InstancedReference))
+		{
+			const UObject* OverrideSub = ObjProp->GetObjectPropertyValue_InContainer(Entry.Modifier->NodeTemplate.Get());
+			NodeEval->SetInstancedSubobjectOverride(PropName, OverrideSub);
+			bModifiedAny = true;
+			continue;
+		}
+
+		FComposableCameraNodePinDeclaration InputPin;
+		if (TemplateNode->FindInputPinForModifierProperty(Prop, InputPin))
+		{
+			WritePropertyToDataBlockOverrideSlot(
+				DataBlock,
+				DataBlock.ModifierOverrideOffsets,
+				NodeIndex,
+				InputPin,
+				Prop,
+				Entry.Modifier->NodeTemplate.Get());
+			bModifiedAny = true;
+		}
+	}
+
+	if (bModifiedAny)
+	{
+		NodeEval->BindPins();
 	}
 }
 
@@ -652,47 +1098,18 @@ void FComposableCameraEvaluator::ApplyEffectiveModifiers(
 		}
 	}
 
-	for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+	const int32 NumSlots = GetNumCameraNodeSlots();
+	for (int32 NodeIdx = 0; NodeIdx < NumSlots; ++NodeIdx)
 	{
-		if (!Node)
+		const UComposableCameraCameraNodeBase* TemplateNode = GetCameraNodeTemplate(NodeIdx);
+		if (!TemplateNode)
 		{
 			continue;
 		}
-
-		const ComposableCameraModifier::T_PropertyModifier* PropertyModifiers =
-			Modifiers.Find(Node->GetClass());
-		if (!PropertyModifiers)
+		if (const ComposableCameraModifier::T_PropertyModifier* PropertyModifiers =
+			Modifiers.Find(TemplateNode->GetClass()))
 		{
-			continue;
-		}
-
-		if (const ComposableCameraModifier::FModifierEntry* WholeNodeModifier =
-			PropertyModifiers->Find(NAME_None))
-		{
-			if (WholeNodeModifier->Modifier
-				&& WholeNodeModifier->Asset
-				&& WholeNodeModifier->Asset->ApplyMode == EComposableCameraModifierApplyMode::ReactivateCamera
-				&& bApplyLegacyBlueprintModifiers)
-			{
-				WholeNodeModifier->Modifier->ApplyModifierToNode(Node);
-			}
-			continue;
-		}
-
-		if (!bApplyNodeTemplateModifiers)
-		{
-			continue;
-		}
-		for (const auto& PropertyModifier : *PropertyModifiers)
-		{
-			const ComposableCameraModifier::FModifierEntry& Entry = PropertyModifier.Value;
-			if (!PropertyModifier.Key.IsNone()
-				&& Entry.Modifier
-				&& Entry.Asset
-				&& Entry.Asset->ApplyMode == EComposableCameraModifierApplyMode::ReactivateCamera)
-			{
-				Entry.Modifier->ApplyModifierPropertyToNode(Node, PropertyModifier.Key);
-			}
+			ApplyOneShotModifiersToSlot(NodeIdx, *PropertyModifiers, bApplyNodeTemplateModifiers, bApplyLegacyBlueprintModifiers);
 		}
 	}
 }
@@ -700,6 +1117,7 @@ void FComposableCameraEvaluator::ApplyEffectiveModifiers(
 void FComposableCameraEvaluator::ReconcileInPlaceEffectiveModifiersFromAssets(
 	const ComposableCameraModifier::T_EffectiveModifier& Modifiers)
 {
+	AppliedEffectiveModifiers = Modifiers;
 	if (!ModifierRuntimeState)
 	{
 		ModifierRuntimeState = NewObject<UComposableCameraModifierRuntimeState>(ResolveSubobjectOuter());
@@ -805,34 +1223,25 @@ void FComposableCameraEvaluator::ResetState(
 		StopEvaluation();
 	}
 
+	for (FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
+	{
+		if (NodeEval)
+		{
+			NodeEval->ClearInstancedSubobjectOverrides();
+			NodeEval->RestoreBaselineBeforeReset();
+		}
+	}
+	for (FComposableCameraNodeEvaluator* ComputeEval : ComputeNodeEvaluators)
+	{
+		if (ComputeEval)
+		{
+			ComputeEval->ClearInstancedSubobjectOverrides();
+			ComputeEval->RestoreBaselineBeforeReset();
+		}
+	}
+
 	if (SourceTypeAsset)
 	{
-		for (int32 i = 0; i < CameraNodes.Num(); ++i)
-		{
-			UComposableCameraCameraNodeBase* Instance = CameraNodes[i].Get();
-			const UComposableCameraCameraNodeBase* Template = SourceTypeAsset->NodeTemplates.IsValidIndex(i)
-				? SourceTypeAsset->NodeTemplates[i].Get()
-				: nullptr;
-			if (Instance && Template)
-			{
-				ResetAuthoredPropertiesInPlace(Instance, Template, UComposableCameraCameraNodeBase::StaticClass());
-				Instance->ClearModifierOverrideFieldOffsets();
-			}
-		}
-
-		for (int32 i = 0; i < ComputeNodes.Num(); ++i)
-		{
-			UComposableCameraComputeNodeBase* Instance = ComputeNodes[i].Get();
-			const int32 TemplateIdx = ComputeNodeTemplateIndices.IsValidIndex(i) ? ComputeNodeTemplateIndices[i] : i;
-			const UComposableCameraComputeNodeBase* Template = SourceTypeAsset->ComputeNodeTemplates.IsValidIndex(TemplateIdx)
-				? SourceTypeAsset->ComputeNodeTemplates[TemplateIdx].Get()
-				: nullptr;
-			if (Instance && Template)
-			{
-				ResetAuthoredPropertiesInPlace(Instance, Template, UComposableCameraComputeNodeBase::StaticClass());
-			}
-		}
-
 		if (OwnedRuntimeDataBlock && CompiledLayout.IsValid())
 		{
 			ReseedDataBlockFromCompiledLayout(*OwnedRuntimeDataBlock, *CompiledLayout);
@@ -841,53 +1250,49 @@ void FComposableCameraEvaluator::ResetState(
 				: SourceParameterBlock;
 			if (!EffectiveParams.IsEmpty())
 			{
-				SourceTypeAsset->ApplyParameterInputs(*OwnedRuntimeDataBlock, EffectiveParams);
+				SourceTypeAsset->ApplyParameterInputs(
+					*OwnedRuntimeDataBlock,
+					EffectiveParams,
+					/*bApplyExposedVariables=*/true);
 			}
-			SourceTypeAsset->ApplyDelegateBindings(CameraNodes, EffectiveParams);
+			SourceTypeAsset->ApplyDelegateBindingsToEvaluator(
+				OwnedRuntimeDataBlock.Get(),
+				CameraNodes,
+				ComputeNodes,
+				ComputeNodeTemplateIndices,
+				EffectiveParams,
+				/*bWarnOnMissingRequired=*/false);
 		}
+	}
+	else if (SourceCameraClass.Get() != nullptr && OwnedRuntimeDataBlock)
+	{
+		OwnedRuntimeDataBlock->ModifierOverrideOffsets.Reset();
+	}
 
-		if (!AppliedEffectiveModifiers.IsEmpty())
+	if (!AppliedEffectiveModifiers.IsEmpty())
+	{
+		const int32 NumSlots = GetNumCameraNodeSlots();
+		for (int32 NodeIdx = 0; NodeIdx < NumSlots; ++NodeIdx)
 		{
-			for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+			const UComposableCameraCameraNodeBase* TemplateNode = GetCameraNodeTemplate(NodeIdx);
+			if (!TemplateNode)
 			{
-				if (!Node)
-				{
-					continue;
-				}
-				const ComposableCameraModifier::T_PropertyModifier* PropertyModifiers =
-					AppliedEffectiveModifiers.Find(Node->GetClass());
-				if (!PropertyModifiers)
-				{
-					continue;
-				}
-				if (const ComposableCameraModifier::FModifierEntry* WholeNodeModifier =
-					PropertyModifiers->Find(NAME_None))
-				{
-					if (WholeNodeModifier->Modifier
-						&& WholeNodeModifier->Asset
-						&& WholeNodeModifier->Asset->ApplyMode == EComposableCameraModifierApplyMode::ReactivateCamera)
-					{
-						WholeNodeModifier->Modifier->ApplyModifierToNode(Node);
-					}
-					continue;
-				}
-				for (const auto& PropertyModifier : *PropertyModifiers)
-				{
-					const ComposableCameraModifier::FModifierEntry& Entry = PropertyModifier.Value;
-					if (!PropertyModifier.Key.IsNone()
-						&& Entry.Modifier
-						&& Entry.Asset
-						&& Entry.Asset->ApplyMode == EComposableCameraModifierApplyMode::ReactivateCamera)
-					{
-						Entry.Modifier->ApplyModifierPropertyToNode(Node, PropertyModifier.Key);
-					}
-				}
+				continue;
+			}
+			if (const ComposableCameraModifier::T_PropertyModifier* PropertyModifiers =
+				AppliedEffectiveModifiers.Find(TemplateNode->GetClass()))
+			{
+				ApplyOneShotModifiersToSlot(
+					NodeIdx,
+					*PropertyModifiers,
+					/*bApplyNodeTemplateModifiers=*/true,
+					/*bApplyLegacyBlueprintModifiers=*/true);
 			}
 		}
-		if (ModifierRuntimeState && ModifierRuntimeState->HasBindings())
-		{
-			ModifierRuntimeState->ReapplyAfterNodeReset();
-		}
+	}
+	if (ModifierRuntimeState && ModifierRuntimeState->HasBindings())
+	{
+		ModifierRuntimeState->ReapplyAfterNodeReset(*this);
 	}
 
 	CameraPose = FComposableCameraPose{};
@@ -939,7 +1344,8 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 		return CameraPose;
 	}
 
-	if (ModifierRuntimeState && ModifierRuntimeState->HasBindings())
+	const bool bHasModifierRuntimeBindings = ModifierRuntimeState && ModifierRuntimeState->HasBindings();
+	if (bHasModifierRuntimeBindings)
 	{
 		ModifierRuntimeState->BeginCameraTick(DeltaTime);
 	}
@@ -950,17 +1356,26 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 		&& OwnedRuntimeDataBlock->IsValid())
 	{
 		FComposableCameraRuntimeDataBlock& DataBlock = *OwnedRuntimeDataBlock;
-		bool bHasExposedVariableResetWithParams = false;
+		const TArray<uint8>& ResetBytes = !DataBlock.ResetSeedStorage.IsEmpty()
+			? DataBlock.ResetSeedStorage
+			: CompiledLayout->SeedStorageWithVariables;
+		const TArray<FInstancedStruct>& ResetStructs = !DataBlock.ResetSeedStructSlots.IsEmpty()
+			? DataBlock.ResetSeedStructSlots
+			: CompiledLayout->SeedStructSlotsWithVariables;
+		const TMap<int32, TObjectPtr<UObject>>& ResetObjects = !DataBlock.ResetSeedStorage.IsEmpty() || !DataBlock.ResetSeedObjectRefs.IsEmpty()
+			? DataBlock.ResetSeedObjectRefs
+			: CompiledLayout->SeedObjectRefsWithVariables;
+
 		for (const FComposableCameraCompiledResetOp& Op : CompiledLayout->PerFrameVariableResetOps)
 		{
 			if (DataBlock.IsStructSlotOffset(Op.Offset))
 			{
 				const int32 SlotIdx = DataBlock.GetStructSlotIndex(Op.Offset);
 				if (DataBlock.StructSlots.IsValidIndex(SlotIdx)
-					&& CompiledLayout->SeedStructSlotsWithVariables.IsValidIndex(SlotIdx))
+					&& ResetStructs.IsValidIndex(SlotIdx))
 				{
 					FInstancedStruct& Dst = DataBlock.StructSlots[SlotIdx];
-					const FInstancedStruct& Src = CompiledLayout->SeedStructSlotsWithVariables[SlotIdx];
+					const FInstancedStruct& Src = ResetStructs[SlotIdx];
 					if (Dst.IsValid() && Src.IsValid() && Dst.GetScriptStruct() == Src.GetScriptStruct())
 					{
 						Dst.GetScriptStruct()->CopyScriptStruct(Dst.GetMutableMemory(), Src.GetMemory());
@@ -969,31 +1384,24 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 			}
 			else if (Op.PinType == EComposableCameraPinType::Actor)
 			{
-				DataBlock.WriteValue<AActor*>(Op.Offset, nullptr);
+				const TObjectPtr<AActor>* SeededActor = DataBlock.ResetSeedActorRefs.Find(Op.Offset);
+				DataBlock.WriteValue<AActor*>(Op.Offset, SeededActor ? SeededActor->Get() : nullptr);
 			}
 			else if (Op.PinType == EComposableCameraPinType::Object)
 			{
-				const TObjectPtr<UObject>* Seeded = CompiledLayout->SeedObjectRefsWithVariables.Find(Op.Offset);
-				DataBlock.WriteValue<UObject*>(Op.Offset, Seeded ? Seeded->Get() : nullptr);
+				const TObjectPtr<UObject>* SeededObj = ResetObjects.Find(Op.Offset);
+				DataBlock.WriteValue<UObject*>(Op.Offset, SeededObj ? SeededObj->Get() : nullptr);
 			}
 			else if (Op.ByteSize > 0
 				&& Op.Offset >= 0
 				&& DataBlock.Storage.Num() - Op.Offset >= Op.ByteSize
-				&& CompiledLayout->SeedStorageWithVariables.Num() - Op.Offset >= Op.ByteSize)
+				&& ResetBytes.Num() - Op.Offset >= Op.ByteSize)
 			{
 				FMemory::Memcpy(
 					DataBlock.Storage.GetData() + Op.Offset,
-					CompiledLayout->SeedStorageWithVariables.GetData() + Op.Offset,
+					ResetBytes.GetData() + Op.Offset,
 					Op.ByteSize);
 			}
-			if (Op.bIsExposedVariable && !SourceParameterBlock.IsEmpty())
-			{
-				bHasExposedVariableResetWithParams = true;
-			}
-		}
-		if (bHasExposedVariableResetWithParams && SourceTypeAsset)
-		{
-			SourceTypeAsset->ApplyParameterInputs(DataBlock, SourceParameterBlock);
 		}
 	}
 
@@ -1013,56 +1421,59 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 	{
 		BroadcastEvaluatorActions(PreCameraTickActions, OwnerInstance, nullptr, DeltaTime, NewCameraPose);
 	}
-	for (UComposableCameraCameraNodeBase* PreNode : PreTickNodes)
+	for (FComposableCameraNodeEvaluator* PreEval : PreTickNodeEvaluators)
 	{
-		if (PreNode)
+		if (PreEval)
 		{
-			PreNode->OnPreTick(DeltaTime, NewCameraPose, NewCameraPose);
+			PreEval->PreTick(DeltaTime, NewCameraPose, NewCameraPose);
 		}
 	}
 
 	const bool bHasPreNodeActions = !PreNodeTickActions.IsEmpty();
 	const bool bHasPostNodeActions = !PostNodeTickActions.IsEmpty();
+	const bool bHasAnyModifierDataOverrides = OwnedRuntimeDataBlock && !OwnedRuntimeDataBlock->ModifierOverrideOffsets.IsEmpty();
+
+	auto ExecuteNodeEvaluatorSlot = [&](int32 SlotIdx)
+	{
+		FComposableCameraNodeEvaluator* NodeEval = CameraNodeEvaluators.IsValidIndex(SlotIdx)
+			? CameraNodeEvaluators[SlotIdx]
+			: nullptr;
+		if (!NodeEval)
+		{
+			return;
+		}
+		UClass* NodeClass = NodeEval->GetNodeClass();
+		if (bHasPreNodeActions)
+		{
+			BroadcastEvaluatorActions(PreNodeTickActions, OwnerInstance, NodeClass, DeltaTime, NewCameraPose);
+		}
+		if (bHasModifierRuntimeBindings)
+		{
+			ModifierRuntimeState->ApplyForNodeIndex(*this, SlotIdx);
+		}
+		NodeEval->Tick(DeltaTime, NewCameraPose, NewCameraPose);
+		if (bHasPostNodeActions)
+		{
+			BroadcastEvaluatorActions(PostNodeTickActions, OwnerInstance, NodeClass, DeltaTime, NewCameraPose);
+		}
+	};
 
 	if (CompiledLayout.IsValid() && OwnedRuntimeDataBlock && OwnedRuntimeDataBlock->IsValid())
 	{
 		FComposableCameraRuntimeDataBlock& DataBlock = *OwnedRuntimeDataBlock;
-		const bool bCanInlineAllMath = !bHasPreNodeActions && !bHasPostNodeActions
-			&& !(ModifierRuntimeState && ModifierRuntimeState->HasBindings())
 #if WITH_EDITOR
-			&& DataBlock.HasUnmodifiedCompiledBindings()
+		const bool bBindingsUnmodified = DataBlock.HasUnmodifiedCompiledBindings();
 #endif
-			;
 
 		for (const FComposableCameraCompiledExecStep& Step : CompiledLayout->CameraExecSteps)
 		{
 			switch (Step.Kind)
 			{
 			case EComposableCameraCompiledStepKind::CameraNode:
-			{
-				if (CameraNodes.IsValidIndex(Step.NodeIndex))
-				{
-					if (UComposableCameraCameraNodeBase* Node = CameraNodes[Step.NodeIndex].Get())
-					{
-						if (bHasPreNodeActions)
-						{
-							BroadcastEvaluatorActions(PreNodeTickActions, OwnerInstance, Node->GetClass(), DeltaTime, NewCameraPose);
-						}
-						if (ModifierRuntimeState)
-						{
-							ModifierRuntimeState->ApplyForNode(Node);
-						}
-						Node->TickNode(DeltaTime, NewCameraPose, NewCameraPose);
-						if (bHasPostNodeActions)
-						{
-							BroadcastEvaluatorActions(PostNodeTickActions, OwnerInstance, Node->GetClass(), DeltaTime, NewCameraPose);
-						}
-					}
-				}
+				ExecuteNodeEvaluatorSlot(Step.NodeIndex);
 				break;
-			}
+
 			case EComposableCameraCompiledStepKind::CopyPodSlot:
-			{
 				if (Step.ByteSize > 0
 					&& Step.SourceOffset >= 0 && DataBlock.Storage.Num() - Step.SourceOffset >= Step.ByteSize
 					&& Step.TargetOffset >= 0 && DataBlock.Storage.Num() - Step.TargetOffset >= Step.ByteSize
@@ -1074,17 +1485,15 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 						Step.ByteSize);
 				}
 				break;
-			}
+
 			case EComposableCameraCompiledStepKind::CopyActorSlot:
-			{
 				DataBlock.WriteValue<AActor*>(Step.TargetOffset, DataBlock.ReadValue<AActor*>(Step.SourceOffset));
 				break;
-			}
+
 			case EComposableCameraCompiledStepKind::CopyObjectSlot:
-			{
 				DataBlock.WriteValue<UObject*>(Step.TargetOffset, DataBlock.ReadValue<UObject*>(Step.SourceOffset));
 				break;
-			}
+
 			case EComposableCameraCompiledStepKind::CopyStructSlot:
 			{
 				const int32 SrcIdx = DataBlock.GetStructSlotIndex(Step.SourceOffset);
@@ -1100,46 +1509,64 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 				}
 				break;
 			}
+
 			default:
 			{
-				UComposableCameraCameraNodeBase* MathNode = CameraNodes.IsValidIndex(Step.NodeIndex)
-					? CameraNodes[Step.NodeIndex].Get()
-					: nullptr;
-				const bool bRunInline = bCanInlineAllMath
+				const UComposableCameraCameraNodeBase* MathTemplate = GetCameraNodeTemplate(Step.NodeIndex);
+				const UClass* MathClass = MathTemplate ? MathTemplate->GetClass() : nullptr;
+
+				// Per-node inline-math gate (`[P2-3]`): unrelated modifiers/actions on other nodes
+				// never force lowered math nodes out of their zero-UObject inline byte fast path.
+				bool bNodeHasOverride = false;
+				if (bHasModifierRuntimeBindings && ModifierRuntimeState->HasBindingsForNodeIndex(Step.NodeIndex))
+				{
+					bNodeHasOverride = true;
+				}
+				if (!bNodeHasOverride && bHasAnyModifierDataOverrides)
+				{
+					for (const auto& Pair : DataBlock.ModifierOverrideOffsets)
+					{
+						if (Pair.Key.NodeIndex == Step.NodeIndex)
+						{
+							bNodeHasOverride = true;
+							break;
+						}
+					}
+				}
+				if (!bNodeHasOverride
+					&& (HasTargetedActionForClass(PreNodeTickActions, MathClass)
+						|| HasTargetedActionForClass(PostNodeTickActions, MathClass)))
+				{
+					bNodeHasOverride = true;
+				}
 #if WITH_EDITOR
-					&& (!MathNode || !MathNode->HasAnyLiveEditOverrides())
+				if (!bBindingsUnmodified || NodeHasLiveEditOverrides(Step.NodeIndex))
+				{
+					bNodeHasOverride = true;
+				}
 #endif
+
+				const bool bRunInline = !bNodeHasOverride
 					&& CompiledLayout->MathPayloads.IsValidIndex(Step.MathPayloadIndex);
 				if (bRunInline)
 				{
 					CompiledLayout->MathPayloads[Step.MathPayloadIndex].Execute(
 						Step.Kind, DataBlock.Storage.GetData(), DataBlock.Storage.Num());
 #if !UE_BUILD_SHIPPING
-					if (MathNode)
+					if (FComposableCameraNodeEvaluator* ExistingEval = GetCameraNodeEvaluator(Step.NodeIndex))
 					{
-						MathNode->DebugPoseBeforeTick = NewCameraPose;
-						MathNode->DebugPoseBeforeTick.ClearPostProcessSettings();
-						MathNode->DebugPoseAfterTick = NewCameraPose;
-						MathNode->DebugPoseAfterTick.ClearPostProcessSettings();
-						MathNode->bDebugWasTickedThisFrame = true;
+						ExistingEval->DebugPoseBeforeTick = NewCameraPose;
+						ExistingEval->DebugPoseBeforeTick.ClearPostProcessSettings();
+						ExistingEval->DebugPoseAfterTick = NewCameraPose;
+						ExistingEval->DebugPoseAfterTick.ClearPostProcessSettings();
+						ExistingEval->bDebugWasTickedThisFrame = true;
 					}
 #endif
 				}
-				else if (MathNode)
+				else
 				{
-					if (bHasPreNodeActions)
-					{
-						BroadcastEvaluatorActions(PreNodeTickActions, OwnerInstance, MathNode->GetClass(), DeltaTime, NewCameraPose);
-					}
-					if (ModifierRuntimeState)
-					{
-						ModifierRuntimeState->ApplyForNode(MathNode);
-					}
-					MathNode->TickNode(DeltaTime, NewCameraPose, NewCameraPose);
-					if (bHasPostNodeActions)
-					{
-						BroadcastEvaluatorActions(PostNodeTickActions, OwnerInstance, MathNode->GetClass(), DeltaTime, NewCameraPose);
-					}
+					EnsureCameraNodeEvaluatorForSlot(Step.NodeIndex);
+					ExecuteNodeEvaluatorSlot(Step.NodeIndex);
 				}
 				break;
 			}
@@ -1148,24 +1575,9 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 	}
 	else
 	{
-		for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+		for (int32 SlotIdx = 0; SlotIdx < CameraNodeEvaluators.Num(); ++SlotIdx)
 		{
-			if (Node)
-			{
-				if (bHasPreNodeActions)
-				{
-					BroadcastEvaluatorActions(PreNodeTickActions, OwnerInstance, Node->GetClass(), DeltaTime, NewCameraPose);
-				}
-				if (ModifierRuntimeState)
-				{
-					ModifierRuntimeState->ApplyForNode(Node);
-				}
-				Node->TickNode(DeltaTime, NewCameraPose, NewCameraPose);
-				if (bHasPostNodeActions)
-				{
-					BroadcastEvaluatorActions(PostNodeTickActions, OwnerInstance, Node->GetClass(), DeltaTime, NewCameraPose);
-				}
-			}
+			ExecuteNodeEvaluatorSlot(SlotIdx);
 		}
 	}
 
@@ -1174,11 +1586,11 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 		ModifierRuntimeState->EndCameraTick();
 	}
 
-	for (UComposableCameraCameraNodeBase* PostNode : PostTickNodes)
+	for (FComposableCameraNodeEvaluator* PostEval : PostTickNodeEvaluators)
 	{
-		if (PostNode)
+		if (PostEval)
 		{
-			PostNode->OnPostTick(DeltaTime, NewCameraPose, NewCameraPose);
+			PostEval->PostTick(DeltaTime, NewCameraPose, NewCameraPose);
 		}
 	}
 	if (!PostCameraTickActions.IsEmpty())
@@ -1212,18 +1624,18 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 void FComposableCameraEvaluator::StopEvaluation()
 {
 	bEvaluationActive = false;
-	for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+	for (FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
 	{
-		if (IsValid(Node))
+		if (NodeEval)
 		{
-			Node->OnEvaluationStopped();
+			NodeEval->StopEvaluation();
 		}
 	}
-	for (UComposableCameraComputeNodeBase* Node : ComputeNodes)
+	for (FComposableCameraNodeEvaluator* ComputeEval : ComputeNodeEvaluators)
 	{
-		if (IsValid(Node))
+		if (ComputeEval)
 		{
-			Node->OnEvaluationStopped();
+			ComputeEval->StopEvaluation();
 		}
 	}
 }
@@ -1234,18 +1646,18 @@ void FComposableCameraEvaluator::TeardownNodes()
 	{
 		return;
 	}
-	for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+	for (FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
 	{
-		if (IsValid(Node))
+		if (NodeEval)
 		{
-			Node->OnTeardown();
+			NodeEval->Teardown();
 		}
 	}
-	for (UComposableCameraComputeNodeBase* Node : ComputeNodes)
+	for (FComposableCameraNodeEvaluator* ComputeEval : ComputeNodeEvaluators)
 	{
-		if (IsValid(Node))
+		if (ComputeEval)
 		{
-			Node->OnTeardown();
+			ComputeEval->Teardown();
 		}
 	}
 }
@@ -1281,6 +1693,105 @@ UWorld* FComposableCameraEvaluator::GetWorld() const
 	return nullptr;
 }
 
+int32 FComposableCameraEvaluator::GetNumCameraNodeSlots() const
+{
+	if (SourceTypeAsset)
+	{
+		return FMath::Max(SourceTypeAsset->NodeTemplates.Num(), CameraNodeEvaluators.Num());
+	}
+	return FMath::Max(CameraNodeEvaluators.Num(), CameraNodes.Num());
+}
+
+FComposableCameraNodeEvaluator* FComposableCameraEvaluator::GetCameraNodeEvaluator(int32 NodeIndex) const
+{
+	return CameraNodeEvaluators.IsValidIndex(NodeIndex) ? CameraNodeEvaluators[NodeIndex] : nullptr;
+}
+
+const UComposableCameraCameraNodeBase* FComposableCameraEvaluator::GetCameraNodeTemplate(int32 NodeIndex) const
+{
+	if (CameraNodeEvaluators.IsValidIndex(NodeIndex) && CameraNodeEvaluators[NodeIndex])
+	{
+		return CameraNodeEvaluators[NodeIndex]->GetTemplateNode();
+	}
+	if (CameraNodes.IsValidIndex(NodeIndex) && CameraNodes[NodeIndex])
+	{
+		return CameraNodes[NodeIndex].Get();
+	}
+	if (SourceTypeAsset && SourceTypeAsset->NodeTemplates.IsValidIndex(NodeIndex))
+	{
+		if (CompiledLayout.IsValid()
+			&& CompiledLayout->bFilterOrphanCameraNodes
+			&& CompiledLayout->ActiveCameraNodeMask.IsValidIndex(NodeIndex)
+			&& !CompiledLayout->ActiveCameraNodeMask[NodeIndex])
+		{
+			return nullptr;
+		}
+		return SourceTypeAsset->NodeTemplates[NodeIndex].Get();
+	}
+	return nullptr;
+}
+
+UComposableCameraCameraNodeBase* FComposableCameraEvaluator::GetMutableCameraNodeUObject(int32 NodeIndex) const
+{
+	if (CameraNodeEvaluators.IsValidIndex(NodeIndex) && CameraNodeEvaluators[NodeIndex])
+	{
+		return CameraNodeEvaluators[NodeIndex]->GetMutableUObjectNode();
+	}
+	return CameraNodes.IsValidIndex(NodeIndex) ? CameraNodes[NodeIndex].Get() : nullptr;
+}
+
+int32 FComposableCameraEvaluator::GetNumComputeNodeSlots() const
+{
+	return FMath::Max(ComputeNodeEvaluators.Num(), ComputeNodes.Num());
+}
+
+FComposableCameraNodeEvaluator* FComposableCameraEvaluator::GetComputeNodeEvaluator(int32 ComputeIndex) const
+{
+	return ComputeNodeEvaluators.IsValidIndex(ComputeIndex) ? ComputeNodeEvaluators[ComputeIndex] : nullptr;
+}
+
+const UComposableCameraComputeNodeBase* FComposableCameraEvaluator::GetComputeNodeTemplate(int32 ComputeIndex) const
+{
+	if (ComputeNodeEvaluators.IsValidIndex(ComputeIndex) && ComputeNodeEvaluators[ComputeIndex])
+	{
+		return Cast<UComposableCameraComputeNodeBase>(ComputeNodeEvaluators[ComputeIndex]->GetEffectiveTemplateBase());
+	}
+	if (ComputeNodes.IsValidIndex(ComputeIndex) && ComputeNodes[ComputeIndex])
+	{
+		return ComputeNodes[ComputeIndex].Get();
+	}
+	if (SourceTypeAsset)
+	{
+		const int32 TemplateIdx = ComputeNodeTemplateIndices.IsValidIndex(ComputeIndex)
+			? ComputeNodeTemplateIndices[ComputeIndex]
+			: ComputeIndex;
+		if (SourceTypeAsset->ComputeNodeTemplates.IsValidIndex(TemplateIdx))
+		{
+			return SourceTypeAsset->ComputeNodeTemplates[TemplateIdx].Get();
+		}
+	}
+	return nullptr;
+}
+
+bool FComposableCameraEvaluator::HasCameraNodeOfClass(
+	TSubclassOf<UComposableCameraCameraNodeBase> NodeClass) const
+{
+	if (!*NodeClass)
+	{
+		return false;
+	}
+	const int32 NumSlots = GetNumCameraNodeSlots();
+	for (int32 i = 0; i < NumSlots; ++i)
+	{
+		const UComposableCameraCameraNodeBase* Template = GetCameraNodeTemplate(i);
+		if (Template && Template->GetClass() == NodeClass)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 UComposableCameraCameraNodeBase* FComposableCameraEvaluator::GetNodeByClass(
 	TSubclassOf<UComposableCameraCameraNodeBase> NodeClass) const
 {
@@ -1288,11 +1799,22 @@ UComposableCameraCameraNodeBase* FComposableCameraEvaluator::GetNodeByClass(
 	{
 		return nullptr;
 	}
-	for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+	const int32 NumSlots = GetNumCameraNodeSlots();
+	for (int32 i = 0; i < NumSlots; ++i)
 	{
-		if (Node && Node->GetClass() == NodeClass)
+		if (UComposableCameraCameraNodeBase* Mutable = GetMutableCameraNodeUObject(i))
 		{
-			return Node;
+			if (Mutable->GetClass() == NodeClass)
+			{
+				return Mutable;
+			}
+		}
+		if (const UComposableCameraCameraNodeBase* Template = GetCameraNodeTemplate(i))
+		{
+			if (Template->GetClass() == NodeClass)
+			{
+				return const_cast<UComposableCameraCameraNodeBase*>(Template);
+			}
 		}
 	}
 	return nullptr;
@@ -1309,6 +1831,14 @@ void FComposableCameraEvaluator::AddReferencedObjects(FReferenceCollector& Colle
 	Collector.AddReferencedObjects(ComputeNodes);
 	Collector.AddReferencedObjects(PreTickNodes);
 	Collector.AddReferencedObjects(PostTickNodes);
+
+	for (FComposableCameraNodeEvaluator* GCEval : GCReferencedNodeEvaluators)
+	{
+		if (GCEval)
+		{
+			GCEval->AddReferencedObjects(Collector);
+		}
+	}
 
 	CameraPose.AddStructReferencedObjects(Collector);
 	LastFrameCameraPose.AddStructReferencedObjects(Collector);
@@ -1340,6 +1870,190 @@ void FComposableCameraEvaluator::AddReferencedObjects(FReferenceCollector& Colle
 }
 
 #if WITH_EDITOR
+bool FComposableCameraEvaluator::SetNodeLiveEditProperty(
+	int32 NodeIndex,
+	FProperty* Property,
+	UComposableCameraCameraNodeBase* Values)
+{
+	if (!Property || !Values)
+	{
+		return false;
+	}
+	if (UComposableCameraCameraNodeBase* MutableNode = GetMutableCameraNodeUObject(NodeIndex))
+	{
+		MutableNode->SetLiveEditProperty(Property, Values);
+		return true;
+	}
+
+	FComposableCameraNodeEvaluator* NodeEval = EnsureCameraNodeEvaluatorForSlot(NodeIndex);
+	if (!NodeEval)
+	{
+		return false;
+	}
+
+	UComposableCameraCameraNodeBase* LiveTemplate = NodeEval->EnsureLiveEditOverrideTemplate();
+	if (!LiveTemplate || LiveTemplate->GetClass() != Values->GetClass())
+	{
+		return false;
+	}
+
+	UComposableCameraCameraNodeBase::CopyLiveEditProperty(Property, Values, LiveTemplate);
+
+	if (!OwnedRuntimeDataBlock)
+	{
+		OwnedRuntimeDataBlock = MakeUnique<FComposableCameraRuntimeDataBlock>();
+	}
+	FComposableCameraRuntimeDataBlock& DataBlock = *OwnedRuntimeDataBlock;
+
+	// Sync top-level and nested 2-part/3-part subobject pins rooted at `Property` (`[P1-17]`).
+	const FString RootPrefix = Property->GetName() + TEXT(".");
+	for (auto It = DataBlock.LiveEditOverrideOffsets.CreateIterator(); It; ++It)
+	{
+		if (It.Key().NodeIndex == NodeIndex)
+		{
+			const FString PinStr = It.Key().PinName.ToString();
+			if (It.Key().PinName == Property->GetFName() || PinStr.StartsWith(RootPrefix))
+			{
+				It.RemoveCurrent();
+			}
+		}
+	}
+
+	TArray<FComposableCameraNodePinDeclaration> AllPins;
+	LiveTemplate->GatherAllPinDeclarations(AllPins);
+	for (const FComposableCameraNodePinDeclaration& Pin : AllPins)
+	{
+		if (Pin.Direction != EComposableCameraPinDirection::Input)
+		{
+			continue;
+		}
+		const FString PinStr = Pin.PinName.ToString();
+		if (Pin.PinName != Property->GetFName() && !PinStr.StartsWith(RootPrefix))
+		{
+			continue;
+		}
+		const FProperty* LeafProp = nullptr;
+		const void* LeafContainer = nullptr;
+		int32 UnusedTopOffset = INDEX_NONE;
+		if (ResolvePropertyPathRecursive(LiveTemplate->GetClass(), LiveTemplate, PinStr, LeafProp, LeafContainer, UnusedTopOffset))
+		{
+			WritePropertyToDataBlockOverrideSlot(
+				DataBlock,
+				DataBlock.LiveEditOverrideOffsets,
+				NodeIndex,
+				Pin,
+				LeafProp,
+				LeafContainer);
+		}
+	}
+
+	return true;
+}
+
+void FComposableCameraEvaluator::RemoveNodeLiveEditProperty(int32 NodeIndex, FName PropertyName)
+{
+	if (UComposableCameraCameraNodeBase* MutableNode = GetMutableCameraNodeUObject(NodeIndex))
+	{
+		MutableNode->RemoveLiveEditProperty(PropertyName);
+		return;
+	}
+
+	FComposableCameraNodeEvaluator* NodeEval = GetCameraNodeEvaluator(NodeIndex);
+	if (!NodeEval)
+	{
+		return;
+	}
+
+	if (OwnedRuntimeDataBlock)
+	{
+		const FString RootPrefix = PropertyName.ToString() + TEXT(".");
+		for (auto It = OwnedRuntimeDataBlock->LiveEditOverrideOffsets.CreateIterator(); It; ++It)
+		{
+			if (It.Key().NodeIndex == NodeIndex)
+			{
+				const FString PinStr = It.Key().PinName.ToString();
+				if (It.Key().PinName == PropertyName || PinStr.StartsWith(RootPrefix))
+				{
+					It.RemoveCurrent();
+				}
+			}
+		}
+	}
+
+	if (const UComposableCameraCameraNodeBase* BaseTemplate = NodeEval->GetTemplateNode())
+	{
+		if (NodeEval->HasLiveEditOverrideTemplate())
+		{
+			UComposableCameraCameraNodeBase* LiveTemplate = NodeEval->EnsureLiveEditOverrideTemplate();
+			if (FProperty* Prop = FindFProperty<FProperty>(BaseTemplate->GetClass(), PropertyName))
+			{
+				UComposableCameraCameraNodeBase::CopyLiveEditProperty(
+					Prop,
+					const_cast<UComposableCameraCameraNodeBase*>(BaseTemplate),
+					LiveTemplate);
+			}
+		}
+	}
+
+	if (!NodeHasLiveEditOverrides(NodeIndex))
+	{
+		NodeEval->ClearLiveEditOverrideTemplate();
+	}
+}
+
+void FComposableCameraEvaluator::RefreshNodeLiveEditState(int32 NodeIndex, FName PropertyName)
+{
+	if (UComposableCameraCameraNodeBase* MutableNode = GetMutableCameraNodeUObject(NodeIndex))
+	{
+		MutableNode->RefreshLiveEditState(PropertyName);
+		return;
+	}
+	if (FComposableCameraNodeEvaluator* NodeEval = GetCameraNodeEvaluator(NodeIndex))
+	{
+		NodeEval->RefreshLiveEdit(PropertyName);
+	}
+}
+
+bool FComposableCameraEvaluator::NodeHasLiveEditOverrides(int32 NodeIndex) const
+{
+	if (const UComposableCameraCameraNodeBase* MutableNode = GetMutableCameraNodeUObject(NodeIndex))
+	{
+		return MutableNode->HasAnyLiveEditOverrides();
+	}
+	if (OwnedRuntimeDataBlock)
+	{
+		for (const auto& Pair : OwnedRuntimeDataBlock->LiveEditOverrideOffsets)
+		{
+			if (Pair.Key.NodeIndex == NodeIndex)
+			{
+				return true;
+			}
+		}
+	}
+	if (const FComposableCameraNodeEvaluator* NodeEval = GetCameraNodeEvaluator(NodeIndex))
+	{
+		if (NodeEval->HasLiveEditOverrideTemplate())
+		{
+			const UComposableCameraCameraNodeBase* Base = NodeEval->GetTemplateNode();
+			const UComposableCameraCameraNodeBase* Live = NodeEval->GetEffectiveTemplateBase();
+			if (Base && Live && Base != Live)
+			{
+				for (TFieldIterator<FProperty> It(Base->GetClass()); It; ++It)
+				{
+					const FProperty* Prop = *It;
+					if (Prop && Prop->HasAnyPropertyFlags(CPF_Edit)
+						&& !Prop->HasAnyPropertyFlags(CPF_Transient | CPF_Deprecated)
+						&& !Prop->Identical_InContainer(Base, Live))
+					{
+						return true;
+					}
+				}
+			}
+		}
+	}
+	return false;
+}
+
 namespace ComposableCameraEvaluatorDebugSnapshotPrivate
 {
 	FString ExportPropertyValue(const FProperty* Property, const void* Container)
@@ -1371,39 +2085,20 @@ namespace ComposableCameraEvaluatorDebugSnapshotPrivate
 			return false;
 		}
 
-		FString ParentName;
-		FString ChildName;
-		if (!PropertyPath.ToString().Split(TEXT("."), &ParentName, &ChildName))
-		{
-			const FProperty* Property = FindFProperty<FProperty>(RootObject->GetClass(), PropertyPath);
-			if (!Property || !Property->HasAnyPropertyFlags(CPF_Edit))
-			{
-				return false;
-			}
-			OutTopLevelFieldOffset = Property->GetOffset_ForInternal();
-			OutValue = ExportPropertyValue(Property, RootObject);
-			return true;
-		}
-
-		const FObjectPropertyBase* ParentProperty = CastField<FObjectPropertyBase>(
-			FindFProperty<FProperty>(RootObject->GetClass(), FName(*ParentName)));
-		if (!ParentProperty)
-		{
-			return false;
-		}
-		OutTopLevelFieldOffset = ParentProperty->GetOffset_ForInternal();
-
-		const UObject* Subobject = ParentProperty->GetObjectPropertyValue(
-			ParentProperty->ContainerPtrToValuePtr<void>(RootObject));
-		const FProperty* ChildProperty = Subobject
-			? FindFProperty<FProperty>(Subobject->GetClass(), FName(*ChildName))
-			: nullptr;
-		if (!ChildProperty || !ChildProperty->HasAnyPropertyFlags(CPF_Edit))
+		const FProperty* LeafProp = nullptr;
+		const void* LeafContainer = nullptr;
+		if (!ResolvePropertyPathRecursive(
+			RootObject->GetClass(),
+			RootObject,
+			PropertyPath.ToString(),
+			LeafProp,
+			LeafContainer,
+			OutTopLevelFieldOffset))
 		{
 			return false;
 		}
 
-		OutValue = ExportPropertyValue(ChildProperty, Subobject);
+		OutValue = ExportPropertyValue(LeafProp, LeafContainer);
 		return true;
 	}
 
@@ -1525,24 +2220,37 @@ FComposableCameraDebugSnapshot FComposableCameraEvaluator::SnapshotDebugState() 
 	Snapshot.FinalPose = CameraPose;
 	Snapshot.FinalPose.ClearPostProcessSettings();
 
-	Snapshot.NodeEntries.Reserve(CameraNodes.Num());
+	const int32 NumSlots = GetNumCameraNodeSlots();
+	Snapshot.NodeEntries.Reserve(NumSlots);
 
-	for (int32 i = 0; i < CameraNodes.Num(); ++i)
+	for (int32 i = 0; i < NumSlots; ++i)
 	{
-		const UComposableCameraCameraNodeBase* Node = CameraNodes[i];
-		if (!Node)
+		const UComposableCameraCameraNodeBase* TemplateNode = GetCameraNodeTemplate(i);
+		const UComposableCameraCameraNodeBase* MutableNode = GetMutableCameraNodeUObject(i);
+		const FComposableCameraNodeEvaluator* NodeEval = GetCameraNodeEvaluator(i);
+		const UComposableCameraCameraNodeBase* InspectNode = MutableNode
+			? MutableNode
+			: (NodeEval ? NodeEval->GetEffectiveTemplateBase() : TemplateNode);
+		if (!InspectNode)
 		{
 			continue;
 		}
 
+		const bool bLoweredActiveMath = !NodeEval
+			&& CompiledLayout.IsValid()
+			&& CompiledLayout->LoweredInlineMathNodeMask.IsValidIndex(i)
+			&& CompiledLayout->LoweredInlineMathNodeMask[i];
+
 		FComposableCameraNodeDebugEntry Entry;
 		Entry.NodeIndex = i;
-		Entry.NodeDisplayName = Node->GetClass()->GetName();
-		Entry.bWasTicked = Node->bDebugWasTickedThisFrame;
-		Entry.PoseAfterNode = Node->DebugPoseAfterTick;
+		Entry.NodeDisplayName = InspectNode->GetClass()->GetName();
+		Entry.bWasTicked = NodeEval
+			? NodeEval->bDebugWasTickedThisFrame
+			: (bLoweredActiveMath && LastTickedFrameCounter != MAX_uint64);
+		Entry.PoseAfterNode = NodeEval ? NodeEval->DebugPoseAfterTick : Snapshot.FinalPose;
 
 		TArray<FComposableCameraNodePinDeclaration> Pins;
-		Node->GatherAllPinDeclarations(Pins);
+		InspectNode->GatherAllPinDeclarations(Pins);
 		TSet<FName> DeclaredParameterNames;
 		DeclaredParameterNames.Reserve(Pins.Num());
 
@@ -1557,18 +2265,19 @@ FComposableCameraDebugSnapshot FComposableCameraEvaluator::SnapshotDebugState() 
 			FString PropertyValue;
 			int32 TopLevelFieldOffset = INDEX_NONE;
 			const bool bHasPropertyValue = ComposableCameraEvaluatorDebugSnapshotPrivate::TryExportPropertyPath(
-				Node, Pin.PinName, PropertyValue, TopLevelFieldOffset);
-			const bool bModifierOwnsProperty = bHasPropertyValue
-				&& Node->HasModifierOverrideFieldOffset(TopLevelFieldOffset);
+				InspectNode, Pin.PinName, PropertyValue, TopLevelFieldOffset);
+			const bool bLegacyModifierOwnsProperty = MutableNode
+				&& bHasPropertyValue
+				&& MutableNode->HasModifierOverrideFieldOffset(TopLevelFieldOffset);
 
 			int32 ResolvedOffset = INDEX_NONE;
 			const bool bHasResolvedValue = OwnedRuntimeDataBlock
 				&& OwnedRuntimeDataBlock->IsValid()
-				&& OwnedRuntimeDataBlock->ResolveInputPinOffset(i, Pin.PinName, ResolvedOffset);
+				&& OwnedRuntimeDataBlock->ResolveEffectiveInputPinOffset(i, Pin.PinName, ResolvedOffset);
 
 			FString Formatted;
 			if (bHasResolvedValue
-				&& !bModifierOwnsProperty
+				&& !bLegacyModifierOwnsProperty
 				&& Pin.PinType != EComposableCameraPinType::Delegate)
 			{
 				Formatted = ComposableCameraEvaluatorDebugSnapshotPrivate::FormatResolvedInputValue(
@@ -1590,7 +2299,7 @@ FComposableCameraDebugSnapshot FComposableCameraEvaluator::SnapshotDebugState() 
 		}
 
 		ComposableCameraEvaluatorDebugSnapshotPrivate::AppendRemainingEditableProperties(
-			Node,
+			InspectNode,
 			FString(),
 			FString(),
 			DeclaredParameterNames,
@@ -1670,11 +2379,15 @@ FComposableCameraDebugSnapshot FComposableCameraEvaluator::SnapshotDebugState() 
 #if !UE_BUILD_SHIPPING
 void FComposableCameraEvaluator::ClearNodeDebugFlags()
 {
-	for (UComposableCameraCameraNodeBase* Node : CameraNodes)
+	for (FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
 	{
-		if (Node)
+		if (NodeEval)
 		{
-			Node->bDebugWasTickedThisFrame = false;
+			NodeEval->bDebugWasTickedThisFrame = false;
+			if (UComposableCameraCameraNodeBase* Mutable = NodeEval->GetMutableUObjectNode())
+			{
+				Mutable->bDebugWasTickedThisFrame = false;
+			}
 		}
 	}
 }
@@ -1696,11 +2409,11 @@ void FComposableCameraEvaluator::DrawDebug(FComposableCameraDebugDrawSink& Draw,
 		Draw.DrawCameraFrustum(Pose, FColor::Yellow, /*DepthPriority=*/0, /*Scale=*/1.f);
 	}
 
-	for (const UComposableCameraCameraNodeBase* Node : CameraNodes)
+	for (const FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
 	{
-		if (Node)
+		if (NodeEval)
 		{
-			Node->DrawNodeDebug(Draw, /*bViewerIsOutsideCamera=*/bDrawFrustum);
+			NodeEval->DrawDebug(Draw, /*bViewerIsOutsideCamera=*/bDrawFrustum);
 		}
 	}
 }
@@ -1711,11 +2424,11 @@ void FComposableCameraEvaluator::DrawDebug2D(UCanvas* Canvas, APlayerController*
 	{
 		return;
 	}
-	for (const UComposableCameraCameraNodeBase* Node : CameraNodes)
+	for (const FComposableCameraNodeEvaluator* NodeEval : CameraNodeEvaluators)
 	{
-		if (Node)
+		if (NodeEval)
 		{
-			Node->DrawNodeDebug2D(Canvas, PC);
+			NodeEval->DrawDebug2D(Canvas, PC);
 		}
 	}
 }

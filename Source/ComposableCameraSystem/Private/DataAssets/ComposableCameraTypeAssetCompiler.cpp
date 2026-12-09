@@ -1428,25 +1428,29 @@ TSharedRef<FComposableCameraCompiledLayout> UComposableCameraTypeAsset::CompileR
 	const int32 CameraNodeCount = NodeTemplates.Num();
 	const int32 ComputeNodeCount = ComputeNodeTemplates.Num();
 	Layout->ActiveCameraNodeMask.Init(false, CameraNodeCount);
+	Layout->LoweredInlineMathNodeMask.Init(false, CameraNodeCount);
 	if (FullExecChain.Num() > 0)
 	{
+		Layout->bFilterOrphanCameraNodes = true;
 		for (const FComposableCameraExecEntry& Entry : FullExecChain)
 		{
-			if (CameraNodeCount > 0 && Entry.CameraNodeIndex >= 0 && Entry.CameraNodeIndex < CameraNodeCount)
+			if (Entry.EntryType == EComposableCameraExecEntryType::CameraNode
+				&& CameraNodeCount > 0
+				&& Entry.CameraNodeIndex >= 0
+				&& Entry.CameraNodeIndex < CameraNodeCount)
 			{
 				Layout->ActiveCameraNodeMask[Entry.CameraNodeIndex] = true;
-				Layout->bFilterOrphanCameraNodes = true;
 			}
 		}
 	}
 	else if (ExecutionOrder.Num() > 0)
 	{
+		Layout->bFilterOrphanCameraNodes = true;
 		for (const int32 Idx : ExecutionOrder)
 		{
 			if (Idx >= 0 && Idx < CameraNodeCount)
 			{
 				Layout->ActiveCameraNodeMask[Idx] = true;
-				Layout->bFilterOrphanCameraNodes = true;
 			}
 		}
 	}
@@ -1454,23 +1458,26 @@ TSharedRef<FComposableCameraCompiledLayout> UComposableCameraTypeAsset::CompileR
 	Layout->ActiveComputeNodeMask.Init(false, ComputeNodeCount);
 	if (ComputeFullExecChain.Num() > 0)
 	{
+		Layout->bFilterOrphanComputeNodes = true;
 		for (const FComposableCameraExecEntry& Entry : ComputeFullExecChain)
 		{
-			if (ComputeNodeCount > 0 && Entry.CameraNodeIndex >= 0 && Entry.CameraNodeIndex < ComputeNodeCount)
+			if (Entry.EntryType == EComposableCameraExecEntryType::CameraNode
+				&& ComputeNodeCount > 0
+				&& Entry.CameraNodeIndex >= 0
+				&& Entry.CameraNodeIndex < ComputeNodeCount)
 			{
 				Layout->ActiveComputeNodeMask[Entry.CameraNodeIndex] = true;
-				Layout->bFilterOrphanComputeNodes = true;
 			}
 		}
 	}
 	else if (ComputeExecutionOrder.Num() > 0)
 	{
+		Layout->bFilterOrphanComputeNodes = true;
 		for (const int32 Idx : ComputeExecutionOrder)
 		{
 			if (Idx >= 0 && Idx < ComputeNodeCount)
 			{
 				Layout->ActiveComputeNodeMask[Idx] = true;
-				Layout->bFilterOrphanComputeNodes = true;
 			}
 		}
 	}
@@ -1642,6 +1649,21 @@ TSharedRef<FComposableCameraCompiledLayout> UComposableCameraTypeAsset::CompileR
 		}
 		return In;
 	};
+	auto ResolveVectorInput = [&](int32 RuntimeIdx, FName PinName, const FVector& DefaultConst) -> FComposableCameraCompiledVectorInput
+	{
+		FComposableCameraCompiledVectorInput In;
+		In.Constant = DefaultConst;
+		int32 Off = INDEX_NONE;
+		if (BaseBlock.ResolveInputPinOffset(RuntimeIdx, PinName, Off))
+		{
+			const auto* Shape = BaseBlock.SlotShapes.Find(Off);
+			if (Shape && Shape->PinType == EComposableCameraPinType::Vector3D && Shape->Size == sizeof(FVector))
+			{
+				In.DataOffset = Off;
+			}
+		}
+		return In;
+	};
 
 	auto EmitCameraNodeStep = [&](int32 CameraNodeIdx, TArray<FComposableCameraCompiledExecStep>& OutSteps)
 	{
@@ -1728,6 +1750,73 @@ TSharedRef<FComposableCameraCompiledLayout> UComposableCameraTypeAsset::CompileR
 				Step.Kind = EComposableCameraCompiledStepKind::MathDoubleToFloat;
 				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
 			}
+			else if (const auto* CmpNode = ExactCast<UComposableCameraCompareNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("A"), CmpNode->A);
+				Payload.Float1 = ResolveFloatInput(CameraNodeIdx, TEXT("B"), CmpNode->B);
+				Payload.Float2 = ResolveFloatInput(CameraNodeIdx, TEXT("Tolerance"), CmpNode->Tolerance);
+				Payload.Int0 = ResolveEnumInput(CameraNodeIdx, TEXT("Operation"), static_cast<int64>(CmpNode->Operation));
+				Step.Kind = EComposableCameraCompiledStepKind::MathCompare;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* LogicNode = ExactCast<UComposableCameraBooleanLogicNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Bool0 = ResolveBoolInput(CameraNodeIdx, TEXT("bA"), LogicNode->bA);
+				Payload.Bool1 = ResolveBoolInput(CameraNodeIdx, TEXT("bB"), LogicNode->bB);
+				Payload.Int0 = ResolveEnumInput(CameraNodeIdx, TEXT("Operation"), static_cast<int64>(LogicNode->Operation));
+				Step.Kind = EComposableCameraCompiledStepKind::MathBooleanLogic;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* VecNode = ExactCast<UComposableCameraVectorMathNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Vec0 = ResolveVectorInput(CameraNodeIdx, TEXT("A"), VecNode->A);
+				Payload.Vec1 = ResolveVectorInput(CameraNodeIdx, TEXT("B"), VecNode->B);
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("Scalar"), VecNode->Scalar);
+				Payload.Int0 = ResolveEnumInput(CameraNodeIdx, TEXT("Operation"), static_cast<int64>(VecNode->Operation));
+				Step.Kind = EComposableCameraCompiledStepKind::MathVector;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+			else if (const auto* MakeVecNode = ExactCast<UComposableCameraMakeVectorNode>(Node))
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = *ResultOffset;
+				Payload.Float0 = ResolveFloatInput(CameraNodeIdx, TEXT("X"), MakeVecNode->X);
+				Payload.Float1 = ResolveFloatInput(CameraNodeIdx, TEXT("Y"), MakeVecNode->Y);
+				Payload.Float2 = ResolveFloatInput(CameraNodeIdx, TEXT("Z"), MakeVecNode->Z);
+				Step.Kind = EComposableCameraCompiledStepKind::MathMakeVector;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+		}
+		else if (const auto* BreakVecNode = ExactCast<UComposableCameraBreakVectorNode>(Node))
+		{
+			const int32* OutX = BaseBlock.OutputPinOffsets.Find(FComposableCameraPinKey{ CameraNodeIdx, TEXT("X") });
+			const int32* OutY = BaseBlock.OutputPinOffsets.Find(FComposableCameraPinKey{ CameraNodeIdx, TEXT("Y") });
+			const int32* OutZ = BaseBlock.OutputPinOffsets.Find(FComposableCameraPinKey{ CameraNodeIdx, TEXT("Z") });
+			const int32 OffX = (OutX && *OutX >= 0 && !BaseBlock.IsStructSlotOffset(*OutX)) ? *OutX : INDEX_NONE;
+			const int32 OffY = (OutY && *OutY >= 0 && !BaseBlock.IsStructSlotOffset(*OutY)) ? *OutY : INDEX_NONE;
+			const int32 OffZ = (OutZ && *OutZ >= 0 && !BaseBlock.IsStructSlotOffset(*OutZ)) ? *OutZ : INDEX_NONE;
+			if (OffX >= 0)
+			{
+				FComposableCameraCompiledMathPayload Payload;
+				Payload.ResultOffset = OffX;
+				Payload.ResultOffset1 = OffY;
+				Payload.ResultOffset2 = OffZ;
+				Payload.Vec0 = ResolveVectorInput(CameraNodeIdx, TEXT("Value"), BreakVecNode->Value);
+				Step.Kind = EComposableCameraCompiledStepKind::MathBreakVector;
+				Step.MathPayloadIndex = Layout->MathPayloads.Add(Payload);
+			}
+		}
+
+		if (Step.Kind != EComposableCameraCompiledStepKind::CameraNode
+			&& Layout->LoweredInlineMathNodeMask.IsValidIndex(CameraNodeIdx))
+		{
+			Layout->LoweredInlineMathNodeMask[CameraNodeIdx] = true;
 		}
 
 		OutSteps.Add(Step);
@@ -1820,6 +1909,19 @@ TSharedRef<FComposableCameraCompiledLayout> UComposableCameraTypeAsset::CompileR
 			}
 		}
 	}
+	else if (ExecutionOrder.Num() > 0)
+	{
+		Layout->CameraExecSteps.Reserve(ExecutionOrder.Num());
+		TBitArray<> Emitted(false, CameraNodeCount);
+		for (const int32 OrderedIdx : ExecutionOrder)
+		{
+			if (OrderedIdx >= 0 && OrderedIdx < CameraNodeCount && !Emitted[OrderedIdx])
+			{
+				Emitted[OrderedIdx] = true;
+				EmitCameraNodeStep(OrderedIdx, Layout->CameraExecSteps);
+			}
+		}
+	}
 	else
 	{
 		Layout->CameraExecSteps.Reserve(CameraNodeCount);
@@ -1831,6 +1933,47 @@ TSharedRef<FComposableCameraCompiledLayout> UComposableCameraTypeAsset::CompileR
 			}
 			EmitCameraNodeStep(i, Layout->CameraExecSteps);
 		}
+	}
+
+	// Pre-compute exact contiguous Arena byte footprint for active non-lowered Node Evaluators.
+	{
+		uint32 TotalArenaBytes = 0;
+		uint32 MaxArenaAlign = 32;
+		auto AccumulateEvaluatorSize = [&](const UComposableCameraCameraNodeBase* Template)
+		{
+			if (!Template)
+			{
+				return;
+			}
+			const FComposableCameraNodeEvaluatorSizeInfo Info = Template->GetNodeEvaluatorSizeInfo();
+			const uint32 AlignVal = FMath::Max<uint32>(Info.Alignment, 1u);
+			MaxArenaAlign = FMath::Max(MaxArenaAlign, FMath::RoundUpToPowerOfTwo(AlignVal));
+			TotalArenaBytes = Align(TotalArenaBytes, AlignVal) + FMath::Max<uint32>(Info.Size, 1u);
+		};
+
+		for (int32 i = 0; i < CameraNodeCount; ++i)
+		{
+			if (Layout->bFilterOrphanCameraNodes && !Layout->ActiveCameraNodeMask[i])
+			{
+				continue;
+			}
+			if (Layout->LoweredInlineMathNodeMask.IsValidIndex(i) && Layout->LoweredInlineMathNodeMask[i])
+			{
+				continue;
+			}
+			AccumulateEvaluatorSize(NodeTemplates[i].Get());
+		}
+		for (int32 i = 0; i < ComputeNodeCount; ++i)
+		{
+			if (Layout->bFilterOrphanComputeNodes && !Layout->ActiveComputeNodeMask[i])
+			{
+				continue;
+			}
+			AccumulateEvaluatorSize(ComputeNodeTemplates[i].Get());
+		}
+
+		Layout->NodeEvaluatorArenaBytes = TotalArenaBytes;
+		Layout->NodeEvaluatorMaxAlignment = MaxArenaAlign;
 	}
 
 	// Compile ComputeExecSteps when ComputeFullExecChain is authored.

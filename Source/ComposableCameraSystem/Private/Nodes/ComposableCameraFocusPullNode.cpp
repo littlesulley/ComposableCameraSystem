@@ -137,10 +137,11 @@ void UComposableCameraFocusPullNode::OnTickNode_Implementation(
 
 	if (bClampFocusDistance)
 	{
-		ClampedDistance = FMath::Clamp(
-			ClampedDistance,
-			static_cast<double>(FocusDistanceClamp.Min),
-			static_cast<double>(FocusDistanceClamp.Max));
+		const double RawLo = FMath::IsFinite(FocusDistanceClamp.Min) ? static_cast<double>(FocusDistanceClamp.Min) : static_cast<double>(UE_KINDA_SMALL_NUMBER);
+		const double RawHi = FMath::IsFinite(FocusDistanceClamp.Max) ? static_cast<double>(FocusDistanceClamp.Max) : RawLo;
+		const double SafeLo = FMath::Max<double>(UE_KINDA_SMALL_NUMBER, FMath::Min(RawLo, RawHi));
+		const double SafeHi = FMath::Max<double>(SafeLo, FMath::Max(RawLo, RawHi));
+		ClampedDistance = FMath::Clamp(ClampedDistance, SafeLo, SafeHi);
 	}
 
 	double FinalDistance = ClampedDistance;
@@ -390,3 +391,224 @@ void UComposableCameraFocusPullNode::DrawNodeDebug(FComposableCameraDebugDrawSin
 	}
 }
 #endif
+
+namespace
+{
+	class FFocusPullNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraFocusPullNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> PivotActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> PivotActorIn;
+		TComposableCameraNodeInput<bool> bUseBoneForDetectionIn;
+		TComposableCameraNodeInput<FName> BoneNameIn;
+		TComposableCameraNodeInput<float> PivotZOffsetIn;
+		TComposableCameraNodeInput<bool> bEnableFocusPullIn;
+		TComposableCameraNodeInput<float> FocusDistanceOffsetIn;
+		TComposableCameraNodeInput<bool> bClampFocusDistanceIn;
+		TComposableCameraNodeStructInput<FFloatInterval> FocusDistanceClampIn;
+		TComposableCameraNodeInterpolatorInput<double> FocusInterp;
+
+		double LastSmoothedFocusDistance = 0.0;
+		bool bHasSeededSmoothing = false;
+		bool bHasWarnedMissingTarget = false;
+
+#if !UE_BUILD_SHIPPING
+		FVector DebugTargetPoint = FVector::ZeroVector;
+		FVector DebugCameraPosition = FVector::ZeroVector;
+		FRotator DebugCameraRotation = FRotator::ZeroRotator;
+		double DebugResolvedFocusDistance = 0.0;
+		bool bDebugWasDrivenThisTick = false;
+#endif
+
+		bool ResolveTarget(const FComposableCameraRuntimeDataBlock* DB, FVector& OutTargetPoint) const
+		{
+			FComposableCameraTargetInfo Info;
+			Info.Actor = ComposableCameraSystem::ResolveActorInput(
+				PivotActorSourceIn.Get(DB),
+				PivotActorIn.Get(DB),
+				GetOwningPlayerCameraManager(),
+				GetEvaluationContextOwner());
+			Info.bUseBoneAsPivot = bUseBoneForDetectionIn.Get(DB);
+			Info.BoneName = BoneNameIn.Get(DB);
+			Info.Offset = FVector::ZeroVector;
+			Info.bOffsetInLocalSpace = false;
+
+			bool bUsedBone = false;
+			if (!Info.ResolveWorldPoint(OutTargetPoint, &bUsedBone))
+			{
+				return false;
+			}
+			if (!bUsedBone)
+			{
+				OutTargetPoint += FVector(0.f, 0.f, PivotZOffsetIn.Get(DB));
+			}
+			return true;
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("PivotActorSource"), PivotActorSourceIn, T->PivotActorSource);
+			Binder.BindActorInput(TEXT("PivotActor"), PivotActorIn, T->PivotActor.Get());
+			Binder.BindInput(TEXT("bUseBoneForDetection"), bUseBoneForDetectionIn, T->bUseBoneForDetection);
+			Binder.BindInput(TEXT("BoneName"), BoneNameIn, T->BoneName);
+			Binder.BindInput(TEXT("PivotZOffset"), PivotZOffsetIn, T->PivotZOffset);
+			Binder.BindInput(TEXT("bEnableFocusPull"), bEnableFocusPullIn, T->bEnableFocusPull);
+			Binder.BindInput(TEXT("FocusDistanceOffset"), FocusDistanceOffsetIn, T->FocusDistanceOffset);
+			Binder.BindInput(TEXT("bClampFocusDistance"), bClampFocusDistanceIn, T->bClampFocusDistance);
+			Binder.BindStructInput(TEXT("FocusDistanceClamp"), FocusDistanceClampIn, &T->FocusDistanceClamp);
+			Binder.BindInterpolator(
+				TEXT("FocusInterpolator"),
+				FocusInterp,
+				ResolveInterpolatorTemplate(TEXT("FocusInterpolator"), T->FocusInterpolator.Get()));
+		}
+
+		virtual void OnInitialize() override
+		{
+			FocusInterp.ResetState();
+			LastSmoothedFocusDistance = 0.0;
+			bHasSeededSmoothing = false;
+			bHasWarnedMissingTarget = false;
+#if !UE_BUILD_SHIPPING
+			bDebugWasDrivenThisTick = false;
+#endif
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+#if !UE_BUILD_SHIPPING
+			bDebugWasDrivenThisTick = false;
+			DebugCameraPosition = OutCameraPose.Position;
+			DebugCameraRotation = OutCameraPose.Rotation;
+#endif
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			if (!bEnableFocusPullIn.Get(DB))
+			{
+				if (OutCameraPose.FocusDistance > 0.f)
+				{
+					LastSmoothedFocusDistance = OutCameraPose.FocusDistance;
+				}
+				return;
+			}
+
+			FVector TargetPoint;
+			if (!ResolveTarget(DB, TargetPoint))
+			{
+				if (!bHasWarnedMissingTarget)
+				{
+					const TCHAR* MissingReason = TEXT("explicit PivotActor is null");
+					if (PivotActorSourceIn.Get(DB) == EComposableCameraActorInputSource::ControllerControlledPawn)
+					{
+						const AComposableCameraPlayerCameraManager* PCM = GetOwningPlayerCameraManager();
+						const APlayerController* PC = PCM ? PCM->GetOwningPlayerController() : nullptr;
+						UWorld* World = GetWorld();
+						const APlayerController* WorldPC = (!PC && World) ? World->GetFirstPlayerController() : nullptr;
+						if (!PCM && !World)
+						{
+							MissingReason = TEXT("ControllerControlledPawn selected, but this node has no PlayerCameraManager and no reachable World");
+						}
+						else if (!PC && !WorldPC)
+						{
+							MissingReason = TEXT("ControllerControlledPawn selected, but no PlayerController resolves from PCM or World");
+						}
+						else if (PC && !PC->GetPawn())
+						{
+							MissingReason = TEXT("ControllerControlledPawn selected, but PCM owning PlayerController has no Pawn");
+						}
+						else if (WorldPC && !WorldPC->GetPawn())
+						{
+							MissingReason = TEXT("ControllerControlledPawn selected, but World first PlayerController has no Pawn");
+						}
+					}
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("FocusPullNode: no focus target on '%s' (%s); focus pass-through until a target resolves."),
+						*GetNameSafe(GetNodeTemplate()),
+						MissingReason);
+					bHasWarnedMissingTarget = true;
+				}
+				return;
+			}
+			bHasWarnedMissingTarget = false;
+
+			const FVector CameraPos = OutCameraPose.Position;
+			const FVector CameraForward = OutCameraPose.Rotation.Vector();
+			const double RawDepth = FVector::DotProduct(TargetPoint - CameraPos, CameraForward);
+			if (RawDepth <= UE_KINDA_SMALL_NUMBER)
+			{
+				return;
+			}
+
+			const double RawDistance = RawDepth + static_cast<double>(FocusDistanceOffsetIn.Get(DB));
+			double ClampedDistance = FMath::Max<double>(RawDistance, UE_KINDA_SMALL_NUMBER);
+
+			if (bClampFocusDistanceIn.Get(DB))
+			{
+				FFloatInterval ScratchClamp;
+				const FFloatInterval& ClampRange = FocusDistanceClampIn.GetRef(DB, ScratchClamp);
+				const double RawLo = FMath::IsFinite(ClampRange.Min) ? static_cast<double>(ClampRange.Min) : static_cast<double>(UE_KINDA_SMALL_NUMBER);
+				const double RawHi = FMath::IsFinite(ClampRange.Max) ? static_cast<double>(ClampRange.Max) : RawLo;
+				const double SafeLo = FMath::Max<double>(UE_KINDA_SMALL_NUMBER, FMath::Min(RawLo, RawHi));
+				const double SafeHi = FMath::Max<double>(SafeLo, FMath::Max(RawLo, RawHi));
+				ClampedDistance = FMath::Clamp(ClampedDistance, SafeLo, SafeHi);
+			}
+
+			double FinalDistance = ClampedDistance;
+			if (FocusInterp.IsActive() && bHasSeededSmoothing)
+			{
+				FinalDistance = FocusInterp.Run(DB, LastSmoothedFocusDistance, ClampedDistance, DeltaTime);
+			}
+
+			LastSmoothedFocusDistance = FinalDistance;
+			bHasSeededSmoothing = true;
+			OutCameraPose.FocusDistance = static_cast<float>(FinalDistance);
+
+#if !UE_BUILD_SHIPPING
+			DebugTargetPoint = TargetPoint;
+			DebugResolvedFocusDistance = FinalDistance;
+			bDebugWasDrivenThisTick = true;
+#endif
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (CVarShowFocusPullGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+			if (!bDebugWasDrivenThisTick)
+			{
+				return;
+			}
+
+			const FColor FocusColor = FComposableCameraViewportDebugColors::FocusPull();
+			Draw.DrawSphere(DebugTargetPoint, /*Radius=*/8.f, FocusColor,
+				/*Alpha=*/160, /*DepthPriority=*/0, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Focus Target"));
+
+			const FVector CameraForward = DebugCameraRotation.Vector();
+			if (!CameraForward.IsNearlyZero() && DebugResolvedFocusDistance > UE_KINDA_SMALL_NUMBER)
+			{
+				const FVector FocusPlaneCenter = DebugCameraPosition + CameraForward * DebugResolvedFocusDistance;
+				FColor PlaneColor = FocusColor;
+				PlaneColor.A = 40;
+				Draw.DrawPlane(
+					FocusPlaneCenter,
+					CameraForward.GetSafeNormal(),
+					FVector2D(60.f, 60.f),
+					PlaneColor,
+					/*DepthPriority=*/0);
+			}
+
+			if (bViewerIsOutsideCamera)
+			{
+				Draw.DrawLine(DebugCameraPosition, DebugTargetPoint, FocusColor, /*Thickness=*/1.0f, /*DepthPriority=*/0);
+			}
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraFocusPullNode, FFocusPullNodeEvaluator)

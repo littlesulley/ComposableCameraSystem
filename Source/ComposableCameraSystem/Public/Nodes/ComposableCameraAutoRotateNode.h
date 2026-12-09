@@ -33,6 +33,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraAutoRotateNode : public UCompo
 
 public:
 	UComposableCameraAutoRotateNode() { PaletteCategory = TEXT("Rotation"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void OnInitialize_Implementation() override;
@@ -110,6 +111,7 @@ private:
 	TUniquePtr<TCameraInterpolator<TValueTypeWrapper<FRotator>>> Interpolator_T;
 
 	bool bInAutoRotate { false };
+	bool bHasBeenInterrupted { false };
 	bool bHasWarnedZeroDirection { false };
 	float BeyondValidRangeCooldownRemaining { 0.f };
 	float InputInterruptCooldownRemaining { 0.f };

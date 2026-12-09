@@ -33,6 +33,7 @@ void UComposableCameraPivotDampingNode::OnInitialize_Implementation()
 	BackwardInterpolator_T  = IsValid(BackwardInterpolator)  ? BackwardInterpolator->BuildDoubleInterpolator()  : nullptr;
 	RemainingLandingCatchupTime = 0.f;
 	bWasGroundedLastTick = true;
+	bHasLastLocalCameraRotation = false;
 }
 
 void UComposableCameraPivotDampingNode::OnFirstTickNode_Implementation()
@@ -43,27 +44,21 @@ void UComposableCameraPivotDampingNode::OnFirstTickNode_Implementation()
 	LastPivotPosition = PivotPosition;
 	bWasGroundedLastTick = bGrounded;
 	RemainingLandingCatchupTime = 0.f;
+	bHasLastLocalCameraRotation = false;
 }
 
 void UComposableCameraPivotDampingNode::OnTickNode_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
-	// PivotPosition and bMaintainCameraSpacePivotPosition are pin-matched
-	// UPROPERTYs already resolved by the base TickNode prologue.
 	const FVector Pivot = PivotPosition;
-
-	// The rotation must be determined before this node. 
-	// If you are using the ControlRotation node, place it before this node.
 	FRotator CameraRotation = OutCameraPose.Rotation;
+	const FRotator FullNodeCameraRotation = CameraRotation;
 	
-	if (bMaintainCameraSpacePivotPosition)
+	if (bMaintainCameraSpacePivotPosition && bHasLastLocalCameraRotation)
 	{
-		const FRotator LastCameraRotation = OwningEvaluator
-			? GetEvaluatedCameraPose().Rotation
-			: CurrentCameraPose.Rotation;
-		FVector FakeCameraSpacePivotDirection = UKismetMathLibrary::LessLess_VectorRotator(
-			Pivot - LastPivotPosition, LastCameraRotation);
-		LastPivotPosition = Pivot - UKismetMathLibrary::GreaterGreater_VectorRotator(FakeCameraSpacePivotDirection, CameraRotation);
+		const FVector FakeCameraSpacePivotDirection = UKismetMathLibrary::LessLess_VectorRotator(
+			Pivot - LastPivotPosition, LastLocalCameraRotation);
+		LastPivotPosition = Pivot - UKismetMathLibrary::GreaterGreater_VectorRotator(FakeCameraSpacePivotDirection, FullNodeCameraRotation);
 	}
 
 	CameraRotation.Pitch = 0;
@@ -191,6 +186,8 @@ void UComposableCameraPivotDampingNode::OnTickNode_Implementation(float DeltaTim
 	SetOutputPinValue<FVector>("PivotPosition", WorldSpaceDampedPivotPosition);
 
 	LastPivotPosition = WorldSpaceDampedPivotPosition;
+	LastLocalCameraRotation = FullNodeCameraRotation;
+	bHasLastLocalCameraRotation = true;
 }
 
 #if !UE_BUILD_SHIPPING
@@ -312,3 +309,201 @@ void UComposableCameraPivotDampingNode::GetPinDeclarations_Implementation(TArray
 	PinDecl.Tooltip = NSLOCTEXT("ComposableCameraPivotDampingNode", "PivotPositionOutputTip", "Damped pivot position output.");
 	OutPins.Add(PinDecl);
 }
+
+namespace
+{
+	class FPivotDampingNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraPivotDampingNode>
+	{
+		TComposableCameraNodeInput<FVector> PivotPositionIn;
+		TComposableCameraNodeInput<bool> bMaintainCameraSpacePivotIn;
+		TComposableCameraNodeInput<bool> bUseAirborneZDampingIn;
+		TComposableCameraNodeInput<bool> bGroundedIn;
+		TComposableCameraNodeInput<float> AirborneZDampingTimeIn;
+		TComposableCameraNodeInput<float> LandingCatchupDampingTimeIn;
+		TComposableCameraNodeInput<float> LandingCatchupDurationIn;
+
+		TComposableCameraNodeInterpolatorInput<double> UpwardInterp;
+		TComposableCameraNodeInterpolatorInput<double> DownwardInterp;
+		TComposableCameraNodeInterpolatorInput<double> LeftwardInterp;
+		TComposableCameraNodeInterpolatorInput<double> RightwardInterp;
+		TComposableCameraNodeInterpolatorInput<double> ForwardInterp;
+		TComposableCameraNodeInterpolatorInput<double> BackwardInterp;
+
+		TComposableCameraNodeOutput<FVector> PivotPositionOut;
+
+		FVector LastPivotPosition = FVector::ZeroVector;
+		FRotator LastLocalCameraRotation = FRotator::ZeroRotator;
+		float RemainingLandingCatchupTime = 0.f;
+		bool bWasGroundedLastTick = true;
+		bool bHasLastLocalCameraRotation = false;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindInput(TEXT("PivotPosition"), PivotPositionIn, T->PivotPosition);
+			Binder.BindInput(TEXT("bMaintainCameraSpacePivotPosition"), bMaintainCameraSpacePivotIn, T->bMaintainCameraSpacePivotPosition);
+			Binder.BindInput(TEXT("bUseAirborneZDamping"), bUseAirborneZDampingIn, T->bUseAirborneZDamping);
+			Binder.BindInput(TEXT("bGrounded"), bGroundedIn, T->bGrounded);
+			Binder.BindInput(TEXT("AirborneZDampingTime"), AirborneZDampingTimeIn, T->AirborneZDampingTime);
+			Binder.BindInput(TEXT("LandingCatchupDampingTime"), LandingCatchupDampingTimeIn, T->LandingCatchupDampingTime);
+			Binder.BindInput(TEXT("LandingCatchupDuration"), LandingCatchupDurationIn, T->LandingCatchupDuration);
+
+			Binder.BindInterpolator(TEXT("UpwardInterpolator"), UpwardInterp, ResolveInterpolatorTemplate(TEXT("UpwardInterpolator"), T->UpwardInterpolator.Get()));
+			Binder.BindInterpolator(TEXT("DownwardInterpolator"), DownwardInterp, ResolveInterpolatorTemplate(TEXT("DownwardInterpolator"), T->DownwardInterpolator.Get()));
+			Binder.BindInterpolator(TEXT("LeftwardInterpolator"), LeftwardInterp, ResolveInterpolatorTemplate(TEXT("LeftwardInterpolator"), T->LeftwardInterpolator.Get()));
+			Binder.BindInterpolator(TEXT("RightwardInterpolator"), RightwardInterp, ResolveInterpolatorTemplate(TEXT("RightwardInterpolator"), T->RightwardInterpolator.Get()));
+			Binder.BindInterpolator(TEXT("ForwardInterpolator"), ForwardInterp, ResolveInterpolatorTemplate(TEXT("ForwardInterpolator"), T->ForwardInterpolator.Get()));
+			Binder.BindInterpolator(TEXT("BackwardInterpolator"), BackwardInterp, ResolveInterpolatorTemplate(TEXT("BackwardInterpolator"), T->BackwardInterpolator.Get()));
+
+			Binder.BindOutput(TEXT("PivotPosition"), PivotPositionOut);
+		}
+
+		virtual void OnInitialize() override
+		{
+			UpwardInterp.ResetState();
+			DownwardInterp.ResetState();
+			LeftwardInterp.ResetState();
+			RightwardInterp.ResetState();
+			ForwardInterp.ResetState();
+			BackwardInterp.ResetState();
+			LastPivotPosition = FVector::ZeroVector;
+			LastLocalCameraRotation = FRotator::ZeroRotator;
+			RemainingLandingCatchupTime = 0.f;
+			bWasGroundedLastTick = true;
+			bHasLastLocalCameraRotation = false;
+		}
+
+		virtual void OnFirstTick() override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			LastPivotPosition = PivotPositionIn.Get(DB);
+			bWasGroundedLastTick = bGroundedIn.Get(DB);
+			RemainingLandingCatchupTime = 0.f;
+			bHasLastLocalCameraRotation = false;
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			const FVector Pivot = PivotPositionIn.Get(DB);
+			const FRotator FullNodeCameraRotation = OutCameraPose.Rotation;
+
+			if (bMaintainCameraSpacePivotIn.Get(DB) && bHasLastLocalCameraRotation)
+			{
+				const FVector FakeCameraSpacePivotDirection = UKismetMathLibrary::LessLess_VectorRotator(
+					Pivot - LastPivotPosition, LastLocalCameraRotation);
+				LastPivotPosition = Pivot - UKismetMathLibrary::GreaterGreater_VectorRotator(FakeCameraSpacePivotDirection, FullNodeCameraRotation);
+			}
+
+			FRotator PlanarCameraRotation = FullNodeCameraRotation;
+			PlanarCameraRotation.Pitch = 0.0;
+
+			const FVector WorldSpacePivotDirection = Pivot - LastPivotPosition;
+			const FVector CameraSpacePivotDirection =
+				UKismetMathLibrary::LessLess_VectorRotator(WorldSpacePivotDirection, PlanarCameraRotation);
+			FVector CameraSpaceDampedPivotDirection = CameraSpacePivotDirection;
+
+			if (CameraSpacePivotDirection.X > 0.0)
+			{
+				BackwardInterp.ResetState();
+				CameraSpaceDampedPivotDirection.X = ForwardInterp.DampDelta(DB, CameraSpacePivotDirection.X, DeltaTime);
+			}
+			else
+			{
+				ForwardInterp.ResetState();
+				CameraSpaceDampedPivotDirection.X = BackwardInterp.DampDelta(DB, CameraSpacePivotDirection.X, DeltaTime);
+			}
+
+			if (CameraSpacePivotDirection.Y > 0.0)
+			{
+				LeftwardInterp.ResetState();
+				CameraSpaceDampedPivotDirection.Y = RightwardInterp.DampDelta(DB, CameraSpacePivotDirection.Y, DeltaTime);
+			}
+			else
+			{
+				RightwardInterp.ResetState();
+				CameraSpaceDampedPivotDirection.Y = LeftwardInterp.DampDelta(DB, CameraSpacePivotDirection.Y, DeltaTime);
+			}
+
+			if (bUseAirborneZDampingIn.Get(DB))
+			{
+				const bool bGrounded = bGroundedIn.Get(DB);
+				if (!bGrounded)
+				{
+					UpwardInterp.ResetState();
+					DownwardInterp.ResetState();
+					RemainingLandingCatchupTime = 0.f;
+					CameraSpaceDampedPivotDirection.Z = ComposableCameraSystem::SimpleExpDamp(
+						DeltaTime,
+						FMath::Max(0.f, AirborneZDampingTimeIn.Get(DB)),
+						CameraSpacePivotDirection.Z);
+				}
+				else
+				{
+					if (!bWasGroundedLastTick)
+					{
+						RemainingLandingCatchupTime = FMath::Max(0.f, LandingCatchupDurationIn.Get(DB));
+					}
+
+					if (RemainingLandingCatchupTime > 0.f)
+					{
+						UpwardInterp.ResetState();
+						DownwardInterp.ResetState();
+						RemainingLandingCatchupTime = FMath::Max(0.f, RemainingLandingCatchupTime - FMath::Max(0.f, DeltaTime));
+						CameraSpaceDampedPivotDirection.Z = ComposableCameraSystem::SimpleExpDamp(
+							DeltaTime,
+							FMath::Max(0.f, LandingCatchupDampingTimeIn.Get(DB)),
+							CameraSpacePivotDirection.Z);
+					}
+					else if (CameraSpacePivotDirection.Z > 0.0)
+					{
+						DownwardInterp.ResetState();
+						CameraSpaceDampedPivotDirection.Z = UpwardInterp.DampDelta(DB, CameraSpacePivotDirection.Z, DeltaTime);
+					}
+					else
+					{
+						UpwardInterp.ResetState();
+						CameraSpaceDampedPivotDirection.Z = DownwardInterp.DampDelta(DB, CameraSpacePivotDirection.Z, DeltaTime);
+					}
+				}
+				bWasGroundedLastTick = bGrounded;
+			}
+			else if (CameraSpacePivotDirection.Z > 0.0)
+			{
+				DownwardInterp.ResetState();
+				CameraSpaceDampedPivotDirection.Z = UpwardInterp.DampDelta(DB, CameraSpacePivotDirection.Z, DeltaTime);
+			}
+			else
+			{
+				UpwardInterp.ResetState();
+				CameraSpaceDampedPivotDirection.Z = DownwardInterp.DampDelta(DB, CameraSpacePivotDirection.Z, DeltaTime);
+			}
+
+			const FVector WorldSpaceDampedPivotPosition = UKismetMathLibrary::GreaterGreater_VectorRotator(
+				CameraSpaceDampedPivotDirection, PlanarCameraRotation) + LastPivotPosition;
+
+			PivotPositionOut.Write(DB, WorldSpaceDampedPivotPosition);
+			LastPivotPosition = WorldSpaceDampedPivotPosition;
+			LastLocalCameraRotation = FullNodeCameraRotation;
+			bHasLastLocalCameraRotation = true;
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool) const override
+		{
+			if (CVarShowPivotDampingGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+			Draw.DrawSphere(LastPivotPosition, /*Radius=*/10.f, FComposableCameraViewportDebugColors::PivotDamping(),
+				/*Alpha=*/100, /*DepthPriority=*/0, /*bSolid=*/true,
+				/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Pivot Damping"));
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraPivotDampingNode, FPivotDampingNodeEvaluator)

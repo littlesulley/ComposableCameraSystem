@@ -20,6 +20,12 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraCompositionPreservingTransitio
 	GENERATED_BODY()
 
 public:
+	virtual bool HasNativeTransitionEvaluator() const override { return GetClass() == StaticClass(); }
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const override;
+
 	virtual void OnBeginPlay_Implementation(
 		float DeltaTime,
 		const FComposableCameraPose& CurrentSourcePose,
@@ -31,6 +37,7 @@ public:
 		const FComposableCameraPose& CurrentTargetPose) override;
 
 	virtual float GetBlendWeightAt(float NormalizedTime) const override;
+	virtual void CopyRuntimeStateTo(UComposableCameraTransitionBase* Target) const override;
 
 #if !UE_BUILD_SHIPPING
 	virtual void DrawTransitionDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override;

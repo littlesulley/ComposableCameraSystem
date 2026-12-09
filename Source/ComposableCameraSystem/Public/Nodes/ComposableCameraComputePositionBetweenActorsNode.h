@@ -20,6 +20,7 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraComputePositionBetweenActorsNo
 
 public:
 	UComposableCameraComputePositionBetweenActorsNode() { PaletteCategory = TEXT("Math"); }
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
 
 public:
 	virtual void ExecuteBeginPlay() override;

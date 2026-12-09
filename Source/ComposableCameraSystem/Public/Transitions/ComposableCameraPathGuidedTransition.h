@@ -37,6 +37,12 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraPathGuidedTransition : public 
 public:
 	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
 
+	virtual bool HasNativeTransitionEvaluator() const override { return GetClass() == StaticClass(); }
+	virtual TSharedPtr<FComposableCameraTransitionEvaluator> BuildTransitionEvaluator(
+		UObject* ContextOwner = nullptr,
+		AComposableCameraPlayerCameraManager* OwningPCM = nullptr,
+		bool bCloneLegacyUObject = true) const override;
+
 	virtual void OnBeginPlay_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 	virtual FComposableCameraPose OnEvaluate_Implementation(float DeltaTime, const FComposableCameraPose& CurrentSourcePose, const FComposableCameraPose& CurrentTargetPose) override;
 
@@ -44,6 +50,7 @@ public:
 	// bends the spatial path, the timing is whatever the driving transition
 	// authored. Falls back to linear if DrivingTransition is unset.
 	virtual float GetBlendWeightAt(float NormalizedTime) const override;
+	virtual void CopyRuntimeStateTo(UComposableCameraTransitionBase* Target) const override;
 	virtual void OnTransitionRetired() override;
 	virtual void BeginDestroy() override;
 
@@ -78,9 +85,6 @@ public:
 	TObjectPtr<UCurveFloat> SplineMoveCurve;
 
 private:
-	/** Pure non-Actor spline evaluator used in Inertialized mode (zero SpawnActor). */
-	TSharedPtr<FComposableCameraEvaluator> IntermediateEvaluator;
-
 	UPROPERTY()
 	TObjectPtr<ACameraRig_Rail> Rail { nullptr };
 
@@ -90,6 +94,12 @@ private:
 	UPROPERTY()
 	TObjectPtr<UComposableCameraInertializedTransition> ExitTransition { nullptr };
 
+	/** Zero-UObject inline rail state for Inertialized mode (no NewObject<UComposableCameraSplineNode> or IntermediateEvaluator). */
+	FComposableCameraPose CurrentInertializedRailPose;
+	FComposableCameraPose PreviousInertializedRailPose;
+	float InertializedElapsedTime = 0.f;
+	bool bInertializedRailReady = false;
+	bool bHasSampledInertializedRail = false;
 	bool bExitTransitionArmed = false;
 
 	/** Pure non-Actor spline curves + world transform used in Auto mode (zero SpawnActor / USplineComponent). */
@@ -101,4 +111,5 @@ private:
 	bool ResolveAndValidateRail();
 	void ResetEvaluatorState();
 	bool BuildInternalSpline(const FComposableCameraPose& CurrentTargetPose);
+	FComposableCameraPose TickInertializedRailPose(float DeltaTime);
 };

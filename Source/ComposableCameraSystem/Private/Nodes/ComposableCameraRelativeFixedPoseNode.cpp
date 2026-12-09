@@ -124,7 +124,7 @@ void UComposableCameraRelativeFixedPoseNode::DrawNodeDebug(FComposableCameraDebu
 		AActor* EffectiveRelativeActor = ComposableCameraSystem::ResolveActorInput(
 			RelativeActorSource, RelativeActor.Get(), GetOwningPlayerCameraManager(), this);
 		USkeletalMeshComponent* Comp = SkeletalMeshComponentForRelativeActor.Get();
-		if (LastResolvedRelativeActor.Get() == EffectiveRelativeActor && IsValid(Comp) && Comp->DoesSocketExist(RelativeSocket))
+		if (LastResolvedRelativeActor.Get() == EffectiveRelativeActor && IsValid(Comp) && !RelativeSocket.IsNone() && Comp->DoesSocketExist(RelativeSocket))
 		{
 			OriginPos = Comp->GetSocketLocation(RelativeSocket);
 			bHasOrigin = true;
@@ -228,3 +228,142 @@ void UComposableCameraRelativeFixedPoseNode::GetPinDeclarations_Implementation(T
 		OutPins.Add(PinDecl);
 	}
 }
+
+namespace
+{
+	class FRelativeFixedPoseNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraRelativeFixedPoseNode>
+	{
+		TComposableCameraNodeEnumInput<EComposableCameraRelativeFixedPoseMethod> MethodIn;
+		TComposableCameraNodeInput<FTransform> RelativeTransformIn;
+		TComposableCameraNodeEnumInput<EComposableCameraActorInputSource> RelativeActorSourceIn;
+		TComposableCameraNodeActorInput<AActor> RelativeActorIn;
+		TComposableCameraNodeInput<FName> RelativeSocketIn;
+		TComposableCameraNodeInput<FTransform> TargetTransformIn;
+
+		TWeakObjectPtr<USkeletalMeshComponent> SkeletalMeshComponentForRelativeActor;
+		TWeakObjectPtr<AActor> LastResolvedRelativeActor;
+		FTransform LastValidRelativeTransform = FTransform::Identity;
+		bool bHasValidRelativeTransform = false;
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			const auto* T = GetNodeTemplate();
+			Binder.BindEnumInput(TEXT("Method"), MethodIn, T->Method);
+			Binder.BindInput(TEXT("RelativeTransform"), RelativeTransformIn, T->RelativeTransform);
+			Binder.BindEnumInput(TEXT("RelativeActorSource"), RelativeActorSourceIn, T->RelativeActorSource);
+			Binder.BindActorInput(TEXT("RelativeActor"), RelativeActorIn, T->RelativeActor.Get());
+			Binder.BindInput(TEXT("RelativeSocket"), RelativeSocketIn, T->RelativeSocket);
+			Binder.BindInput(TEXT("TargetTransform"), TargetTransformIn, T->TargetTransform);
+		}
+
+		virtual void OnInitialize() override
+		{
+			SkeletalMeshComponentForRelativeActor.Reset();
+			LastResolvedRelativeActor.Reset();
+			LastValidRelativeTransform = FTransform::Identity;
+			bHasValidRelativeTransform = false;
+		}
+
+		virtual void OnTick(float, const FComposableCameraPose&, FComposableCameraPose& OutCameraPose) override
+		{
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			FTransform CurrentRelativeTransform = FTransform::Identity;
+			const EComposableCameraRelativeFixedPoseMethod ActiveMethod = MethodIn.Get(DB);
+
+			if (ActiveMethod == EComposableCameraRelativeFixedPoseMethod::RelativeToTransform)
+			{
+				CurrentRelativeTransform = RelativeTransformIn.Get(DB);
+			}
+			else if (ActiveMethod == EComposableCameraRelativeFixedPoseMethod::RelativeToActor)
+			{
+				AActor* EffectiveRelativeActor = ComposableCameraSystem::ResolveActorInput(
+					RelativeActorSourceIn.Get(DB),
+					RelativeActorIn.Get(DB),
+					GetOwningPlayerCameraManager(),
+					GetEvaluationContextOwner());
+				ResolveSkelMeshForRelativeActor(EffectiveRelativeActor, SkeletalMeshComponentForRelativeActor, LastResolvedRelativeActor);
+
+				const FName SocketName = RelativeSocketIn.Get(DB);
+				USkeletalMeshComponent* Comp = SkeletalMeshComponentForRelativeActor.Get();
+				if (IsValid(Comp) && !SocketName.IsNone() && Comp->DoesSocketExist(SocketName))
+				{
+					CurrentRelativeTransform = Comp->GetSocketTransform(SocketName);
+					LastValidRelativeTransform = CurrentRelativeTransform;
+					bHasValidRelativeTransform = true;
+				}
+				else if (IsValid(EffectiveRelativeActor))
+				{
+					CurrentRelativeTransform = EffectiveRelativeActor->GetActorTransform();
+					LastValidRelativeTransform = CurrentRelativeTransform;
+					bHasValidRelativeTransform = true;
+				}
+				else if (bHasValidRelativeTransform)
+				{
+					CurrentRelativeTransform = LastValidRelativeTransform;
+				}
+				else
+				{
+					return;
+				}
+			}
+
+			const FTransform TargetXform = TargetTransformIn.Get(DB);
+			OutCameraPose.Position = UKismetMathLibrary::TransformLocation(CurrentRelativeTransform, TargetXform.GetLocation());
+			OutCameraPose.Rotation = UKismetMathLibrary::TransformRotation(CurrentRelativeTransform, TargetXform.GetRotation().Rotator());
+		}
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool) const override
+		{
+			if (CVarShowRelativeFixedPoseGizmo.GetValueOnGameThread() == 0
+				&& !FComposableCameraViewportDebug::ShouldShowAllNodeGizmos()
+				&& !Draw.ShouldForceDrawAllNodeGizmos())
+			{
+				return;
+			}
+
+			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			constexpr uint8 KForeground = 1;
+			FVector OriginPos = FVector::ZeroVector;
+			bool bHasOrigin = false;
+			const EComposableCameraRelativeFixedPoseMethod ActiveMethod = MethodIn.Get(DB);
+
+			if (ActiveMethod == EComposableCameraRelativeFixedPoseMethod::RelativeToTransform)
+			{
+				OriginPos = RelativeTransformIn.Get(DB).GetLocation();
+				bHasOrigin = true;
+			}
+			else if (ActiveMethod == EComposableCameraRelativeFixedPoseMethod::RelativeToActor)
+			{
+				AActor* EffectiveRelativeActor = ComposableCameraSystem::ResolveActorInput(
+					RelativeActorSourceIn.Get(DB),
+					RelativeActorIn.Get(DB),
+					GetOwningPlayerCameraManager(),
+					GetEvaluationContextOwner());
+				const FName SocketName = RelativeSocketIn.Get(DB);
+				USkeletalMeshComponent* Comp = SkeletalMeshComponentForRelativeActor.Get();
+				if (LastResolvedRelativeActor.Get() == EffectiveRelativeActor && IsValid(Comp) && !SocketName.IsNone() && Comp->DoesSocketExist(SocketName))
+				{
+					OriginPos = Comp->GetSocketLocation(SocketName);
+					bHasOrigin = true;
+				}
+				else if (IsValid(EffectiveRelativeActor))
+				{
+					OriginPos = EffectiveRelativeActor->GetActorLocation();
+					bHasOrigin = true;
+				}
+			}
+
+			if (bHasOrigin)
+			{
+				Draw.DrawSphere(OriginPos, /*Radius=*/8.f, FComposableCameraViewportDebugColors::RelativeFixedPose(),
+					/*Alpha=*/100, KForeground, /*bSolid=*/true,
+					/*Segments=*/12, /*Thickness=*/0.0f, TEXT("Relative Origin"));
+			}
+		}
+#endif
+	};
+}
+
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraRelativeFixedPoseNode, FRelativeFixedPoseNodeEvaluator)
