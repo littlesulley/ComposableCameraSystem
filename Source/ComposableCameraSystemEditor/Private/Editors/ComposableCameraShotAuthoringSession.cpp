@@ -54,7 +54,8 @@ void FComposableCameraShotAuthoringSession::Bind(FComposableCameraShot* Shot, UO
 	++SourceTransitionDepth;
 	EndEdit();
 	DraftPreview.Reset();
-	bDraftModified = false;
+	if (InHost != Host.Get()) bDraftModified = false;
+	if (InHost != Scratch.Get()) Scratch = nullptr;
 	if (InHost != SequenceDraft.Get()) { SequenceDraft = nullptr; DraftSequence = nullptr; }
 	Host = InHost;
 	DraftName = FText::GetEmpty();
@@ -429,7 +430,7 @@ void FComposableCameraShotAuthoringSession::BeginEdit(const FText& Description)
 
 void FComposableCameraShotAuthoringSession::Changed(bool bStructural)
 {
-	if (IsSequenceDraft()) bDraftModified = true;
+	if (Scratch || IsSequenceDraft()) bDraftModified = true;
 	if (IsSequenceDraft() && bStructural) { SequenceDraft->EnsureSubjectIdentities(); SequenceDraft->RefreshSubjectSlots(); }
 	if (InstanceEditor) InstanceEditor->Commit(bStructural);
 	bPreviewPending = true;
@@ -501,7 +502,11 @@ void FComposableCameraShotAuthoringSession::OnObjectTransacted(UObject* Object, 
 	{
 		bPreviewPending = true;
 		// Finalized and Snapshot events accompany ordinary edits; only history playback invalidates handles.
-		if (!Transaction && Event.GetEventType() == ETransactionObjectEventType::UndoRedo && OnChanged) OnChanged(true);
+		if (!Transaction && Event.GetEventType() == ETransactionObjectEventType::UndoRedo)
+		{
+			if (Scratch) bDraftModified = true;
+			if (OnChanged) OnChanged(true);
+		}
 	}
 }
 
@@ -865,6 +870,16 @@ bool FComposableCameraShotAuthoringSession::ApplyPreset(UComposableCameraShotAss
 
 UComposableCameraShotAsset* FComposableCameraShotAuthoringSession::SavePreset()
 {
+	return SavePreset([]
+	{
+		UComposableCameraShotAssetFactory* Factory = NewObject<UComposableCameraShotAssetFactory>();
+		return Cast<UComposableCameraShotAsset>(FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools")
+			.Get().CreateAssetWithDialog(UComposableCameraShotAsset::StaticClass(), Factory));
+	});
+}
+
+UComposableCameraShotAsset* FComposableCameraShotAuthoringSession::SavePreset(TFunctionRef<UComposableCameraShotAsset*()> CreateAsset)
+{
 	if (!GetShot()) return nullptr;
 	FComposableCameraShot Copy = *GetShot();
 #if WITH_EDITORONLY_DATA
@@ -882,10 +897,14 @@ UComposableCameraShotAsset* FComposableCameraShotAuthoringSession::SavePreset()
 		Copy.Targets[Index].Target.Actor.Reset();
 	}
 #endif
-	UComposableCameraShotAssetFactory* Factory = NewObject<UComposableCameraShotAssetFactory>();
-	UComposableCameraShotAsset* Asset = Cast<UComposableCameraShotAsset>(FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools")
-		.Get().CreateAssetWithDialog(UComposableCameraShotAsset::StaticClass(), Factory));
-	if (Asset) { Asset->Shot = MoveTemp(Copy); Asset->MarkPackageDirty(); }
+	UComposableCameraShotAsset* Asset = CreateAsset();
+	if (Asset)
+	{
+		Asset->Shot = MoveTemp(Copy);
+		Asset->MarkPackageDirty();
+		// A preset keeps the standalone framing. Sequence bindings still need insertion.
+		if (Scratch) bDraftModified = false;
+	}
 	return Asset;
 }
 

@@ -79,6 +79,7 @@ public:
 
 #if WITH_DEV_AUTOMATION_TESTS
 	void SetNodeGraphForTesting(UComposableCameraNodeGraph* InNodeGraph) { NodeGraph = InNodeGraph; }
+	static void FinalizePastedNodesForTesting(const TSet<UEdGraphNode*>& Nodes) { FinalizePastedNodes(Nodes); }
 	void TriggerPostUndoForTesting(bool bSuccess = true) { PostUndo(bSuccess); }
 	void SetDetailsObjectForTesting(UObject* InObject);
 	UObject* GetCurrentDetailsObjectForTesting() const { return CurrentDetailsObject.Get(); }
@@ -177,6 +178,8 @@ private:
 
 	/** Paste graph nodes from the system clipboard. */
 	void PasteNodes();
+
+	static void FinalizePastedNodes(const TSet<UEdGraphNode*>& Nodes);
 
 	/** Whether the clipboard contains a valid node text that can be pasted. */
 	bool CanPasteNodes() const;

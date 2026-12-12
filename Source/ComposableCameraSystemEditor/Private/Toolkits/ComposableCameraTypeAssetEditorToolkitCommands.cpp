@@ -355,17 +355,7 @@ void FComposableCameraTypeAssetEditorToolkit::PasteNodes()
  }
  }
 
- // Run post-paste fixup on each node. For camera graph nodes this
- // adopts the copy-paste transport template as the live NodeTemplate
- // and reparents it under the TypeAsset (see
- // UComposableCameraNodeGraphNode::PostPasteNode). SnapToGrid runs
- // after the cursor-anchor translation so the final position is on
- // grid even when the cursor wasn't.
- for (UEdGraphNode* Node: PastedNodes)
- {
- Node->PostPasteNode();
- Node->SnapToGrid(SNodePanel::GetSnapGridSize());
- }
+ FinalizePastedNodes(PastedNodes);
 
  // Sync the updated graph back to the type asset so the new nodes
  // get slots in NodeTemplates / PinConnections / VariableNodes.
@@ -377,6 +367,17 @@ void FComposableCameraTypeAssetEditorToolkit::PasteNodes()
  {
  GraphEditorWidget->SetNodeSelection(Node, true);
  }
+}
+
+void FComposableCameraTypeAssetEditorToolkit::FinalizePastedNodes(const TSet<UEdGraphNode*>& Nodes)
+{
+	for (UEdGraphNode* Node : Nodes)
+	{
+		// ImportNodesFromText already called PostPasteNode. The serialized NodeGuid
+		// still belongs to the source, even when both nodes refer to the same variable.
+		Node->CreateNewGuid();
+		Node->SnapToGrid(SNodePanel::GetSnapGridSize());
+	}
 }
 
 bool FComposableCameraTypeAssetEditorToolkit::CanPasteNodes() const

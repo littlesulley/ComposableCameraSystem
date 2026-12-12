@@ -31,7 +31,7 @@ public:
 	/** Copy a template into a new draft. Null Sequencer creates a standalone draft. */
 	bool StartTemplateDraft(const FComposableCameraShot& Shot, const FText& Name, TSharedPtr<ISequencer> Sequencer, FString& Reason);
 	bool StartTypeDraft(UComposableCameraTypeAsset* Type, TSharedPtr<ISequencer> Sequencer, FString& Reason);
-	bool HasModifiedDraft() const { return IsSequenceDraft() && bDraftModified; }
+	bool HasModifiedDraft() const { return bDraftModified; }
 	FText GetDraftName() const { return DraftName; }
 	bool IsSequenceDraft() const;
 	FComposableCameraShot* GetShot() const;
@@ -79,6 +79,7 @@ public:
 	bool ApplyQuickFraming(EComposableShotTemplate Template, FString& Reason);
 	bool ApplyPreset(UComposableCameraShotAsset* Preset, FString& Reason);
 	UComposableCameraShotAsset* SavePreset();
+	UComposableCameraShotAsset* SavePreset(TFunctionRef<UComposableCameraShotAsset*()> CreateAsset);
 	bool bUseLevelWorld = true;
 	bool bShowLookAtGuide = false; // View state only: Edit / LookAt selected.
 	bool bShowFollowGuide = false; // View state only: Edit / Follow selected (screen handle or orbit).

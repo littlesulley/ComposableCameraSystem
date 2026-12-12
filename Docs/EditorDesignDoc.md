@@ -1,6 +1,6 @@
 # ComposableCameraSystem Editor Design
 
-Updated: 2026-12-10
+Updated: 2026-12-13
 
 Editor architecture of the UE 5.6 `ComposableCameraSystemEditor` and `ComposableCameraSystemUncookedOnly` modules.
 Runtime architecture lives in `DesignDoc.md`; implementation idioms and gotchas live in `TechDoc.md`.
@@ -47,7 +47,8 @@ Toolbar provides Build, PIE Debug Instance Picker, Live Editing (`FComposableCam
   - On `PostLoad()` / `EnsureEditorGraph()` / `UComposableCameraNodeGraph::PostEditUndo()`, `HydrateFromTypeAsset()` rebinds every `UComposableCameraNodeGraphNode` to its matching `UComposableCameraTypeAsset::NodeTemplates` / `ComputeNodeTemplates` entry via `NodeTemplateGuids` / `ComputeNodeTemplateGuids` (`EnsureTemplateGuids()` backfills missing GUIDs on `PostLoad` and `PreSave`, and `NodeIndex` fallback applies strictly when `!TemplateGuid.IsValid()` so deleted GUIDs never hijack unrelated templates). Individual node pin reconstruction on Undo/Redo runs inside `UComposableCameraNodeGraphNode::PostEditUndo()` (after `Super::PostEditUndo()` resolves `UEdGraphPin` references) and post-transaction graph <-> asset reconciliation runs in `FComposableCameraTypeAssetEditorToolkit::PostUndo` / `PostRedo`.
   - Legacy assets with null `EditorGraph` fall back cleanly to `RebuildFromTypeAsset()` without passively dirtying the package.
 - **Stable Ordering**: `SyncToTypeAsset()` preserves existing template order by `TemplateGuid` (new nodes append deterministically), replacing fragile `(NodePosY, NodePosX)` spatial sorting.
-- **Copy/Paste**: `CopySelectedNodes()` temporarily attaches `CopyPasteNodeTemplate` cargo for `FEdGraphUtilities::ExportNodesToText`, clears cargo immediately afterward, and `PostPasteNode()` assigns a fresh `TemplateGuid`.
+- A pasted variable conflict normally appends another numeric suffix. If the existing numeric suffix already takes the displayed name beyond the permitted base length, increment that suffix instead of embedding it in the next base.
+- **Copy/Paste**: `CopySelectedNodes()` temporarily attaches `CopyPasteNodeTemplate` cargo for `FEdGraphUtilities::ExportNodesToText`, clears cargo immediately afterward, and UE import calls `PostPasteNode()` once to assign a fresh `TemplateGuid`. The toolkit gives each pasted graph node a fresh `NodeGuid` while setters keep their target `VariableGuid`.
 
 ### Comments & Reroute Knots
 - **Comments**: Native `UEdGraphNode_Comment` persisted inside `EditorGraph`; created via `C` shortcut (`FGraphEditorCommands::CreateComment`) or right-click `"Add Comment..."`, with title edits wired through `OnNodeTitleCommitted`.
@@ -90,6 +91,9 @@ Toolbar provides Build, PIE Debug Instance Picker, Live Editing (`FComposableCam
 
 ## 6. UncookedOnly K2 Nodes
 
+- Before splitting a struct, check that the actual field or NativeMake input names fit after the root and underscore. Apply the same rule during reconstruction with and without synchronous loads. Keep an unsplittable root usable. A legacy split that cannot be represented may require shortening the name and reconnecting orphaned children.
+- The `__CCS_Parameter_` prefix leaves 1,007 TCHARs for authored names. Graph rename and exposed variable edits enforce the limit. K2 preserves existing asset data, accepts representable numbered names and reports a compile error when a required or requested parameter cannot be represented.
+
 - `UK2Node_ComposableCameraParameterizedBase` unifies dynamic pin generation, signature reconciliation, and `ExpandNode` bytecode lowering for:
   - `UK2Node_ActivateComposableCamera`
   - `UK2Node_ActivateComposableCameraFromDataTable`
@@ -107,11 +111,14 @@ Toolbar provides Build, PIE Debug Instance Picker, Live Editing (`FComposableCam
 
 - Registers track editors for `UMovieSceneComposableCameraInstanceTrack`, `UMovieSceneComposableCameraInstanceParameterTrack` (grouping `+ Track -> Camera Parameters` into per-node submenus when `> 10` parameters span multiple nodes), and `UMovieSceneComposableCameraPatchTrack` (legacy `ShotTrack` / `ShotTrackEditor` / `ShotSectionDetails` are removed).
 - `InstanceTrackEditor` owns `UComposableCameraTypeAsset` and `UComposableCameraShotAsset` drag-drop onto Sequencer, managing `AComposableCameraLevelSequenceActor` spawnables/possessables and optional managed Camera Cuts.
+- Key Spawn Tracks From Camera Cuts skips any binding whose Spawn track contains a locked section. Key Viewport Camera Transform skips a locked destination section at the requested frame. Both commands still process writable selections.
 - Sequencer evaluation paths never call `LoadSynchronous()`.
 
 ---
 
 ## 8. Shot Editor
+
+- Modified standalone and sequence drafts use the existing confirmation before replacement or close. Successfully creating a preset clears the standalone prompt. Cancelling preserves it. Undo after saving marks the standalone composition as modified again. Sequence drafts still require insertion.
 
 Nomad tab hosting multi-host Shot & Camera Instance authoring (`UComposableCameraShotAsset`, `UComposableCameraCompositionFramingNode`, Sequencer `UMovieSceneComposableCameraInstanceTrack` / sequence drafts):
 - **`SShotEditorRoot`** (`SShotEditorRoot.cpp` + `SShotEditorRootMenus.cpp`): Top bar, `LSShotsCombo` (lists all `InstanceTrack`s in the active `LevelSequence`), Recents history menu, Compose/Inspect (`1`/`2`) mode switch, status bar (actionable diagnostics + Free-mode exit Save/Discard/Stay), `FNotifyHook` bridging `IStructureDetailsView` edits cleanly to the host `UObject`.
@@ -125,6 +132,10 @@ Nomad tab hosting multi-host Shot & Camera Instance authoring (`UComposableCamer
 ---
 
 ## 9. Mesh Camera Layer Tool
+
+- Leaving a locked level with unapplied Mesh edits keeps an in-memory draft on the recycled mode. Level switching, visibility changes and mode re-entry restore the draft for the same loaded level and unchanged storage actor. Apply and Save still require unlocking. New actor revisions take precedence. Level unload and world cleanup release the draft. This is temporary editing state with no on-disk recovery.
+- A shape outgrowing the checkpoint's visualization grid switches to the full adaptive preview for the rest of the drag. Compare the shape footprint with the checkpoint cell size. A distant small shape can still use a regional update.
+- Duplicate creates a unique layer ID. Keep the source label when appending ` Copy` would exceed the FName limit.
 
 - **`FComposableCameraMeshLayerEdMode` & `FComposableCameraMeshLayerModeToolkit`** (EdMode split across 4 TUs: `EdMode.cpp` lifecycle/input/render/selection, `Document.cpp` storage/undo/save/preview, `Strokes.cpp` budgeted brush/erase projection, `Shapes.cpp` polygon/circle/rect creation & live drag editing + `EdModeInternal.h`):
   - Zero `friend` declarations across both `FComposableCameraMeshLayerEdMode` and `FComposableCameraMeshLayerModeToolkit`: controller methods are public, internal EdMode state is `protected:` (`FTestableMeshLayerEdMode` in `Private/Tests/ComposableCameraMeshLayerTestHarness.h`), and toolkit test queries use narrow `#if WITH_DEV_AUTOMATION_TESTS` `*ForTesting()` accessors.

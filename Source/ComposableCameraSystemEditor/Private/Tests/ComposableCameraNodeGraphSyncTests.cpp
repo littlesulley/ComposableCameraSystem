@@ -34,6 +34,9 @@
 #include "Editors/ComposableCameraRerouteGraphNode.h"
 #include "Editors/ComposableCameraStartGraphNode.h"
 #include "EdGraphNode_Comment.h"
+#include "EdGraphUtilities.h"
+#include "ComposableCameraK2ParameterPins.h"
+#include "Toolkits/ComposableCameraTypeAssetEditorToolkit.h"
 #include "Editors/ComposableCameraVariableGraphNode.h"
 #include "EdGraph/EdGraphPin.h"
 #include "Misc/AutomationTest.h"
@@ -897,6 +900,100 @@ bool FComposableCameraBeginPlaySetVariableExecRoundTripWithGetNodeTest::RunTest(
 			RebuiltSetPivotNode->FindPin(UComposableCameraVariableGraphNode::PN_ExecOut, EGPD_Output),
 			RebuiltRotationNode->FindPin(UComposableCameraNodeGraphNode::PN_ExecIn, EGPD_Input)));
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraVariableConflictNameTest,
+	"ComposableCameraSystem.Editor.NodeGraphSync.VariableConflictNameBoundary",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraVariableConflictNameTest::RunTest(const FString&)
+{
+	using namespace ComposableCameraNodeGraphSyncTest;
+	FFixture Fixture;
+	Fixture.Build(0);
+	const auto CheckConflict = [&](const FString& Name, bool bExposed, const TCHAR* SecondSuffix)
+	{
+		auto& Variables = bExposed ? Fixture.Asset->ExposedVariables : Fixture.Asset->InternalVariables;
+		FComposableCameraInternalVariable& Existing = Variables.AddDefaulted_GetRef();
+		Existing.VariableGuid = FGuid::NewGuid();
+		Existing.VariableName = *Name;
+		auto* Node = AddGetVariableNode(Fixture.Graph, Existing, FVector2D::ZeroVector);
+		Node->CreateVariableFromCachedInfo(/*bDeferGraphSync=*/true);
+		TestTrue(TEXT("First conflict adds _1"), Node->VariableName.ToString() == Name + TEXT("_1"));
+		Node->CreateVariableFromCachedInfo(/*bDeferGraphSync=*/true);
+		TestTrue(TEXT("Second conflict uses a representable name"), Node->VariableName.ToString() == Name + SecondSuffix);
+		TestTrue(TEXT("Rebinding targets the new variable"), Node->VariableGuid == Variables.Last().VariableGuid);
+	};
+	CheckConflict(FString::ChrN(NAME_SIZE - 1, TEXT('I')), false, TEXT("_2"));
+	CheckConflict(FString::ChrN(ComposableCameraK2ParameterPins::MaxParameterNameLength, TEXT('E')), true, TEXT("_2"));
+	CheckConflict(TEXT("Speed"), false, TEXT("_1_1"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FComposableCameraPastedSetVariableIdentityTest,
+	"ComposableCameraSystem.Editor.NodeGraphSync.PastedSetterIdentity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraPastedSetVariableIdentityTest::RunTest(const FString&)
+{
+	using namespace ComposableCameraNodeGraphSyncTest;
+	FFixture Fixture;
+	Fixture.Build(0);
+	UComposableCameraNodeGraph* Graph = Fixture.Graph;
+	Graph->GetSchema()->CreateDefaultNodesForGraph(*Graph);
+	TArray<UComposableCameraBeginPlayStartGraphNode*> Starts;
+	Graph->GetNodesOfClass(Starts);
+	UTEST_EQUAL("One compute start", Starts.Num(), 1);
+	FComposableCameraInternalVariable& Variable = Fixture.Asset->InternalVariables.AddDefaulted_GetRef();
+	Variable.VariableGuid = FGuid::NewGuid();
+	Variable.VariableName = TEXT("Position");
+	Variable.VariableType = EComposableCameraPinType::Vector3D;
+	auto* Position = AddComputeNode(Fixture.Asset, Graph,
+		NewObject<UComposableCameraComputePositionBetweenActorsNode>(Fixture.Asset), FVector2D(100, 400));
+	Position->CreateNewGuid();
+	auto* Setter = AddSetVariableNode(Graph, Variable, FVector2D(300, 400));
+	const auto ExecIn = [](UEdGraphNode* Node) { return Node->FindPin(TEXT("ExecIn"), EGPD_Input); };
+	const auto ExecOut = [](UEdGraphNode* Node) { return Node->FindPin(TEXT("ExecOut"), EGPD_Output); };
+	ExecOut(Starts[0])->MakeLinkTo(ExecIn(Position));
+	ExecOut(Position)->MakeLinkTo(ExecIn(Setter));
+	Position->FindPin(TEXT("Position"), EGPD_Output)->MakeLinkTo(Setter->FindPin(TEXT("Value"), EGPD_Input));
+	Graph->SyncToTypeAsset();
+
+	// Exercise the real clipboard format without touching the system clipboard.
+	Position->PrepareForCopying();
+	FString Text;
+	FEdGraphUtilities::ExportNodesToText({ Position, Setter }, Text);
+	Position->ClearCopyPasteCargo();
+	TSet<UEdGraphNode*> Copies;
+	FEdGraphUtilities::ImportNodesFromText(Graph, Text, Copies);
+	FComposableCameraTypeAssetEditorToolkit::FinalizePastedNodesForTesting(Copies);
+	UComposableCameraNodeGraphNode* PositionCopy = nullptr;
+	UComposableCameraVariableGraphNode* SetterCopy = nullptr;
+	for (UEdGraphNode* Node : Copies)
+	{
+		if (auto* Camera = Cast<UComposableCameraNodeGraphNode>(Node)) { PositionCopy = Camera; }
+		if (auto* Set = Cast<UComposableCameraVariableGraphNode>(Node)) { SetterCopy = Set; }
+	}
+	UTEST_NOT_NULL("Pasted camera", PositionCopy);
+	UTEST_NOT_NULL("Pasted setter", SetterCopy);
+	TestTrue(TEXT("Pasted camera has its own node identity"), Position->NodeGuid != PositionCopy->NodeGuid);
+	TestTrue(TEXT("Pasted setter has its own node identity"), Setter->NodeGuid != SetterCopy->NodeGuid);
+	UTEST_EQUAL("Both setters refer to the same variable", SetterCopy->VariableGuid, Setter->VariableGuid);
+	UTEST_TRUE("Template identity is independent", Position->TemplateGuid != PositionCopy->TemplateGuid);
+	UTEST_TRUE("The source Start was outside the selection", ExecIn(PositionCopy)->LinkedTo.IsEmpty());
+	UTEST_TRUE("Pasted internal exec wire survives", ArePinsLinked(ExecOut(PositionCopy), ExecIn(SetterCopy)));
+	UTEST_TRUE("Pasted internal data wire survives", ArePinsLinked(PositionCopy->FindPin(TEXT("Position"), EGPD_Output),
+		SetterCopy->FindPin(TEXT("Value"), EGPD_Input)));
+
+	ExecOut(Setter)->MakeLinkTo(ExecIn(PositionCopy));
+	Graph->SyncToTypeAsset();
+	UTEST_EQUAL("Both pairs serialized", Fixture.Asset->ComputeFullExecChain.Num(), 4);
+	Graph->RebuildFromTypeAsset();
+	Graph->SyncToTypeAsset();
+	UTEST_EQUAL("Both pairs survive reconstruction", Fixture.Asset->ComputeFullExecChain.Num(), 4);
+	UTEST_TRUE("The two setter entries still target different graph nodes",
+		Fixture.Asset->ComputeFullExecChain[1].VariableNodeGuid != Fixture.Asset->ComputeFullExecChain[3].VariableNodeGuid);
 	return true;
 }
 

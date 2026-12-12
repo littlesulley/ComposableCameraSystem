@@ -328,13 +328,16 @@ public:
 		SetRuntimeDataBlock(InDataBlock, InNodeIndex);
 	}
 
-	void ClearContextForModifierScratch()
+	/** A retained Blueprint node can outlive the evaluator and its runtime data block. */
+	void ClearEvaluatorContext()
 	{
 		OwningEvaluator = nullptr;
 		OwningCamera = nullptr;
 		OwningPlayerCameraManager = nullptr;
 		SetRuntimeDataBlock(nullptr, INDEX_NONE);
 	}
+
+	void ClearContextForModifierScratch() { ClearEvaluatorContext(); }
 
 	/** Layout hash across a UStruct/UClass inheritance chain (pointer + FieldPathSerialNumber in editor builds). */
 	static uint64 ComputeStructChainLayoutHash(const UStruct* Struct);

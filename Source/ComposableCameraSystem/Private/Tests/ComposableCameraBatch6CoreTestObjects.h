@@ -42,6 +42,26 @@ class UComposableCameraBatch6ReentrantInitNode : public UComposableCameraCameraN
 public:
 	inline static TFunction<void()> GOnInitializeCallback;
 
+#if WITH_DEV_AUTOMATION_TESTS
+	inline static TFunction<void(UComposableCameraCameraNodeBase*)> GOnFirstTickCallback;
+	virtual void OnFirstTickNode_Implementation() override
+	{
+		if (GOnFirstTickCallback)
+		{
+			GOnFirstTickCallback(this);
+		}
+	}
+
+	inline static TFunction<void()> GOnTickCallback;
+	virtual void OnTickNode_Implementation(float, const FComposableCameraPose&, FComposableCameraPose&) override
+	{
+		if (GOnTickCallback)
+		{
+			GOnTickCallback();
+		}
+	}
+#endif
+
 	virtual void OnInitialize_Implementation() override
 	{
 		if (GOnInitializeCallback)

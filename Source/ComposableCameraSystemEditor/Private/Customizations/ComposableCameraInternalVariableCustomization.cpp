@@ -2,6 +2,7 @@
 
 #include "Customizations/ComposableCameraInternalVariableCustomization.h"
 
+#include "ComposableCameraK2ParameterPins.h"
 #include "Customizations/ComposableCameraStringValueWidgets.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "DetailLayoutBuilder.h"
@@ -220,6 +221,13 @@ void FComposableCameraInternalVariableCustomization::CustomizeHeader(
 
 	TSharedPtr<IPropertyHandle> NameHandle =
 		PropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraInternalVariable, VariableName));
+	const TSharedPtr<IPropertyHandle> Array = PropertyHandle->GetParentHandle();
+	if (NameHandle && Array && Array->GetProperty()
+		&& Array->GetProperty()->GetFName() == GET_MEMBER_NAME_CHECKED(UComposableCameraTypeAsset, ExposedVariables))
+	{
+		NameHandle->SetInstanceMetaData(TEXT("MaxLength"),
+			FString::FromInt(ComposableCameraK2ParameterPins::MaxParameterNameLength));
+	}
 
 	HeaderRow.NameContent()
 		[PropertyHandle->CreatePropertyNameWidget()]

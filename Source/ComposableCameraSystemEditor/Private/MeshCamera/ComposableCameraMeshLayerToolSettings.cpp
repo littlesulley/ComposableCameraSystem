@@ -58,7 +58,12 @@ int32 UComposableCameraMeshLayerToolSettings::DuplicateActiveLayer()
 	FComposableCameraMeshLayerDefinition Copy = Layers[ActiveLayerIndex];
 	Copy.LayerId = FGuid();
 	const FString BaseName = Copy.Name.IsNone() ? TEXT("Mesh Layer") : Copy.Name.ToString();
-	Copy.Name = *FString::Printf(TEXT("%s Copy"), *BaseName);
+	const FString CopyName = BaseName + TEXT(" Copy");
+	// LayerId provides identity. Keep the original label if the suffix would overflow an FName.
+	if (CopyName.Len() < NAME_SIZE)
+	{
+		Copy.Name = *CopyName;
+	}
 	const int32 InsertIndex = ActiveLayerIndex + 1;
 	Layers.Insert(MoveTemp(Copy), InsertIndex);
 	ActiveLayerIndex = InsertIndex;

@@ -352,12 +352,19 @@ namespace
 			return nullptr;
 		}
 
+		// FindOrAddSection picks the same target, but does not check its lock.
+		UMovieSceneSection* Existing = PropertyTrack->FindSection(KeyTime);
+		if (Existing && Existing->IsLocked())
+		{
+			return nullptr;
+		}
+
 		PropertyTrack->Modify();
 
 		const bool bHadSections = PropertyTrack->GetAllSections().Num() > 0;
 		bool bSectionAdded = false;
 		UMovieScene3DTransformSection* TransformSection =
-			Cast<UMovieScene3DTransformSection>(PropertyTrack->FindOrAddSection(KeyTime, bSectionAdded));
+			Cast<UMovieScene3DTransformSection>(Existing ? Existing : PropertyTrack->FindOrAddSection(KeyTime, bSectionAdded));
 		if (!TransformSection)
 		{
 			return nullptr;

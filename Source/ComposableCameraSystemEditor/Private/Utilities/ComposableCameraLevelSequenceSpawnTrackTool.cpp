@@ -56,6 +56,7 @@ namespace
 		int32 SkippedNonSpawnable = 0;
 		int32 SkippedOutsideFocusedSequence = 0;
 		int32 SkippedInvalidRange = 0;
+		int32 SkippedLockedTracks = 0;
 	};
 
 	struct FResolvedSequencer
@@ -508,9 +509,18 @@ namespace
 			AddInterval(OutIntervalsByBinding, ActorBindingGuid.GetValue(), CutStart, CutEnd);
 		}
 
-		for (TPair<FGuid, TArray<FSpawnInterval>>& Pair: OutIntervalsByBinding)
+		for (auto It = OutIntervalsByBinding.CreateIterator(); It; ++It)
 		{
-			MergeIntervals(Pair.Value);
+			// A rebuild replaces every section on this binding, including inactive ones.
+			const auto* Track = MovieScene.FindTrack<UMovieSceneSpawnTrack>(It.Key());
+			if (Track && Algo::AnyOf(Track->GetAllSections(), [](const UMovieSceneSection* Section)
+				{ return Section->IsLocked(); }))
+			{
+				++OutStats.SkippedLockedTracks;
+				It.RemoveCurrent();
+				continue;
+			}
+			MergeIntervals(It.Value());
 		}
 
 		return true;
@@ -621,6 +631,12 @@ namespace
 
 		if (IntervalsByBinding.IsEmpty())
 		{
+			if (Stats.SkippedLockedTracks > 0)
+			{
+				NotifySpawnTrackResult(LOCTEXT("SpawnTracksLocked", "All matching Spawn Tracks contain locked sections."),
+					SNotificationItem::CS_Fail);
+				return false;
+			}
 			UE_LOG(LogComposableCameraSystemEditor, Warning,
 				TEXT("Key Spawn Tracks From Camera Cuts found no spawnable CCS CameraCut bindings. Sequence='%s' Cuts=%d NoBinding=%d NonCCS=%d NonSpawnable=%d OutsideFocusedSequence=%d InvalidRange=%d."),
 				*Sequence.GetName(),
@@ -677,8 +693,8 @@ namespace
 			Stats.SkippedNonSpawnable,
 			Stats.SkippedOutsideFocusedSequence,
 			Stats.SkippedInvalidRange);
-		NotifySpawnTrackResult(FText::Format(LOCTEXT("SpawnTrackKeySucceeded", "Keyed {0} CCS Spawn Track(s)."),
-				FText::AsNumber(KeyedTrackCount)),
+		NotifySpawnTrackResult(FText::Format(LOCTEXT("SpawnTrackKeySucceeded", "Keyed {0} CCS Spawn Track(s). Skipped {1} locked track(s)."),
+				FText::AsNumber(KeyedTrackCount), FText::AsNumber(Stats.SkippedLockedTracks)),
 			SNotificationItem::CS_Success);
 		return true;
 	}

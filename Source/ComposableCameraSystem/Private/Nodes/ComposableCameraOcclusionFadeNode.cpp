@@ -450,7 +450,9 @@ namespace
 							Collector.AddReferencedObject(Owner.Material);
 						}
 					}
-					if (bAnyLiveOwner)
+					// The final owner may already be garbage. Until post-GC restoration
+					// this slot can be the only reference to the displaced material.
+					if (bAnyLiveOwner || Slot.bOwnsInstalledMaterial)
 					{
 						Collector.AddReferencedObject(Slot.OriginalMaterial);
 						Collector.AddReferencedObject(Slot.InstalledMaterial);

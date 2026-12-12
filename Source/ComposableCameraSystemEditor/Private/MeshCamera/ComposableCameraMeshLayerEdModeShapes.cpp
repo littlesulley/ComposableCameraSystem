@@ -757,15 +757,24 @@ void FComposableCameraMeshLayerEdMode::AdvanceLiveShapePreview()
 				+ SnapshotCheckpoint->Visualization.Cells.GetAllocatedSize() + SnapshotCheckpoint->Visualization.CellsByGrid.GetAllocatedSize();
 			EditingCheckpoint = MoveTemp(SnapshotCheckpoint);
 		}
-		if (!LiveShapeBase)
+		TArray<FVector2D> Outline; BuildShapeOutline(LiveShape, Outline);
+		FBox2D OutlineBounds(ForceInit);
+		for (const FVector2D& Pt : Outline) { OutlineBounds += Pt; }
+		// Projection limits triangles, not the number of cells under them. Once a
+		// growing footprint outgrows the checkpoint grid, use the full adaptive
+		// preview for the rest of this drag. A distant small move stays regional.
+		const bool bRegrid = EditingCheckpoint
+			&& GetAuthoringVisualizationCellSize(OutlineBounds) > EditingCheckpoint->Visualization.CellSize * 1.25;
+		if (!LiveShapeBase || (bRegrid && LiveShapeBase->Checkpoint))
 		{
 			auto Base = MakeShared<FComposableCameraMeshLiveShapeBase, ESPMode::ThreadSafe>();
-			Base->Revision = Settings->DocumentRevision; Base->Checkpoint = EditingCheckpoint;
+			Base->Revision = Settings->DocumentRevision;
+			if (!bRegrid) { Base->Checkpoint = EditingCheckpoint; }
 			const bool bExistingShape = LiveShape.ShapeId.IsValid()
 				&& Settings->WorkingData.Shapes.ContainsByPredicate([&](const auto& Item) { return Item.ShapeId == LiveShape.ShapeId; });
 			Base->bAppendOnlyNewShape = !bExistingShape
-				&& EditingCheckpoint.IsValid()
-				&& EditingCheckpoint->Visualization.LocalBounds.bIsValid;
+				&& Base->Checkpoint.IsValid()
+				&& Base->Checkpoint->Visualization.LocalBounds.bIsValid;
 			if (!Base->bAppendOnlyNewShape)
 			{
 				// Only copy whole document source when editing an existing Shape or lacking a valid checkpoint.
@@ -776,9 +785,6 @@ void FComposableCameraMeshLayerEdMode::AdvanceLiveShapePreview()
 			LiveShapeBase = MoveTemp(Base);
 		}
 		LiveShapeTask = MakeUnique<FComposableCameraMeshLiveShapeTask>(); LiveShapeTask->Shape = LiveShape;
-		TArray<FVector2D> Outline; BuildShapeOutline(LiveShapeTask->Shape, Outline);
-		FBox2D OutlineBounds(ForceInit);
-		for (const FVector2D& Pt : Outline) { OutlineBounds += Pt; }
 		const double MaxDim = OutlineBounds.bIsValid ? OutlineBounds.GetSize().GetMax() : 0.0;
 		const double BaseErrorTol = 1.0 / FMath::Max(AnchorTransform.GetScale3D().GetAbsMax(), UE_DOUBLE_SMALL_NUMBER);
 		const double LiveSampleSpacing = MaxDim > 1200.0

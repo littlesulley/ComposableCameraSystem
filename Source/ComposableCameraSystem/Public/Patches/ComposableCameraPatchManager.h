@@ -35,6 +35,9 @@ public:
 	 * Rejects null assets and Duration-enabled patches whose resolved Duration
 	 * is <= 0. Logs a warning and returns nullptr on rejection.
 	 *
+	 * Recursive single-instance requests for an asset still initializing on this
+	 * manager return nullptr. The outer activation retains ownership.
+	 *
 	 * On success, spawns the evaluator camera, builds it from the patch asset,
 	 * sorted-inserts the instance into ActivePatches by (LayerIndex ascending,
 	 * PushSequence ascending), and returns a handle.
@@ -162,6 +165,10 @@ private:
 	bool bApplyingPatches = false;
 	bool bDestroyingAllPatches = false;
 	bool bDestroyedByTeardown = false;
+	/** Unlike bDestroyedByTeardown, a nested AddPatch cannot hide an intervening teardown. */
+	uint64 TeardownSerial = 0;
+	/** Synchronous single-instance builds and restarts, including nested activations of other assets. */
+	TArray<TObjectPtr<UComposableCameraPatchTypeAsset>, TInlineAllocator<2>> InitializingPatches;
 	uint64 LastEnvelopeStepFrame = MAX_uint64;
 	uint64 ApplyCounter = 0;
 

@@ -119,9 +119,13 @@ int32 UComposableCameraShakeSourceComponent::TriggerInternal(
 
 	for (UComposableCameraPatchHandle* Handle : SpawnedHandles)
 	{
-		if (IsValid(Handle))
+		// Restart/refresh can return a new handle for an instance we already track.
+		if (!ActiveHandles.ContainsByPredicate([Instance = Handle->GetInstance()](const auto& Existing)
 		{
-			ActiveHandles.AddUnique(Handle);
+			return Existing->GetInstance() == Instance;
+		}))
+		{
+			ActiveHandles.Add(Handle);
 		}
 	}
 

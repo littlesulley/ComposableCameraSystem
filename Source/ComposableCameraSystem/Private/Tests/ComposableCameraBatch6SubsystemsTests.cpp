@@ -36,6 +36,7 @@
 #include "Tests/ComposableCameraReviewLifecycleTestObjects.h"
 #include "Tests/ComposableCameraTestObjects.h"
 #include "UObject/GarbageCollection.h"
+#include "UObject/GCObject.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
@@ -755,6 +756,33 @@ bool FComposableCameraBatch6OcclusionFadeGarbageCollectCompleteRestoresMaterialT
 		FadeNode2->MarkAsGarbage();
 		FadeNode2 = nullptr;
 		CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	}
+
+	// Part C: the displaced material may be a transient MID with no other owner.
+	{
+		TWeakObjectPtr<UMaterialInstanceDynamic> Original = UMaterialInstanceDynamic::Create(BaseMat, GetTransientPackage());
+		MeshComp->SetMaterial(0, Original.Get());
+		UComposableCameraOcclusionFadeNode* FadeNode = MakeStandaloneFadeNode();
+		FComposableCameraPose OutPose = CamPose;
+		FadeNode->TickNode(0.016f, CamPose, OutPose);
+		const UMaterialInstanceDynamic* Installed = Cast<UMaterialInstanceDynamic>(MeshComp->GetMaterial(0));
+		UTEST_TRUE("Fade swaps out the original MID and does not parent to it",
+			Installed && Installed != Original.Get() && Installed->Parent != Original.Get());
+
+		FadeNode->MarkAsGarbage();
+		FString Referencer;
+		const bool bHeldForRestore = FGCObject::GGCObjectReferencer->GetReferencerName(Original.Get(), Referencer)
+			&& Referencer == TEXT("ComposableCameraOcclusionMaterialOwnership");
+		TestTrue(TEXT("The registry reports the original MID even after losing its last owner"), bHeldForRestore);
+		// On regression keep the test safe while the post-GC callback restores the material.
+		TStrongObjectPtr<UMaterialInstanceDynamic> FailurePin(bHeldForRestore ? nullptr : Original.Get());
+		CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS, /*bPerformFullPurge=*/true);
+		UTEST_TRUE("The same live MID is restored after full GC",
+			Original.IsValid() && MeshComp->GetMaterial(0) == Original.Get());
+		MeshComp->SetMaterial(0, BaseMat);
+		FailurePin.Reset();
+		CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS, /*bPerformFullPurge=*/true);
+		UTEST_FALSE("The registry releases the displaced MID after restoration", Original.IsValid());
 	}
 
 	return true;

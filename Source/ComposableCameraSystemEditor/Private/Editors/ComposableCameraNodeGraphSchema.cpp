@@ -2,6 +2,7 @@
 
 #include "Editors/ComposableCameraNodeGraphSchema.h"
 #include "ComposableCameraEdGraphPinTypeUtils.h"
+#include "ComposableCameraK2ParameterPins.h"
 #include "ComposableCameraEditorStyle.h"
 #include "Editors/ComposableCameraConnectionDrawingPolicy.h"
 #include "Editors/ComposableCameraNodeGraph.h"
@@ -1633,6 +1634,11 @@ void UComposableCameraNodeGraphSchema::BuildPinContextMenuActions(UToolMenu* Men
 						if (UComposableCameraNodeGraphNode* PinnedNode = WeakGraphNode.Get())
 						{
 							const FString Trimmed = PendingText->TrimStartAndEnd();
+							// The OK button bypasses SEditableTextBox's OnTextCommitted length check.
+							if (Trimmed.Len() > ComposableCameraK2ParameterPins::MaxParameterNameLength)
+							{
+								return;
+							}
 							if (!Trimmed.IsEmpty())
 							{
 								const FScopedTransaction Transaction(LOCTEXT("RenameExposedParameterAction", "Rename Exposed Camera Parameter"));
@@ -1655,6 +1661,7 @@ void UComposableCameraNodeGraphSchema::BuildPinContextMenuActions(UToolMenu* Men
 							[
 								SNew(SEditableTextBox)
 								.Text(FText::FromName(CurrentParamName))
+								.MaximumLength(ComposableCameraK2ParameterPins::MaxParameterNameLength)
 								.SelectAllTextWhenFocused(true)
 								.OnTextChanged_Lambda([PendingText](const FText& NewText)
 								{

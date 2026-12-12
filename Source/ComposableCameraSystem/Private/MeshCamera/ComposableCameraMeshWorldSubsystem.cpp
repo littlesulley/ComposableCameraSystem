@@ -1313,7 +1313,8 @@ void UComposableCameraMeshWorldSubsystem::ExitLayer(
 			}
 		}
 	}
-	if (UComposableCameraPatchManager* Manager = PatchManagerToExpire.Get())
+	if (UComposableCameraPatchManager* Manager = PatchManagerToExpire.Get();
+		Manager && PatchHandleToExpire.IsValid() && !PatchHandleToExpire->WasRequestIgnored())
 	{
 		Manager->ExpirePatch(PatchHandleToExpire.Get());
 		if (bDeinitialized)

@@ -4,9 +4,10 @@
 
 #include "Patches/ComposableCameraPatchInstance.h"
 
-void UComposableCameraPatchHandle::BindInstance(UComposableCameraPatchInstance* InInstance)
+void UComposableCameraPatchHandle::BindInstance(UComposableCameraPatchInstance* InInstance, bool bInRequestIgnored)
 {
 	Instance = InInstance;
+	bRequestIgnored = bInRequestIgnored;
 }
 
 UComposableCameraPatchInstance* UComposableCameraPatchHandle::GetInstance() const

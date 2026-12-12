@@ -47,6 +47,7 @@ public:
 	virtual void PostPlacedNewNode() override;
 	virtual void PostPasteNode() override;
 	virtual void GetNodeContextMenuActions(UToolMenu* Menu, UGraphNodeContextMenuContext* Context) const override;
+	virtual bool CanSplitPin(const UEdGraphPin* Pin) const override;
 	virtual bool CanJumpToDefinition() const override;
 	virtual void JumpToDefinition() const override;
 

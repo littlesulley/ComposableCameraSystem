@@ -68,6 +68,9 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationTreeLeafNodeWrapper
 	void EvaluateInto(float DeltaTime, FComposableCameraPose& OutPose);
 };
 
+/** Lifetime of a source tree's patch consumers across root replacements. */
+struct FComposableCameraSnapshotLifetime {};
+
 /**
  * Reference leaf node wrapper: a lightweight leaf that re-evaluates a
  * captured SUBTREE SNAPSHOT, not a live Director.
@@ -102,6 +105,9 @@ struct FComposableCameraEvaluationTreeReferenceLeafNodeWrapper
 	/** Captured subtree to re-evaluate. Non-owning in the UObject sense - `TSharedPtr` keeps the tree struct alive; UObject references inside
 	 *  the subtree are tracked via `AddTreeReferencedObjects`. */
 	TSharedPtr<FComposableCameraEvaluationTreeNode> SnapshotRoot;
+
+	/** Shared by all references to this source, including COW copies. */
+	TSharedPtr<FComposableCameraSnapshotLifetime> SnapshotLifetime;
 
 	/** Source context's PatchManager captured alongside SnapshotRoot so active
 	 *  context-scoped patches blend out smoothly during inter-context transitions. */
@@ -346,6 +352,9 @@ public:
 	 *  Returns null if no camera has been activated yet. */
 	const TSharedPtr<FComposableCameraEvaluationTreeNode>& GetRootNode() const { return RootNode; }
 
+	/** An active snapshot can still use patches after its original root collapses. */
+	bool HasCapturedSnapshots() const { return SnapshotLifetime.IsValid(); }
+
 	/** Release this tree. Cameras retire when their final leaf owner is released. */
 	void DestroyAll();
 
@@ -396,6 +405,9 @@ private:
 	/** Root of the evaluation tree. Null if no camera has been activated yet. */
 	TSharedPtr<FComposableCameraEvaluationTreeNode> RootNode;
 
+	TWeakPtr<FComposableCameraSnapshotLifetime> SnapshotLifetime;
+	void CaptureSnapshot(FComposableCameraEvaluationTreeReferenceLeafNodeWrapper& OutReference);
+
 	/** Currently running (target) camera. */
 	UPROPERTY(Transient)
 	TObjectPtr<UComposableCameraInstance> RunningCamera;
@@ -426,8 +438,8 @@ private:
 		const TSharedPtr<FComposableCameraEvaluationTreeNode>& Node, bool bFrozen);
 
 	/** Recursively flatten a subtree into the snapshot node array.
-	 *  DominantNodePtr marks the one node along the root->Right* ->leaf chain
-	 *  that should be tagged bIsDominantLeaf = true.
+	 *  Reserve the right-hand target chain before flattening to keep its
+	 *  dominant leaf visible even if a source snapshot shares that path.
 	 *  bIsLastSibling is false for Left children of Inner nodes, true for Right
 	 *  children and for the tree root. AncestorLastFlagsBitmask carries the
 	 *  ancestor chain's last-child flags so the renderer can draw proper
@@ -449,7 +461,8 @@ private:
 		int32 Depth,
 		bool bIsLastSibling,
 		uint32 AncestorLastFlagsBitmask,
-		const FComposableCameraEvaluationTreeNode* DominantNodePtr,
+		TSet<const FComposableCameraEvaluationTreeNode*>& VisitedNodes,
+		bool bOnTargetPath,
 		TArray<FComposableCameraTreeNodeSnapshot>& OutNodes,
 		bool bInReferencedSubtree = false);
 

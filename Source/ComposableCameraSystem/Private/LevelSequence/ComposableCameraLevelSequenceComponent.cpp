@@ -615,7 +615,8 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 		// Discontinuous seek / bound-component edit on the same compiled TypeAsset:
 		// cold-reset node properties, interpolators, and SeedStorage in-place with
 		// ZERO World->SpawnActor and ZERO DuplicateObject allocations.
-		InternalEvaluator->ResetState(
+		const TSharedPtr<FComposableCameraEvaluator> ResetEvaluator = InternalEvaluator;
+		ResetEvaluator->ResetState(
 			CameraInstanceInitialTransform,
 			nullptr,
 			[this, &Values](FComposableCameraEvaluator& Eval)
@@ -628,11 +629,15 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 						&LastAppliedInstanceVariables);
 				}
 			});
+		if (InternalEvaluator != ResetEvaluator) return;
 		bApplyPersistentVariables = true;
 		bNeedsBeginPlay = true;
 		bAlreadyAppliedInputs = true;
 	}
 	if (!InternalEvaluator.IsValid()) return;
+	// Initialize, BeginPlay and Tick can unregister the component. Keep the
+	// evaluator's arena alive and publish only if this is still its owner.
+	const TSharedPtr<FComposableCameraEvaluator> Evaluating = InternalEvaluator;
 	if (!bAlreadyAppliedInputs && InternalEvaluator->OwnedRuntimeDataBlock)
 	{
 		Values.ApplyInputs(
@@ -642,7 +647,8 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 	}
 	if (bNeedsBeginPlay)
 	{
-		InternalEvaluator->BeginPlayEvaluator();
+		Evaluating->BeginPlayEvaluator();
+		if (InternalEvaluator != Evaluating) return;
 	}
 	if (Values.bComposition)
 	{
@@ -683,10 +689,12 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 #if UE_COMPOSABLE_CAMERA_TRACE
 	const uint64 RewindTraceFrameCycle = FPlatformTime::Cycles64();
 #endif
-	InternalEvaluator->InvalidateTickCache();
-	FComposableCameraPose Pose = InternalEvaluator->TickEvaluator(DeltaTime);
+	Evaluating->InvalidateTickCache();
+	FComposableCameraPose Pose = Evaluating->TickEvaluator(DeltaTime);
+	if (InternalEvaluator != Evaluating) return;
 	bSequencerPatchOverlayDirty = false;
 	const bool bOverlayApplied = !SequencerPatchOverlays.IsEmpty() && ApplySequencerPatchOverlays(Pose, DeltaTime);
+	if (InternalEvaluator != Evaluating) return;
 	const EComposableCameraTraceProjectionStatus ProjectionStatus = ProjectPoseToCineCamera(Pose, bOverlayApplied);
 	bHasCameraInstanceResult = (ProjectionStatus == EComposableCameraTraceProjectionStatus::ProjectedToCineCamera);
 #if UE_COMPOSABLE_CAMERA_TRACE
@@ -701,8 +709,10 @@ void UComposableCameraLevelSequenceComponent::FlushPendingSequencerPatchOverlays
 		return;
 	}
 	bSequencerPatchOverlayDirty = false;
-	FComposableCameraPose PatchedPose = InternalEvaluator->CameraPose;
+	const TSharedPtr<FComposableCameraEvaluator> Evaluating = InternalEvaluator;
+	FComposableCameraPose PatchedPose = Evaluating->CameraPose;
 	const bool bOverlayApplied = !SequencerPatchOverlays.IsEmpty() && ApplySequencerPatchOverlays(PatchedPose, 0.f);
+	if (InternalEvaluator != Evaluating) return;
 	ProjectPoseToCineCamera(PatchedPose, bOverlayApplied);
 }
 
@@ -765,7 +775,9 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 			/*bApplyExposedVariables=*/true, /*bApplyExposedParameters=*/false);
 	}
 
-	FComposableCameraPose Pose = InternalEvaluator->TickEvaluator(DeltaTime);
+	const TSharedPtr<FComposableCameraEvaluator> Evaluating = InternalEvaluator;
+	FComposableCameraPose Pose = Evaluating->TickEvaluator(DeltaTime);
+	if (InternalEvaluator != Evaluating) return;
 
 	// Sequencer patch overlay pass. Runs in all worlds (Editor preview AND
 	// PIE / Game / Standalone). Patches added through the BP library
@@ -784,6 +796,7 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 	if (SequencerPatchOverlays.Num() > 0)
 	{
 		bOverlayApplied = ApplySequencerPatchOverlays(Pose, DeltaTime);
+		if (InternalEvaluator != Evaluating) return;
 	}
 
 	const EComposableCameraTraceProjectionStatus ProjectionStatus = ProjectPoseToCineCamera(Pose, bOverlayApplied);
@@ -863,6 +876,7 @@ void UComposableCameraLevelSequenceComponent::HandleUserDefinedStructPreChange(c
 	}
 
 	bool bClearedAnyOverlay = false;
+	TArray<TSharedPtr<FComposableCameraEvaluator>, TInlineAllocator<4>> ReleasedOverlays;
 	for (TPair<TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>, FComposableCameraSequencerPatchOverlay>& Pair : SequencerPatchOverlays)
 	{
 		const bool bParamsMatched = ScrubParameterBlockForStruct(Pair.Value.LatestParameters, ChangedStruct);
@@ -880,13 +894,9 @@ void UComposableCameraLevelSequenceComponent::HandleUserDefinedStructPreChange(c
 			&& Pair.Value.Evaluator->HandleUserDefinedStructPreChange(ChangedStruct);
 		if (bParamsMatched || bVarsMatched || bSnapshotMatched || bEvalAffected || bEvalReferencedBeforePreChange)
 		{
-			if (TSharedPtr<FComposableCameraEvaluator> ReleasedOverlay = MoveTemp(Pair.Value.Evaluator))
+			if (Pair.Value.Evaluator)
 			{
-				if (!IsGarbageCollecting())
-				{
-					ReleasedOverlay->StopEvaluation();
-					ReleasedOverlay->TeardownNodes();
-				}
+				ReleasedOverlays.Add(MoveTemp(Pair.Value.Evaluator));
 			}
 			Pair.Value.BuiltPatchAsset.Reset();
 			Pair.Value.BuiltRevision = 0;
@@ -896,6 +906,15 @@ void UComposableCameraLevelSequenceComponent::HandleUserDefinedStructPreChange(c
 		}
 	}
 
+	// Teardown callbacks may remove or add sections. Finish the map walk first.
+	if (!IsGarbageCollecting())
+	{
+		for (const TSharedPtr<FComposableCameraEvaluator>& Released : ReleasedOverlays)
+		{
+			Released->StopEvaluation();
+			Released->TeardownNodes();
+		}
+	}
 	if (bClearedAnyOverlay && bCameraInstanceDriven)
 	{
 		bSequencerPatchOverlayDirty = true;
@@ -960,6 +979,11 @@ void UComposableCameraLevelSequenceComponent::EnsureInternalCamera(const UCompos
 	NewEvaluator->ForcePoses(SpawnTransform);
 	NewEvaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/this);
 
+	// Install before initialization so GC can trace the new nodes and disabling
+	// evaluation in InitializeNode cannot be undone by a late assignment.
+	InternalEvaluator = NewEvaluator;
+	FreeStandingTypeRevision = TypeAsset->GetEvaluationRevision();
+
 	if (InstanceValues)
 	{
 		// Pass an empty SourceParameterBlock so Frame-0 values (especially AActor* subjects)
@@ -1012,10 +1036,11 @@ void UComposableCameraLevelSequenceComponent::EnsureInternalCamera(const UCompos
 						/*bWarnOnMissingRequired=*/false);
 				}
 			});
-		NewEvaluator->BeginPlayEvaluator();
+		if (InternalEvaluator == NewEvaluator)
+		{
+			NewEvaluator->BeginPlayEvaluator();
+		}
 	}
-	FreeStandingTypeRevision = TypeAsset->GetEvaluationRevision();
-	InternalEvaluator = NewEvaluator;
 }
 
 void UComposableCameraLevelSequenceComponent::RebuildInternalCamera()
@@ -1053,9 +1078,10 @@ void UComposableCameraLevelSequenceComponent::ReleaseInternalEvaluatorOnly()
 void UComposableCameraLevelSequenceComponent::DestroyInternalCamera()
 {
 	bHasCameraInstanceResult = false;
+	FSequencerPatchOverlayMap RetiredOverlays = MoveTemp(SequencerPatchOverlays);
 	ReleaseInternalEvaluatorOnly();
 
-	for (TPair<TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>, FComposableCameraSequencerPatchOverlay>& Pair : SequencerPatchOverlays)
+	for (auto& Pair : RetiredOverlays)
 	{
 		if (TSharedPtr<FComposableCameraEvaluator> ReleasedOverlay = MoveTemp(Pair.Value.Evaluator))
 		{
@@ -1066,7 +1092,6 @@ void UComposableCameraLevelSequenceComponent::DestroyInternalCamera()
 			}
 		}
 	}
-	SequencerPatchOverlays.Reset();
 }
 
 void UComposableCameraLevelSequenceComponent::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
@@ -1195,25 +1220,23 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 		return;
 	}
 
-	FComposableCameraSequencerPatchOverlay& Overlay = SequencerPatchOverlays.FindOrAdd(Section);
-
 	const uint32 CurrentAssetRevision = Section->PatchAsset->GetEvaluationRevision();
-	if (Overlay.Evaluator.IsValid()
-		&& (Overlay.BuiltPatchAsset.Get() != Section->PatchAsset || Overlay.BuiltRevision != CurrentAssetRevision))
+	const auto* Previous = SequencerPatchOverlays.Find(Section);
+	if (Previous && Previous->Evaluator.IsValid()
+		&& (Previous->BuiltPatchAsset.Get() != Section->PatchAsset || Previous->BuiltRevision != CurrentAssetRevision))
 	{
-		if (TSharedPtr<FComposableCameraEvaluator> OldEvaluator = MoveTemp(Overlay.Evaluator))
+		RemoveSequencerPatchOverlay(Section);
+		if (SequencerPatchOverlays.Contains(Section))
 		{
-			if (!IsGarbageCollecting())
-			{
-				OldEvaluator->StopEvaluation();
-				OldEvaluator->TeardownNodes();
-			}
+			// Teardown installed a newer overlay for this same section.
+			return;
 		}
-		Overlay.BuiltPatchAsset.Reset();
-		Overlay.BuiltRevision = 0;
-		Overlay.LastAppliedVariablesSnapshot.Reset();
-		Overlay.bHasAppliedInitialVariables = false;
 	}
+
+	FComposableCameraSequencerPatchOverlay& Overlay = SequencerPatchOverlays.FindOrAdd(Section);
+	Overlay.LatestParameters = Parameters;
+	Overlay.LatestVariables = Variables;
+	Overlay.Alpha = FMath::Clamp(EnvelopeAlpha, 0.f, 1.f);
 
 	// Lazy-spawn the evaluator on first use or after PatchAsset / graph revision change.
 	if (!Overlay.Evaluator.IsValid())
@@ -1226,12 +1249,16 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 		}
 
 		UComposableCameraPatchTypeAsset* PatchAsset = Section->PatchAsset;
-		Overlay.LastAppliedVariablesSnapshot.Reset();
-		Overlay.bHasAppliedInitialVariables = false;
-
 		TSharedRef<FComposableCameraEvaluator> NewEvaluator = MakeShared<FComposableCameraEvaluator>();
 		NewEvaluator->ForcePoses(GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity);
 		NewEvaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/this);
+		// Finish all map writes before InitializeNode can remove this section
+		// or cause the overlay map to reallocate.
+		Overlay.Evaluator = NewEvaluator;
+		Overlay.BuiltPatchAsset = PatchAsset;
+		Overlay.BuiltRevision = CurrentAssetRevision;
+		SnapshotPersistentExposedVariables(*PatchAsset, Variables, Overlay.LastAppliedVariablesSnapshot);
+		Overlay.bHasAppliedInitialVariables = true;
 		// Pass empty SourceParameterBlock so Frame-0 AActor* refs are never permanently pinned;
 		// apply current-frame Parameters & delegates in PreInitializeNodeCallback before InitializeNodes().
 		NewEvaluator->BuildFromTypeAsset(
@@ -1260,17 +1287,10 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 						/*bWarnOnMissingRequired=*/false);
 				}
 			});
+		const auto* Current = SequencerPatchOverlays.Find(Section);
+		if (!Current || Current->Evaluator != NewEvaluator) return;
 		NewEvaluator->BeginPlayEvaluator();
-		Overlay.Evaluator = NewEvaluator;
-		Overlay.BuiltPatchAsset = PatchAsset;
-		Overlay.BuiltRevision = CurrentAssetRevision;
-		SnapshotPersistentExposedVariables(*PatchAsset, Variables, Overlay.LastAppliedVariablesSnapshot);
-		Overlay.bHasAppliedInitialVariables = true;
 	}
-
-	Overlay.LatestParameters = Parameters;
-	Overlay.LatestVariables = Variables;
-	Overlay.Alpha = FMath::Clamp(EnvelopeAlpha, 0.f, 1.f);
 
 	// For bCameraInstanceDriven outputs, defer overlay evaluation to Finalization
 	// (EvaluateCameraInstance / FlushPendingSequencerPatchOverlays) so N active patch
@@ -1301,15 +1321,13 @@ void UComposableCameraLevelSequenceComponent::RemoveSequencerPatchOverlay(
 		return;
 	}
 
-	if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(Found->Evaluator))
-	{
-		if (!IsGarbageCollecting())
-		{
-			Released->StopEvaluation();
-			Released->TeardownNodes();
-		}
-	}
+	TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(Found->Evaluator);
 	SequencerPatchOverlays.Remove(SectionKey);
+	if (Released && !IsGarbageCollecting())
+	{
+		Released->StopEvaluation();
+		Released->TeardownNodes();
+	}
 
 	if (bCameraInstanceDriven)
 	{
@@ -1319,27 +1337,17 @@ void UComposableCameraLevelSequenceComponent::RemoveSequencerPatchOverlay(
 
 void UComposableCameraLevelSequenceComponent::RemoveStaleSequencerPatchOverlays()
 {
-	bool bRemovedAny = false;
-	for (auto It = SequencerPatchOverlays.CreateIterator(); It; ++It)
+	TArray<TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>, TInlineAllocator<4>> StaleKeys;
+	for (const auto& Pair : SequencerPatchOverlays)
 	{
-		UMovieSceneComposableCameraPatchSection* Section = It.Key().Get();
-		if (!IsValid(Section))
+		if (!Pair.Key.IsValid())
 		{
-			if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(It.Value().Evaluator))
-			{
-				if (!IsGarbageCollecting())
-				{
-					Released->StopEvaluation();
-					Released->TeardownNodes();
-				}
-			}
-			It.RemoveCurrent();
-			bRemovedAny = true;
+			StaleKeys.Add(Pair.Key);
 		}
 	}
-	if (bRemovedAny && bCameraInstanceDriven)
+	for (const auto& Key : StaleKeys)
 	{
-		bSequencerPatchOverlayDirty = true;
+		RemoveSequencerPatchOverlay(Key);
 	}
 }
 
@@ -1496,26 +1504,18 @@ bool UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 		// pose lerps toward evaluator's output by alpha. Same shape as
 		// runtime PatchManager::Apply but stateless on the envelope side.
 		// A render frame can contain several MovieScene subframe samples.
-		Overlay->Evaluator->InvalidateTickCache();
-		const FComposableCameraPose Evaluated = Overlay->Evaluator->TickWithInputPose(DeltaTime, InOutPose);
+		const TSharedPtr<FComposableCameraEvaluator> Evaluating = Overlay->Evaluator;
+		Evaluating->InvalidateTickCache();
+		const FComposableCameraPose Evaluated = Evaluating->TickWithInputPose(DeltaTime, InOutPose);
+		Overlay = SequencerPatchOverlays.Find(WeakKey);
+		if (!Overlay || Overlay->Evaluator != Evaluating) continue;
 		InOutPose.BlendBy(Evaluated, Overlay->Alpha * FMath::Clamp(SafeScale, 0.f, 1.f));
 		bAnyOverlayApplied = true;
 	}
 
 	for (const FOverlayKey& WeakKey : ToPrune)
 	{
-		if (FComposableCameraSequencerPatchOverlay* Found = SequencerPatchOverlays.Find(WeakKey))
-		{
-			if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(Found->Evaluator))
-			{
-				if (!IsGarbageCollecting())
-				{
-					Released->StopEvaluation();
-					Released->TeardownNodes();
-				}
-			}
-		}
-		SequencerPatchOverlays.Remove(WeakKey);
+		RemoveSequencerPatchOverlay(WeakKey);
 	}
 
 	if (bAnyOverlayApplied)

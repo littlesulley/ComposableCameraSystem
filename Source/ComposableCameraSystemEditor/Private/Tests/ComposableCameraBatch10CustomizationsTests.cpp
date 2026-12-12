@@ -4,6 +4,7 @@
 
 #include "Actions/ComposableCameraActionBase.h"
 #include "AssetRegistry/AssetData.h"
+#include "ComposableCameraK2ParameterPins.h"
 #include "Curves/CurveFloat.h"
 #include "Customizations/ComposableCameraInternalVariableCustomization.h"
 #include "Customizations/ComposableCameraMeshProfileCustomization.h"
@@ -34,6 +35,7 @@
 #include "Modules/ModuleManager.h"
 #include "Nodes/ComposableCameraBlueprintCameraNode.h"
 #include "PropertyEditorModule.h"
+#include "PropertyHandle.h"
 #include "ScopedTransaction.h"
 #include "StructUtils/PropertyBag.h"
 #include "TickableEditorObject.h"
@@ -118,6 +120,46 @@ namespace
 		Pkg->MarkAsGarbage();
 		Pkg = nullptr;
 	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCCSExposedVariableNameLimitTest,
+	"ComposableCameraSystem.Editor.Customizations.ExposedVariableNameLimit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCCSExposedVariableNameLimitTest::RunTest(const FString&)
+{
+	TStrongObjectPtr<UComposableCameraTypeAsset> Asset(NewObject<UComposableCameraTypeAsset>());
+	Asset->ExposedVariables.AddDefaulted_GetRef().VariableName = TEXT("PublicInput");
+	Asset->InternalVariables.AddDefaulted_GetRef().VariableName = TEXT("PrivateInput");
+	FPropertyEditorModule& Module = FModuleManager::LoadModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
+	const auto Rows = Module.CreatePropertyRowGenerator(FPropertyRowGeneratorArgs());
+	Rows->SetObjects({ Asset.Get() });
+
+	TMap<FName, int32> Limits;
+	TArray<TSharedRef<IDetailTreeNode>> Pending = Rows->GetRootTreeNodes();
+	while (!Pending.IsEmpty())
+	{
+		const auto Row = Pending.Pop();
+		TArray<TSharedRef<IDetailTreeNode>> Children;
+		Row->GetChildren(Children, /*bInIgnoreVisibility=*/true);
+		Pending.Append(Children);
+		const auto Handle = Row->CreatePropertyHandle();
+		if (!Handle || Handle->GetIndexInArray() != 0) continue;
+		const auto NameHandle = Handle->GetChildHandle(
+			GET_MEMBER_NAME_CHECKED(FComposableCameraInternalVariable, VariableName), /*bRecurse=*/false);
+		FName Name;
+		if (NameHandle && NameHandle->GetValue(Name) == FPropertyAccess::Success)
+		{
+			Limits.Add(Name, NameHandle->GetIntMetaData(TEXT("MaxLength")));
+		}
+	}
+
+	const int32 PrefixLength = ComposableCameraK2ParameterPins::PinName(TEXT("X")).ToString().Len() - 1;
+	UTEST_EQUAL("Both variable editors were inspected", Limits.Num(), 2);
+	UTEST_EQUAL("Exposed variable reserves space for its K2 prefix",
+		Limits.FindRef(TEXT("PublicInput")), NAME_SIZE - 1 - PrefixLength);
+	UTEST_EQUAL("Internal variable keeps the default FName editor", Limits.FindRef(TEXT("PrivateInput")), 0);
+	return true;
 }
 
 // ============================================================================

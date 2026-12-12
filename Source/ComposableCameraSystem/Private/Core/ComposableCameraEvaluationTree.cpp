@@ -521,6 +521,17 @@ void UComposableCameraEvaluationTree::OnActivateNewCamera(
 
 }
 
+void UComposableCameraEvaluationTree::CaptureSnapshot(FComposableCameraEvaluationTreeReferenceLeafNodeWrapper& OutReference)
+{
+	OutReference.SnapshotRoot = RootNode;
+	OutReference.SnapshotLifetime = SnapshotLifetime.Pin();
+	if (!OutReference.SnapshotLifetime)
+	{
+		OutReference.SnapshotLifetime = MakeShared<FComposableCameraSnapshotLifetime>();
+		SnapshotLifetime = OutReference.SnapshotLifetime;
+	}
+}
+
 void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 	UComposableCameraInstance* NewCamera,
 	UComposableCameraTransitionBase* InTransition,
@@ -573,9 +584,10 @@ void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 		// evaluation. Shared-pointer capture keeps the subtree alive as
 		// long as this RefLeaf holds it.
 		FComposableCameraEvaluationTreeReferenceLeafNodeWrapper RefWrapper;
-		RefWrapper.SnapshotRoot        = SourceDirector->GetEvaluationTree()
-			? SourceDirector->GetEvaluationTree()->GetRootNode()
-			: nullptr;
+		if (UComposableCameraEvaluationTree* SourceTree = SourceDirector->GetEvaluationTree())
+		{
+			SourceTree->CaptureSnapshot(RefWrapper);
+		}
 		RefWrapper.SourcePatchManager  = SourceDirector->GetPatchManager();
 		RefWrapper.DebugSourceDirector = SourceDirector;
 		RefWrapper.bFrozen             = bFreezeSourceCamera;
@@ -664,9 +676,10 @@ void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
 	// No self-reference back into A.new_root. Two paths reach the A leaf
 	// and Leaf-wrapper memoization ensures it's only ticked once.
 	FComposableCameraEvaluationTreeReferenceLeafNodeWrapper RefWrapper;
-	RefWrapper.SnapshotRoot        = SourceDirector->GetEvaluationTree()
-		? SourceDirector->GetEvaluationTree()->GetRootNode()
-		: nullptr;
+	if (UComposableCameraEvaluationTree* SourceTree = SourceDirector->GetEvaluationTree())
+	{
+		SourceTree->CaptureSnapshot(RefWrapper);
+	}
 	RefWrapper.SourcePatchManager  = SourceDirector->GetPatchManager();
 	RefWrapper.DebugSourceDirector = SourceDirector;
 	RefWrapper.bFrozen             = bFreezeSourceCamera;
@@ -891,19 +904,18 @@ void UComposableCameraEvaluationTree::BuildDebugSnapshot(TArray<FComposableCamer
 		return;
 	}
 
-	// Determine the dominant leaf: walk root ->always follow the Right child
-	// through InnerTransition nodes until we hit a (non-inner) terminal. This
-	// is the node that would remain if every in-flight transition collapsed.
-	const FComposableCameraEvaluationTreeNode* Dominant = RootNode.Get();
-	while (Dominant && Dominant->IsInner())
+	// Source-first DFS would otherwise consume the active target via a shared
+	// snapshot. Reserve its path first, then emit each DAG node exactly once.
+	TSet<const FComposableCameraEvaluationTreeNode*> VisitedNodes;
+	const FComposableCameraEvaluationTreeNode* Target = RootNode.Get();
+	while (Target)
 	{
-		const auto& Inner = Dominant->AsInner();
-		if (!Inner.RightNode) { break; }
-		Dominant = Inner.RightNode.Get();
+		VisitedNodes.Add(Target);
+		Target = Target->IsInner() ? Target->AsInner().RightNode.Get() : nullptr;
 	}
 
 	// Root has no siblings ->bIsLastSibling = true trivially; no ancestors ->mask 0.
-	BuildNodeDebugSnapshot(RootNode, /*Depth=*/0, /*bIsLastSibling=*/true, /*AncestorMask=*/0u, Dominant, OutNodes);
+	BuildNodeDebugSnapshot(RootNode, 0, true, 0u, VisitedNodes, /*bOnTargetPath=*/true, OutNodes);
 #else
 	(void)OutNodes;
 #endif
@@ -914,7 +926,8 @@ void UComposableCameraEvaluationTree::BuildNodeDebugSnapshot(
 	int32 Depth,
 	bool bIsLastSibling,
 	uint32 AncestorLastFlagsBitmask,
-	const FComposableCameraEvaluationTreeNode* DominantNodePtr,
+	TSet<const FComposableCameraEvaluationTreeNode*>& VisitedNodes,
+	bool bOnTargetPath,
 	TArray<FComposableCameraTreeNodeSnapshot>& OutNodes,
 	bool bInReferencedSubtree)
 {
@@ -922,6 +935,16 @@ void UComposableCameraEvaluationTree::BuildNodeDebugSnapshot(
 	if (!Node)
 	{
 		return;
+	}
+
+	if (!bOnTargetPath)
+	{
+		bool bAlreadyVisited = false;
+		VisitedNodes.Add(Node.Get(), &bAlreadyVisited);
+		if (bAlreadyVisited)
+		{
+			return;
+		}
 	}
 
 	FComposableCameraTreeNodeSnapshot Entry;
@@ -962,7 +985,7 @@ void UComposableCameraEvaluationTree::BuildNodeDebugSnapshot(
 			Entry.bDestroyed = true;
 			Entry.DisplayLabel = TEXT("(destroyed)");
 		}
-		Entry.bIsDominantLeaf = (Node.Get() == DominantNodePtr);
+		Entry.bIsDominantLeaf = bOnTargetPath;
 		OutNodes.Add(MoveTemp(Entry));
 	}
 	else if (Node->IsReferenceLeaf())
@@ -982,11 +1005,8 @@ void UComposableCameraEvaluationTree::BuildNodeDebugSnapshot(
 			Entry.DisplayLabel = TEXT("(empty snapshot)");
 		}
 		// A reference leaf can also be the dominant terminal when the root is
-		// itself a reference leaf (no transitions yet). Record that. But
-		// dominance applies ONLY to the outer (active) tree; nested referenced
-		// subtrees do not participate in the outer collapse chain, so
-		// downstream recursions pass DominantPtr = nullptr.
-		Entry.bIsDominantLeaf = !bInReferencedSubtree && (Node.Get() == DominantNodePtr);
+		// itself a reference leaf. Captured subtrees never own dominance.
+		Entry.bIsDominantLeaf = bOnTargetPath;
 		OutNodes.Add(MoveTemp(Entry));
 
 		// Inline-expand the referenced subtree under this RefLeaf. Child depth
@@ -1008,7 +1028,8 @@ void UComposableCameraEvaluationTree::BuildNodeDebugSnapshot(
 				Depth + 1,
 				/*bIsLastSibling=*/true,
 				ChildMask,
-				/*DominantNodePtr=*/nullptr,
+				VisitedNodes,
+				/*bOnTargetPath=*/false,
 				OutNodes,
 				/*bInReferencedSubtree=*/true);
 			if (OutNodes.IsValidIndex(SubtreeRootIdx))
@@ -1073,15 +1094,16 @@ void UComposableCameraEvaluationTree::BuildNodeDebugSnapshot(
 		// Right always is (Inner has exactly two children). `bInReferencedSubtree`
 		// is threaded through so the tint flag is preserved when we recurse
 		// inside a referenced source tree that has its own inner transitions.
-		BuildNodeDebugSnapshot(Inner.LeftNode,  Depth + 1, /*bIsLastSibling=*/false, NewMask, DominantNodePtr, OutNodes, bInReferencedSubtree);
-		BuildNodeDebugSnapshot(Inner.RightNode, Depth + 1, /*bIsLastSibling=*/true,  NewMask, DominantNodePtr, OutNodes, bInReferencedSubtree);
+		BuildNodeDebugSnapshot(Inner.LeftNode,  Depth + 1, false, NewMask, VisitedNodes, false, OutNodes, bInReferencedSubtree);
+		BuildNodeDebugSnapshot(Inner.RightNode, Depth + 1, true,  NewMask, VisitedNodes, bOnTargetPath, OutNodes, bInReferencedSubtree);
 	}
 #else
 	(void)Node;
 	(void)Depth;
 	(void)bIsLastSibling;
 	(void)AncestorLastFlagsBitmask;
-	(void)DominantNodePtr;
+	(void)VisitedNodes;
+	(void)bOnTargetPath;
 	(void)OutNodes;
 	(void)bInReferencedSubtree;
 #endif

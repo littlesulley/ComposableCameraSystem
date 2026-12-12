@@ -2,6 +2,7 @@
 
 #include "Editors/ComposableCameraVariableGraphNode.h"
 #include "ComposableCameraEdGraphPinTypeUtils.h"
+#include "ComposableCameraK2ParameterPins.h"
 #include "ComposableCameraEditorStyle.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Editors/ComposableCameraNodeGraph.h"
@@ -380,9 +381,16 @@ namespace
 		return false;
 	}
 
-	FName GenerateUniqueVariableName(FName BaseName, const UComposableCameraTypeAsset* TypeAsset)
+	FName GenerateUniqueVariableName(FName BaseName, const UComposableCameraTypeAsset* TypeAsset, bool bExposed)
 	{
-		const FString BaseStr = BaseName.IsNone() ? TEXT("Variable") : BaseName.ToString();
+		FString BaseStr = BaseName.IsNone() ? TEXT("Variable") : BaseName.ToString();
+		// FName only stores the final numeric suffix separately. Reuse that slot
+		// when nesting another suffix would overflow the variable or its K2 pin.
+		const int32 MaxBaseLength = bExposed ? ComposableCameraK2ParameterPins::MaxParameterNameLength : NAME_SIZE - 1;
+		if (BaseStr.Len() > MaxBaseLength)
+		{
+			BaseStr = BaseName.GetPlainNameString();
+		}
 		int32 Suffix = 1;
 		FName Candidate;
 		do
@@ -417,7 +425,7 @@ void UComposableCameraVariableGraphNode::CreateVariableFromCachedInfo(bool bDefe
 	FName EffectiveName = VariableName;
 	if (EffectiveName.IsNone() || IsCameraIdentifierTaken(EffectiveName, TypeAsset))
 	{
-		EffectiveName = GenerateUniqueVariableName(EffectiveName, TypeAsset);
+		EffectiveName = GenerateUniqueVariableName(EffectiveName, TypeAsset, bCachedIsExposed);
 	}
 
 	// Build the new variable from cached metadata.
@@ -551,7 +559,7 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny(bool bD
 	const FText PastedTypeName = VariableTypeDisplayName(CachedVariableType, CachedStructType, CachedEnumType);
 
 	// Pre-compute the unique suffix name so the button label is accurate.
-	const FName UniqueName = GenerateUniqueVariableName(VariableName, TypeAsset);
+	const FName UniqueName = GenerateUniqueVariableName(VariableName, TypeAsset, bCachedIsExposed);
 
 	// Build and show the conflict dialog 
 	const FText ContentText = FText::Format(LOCTEXT("TypeConflictContent",

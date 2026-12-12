@@ -1,6 +1,6 @@
 # ComposableCameraSystem Execution Flow Examples
 
-Updated: 2026-12-12
+Updated: 2026-12-13
 
 Concise end-to-end traces of the primary runtime and editor control flows.
 
@@ -45,7 +45,7 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
    - Once blend finishes, CollapseFinishedTransitions prunes ReferenceLeaf without destroying Gameplay cameras.
    - Gameplay stays suspended underneath on the stack.
 3. Pop Cutscene (explicit PopCameraContext or Auto-Pop):
-   - ContextStack captures Cutscene's TreeRoot + SourcePatchManager as SnapshotRoot (deferring Cutscene DestroyAllPatches until RetiredRoot expires), pops Cutscene off top, restores Gameplay to top.
+   - ContextStack captures Cutscene's TreeRoot + SourcePatchManager as SnapshotRoot (deferring Cutscene DestroyAllPatches until both RetiredRoot and the source snapshot token expire, including when an inner blend replaces the captured root), pops Cutscene off top, restores Gameplay to top.
    - Gameplay Director blends from ReferenceLeaf(CutsceneSnapshot) back to its preserved Gameplay camera.
    - When Cutscene blend completes, the last FComposableCameraEvaluationCameraLifetime ref drops -> Cutscene nodes run OnTeardown() deterministically outside GC.
 ```
@@ -57,6 +57,9 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
 ```text
 1. AddCameraPatch(PatchTypeAsset, ActivateParams, Layer)
    - Creates UComposableCameraPatchInstance owning FComposableCameraEvaluator (0 SpawnActor).
+   - For single-instance policies, reserve the asset during synchronous initialization or restart. Drop a recursive activation of that asset on this manager. Release the reservation on return or teardown.
+   - Hold the evaluator through Initialize and BeginPlay. If DestroyAll runs here, discard this activation.
+   - On RestartExisting, verify the same evaluator is still active after ResetState before BeginPlay.
    - Seeds DataBlock from compiled layout + params; starts FComposableCameraPatchEnvelope (BlendIn).
 2. Each frame (after EvaluationTree::Evaluate):
    - Director::PatchManager::Apply(DeltaTime, InOutPose) -> PCM::GlobalPatchManager::Apply(DeltaTime, InOutPose).
@@ -81,6 +84,9 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
      eliminating Frame-0 origin reads and 1-frame scrub lag on bound subjects/bones.
    - For composition shots, UComposableCameraCompositionFramingNode runs FComposableCameraShotSolver
      with resolved Sequencer subject bindings (FMovieSceneObjectBindingID).
+   - Keep a local shared reference through node callbacks. Re-fetch each overlay by section and compare its evaluator before applying the result.
+   - After OnTeardown, retained legacy nodes lose evaluator and DataBlock pointers. A cancelled FirstTick does not dispatch the main Tick.
+   - If a callback unregisters the component, skip subsequent torn-down nodes and discard this pose.
    - Scrubbing/seeking calls Evaluator.ResetState() + re-seeds SeedStorage cleanly.
 ```
 
@@ -98,7 +104,7 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
 2. Authoring edits:
    - Press C / RMB -> adds persisted UEdGraphNode_Comment inside FScopedTransaction.
    - Double-click wire / RMB -> splits wire with UComposableCameraRerouteGraphNode (native SGraphNodeKnot).
-   - Copy/Paste -> exports CopyPasteNodeTemplate cargo, clears cargo immediately, PostPasteNode() generates fresh TemplateGuid.
+   - Copy/Paste -> exports CopyPasteNodeTemplate cargo, clears cargo immediately, import runs PostPasteNode() once for TemplateGuid. FinalizePastedNodes assigns fresh NodeGuid values and retains VariableGuid links.
 3. Sync & Save:
    - SyncToTypeAsset() preserves template order by TemplateGuid, transparently traverses reroute chains into cooked
      PinConnections / FullExecChain / VariableNodes, then calls TypeAsset::Build().
@@ -132,6 +138,7 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
    - Designer paints brushes, draws shapes, or uses Probe mode (live non-PIE tolerance gizmo + layer match diagnostics)
      onto level geometry; strokes/shapes project asynchronously into storage-actor-local authoring triangles (durable source)
      on AComposableCameraMeshSurfaceStorageActor, while shape rebuilds prune disjoint or superseded Shape.Erasures.
+   - When leaving a locked level with pending edits, move the working layers and geometry into transient mode storage. Restore them on return only for the same actor and revision. Keep the actor baseline for Discard. Unlock before applying.
    - Save prunes degenerate/duplicate runtime triangles + serializes compact binary EditorPreview (GUID palette deduplication);
      Discard restores SavedDocument.
 2. Runtime (UComposableCameraMeshWorldSubsystem — caller-driven or zero-code UComposableCameraMeshLayerComponent):

@@ -8,6 +8,7 @@
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #if WITH_EDITOR
+#include "Misc/ScopeExit.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
 #endif
 
@@ -323,6 +324,7 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 
 #if WITH_EDITOR
 	SwapLiveEditValues();
+	ON_SCOPE_EXIT { SwapLiveEditValues(); };
 #endif
 
 	// Preserve non-aliasing contract when callers pass the same pose slot for Current and Out
@@ -337,6 +339,7 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 	if (!bHasHadFirstTick)
 	{
 		bHasHadFirstTick = true;
+		const FComposableCameraEvaluator* FirstTickOwner = OwningEvaluator;
 		if (bHasBlueprintFirstTickOverride)
 		{
 			OnFirstTickNode();
@@ -344,6 +347,11 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 		else
 		{
 			OnFirstTickNode_Implementation();
+		}
+		// FirstTickNode can unregister the component and detach this very node.
+		if (OwningEvaluator != FirstTickOwner)
+		{
+			return;
 		}
 	}
 
@@ -367,9 +375,6 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 	// GC-untracked UTexture/UMaterialInterface retention and PIE COW refcount inflation.
 	DebugPoseAfterTick.ClearPostProcessSettings();
 	bDebugWasTickedThisFrame = true;
-#endif
-#if WITH_EDITOR
-	SwapLiveEditValues(); // Restore the current driven layer; never restore a stale trial baseline.
 #endif
 }
 

@@ -520,6 +520,27 @@ bool FComposableCameraMeshBrushDedupAndClearTest::RunTest(const FString&)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FComposableCameraMeshLayerCopyNameTest,
+	"ComposableCameraSystem.Editor.MeshCamera.DuplicateLayerNameBoundary",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraMeshLayerCopyNameTest::RunTest(const FString&)
+{
+	UComposableCameraMeshLayerToolSettings* Settings = NewObject<UComposableCameraMeshLayerToolSettings>();
+	Settings->AddLayer();
+	const FString BaseName = FString::ChrN(NAME_SIZE - 6, TEXT('L'));
+	Settings->Layers[0].Name = *BaseName;
+
+	const int32 First = Settings->DuplicateActiveLayer();
+	TestTrue(TEXT("The last fitting suffix is preserved"), Settings->Layers[First].Name.ToString() == BaseName + TEXT(" Copy"));
+	const int32 Second = Settings->DuplicateActiveLayer();
+	TestTrue(TEXT("Copying a maximum-length label keeps the label"), Settings->Layers[Second].Name == Settings->Layers[First].Name);
+	TestTrue(TEXT("Identically labelled layers have independent identities"), Settings->Layers[Second].LayerId != Settings->Layers[First].LayerId);
+	TestTrue(TEXT("Original label is unchanged"), Settings->Layers[0].Name.ToString() == BaseName);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FComposableCameraMeshProbeTwoStoreyTest,
 	"ComposableCameraSystem.Editor.MeshCamera.ProbeTwoStoreyAndSteepSlopeParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

@@ -142,12 +142,25 @@ bool FComposableCameraMeshLayerEdMode::InitializeWorkingDocument()
 	LastAppliedActorRevision = 0;
 	CaptureSavedDocument();
 	bDirty = false;
+	FLockedLevelDraft Draft;
+	if (LockedDrafts.RemoveAndCopyValue(TargetLevel, Draft)
+		&& Draft.Actor.HasSameIndexAndSerialNumber(LastAppliedActor)
+		&& Draft.ActorRevision == LastAppliedActorRevision)
+	{
+		// Keep the actor checkpoint for Discard. A replaced, changed or undone actor wins over a stale draft.
+		Settings->Layers = MoveTemp(Draft.Document->Layers);
+		Settings->WorkingData = MoveTemp(Draft.Document->WorkingData);
+		Settings->ActiveLayerIndex = Draft.Document->ActiveLayerIndex;
+		Settings->DocumentRevision = Draft.Document->DocumentRevision;
+		bDirty = true;
+		MarkTargetPackageDirtyForPendingEdits();
+	}
 	bVisualizationDirty = true;
 	bEditPreviewDirty = true;
 	EditPreview->SetOpacityScale(static_cast<float>(Settings->PreviewOpacityScale), Settings->Layers);
 	RebuildShapeOverlays();
 	SyncCachedCoverageLayers();
-	const auto* Actor = StorageActor.Get();
+	const auto* Actor = bDirty ? nullptr : StorageActor.Get();
 	DocumentBuild->StartResident(Settings->WorkingData, Settings->Layers, Settings->DocumentRevision,
 		Actor ? &Actor->GetEditorPreview() : nullptr, nullptr, true, GetViewportFocusLocal2D(), /*bStreamTiles=*/true);
 	return true;
@@ -289,10 +302,12 @@ FComposableCameraMeshLayerEdMode::FindOrCreateStorageActor()
 	return NewActor;
 }
 
-bool FComposableCameraMeshLayerEdMode::ApplyWorkingDataToLevel()
+bool FComposableCameraMeshLayerEdMode::ApplyWorkingDataToLevel(bool bLeavingLevel)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_Apply);
-	if (!Settings || !CanFlushTargetLevel() || FLevelUtils::IsLevelLocked(TargetLevel.Get()))
+	if (!Settings || !CanFlushTargetLevel()) { return false; }
+	const bool bLocked = IsTargetLevelLocked();
+	if (bLocked && !bLeavingLevel)
 	{
 		return false;
 	}
@@ -310,6 +325,23 @@ bool FComposableCameraMeshLayerEdMode::ApplyWorkingDataToLevel()
 		return false;
 	}
 	CancelInteraction();
+	if (bLocked)
+	{
+		// Only a level switch or mode exit reaches here. No locked actor or package is modified.
+		if (Settings->DocumentRevision != LastAppliedRevision)
+		{
+			FLockedLevelDraft& Draft = LockedDrafts.FindOrAdd(TargetLevel);
+			Draft.Document = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transient);
+			Draft.Document->Layers = MoveTemp(Settings->Layers);
+			Draft.Document->WorkingData = MoveTemp(Settings->WorkingData);
+			Draft.Document->ActiveLayerIndex = Settings->ActiveLayerIndex;
+			Draft.Document->DocumentRevision = Settings->DocumentRevision;
+			Draft.Actor = bPendingSaveCreatedActor ? PendingSaveActor : LastAppliedActor;
+			Draft.ActorRevision = bPendingSaveCreatedActor && Draft.Actor.IsValid()
+				? Draft.Actor->GetEditorDataRevision() : LastAppliedActorRevision;
+		}
+		return false;
+	}
 
 	TArray<FGuid> PreviousIds;
 	for (const auto& Layer : Settings->Layers) { PreviousIds.Add(Layer.LayerId); }

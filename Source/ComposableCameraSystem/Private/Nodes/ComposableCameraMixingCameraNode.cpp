@@ -28,6 +28,28 @@ namespace
 			return State;
 		}
 	};
+
+	bool BuildMixingChild(
+		TArray<TSharedPtr<FComposableCameraEvaluator>>& Children,
+		const TSharedRef<FComposableCameraEvaluator>& Child,
+		const FComposableCameraMixingCameraNodeCameraDefinition& Definition)
+	{
+		// Both mixers trace children through this array. Initialization can collect
+		// garbage or tear down the mixer before Build or BeginPlay returns.
+		const int32 Index = Children.Add(Child);
+		auto IsCurrentChild = [&] { return Children.IsValidIndex(Index) && Children[Index] == Child; };
+		if (Definition.CameraTypeAsset)
+		{
+			Child->BuildFromTypeAsset(Definition.CameraTypeAsset.Get(), FComposableCameraParameterBlock{});
+		}
+		else
+		{
+			Child->BuildFromCameraClass(Definition.CameraClass);
+		}
+		if (!IsCurrentChild()) return false;
+		Child->BeginPlayEvaluator();
+		return IsCurrentChild();
+	}
 }
 
 void UComposableCameraMixingCameraNode::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
@@ -157,18 +179,8 @@ void UComposableCameraMixingCameraNode::OnInitialize_Implementation()
 		Child->ForcePoses(InitialTransform);
 		Child->BindContext(OwningPlayerCameraManager.Get(), /*InContextOwner=*/this);
 
-		if (Definition.CameraTypeAsset)
-		{
-			Child->BuildFromTypeAsset(Definition.CameraTypeAsset.Get(), FComposableCameraParameterBlock{});
-		}
-		else
-		{
-			Child->BuildFromCameraClass(Definition.CameraClass);
-		}
-
-		Child->BeginPlayEvaluator();
+		if (!BuildMixingChild(ChildEvaluators, Child, Definition)) return;
 		OwningPlayerCameraManager->RegisterEvaluatorForEvaluation(Child);
-		ChildEvaluators.Add(Child);
 	}
 	PrepareEvaluationBuffers();
 }
@@ -805,18 +817,8 @@ namespace
 				Child->ForcePoses(InitialTransform);
 				Child->BindContext(PCM, const_cast<UObject*>(ContextOwner));
 
-				if (Definition.CameraTypeAsset)
-				{
-					Child->BuildFromTypeAsset(Definition.CameraTypeAsset.Get(), FComposableCameraParameterBlock{});
-				}
-				else
-				{
-					Child->BuildFromCameraClass(Definition.CameraClass);
-				}
-
-				Child->BeginPlayEvaluator();
+				if (!BuildMixingChild(ChildEvaluators, Child, Definition)) return;
 				PCM->RegisterEvaluatorForEvaluation(Child);
-				ChildEvaluators.Add(Child);
 			}
 
 			PosesScratch.SetNum(ChildEvaluators.Num());

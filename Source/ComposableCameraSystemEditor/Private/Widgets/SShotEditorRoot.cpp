@@ -454,7 +454,7 @@ TSharedRef<SWidget> SShotEditorRoot::BuildDetailsPane()
 bool SShotEditorRoot::ConfirmDiscardDraft() const
 {
 	return !AuthoringSession->HasModifiedDraft() || FMessageDialog::Open(EAppMsgType::YesNo,
-		LOCTEXT("DiscardDraft", "Discard this modified draft? It has not been inserted into Level Sequence.")) == EAppReturnType::Yes;
+		LOCTEXT("DiscardDraft", "Discard unsaved changes to this draft?")) == EAppReturnType::Yes;
 }
 
 TSharedRef<SWidget> SShotEditorRoot::BuildViewportPane()

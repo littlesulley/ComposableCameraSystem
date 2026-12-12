@@ -1,6 +1,6 @@
 # ComposableCameraSystem Tech Doc
 
-Updated: 2026-12-12
+Updated: 2026-12-13
 
 Implementation patterns, module/file map, built-in catalogs, hot-path/Shipping rules, and recurring gotchas across `ComposableCameraSystem`, `ComposableCameraSystemEditor`, and `ComposableCameraSystemUncookedOnly`.
 
@@ -43,6 +43,7 @@ Implementation patterns, module/file map, built-in catalogs, hot-path/Shipping r
 - `HasBlendSource` supplies the same source-validity decision to inner evaluation and pruning. A non-null shared snapshot can contain a retired camera. A frozen pose needs a real snapshot. On return to an empty stack entry the PCM drops `LastDesiredView` so the engine's current ViewTarget stays authoritative.
 - `FComposableCameraEvaluationTreeNode::Data` is a `TVariant` of `Leaf`, `InnerTransition`, and `ReferenceLeaf`.
 - **Exhaustiveness rule**: Any addition to a `TVariant` must update every `IsType<>` / `GetIndex()` / `Visit()` site across the codebase.
+- `CaptureSnapshot` shares a lifetime token across references from a source tree. The tree observes it weakly. A captured root can collapse before the outer transition stops using the source patches. The debug walk reserves the target chain, then visits each DAG node once.
 - `FComposableCameraEvaluationCameraLifetime` and `FComposableCameraTransitionEvaluator::FDeleter` (`Retire()` -> `OnTransitionRetired()`) manage deterministic camera and transition retirement outside GC.
 
 ### 2.5 Arena Node Evaluators (`FComposableCameraNodeEvaluatorStorage`), Non-`UObject` Transition Evaluators (`FComposableCameraTransitionEvaluator`) & Inline Interpolators (`TCameraInterpolatorState`)
@@ -100,6 +101,14 @@ Assume hot: PCM `DoUpdateCamera`, `ContextStack::Evaluate`, `Director::Evaluate`
 ## 6. Recurring Gotchas
 
 ### Runtime & GC
+- Register mixing children in ChildEvaluators before Build. TSharedRef holds the evaluator allocation while its UObject graph requires a path through AddReferencedObjects. Check slot identity again after Build and BeginPlay.
+- UObjects can outlive arena-backed nodes. Use ClearEvaluatorContext after the legacy teardown callback, including for prebound siblings. Do not detach on StopEvaluation.
+- During single-instance activation, a manager-local stack records assets being initialized. DestroyAll clears it. The teardown serial prevents an earlier callback from popping a later reservation.
+- A callback can clear an evaluator while a stack frame still needs its Arena. Keep a local shared owner, check identity before publishing, and re-find map entries. Detach old entries before calling teardown. An active request can be superseded even if an identical replacement is already present.
+- Teardown ends node dispatch. Abort initialization before siblings can reset their torn-down flags. Preserve mute, pause and unmute semantics.
+- GC of the last occlusion node can precede material restoration. The registry reports the displaced material while it owns the installed material even with zero live nodes.
+- For quaternion covariance, power iteration can stall on a minor eigenvector with a nonzero product. A projected row can still combine a stronger and a weaker axis. At or below half the trace use trace-normalized squaring, take the row with the largest diagonal, and change seeds only for a strictly improved score. Use fixed-size temporaries.
+- Track shake cleanup by underlying patch instance. Restart and refresh create fresh handles. An ignored request observes an existing instance and acquires no automatic cleanup rights.
 - **AutoDirector callbacks** — `FEvaluationScope` tracks the active component/asset and condition/subject/manager tuples using thread-local stack frames. Revalidate compound indices after callback dispatch. Pair the temporary name with its weak owning PCM and detach both before pop so re-entrant code can acquire its own context.
 - **Per-camera construction callbacks**: `PCM::SetCameraPreBeginplayEvent` stores/replaces bound callbacks in `PreBeginplayEventsByCamera`, removes a camera's entry for an unbound callback, and prunes invalid weak keys on every write (including null-camera calls). Keep `TWeakObjectPtrMapKeyFuncs` so stale camera identities remain distinct. Both keys and dynamic-delegate targets are weak; the cache must not keep cameras or receivers alive. Map growth belongs to activation/reactivation bookkeeping, never per-frame evaluation.
 - **Never destroy actors or mutate materials in `BeginDestroy()`**: UE asserts `!IsGarbageCollecting()`, and clearing shared material-override tables inside `BeginDestroy()` while skipping `SetMaterial` permanently strands transparent world meshes. Release reversible world state in `OnEvaluationStopped()` / `OnTeardown()` and sweep dead weak owners after GC via `FCoreUObjectDelegates::GetPostGarbageCollect()`.
@@ -177,7 +186,7 @@ Assume hot: PCM `DoUpdateCamera`, `ContextStack::Evaluate`, `Director::Evaluate`
   - **NaN sanitization at node / patch boundaries**: sanitize `DeltaTime`, durations, scales and noise frequency (`FMath::IsFinite`, clamp) at entry — `FMath::Max(0, NaN)` returns NaN.
   - **Undo ordering**: never `UTransBuffer::Cancel()` while `GUndo` is suspended (scope `SuspendUndo` strictly around non-transactional destroys). Derived editor state (lazily materialized `EditorGraph`) is attached outside / before the transaction snapshot so Undo never nulls it. Stale `StorageActor` diverging from `SavedDocument` counts as dirty.
   - **Editor lifecycle**: unregister EdModes with `DestroyMode` (synchronous), not `DeactivateMode`; skip flushes when `World->IsBeingCleanedUp()` or `GEditor->IsAutosaving()`; preview builds check a shutdown flag. Details notify hooks are weak and detached in the toolkit dtor.
-  - **`FName` limits**: cap every user-typed / trace-read name at `NAME_SIZE - 1` before constructing `FName`. Sequencer editors honor read-only / locked sections.
+  - **`FName` limits**: cap every user-typed / trace-read name at `NAME_SIZE - 1` before constructing `FName`. Sequencer tools check section locks independently of `IsAllowedToChange()`. A Spawn rebuild replaces the entire track. A transform key edits the section returned by `FindSection`.
   - **K2 unresolved hard-object defaults**: under `!CanSynchronouslyLoadAsset()` keep `AutogeneratedDefaultValue` empty until the object resolves (never `(null, "", path)`); legacy pending defaults are keyed to `PendingLegacyObjectDefaultsSource` and pruned on pin edit / removal.
 
 ### C++ / IWYU / Unity & Packaging Builds
@@ -192,6 +201,11 @@ Assume hot: PCM `DoUpdateCamera`, `ContextStack::Evaluate`, `Director::Evaluate`
 - **UE5.7 target-only differences** (never added to UE5.6): `UMovieScene::GetBindings()` non-const overload is deprecated (use `const UMovieScene*` / `std::as_const`), `FMovieSceneBinding::GetName()` is removed (use `Scene->GetObjectDisplayName(Guid)`), `UMeshComponent::GetMaterialRelevance` takes `EShaderPlatform` (`GetScene().GetShaderPlatform()`).
 
 ### Editor & Automation Tests
+- A level visibility change can emit LevelRemovedFromWorld while its package remains loaded. Preserve locked drafts through visibility changes. Drop them on PrepareToCleanseEditorObject for the level or OnWorldCleanup. The mode reports transient draft documents through AddReferencedObjects. Keep the level key and actor identity weak and compare the actor revision before restoring.
+- A split parameter includes the root and another suffix. Check members before the schema creates sub-pins, including when restoring split pins. Only the final numeric suffix is stored separately by FName.
+- A bounded triangle count still permits millions of live preview cells. Apply the existing adaptive grid rule to the growing shape footprint. Exercise a large drag over a small collision surface in tests.
+- UE import executes PostPasteNode for template identity. Create fresh graph identities for setters as well. Replay Sync, Rebuild and Sync again to catch collisions.
+- Reserve prefix space when authoring parameter names. Check the full derived name before creating FNames. Never truncate two different names into one. K2 validation tests need a graph owned by a Blueprint.
 - **`UEdGraph` constructor**: Always set `Schema` in C++ constructor (`FNodeTextCache::SetCachedText` crashes if `Schema == nullptr`).
 - **`SEditorViewport` destructor invariant**: Never call `SceneViewport.Reset()` in an `SEditorViewport` subclass destructor (`~SEditorViewport()` asserts `check(SceneViewport.IsUnique())`, which is `false` on a null `TSharedPtr`); drain scene proxies (`Viewport = nullptr`, `ReleaseSceneResources()`) and reset `ViewportClient` / `Client` before `PreviewScene.Reset()`, leaving `SceneViewport` to `~SEditorViewport()`.
 - **Module shutdown**: Guard `GLevelEditorModeTools()` with `!IsEngineExitRequested()`.
@@ -209,5 +223,5 @@ Assume hot: PCM `DoUpdateCamera`, `ContextStack::Evaluate`, `Director::Evaluate`
 
 ## 7. Verification Baseline
 
-- Full `ComposableCameraSystem` automation suite (`-RenderOffScreen`): **636 tests** across Runtime (`Private/Tests/`) and Editor (`ComposableCameraSystemEditor/Private/Tests/`), with `ON_SCOPE_EXIT` world/delegate teardown guards across all transient `UWorld` tests.
+- Full `ComposableCameraSystem` automation suite (`-RenderOffScreen`): **661 tests** across Runtime (`Private/Tests/`) and Editor (`ComposableCameraSystemEditor/Private/Tests/`), with `ON_SCOPE_EXIT` world/delegate teardown guards across all transient `UWorld` tests.
 - Targets verified: `UE5_6Editor Win64 Development`, `UE5_6Editor Win64 DebugGame`, and `UE5_6 Win64 Shipping`.

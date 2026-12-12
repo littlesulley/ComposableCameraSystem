@@ -6,6 +6,8 @@
 #include "Tests/ComposableCameraTestSequencerSpawnRegister.h"
 
 #include "Bindings/MovieSceneSpawnableActorBinding.h"
+#include "Channels/MovieSceneChannelProxy.h"
+#include "Channels/MovieSceneDoubleChannel.h"
 #include "CineCameraComponent.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -58,7 +60,10 @@
 #include "MovieSceneSequence.h"
 #include "MovieScene/MovieSceneComposableCameraInstanceTrack.h"
 #include "ScopedTransaction.h"
+#include "Sections/MovieScene3DTransformSection.h"
 #include "Sections/MovieSceneCameraCutSection.h"
+#include "Sections/MovieSceneSpawnSection.h"
+#include "Tracks/MovieScene3DTransformTrack.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
 #include "Tracks/MovieSceneSpawnTrack.h"
 #include "Toolkits/IToolkitHost.h"
@@ -67,6 +72,7 @@
 #include "UObject/StrongObjectPtr.h"
 #include "Utilities/ComposableCameraLevelSequenceSpawnTrackTool.h"
 #include "Utilities/ComposableCameraMeshLayerTool.h"
+#include "Utilities/ComposableCameraViewportTransformClipboard.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/SNullWidget.h"
@@ -1264,6 +1270,146 @@ bool FComposableCameraMeshBatch4ProbeWeakRefsAndExitTest::RunTest(const FString&
 //     even when a StorageActor already exists in the Level
 // ============================================================================
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FComposableCameraMeshLockedDraftTest,
+	"ComposableCameraSystem.Editor.MeshCamera.LockedDraftSurvivesLevelSwitch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraMeshLockedDraftTest::RunTest(const FString&)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
+	GEngine->CreateNewWorldContext(EWorldType::Editor).SetCurrentWorld(World);
+	ON_SCOPE_EXIT { World->DestroyWorld(false); GEngine->DestroyWorldContext(World); };
+	ULevel* Original = World->PersistentLevel;
+	ULevel* Other = NewObject<ULevel>(World, NAME_None, RF_Transient);
+	Other->OwningWorld = World;
+	Other->bIsVisible = true;
+	World->AddLevel(Other);
+	ON_SCOPE_EXIT
+	{
+		Original->bLocked = false;
+		World->SetCurrentLevel(Original);
+		World->RemoveLevel(Other);
+		Other->OwningWorld = nullptr;
+	};
+
+	auto* Actor = World->SpawnActor<AComposableCameraMeshSurfaceStorageActor>();
+	TArray<FComposableCameraMeshLayerDefinition> Layers;
+	Layers.AddDefaulted_GetRef().LayerId = FGuid::NewGuid();
+	Actor->SetAuthoringData(Layers, FComposableCameraMeshSurfaceAuthoringData());
+
+	FBatch4MeshTestModeTools ModeTools(*World);
+	FBatch4EdMode Mode;
+	Mode.Owner = &ModeTools;
+	Mode.Settings = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transactional);
+	Mode.Settings->OnLayerDataChanged.BindRaw(&Mode, &FComposableCameraMeshLayerEdMode::MarkLayerDataDirty);
+	ON_SCOPE_EXIT
+	{
+		Mode.CancelDocumentBuild();
+		Mode.EditPreview->Reset();
+		Mode.Owner = nullptr;
+	};
+	UTEST_TRUE("Open the original level", Mode.InitializeWorkingDocument());
+	Mode.Settings->AddLayer();
+	const FGuid Added = Mode.Settings->GetActiveLayerId();
+	AddBatch4FlatTriangle(Mode.Settings->WorkingData, Added, 0.0);
+	Mode.Settings->NotifyLayerDataChanged();
+	UTEST_TRUE("Editing did not yet apply to the actor", Mode.IsDirty() && Actor->GetLayers().Num() == 1);
+
+	Original->bLocked = true;
+	World->SetCurrentLevel(Other);
+	Mode.HandleTargetLevelChanged();
+	UTEST_TRUE("The document followed the current level", Mode.TargetLevel.Get() == Other);
+	UTEST_TRUE("The new level does not inherit the draft", Mode.Settings->WorkingData.Indices.IsEmpty() && !Mode.IsDirty());
+	UTEST_EQUAL("Switch did not modify the locked level", Actor->GetLayers().Num(), 1);
+
+	World->SetCurrentLevel(Original);
+	Mode.HandleTargetLevelChanged();
+	UTEST_TRUE("Unapplied draft is restored on returning to its level", Mode.IsDirty() && Mode.Settings->GetActiveLayerId() == Added);
+	UTEST_TRUE("The draft retains geometry and ownership", Mode.Settings->WorkingData.TriangleLayerIds.Contains(Added));
+	UTEST_FALSE("Applying is still blocked while locked", Mode.ApplyWorkingDataToLevel());
+	Original->bLocked = false;
+	UTEST_TRUE("Applying is allowed after unlock", Mode.ApplyWorkingDataToLevel());
+	UTEST_TRUE("Restored layer reaches the original actor", Actor->GetAuthoringData().TriangleLayerIds.Contains(Added));
+
+	// Hiding a persistent level only toggles visibility and reconciles the editor.
+	Mode.Settings->AddLayer();
+	const FGuid Pending = Mode.Settings->GetActiveLayerId();
+	Original->bLocked = true;
+	Original->bIsVisible = false;
+	Mode.ReconcileTargetLevelVisibility();
+	UTEST_TRUE("Hidden persistent level detaches", Mode.IsDocumentDetached());
+	Original->bIsVisible = true;
+	Mode.ReconcileTargetLevelVisibility();
+	UTEST_TRUE("Showing the persistent level restores its locked draft", Mode.IsDirty() && Mode.Settings->GetActiveLayerId() == Pending);
+	UTEST_EQUAL("Hiding did not write the locked actor", Actor->GetLayers().Num(), 2);
+
+	// Hiding a loaded sublevel issues removal callbacks without unloading its package.
+	World->SetCurrentLevel(Other);
+	Mode.HandleTargetLevelChanged();
+	Other->bLocked = true;
+	Mode.Settings->AddLayer();
+	const FGuid OtherAdded = Mode.Settings->GetActiveLayerId();
+	Mode.HandlePreLevelRemovedFromWorld(Other, World);
+	Other->bIsVisible = false;
+	Other->bIsBeingRemoved = true;
+	FWorldDelegates::LevelRemovedFromWorld.Broadcast(Other, World);
+	Mode.HandleLevelRemovedFromWorld(Other, World);
+	Other->bIsBeingRemoved = false;
+	Other->bIsVisible = true;
+	Mode.HandleLevelAddedToWorld(Other, World);
+	UTEST_TRUE("Showing the loaded sublevel restores its own draft", Mode.IsDirty() && Mode.Settings->GetActiveLayerId() == OtherAdded);
+	UTEST_TRUE("Locked sublevel remained free of storage actors", Other->Actors.IsEmpty());
+	Other->bLocked = false;
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FComposableCameraMeshLockedDraftReopenTest,
+	"ComposableCameraSystem.Editor.MeshCamera.LockedDraftReopenAndActorChange",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraMeshLockedDraftReopenTest::RunTest(const FString&)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Editor, false);
+	GEngine->CreateNewWorldContext(EWorldType::Editor).SetCurrentWorld(World);
+	ON_SCOPE_EXIT { World->DestroyWorld(false); GEngine->DestroyWorldContext(World); };
+	auto* Actor = World->SpawnActor<AComposableCameraMeshSurfaceStorageActor>();
+	TArray<FComposableCameraMeshLayerDefinition> Layers;
+	Layers.AddDefaulted_GetRef().LayerId = FGuid::NewGuid();
+	Actor->SetAuthoringData(Layers, FComposableCameraMeshSurfaceAuthoringData());
+	FBatch4MeshTestModeTools ModeTools(*World);
+	FBatch4EdMode Mode;
+	Mode.Owner = &ModeTools;
+	const auto Reopen = [&Mode]()
+	{
+		Mode.Toolkit = MakeShared<FComposableCameraMeshLayerModeToolkit>(&Mode);
+		Mode.Enter();
+		Mode.Toolkit.Reset();
+	};
+
+	Reopen();
+	Mode.Settings->AddLayer();
+	const FGuid Added = Mode.Settings->GetActiveLayerId();
+	World->PersistentLevel->bLocked = true;
+	Mode.Exit();
+	TestEqual(TEXT("Exit did not change the locked actor"), Actor->GetLayers().Num(), 1);
+	Reopen();
+	TestTrue(TEXT("Recycled mode restores the pending layer"), Mode.IsDirty() && Mode.Settings->GetActiveLayerId() == Added);
+	Mode.Exit();
+
+	World->PersistentLevel->bLocked = false;
+	Layers[0].Name = TEXT("New authoring data");
+	Actor->SetAuthoringData(Layers, FComposableCameraMeshSurfaceAuthoringData());
+	Reopen();
+	TestTrue(TEXT("A newer actor revision takes precedence over the stale draft"),
+		!Mode.IsDirty() && Mode.Settings->Layers.Num() == 1 && Mode.Settings->Layers[0].Name == Layers[0].Name);
+	Mode.Exit();
+	TestEqual(TEXT("No stale edit was written on exit"), Actor->GetLayers().Num(), 1);
+	Mode.Owner = nullptr;
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FComposableCameraMeshBatch4LockedLevelBlocksApplyTest,
 	"ComposableCameraSystem.Editor.MeshCamera.Batch4.LockedLevelBlocksApplyOnExistingStorageActor",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -1910,7 +2056,23 @@ bool FComposableCameraSpawnTrackToolCustomSpawnableExclusionTest::RunTest(const 
 	AddCutSection(DrivenFlagGuid, 0, 100);
 	AddCutSection(InstanceTrackGuid, 100, 200);
 	AddCutSection(DrivenChildCompGuid, 200, 300);
-	AddCutSection(RegularCustomSpawnableGuid, 300, 400);
+	AddCutSection(RegularCustomSpawnableGuid, 300, 350);
+	const FGuid LockedGuid = AddCustomSpawnableCamera(TEXT("CustomSpawnableLocked"), false, false);
+	AddCutSection(LockedGuid, 350, 400);
+	auto* SpawnTrack = MovieScene->AddTrack<UMovieSceneSpawnTrack>(LockedGuid);
+	SpawnTrack->SetObjectId(LockedGuid);
+	auto* LockedSpawn = CastChecked<UMovieSceneSpawnSection>(SpawnTrack->CreateNewSection());
+	LockedSpawn->SetRange(TRange<FFrameNumber>::All());
+	LockedSpawn->GetChannel().GetData().UpdateOrAddKey(FFrameNumber(375), false);
+	SpawnTrack->AddSection(*LockedSpawn);
+	LockedSpawn->SetIsLocked(true);
+
+	auto* LockedTrack = MovieScene->AddTrack<UMovieScene3DTransformTrack>(LockedGuid);
+	auto* LockedTransform = CastChecked<UMovieScene3DTransformSection>(LockedTrack->CreateNewSection());
+	LockedTransform->SetRange(TRange<FFrameNumber>::All());
+	LockedTrack->AddSection(*LockedTransform);
+	LockedTransform->SetIsLocked(true);
+	auto* WritableTrack = MovieScene->AddTrack<UMovieScene3DTransformTrack>(RegularCustomSpawnableGuid);
 
 	FSequencerInitParams SeqParams;
 	SeqParams.RootSequence = Sequence.Get();
@@ -1944,6 +2106,21 @@ bool FComposableCameraSpawnTrackToolCustomSpawnableExclusionTest::RunTest(const 
 		MovieScene->FindTrack<UMovieSceneSpawnTrack>(DrivenChildCompGuid));
 	TestNotNull(TEXT("Regular non-instance-driven custom spawnable CCS camera gets a SpawnTrack"),
 		MovieScene->FindTrack<UMovieSceneSpawnTrack>(RegularCustomSpawnableGuid));
+	TestTrue(TEXT("Locked Spawn section is not replaced"), SpawnTrack->HasSection(*LockedSpawn));
+	TestEqual(TEXT("Locked Spawn key remains authored"), LockedSpawn->GetChannel().GetNumKeys(), 1);
+
+	Sequencer->SelectTrack(LockedTrack);
+	Sequencer->SelectTrack(WritableTrack);
+	const auto ModeTools = MakeShared<FBatch4MeshTestModeTools>(*World);
+	FEditorViewportClient ViewportClient(&ModeTools.Get());
+	TestTrue(TEXT("Viewport keys the writable Transform track"),
+		FComposableCameraViewportTransformClipboard::KeyViewportCameraTransformToSequencer(
+			ViewportClient, FText::FromString(TEXT("Test camera"))));
+	TestEqual(TEXT("Empty unlocked track receives a section"), WritableTrack->GetAllSections().Num(), 1);
+	TestEqual(TEXT("Locked transform track does not receive a replacement section"), LockedTrack->GetAllSections().Num(), 1);
+	const auto Channels = LockedTransform->GetChannelProxy().GetChannels<FMovieSceneDoubleChannel>();
+	if (!TestFalse(TEXT("Locked transform has channels"), Channels.IsEmpty())) { return false; }
+	TestEqual(TEXT("Locked transform receives no viewport keys"), Channels[0]->GetNumKeys(), 0);
 
 	return true;
 }

@@ -326,34 +326,51 @@ namespace ComposableCameraSystem
 			? NormalizeVector4(V)
 			: FVector4(0.0, 0.0, 0.0, 1.0);
 
-		// If the seed lies in M's null space (orthogonal to dominant eigenvector), probe basis vectors.
-		if (SafeLengthSq4(M.TransformFVector4(EigenVector)) <= 1e-12)
+		// A previous frame's seed can be a nonzero *minor* eigenvector when opposite
+		// cameras swap weights. Power iteration alone would stay on it forever.
+		const double Trace = M.M[0][0] + M.M[1][1] + M.M[2][2] + M.M[3][3];
+		if (Trace <= 0.0)
 		{
-			static const FVector4 BasisCandidates[4] = {
-				FVector4(0.0, 0.0, 0.0, 1.0),
-				FVector4(1.0, 0.0, 0.0, 0.0),
-				FVector4(0.0, 1.0, 0.0, 0.0),
-				FVector4(0.0, 0.0, 1.0, 0.0)
-			};
-			double BestLenSq = 0.0;
-			for (const FVector4& Candidate : BasisCandidates)
+			return FVector4(0.0, 0.0, 0.0, 1.0);
+		}
+		const double SeedLengthSq = SafeLengthSq4(EigenVector);
+		double EigenValue = Dot4(EigenVector, M.TransformFVector4(EigenVector)) / SeedLengthSq;
+		// For a positive semidefinite covariance, no orthogonal direction can beat
+		// a seed carrying more than half of the trace. Keep ties on the old path.
+		if (2.0 * EigenValue <= Trace)
+		{
+			// Squaring advances all four basis directions together without changing
+			// the eigenvectors. Normalize by trace to keep close races well scaled.
+			// A single covariance row can mix the winner with weaker directions.
+			FMatrix Power = M * (1.0 / Trace);
+			for (int32 Step = 0; Step < Steps; ++Step)
 			{
-				const double CandidateLenSq = SafeLengthSq4(M.TransformFVector4(Candidate));
-				if (CandidateLenSq > BestLenSq)
+				FMatrix Next = Power * Power;
+				Next *= 1.0 / (Next.M[0][0] + Next.M[1][1] + Next.M[2][2] + Next.M[3][3]);
+				if (Next.Equals(Power, 1.e-12))
 				{
-					BestLenSq = CandidateLenSq;
-					EigenVector = Candidate;
+					break;
+				}
+				Power = Next;
+				if (2.0 * Dot4(EigenVector, Power.TransformFVector4(EigenVector)) > SeedLengthSq)
+				{
+					break;
 				}
 			}
-			if (BestLenSq <= 1e-12)
+			int32 Best = 0;
+			for (int32 Axis = 1; Axis < 4; ++Axis)
 			{
-				return FVector4(0.0, 0.0, 0.0, 1.0);
+				if (Power.M[Axis][Axis] > Power.M[Best][Best]) Best = Axis;
+			}
+			const FVector4 Row(Power.M[Best][0], Power.M[Best][1], Power.M[Best][2], Power.M[Best][3]);
+			const double LengthSq = SafeLengthSq4(Row);
+			const double Score = Dot4(Row, M.TransformFVector4(Row)) / LengthSq;
+			if (Score > EigenValue + Epsilon)
+			{
+				EigenValue = Score;
+				EigenVector = Row / FMath::Sqrt(LengthSq);
 			}
 		}
-
-		// Use Rayleigh quotient Dot4(v, M*v) instead of component division (.X / .X),
-		// which produced 0/0 = NaN whenever .X == 0 (identity or pure-Yaw rotations).
-		double EigenValue = Dot4(EigenVector, M.TransformFVector4(EigenVector));
 
 		for (int i = 0; i < Steps; ++i)
 		{

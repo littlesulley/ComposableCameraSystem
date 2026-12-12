@@ -34,7 +34,10 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraPatchHandle : public UObject
 
 public:
 	/** Internal binding. Set by PatchManager::AddPatch immediately after handle construction. */
-	void BindInstance(UComposableCameraPatchInstance* InInstance);
+	void BindInstance(UComposableCameraPatchInstance* InInstance, bool bInRequestIgnored = false);
+
+	/** IgnoreIfActive returns an observer handle. Automatic cleanup belongs to the original caller. */
+	bool WasRequestIgnored() const { return bRequestIgnored; }
 
 	UComposableCameraPatchInstance* GetInstance() const;
 
@@ -45,6 +48,8 @@ public:
 	float GetElapsedTime() const;
 
 private:
+	bool bRequestIgnored = false;
+
 	UPROPERTY()
 	TWeakObjectPtr<UComposableCameraPatchInstance> Instance;
 };

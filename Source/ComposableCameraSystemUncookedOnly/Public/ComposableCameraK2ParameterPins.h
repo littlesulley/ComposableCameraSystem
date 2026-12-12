@@ -20,6 +20,18 @@ struct FEdGraphPinType;
 /** Asset parameter names and fixed K2 control pins occupy separate namespaces. */
 namespace ComposableCameraK2ParameterPins
 {
+	inline constexpr TCHAR ParameterPinPrefix[] = TEXT("__CCS_Parameter_");
+	// Both NAME_SIZE and UE_ARRAY_COUNT include the trailing null.
+	inline constexpr int32 MaxParameterNameLength = NAME_SIZE - UE_ARRAY_COUNT(ParameterPinPrefix);
+
+	/** An FName stores its numeric suffix separately from its bounded string. */
+	inline bool FitsParameterPin(FName Name)
+	{
+		return Name.GetStringLength() <= MaxParameterNameLength
+			|| (Name.GetNumber() != NAME_NO_NUMBER_INTERNAL && Name.GetPlainNameString().Len() <= MaxParameterNameLength);
+	}
+
+	/** Returns NAME_None when a legacy name cannot be represented with the prefix. */
 	COMPOSABLECAMERASYSTEMUNCOOKEDONLY_API FName PinName(FName ParameterName);
 	COMPOSABLECAMERASYSTEMUNCOOKEDONLY_API FName ParameterName(FName InternalPinName);
 	/** Rename legacy roots and split children in place before K2 rewires by name. */
@@ -52,6 +64,9 @@ namespace ComposableCameraK2ParameterPins
 	/** Remove dynamic SubPins already handled before UK2Node::ExpandNode runs ExpandSplitPins on fixed pins. */
 	COMPOSABLECAMERASYSTEMUNCOOKEDONLY_API void CollapseConsumedSplitPin(
 		UK2Node* SourceNode, UEdGraphPin* RootPin);
+	/** Apply per-node split eligibility during both normal and load-time reconstruction. */
+	COMPOSABLECAMERASYSTEMUNCOOKEDONLY_API void RestoreSplitPins(
+		UK2Node* Node, const TArray<UEdGraphPin*>& OldPins, bool bAllowSyncLoad);
 	/** Mirror UK2Node::RestoreSplitPins while suppressing StructType->ImportText sync loads on hard-object structs at any nesting depth and preserving authored sub-pin defaults. */
 	COMPOSABLECAMERASYSTEMUNCOOKEDONLY_API void RestoreSplitPinsWithoutSyncLoad(
 		UK2Node* Node, const TArray<UEdGraphPin*>& OldPins);

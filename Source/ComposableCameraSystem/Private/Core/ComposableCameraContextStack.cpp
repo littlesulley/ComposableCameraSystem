@@ -367,6 +367,17 @@ void UComposableCameraContextStack::PopActiveContextInternal(
 	RetireContext(MoveTemp(PoppedEntry));
 }
 
+namespace
+{
+	bool HasRetainedCameraSource(const FComposableCameraContextEntry& Entry)
+	{
+		// Pruning can replace the original root while its enclosing reference
+		// still applies this director's patches during a longer outer blend.
+		const UComposableCameraEvaluationTree* Tree = Entry.Director ? Entry.Director->GetEvaluationTree() : nullptr;
+		return Entry.RetiredRoot.IsValid() || (Tree && Tree->HasCapturedSnapshots());
+	}
+}
+
 void UComposableCameraContextStack::RetireContext(FComposableCameraContextEntry Entry)
 {
 	if (!Entry.Director)
@@ -380,10 +391,8 @@ void UComposableCameraContextStack::RetireContext(FComposableCameraContextEntry 
 	}
 	// Only the director's ownership is released. Captured trees retain cameras
 	// until their final path disappears, including overlapping pop transitions.
-	// Keep PatchManager alive while RetiredRoot is still referenced by a RefLeaf
-	// so active patches blend out smoothly during inter-context pop transitions.
 	Entry.Director->DestroyAllCameras(/*bDestroyPatches=*/false);
-	if (Entry.RetiredRoot.IsValid())
+	if (HasRetainedCameraSource(Entry))
 	{
 		PendingDestroyEntries.Add(MoveTemp(Entry));
 	}
@@ -399,7 +408,7 @@ void UComposableCameraContextStack::PruneRetiredContexts()
 	while (true)
 	{
 		const int32 FoundIdx = PendingDestroyEntries.IndexOfByPredicate(
-			[](const FComposableCameraContextEntry& Entry) { return !Entry.RetiredRoot.IsValid(); });
+			[](const FComposableCameraContextEntry& Entry) { return !HasRetainedCameraSource(Entry); });
 		if (FoundIdx == INDEX_NONE)
 		{
 			break;

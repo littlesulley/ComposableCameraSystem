@@ -846,6 +846,39 @@ FSlateIcon UK2Node_ComposableCameraParameterizedBase::GetIconAndTint(FLinearColo
 	return FSlateIcon(FAppStyle::GetAppStyleSetName(), "ClassIcon.CameraComponent");
 }
 
+bool UK2Node_ComposableCameraParameterizedBase::CanSplitPin(const UEdGraphPin* Pin) const
+{
+	if (!Super::CanSplitPin(Pin)) return false;
+	if (Pin->Direction != EGPD_Input) return true;
+
+	// UEdGraphSchema_K2::SplitPin materializes "<parent>_<member>" as an FName.
+	// Use the Make function's inputs for native structs (e.g. Rotator), just as K2 does.
+	const UScriptStruct* Struct = Cast<UScriptStruct>(Pin->PinType.PinSubCategoryObject.Get());
+	if (!Struct) return false;
+	const FString& MakePath = Struct->GetMetaData(FBlueprintMetadata::MD_NativeMakeFunction);
+	const bool bNative = !MakePath.IsEmpty();
+	const UStruct* Fields = bNative ? static_cast<const UStruct*>(FindObject<UFunction>(nullptr, *MakePath, true)) : Struct;
+	if (!Fields) return false;
+
+	const uint32 PrefixLength = Pin->PinName.GetStringLength() + 1;
+	for (TFieldIterator<FProperty> It(Fields); It; ++It)
+	{
+		if (bNative)
+		{
+			if (!It->HasAnyPropertyFlags(CPF_Parm) || It->HasAnyPropertyFlags(CPF_ReturnParm)) continue;
+		}
+		else if (!It->HasAnyPropertyFlags(CPF_BlueprintVisible)) continue;
+
+		const FName Member = It->GetFName();
+		if (PrefixLength + Member.GetStringLength() >= NAME_SIZE
+			&& (Member.GetNumber() == NAME_NO_NUMBER_INTERNAL || PrefixLength + Member.GetPlainNameString().Len() >= NAME_SIZE))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 bool UK2Node_ComposableCameraParameterizedBase::CanJumpToDefinition() const
 {
 #if WITH_EDITOR
@@ -1226,15 +1259,10 @@ void UK2Node_ComposableCameraParameterizedBase::ReallocatePinsDuringReconstructi
 	}
 
 	DynamicParameterPinNames.Reset();
-	if (!ComposableCameraK2ParameterPins::CanSynchronouslyLoadAsset())
-	{
-		AllocateDefaultPins();
-		ComposableCameraK2ParameterPins::RestoreSplitPinsWithoutSyncLoad(this, OldPins);
-	}
-	else
-	{
-		Super::ReallocatePinsDuringReconstruction(OldPins);
-	}
+	// UK2Node::RestoreSplitPins calls the schema directly even when CanSplitPin rejects a name.
+	const bool bAllowSyncLoad = ComposableCameraK2ParameterPins::CanSynchronouslyLoadAsset();
+	AllocateDefaultPins();
+	ComposableCameraK2ParameterPins::RestoreSplitPins(this, OldPins, bAllowSyncLoad);
 
 	if (MutableSourceAsset == nullptr)
 	{
@@ -1735,6 +1763,19 @@ void UK2Node_ComposableCameraParameterizedBase::ValidateNodeDuringCompilation(FC
 	TSet<FName> AssetNames;
 	CollectAssetParameterNames(SourceAsset, AssetNames);
 
+	// Preserve legacy asset names and fail compilation instead of silently dropping a requested input.
+	for (const FName Name : AssetNames)
+	{
+		if (!ComposableCameraK2ParameterPins::FitsParameterPin(Name)
+			&& (UserOverrideNames.Contains(Name) || IsNameRequiredParameter(Name)))
+		{
+			MessageLog.Error(*FText::Format(LOCTEXT("ParameterPinNameTooLong",
+				"@@ cannot create the input '{0}'. Shorten its name on '{1}' to at most {2} characters."),
+				FText::FromName(Name), FText::FromString(SourceAsset->GetName()),
+				FText::AsNumber(ComposableCameraK2ParameterPins::MaxParameterNameLength)).ToString(), this);
+		}
+	}
+
 	const FText AssetKindLabel = GetAssetKindDisplayName();
 	for (const FName& Name : UserOverrideNames)
 	{
@@ -1791,7 +1832,7 @@ void UK2Node_ComposableCameraParameterizedBase::CreateDynamicParameterPins()
 		}
 
 		const bool bShouldCreate = Param.bRequired || OverrideSet.Contains(Param.ParameterName);
-		if (!bShouldCreate)
+		if (!bShouldCreate || !ComposableCameraK2ParameterPins::FitsParameterPin(Param.ParameterName))
 		{
 			continue;
 		}
@@ -1866,7 +1907,8 @@ void UK2Node_ComposableCameraParameterizedBase::CreateDynamicParameterPins()
 
 	for (const FComposableCameraInternalVariable& Var : SourceAsset->ExposedVariables)
 	{
-		if (Var.VariableName.IsNone() || !OverrideSet.Contains(Var.VariableName))
+		if (Var.VariableName.IsNone() || !OverrideSet.Contains(Var.VariableName)
+			|| !ComposableCameraK2ParameterPins::FitsParameterPin(Var.VariableName))
 		{
 			continue;
 		}

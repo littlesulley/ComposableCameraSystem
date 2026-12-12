@@ -31,16 +31,20 @@
 
 namespace ComposableCameraK2ParameterPins
 {
-	static const TCHAR* Prefix = TEXT("__CCS_Parameter_");
-	FName PinName(FName Name) { return FName(*(FString(Prefix) + Name.ToString())); }
+	FName PinName(FName Name)
+	{
+		return FitsParameterPin(Name) ? FName(*(FString(ParameterPinPrefix) + Name.ToString())) : NAME_None;
+	}
 	FName ParameterName(FName Name)
 	{
 		const FString Text = Name.ToString();
-		return Text.StartsWith(Prefix) ? FName(*Text.RightChop(FCString::Strlen(Prefix))) : NAME_None;
+		return Text.StartsWith(ParameterPinPrefix) ? FName(*Text.RightChop(UE_ARRAY_COUNT(ParameterPinPrefix) - 1)) : NAME_None;
 	}
 	static void RenameTree(UEdGraphPin& Pin)
 	{
-		Pin.PinName = PinName(Pin.PinName);
+		const FName NewName = PinName(Pin.PinName);
+		if (NewName.IsNone()) return;
+		Pin.PinName = NewName;
 		for (UEdGraphPin* Child : Pin.SubPins) if (Child) RenameTree(*Child);
 	}
 	void MigrateLegacyPins(TConstArrayView<UEdGraphPin*> OldPins,
@@ -1350,12 +1354,14 @@ namespace ComposableCameraK2ParameterPins
 		}
 	}
 
-	static void SplitPinWithoutSyncLoad(
+	static void RestoreSplitPin(
 		const UEdGraphSchema* Schema,
 		UEdGraphPin* NewPin,
-		UEdGraphPin* OldParentPin)
+		UEdGraphPin* OldParentPin,
+		bool bAllowSyncLoad)
 	{
-		if (!Schema || !NewPin)
+		// Schema->SplitPin bypasses the normal menu eligibility check.
+		if (!Schema || !NewPin || !NewPin->GetOwningNode()->CanSplitPin(NewPin))
 		{
 			return;
 		}
@@ -1363,7 +1369,7 @@ namespace ComposableCameraK2ParameterPins
 		const UScriptStruct* StructType = (NewPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Struct)
 			? Cast<UScriptStruct>(NewPin->PinType.PinSubCategoryObject.Get())
 			: nullptr;
-		const bool bShouldSuppress = (StructType != nullptr)
+		const bool bShouldSuppress = !bAllowSyncLoad && (StructType != nullptr)
 			&& !NewPin->DefaultValue.IsEmpty()
 			&& StructContainsHardObjectProperty(StructType);
 
@@ -1437,6 +1443,11 @@ namespace ComposableCameraK2ParameterPins
 
 	void RestoreSplitPinsWithoutSyncLoad(UK2Node* Node, const TArray<UEdGraphPin*>& OldPins)
 	{
+		RestoreSplitPins(Node, OldPins, /*bAllowSyncLoad=*/false);
+	}
+
+	void RestoreSplitPins(UK2Node* Node, const TArray<UEdGraphPin*>& OldPins, bool bAllowSyncLoad)
+	{
 		if (!Node)
 		{
 			return;
@@ -1453,7 +1464,7 @@ namespace ComposableCameraK2ParameterPins
 		}
 
 		// Mirrors UK2Node::RestoreSplitPins(OldPins) ordering and matching while suppressing
-		// StructType->ImportText sync loads on hard-object structs at EVERY nesting depth.
+		// unsafe StructType->ImportText sync loads on hard-object structs at EVERY nesting depth.
 		TArray<UEdGraphPin*> UnmatchedSplitPins;
 		for (UEdGraphPin* OldPin : OldPins)
 		{
@@ -1481,7 +1492,7 @@ namespace ComposableCameraK2ParameterPins
 							NewPin->PinType = OldPin->ParentPin->PinType;
 						}
 
-						SplitPinWithoutSyncLoad(Schema, NewPin, OldPin->ParentPin);
+						RestoreSplitPin(Schema, NewPin, OldPin->ParentPin, bAllowSyncLoad);
 						break;
 					}
 				}
@@ -1527,7 +1538,7 @@ namespace ComposableCameraK2ParameterPins
 							NewPin->PinType = UnmatchedOldPin->ParentPin->PinType;
 						}
 
-						SplitPinWithoutSyncLoad(Schema, NewPin, UnmatchedOldPin->ParentPin);
+						RestoreSplitPin(Schema, NewPin, UnmatchedOldPin->ParentPin, bAllowSyncLoad);
 						break;
 					}
 				}

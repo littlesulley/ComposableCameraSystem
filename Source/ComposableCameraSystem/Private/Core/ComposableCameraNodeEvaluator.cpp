@@ -278,6 +278,8 @@ void FComposableCameraNodeEvaluator::Tick(
 	const FComposableCameraPose& CurrentPose,
 	FComposableCameraPose& OutPose)
 {
+	// A sibling callback can tear down the entire chain while its arena is still pinned.
+	if (bTornDown) return;
 	SCOPE_CYCLE_COUNTER(STAT_CCS_NodeEvaluator_Tick);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_NodeEvaluator_Tick);
 #if CPUPROFILERTRACE_ENABLED
@@ -322,6 +324,7 @@ void FComposableCameraNodeEvaluator::PreTick(
 	const FComposableCameraPose& CurrentPose,
 	FComposableCameraPose& OutPose)
 {
+	if (bTornDown) return;
 	FComposableCameraPose InputPoseSnapshot;
 	const FComposableCameraPose& SafeCurrentPose = (&CurrentPose == &OutPose)
 		? (InputPoseSnapshot = CurrentPose)
@@ -334,6 +337,7 @@ void FComposableCameraNodeEvaluator::PostTick(
 	const FComposableCameraPose& CurrentPose,
 	FComposableCameraPose& OutPose)
 {
+	if (bTornDown) return;
 	FComposableCameraPose InputPoseSnapshot;
 	const FComposableCameraPose& SafeCurrentPose = (&CurrentPose == &OutPose)
 		? (InputPoseSnapshot = CurrentPose)
@@ -343,6 +347,7 @@ void FComposableCameraNodeEvaluator::PostTick(
 
 void FComposableCameraNodeEvaluator::ExecuteBeginPlay()
 {
+	if (bTornDown) return;
 	BindPins();
 	OnExecuteBeginPlay();
 }
@@ -845,6 +850,12 @@ void FLegacyUObjectCameraNodeEvaluator::OnTeardown()
 	if (IsValid(RuntimeInstance))
 	{
 		RuntimeInstance->OnTeardown();
+		// Data pins are already bound on siblings whose Initialize was cancelled.
+		// A node rebound to a different evaluator now belongs to its new owner.
+		if (!RuntimeInstance->GetOwningEvaluator() || RuntimeInstance->GetOwningEvaluator() == OwningEvaluator)
+		{
+			RuntimeInstance->ClearEvaluatorContext();
+		}
 	}
 }
 

@@ -527,7 +527,7 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::CreatePage()
 bool SShotEditorAuthoringPanel::ConfirmReplaceDraft() const
 {
 	return !Session->HasModifiedDraft() || FMessageDialog::Open(EAppMsgType::YesNo,
-		LOCTEXT("DiscardDraft", "Discard this modified draft? It has not been inserted into Level Sequence.")) == EAppReturnType::Yes;
+		LOCTEXT("DiscardDraft", "Discard unsaved changes to this draft?")) == EAppReturnType::Yes;
 }
 
 FReply SShotEditorAuthoringPanel::CreateTypeDraft()

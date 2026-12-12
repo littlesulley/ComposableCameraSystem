@@ -103,6 +103,89 @@ namespace
 	}
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCCSSplitParameterPinNameBoundaryTest,
+	"ComposableCameraSystem.Editor.Uncooked.SplitParameterPinNameBoundary",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCCSSplitParameterPinNameBoundaryTest::RunTest(const FString&)
+{
+	using namespace ComposableCameraK2ParameterPins;
+	TStrongObjectPtr<UBlueprint> Blueprint(CreateBatch4TestBlueprint(TEXT("BP_CCSSplitParameterPinNameBoundary")));
+	UEdGraph* Graph = Blueprint->UbergraphPages[0];
+	auto* Node = NewObject<UK2Node_ActivateComposableCamera>(Graph);
+	Graph->AddNode(Node, false, false);
+	const FEdGraphPinType VectorType = ComposableCameraEdGraphPinTypeUtils::MakeEdGraphPinTypeFromCameraPinType(
+		EComposableCameraPinType::Vector3D, TBaseStructure<FVector>::Get(), nullptr);
+	const FString AtLimit = FString::ChrN(MaxParameterNameLength, TEXT('P'));
+	const auto* Schema = GetDefault<UEdGraphSchema_K2>();
+	UEdGraphPin* TooLong = Node->CreatePin(EGPD_Input, VectorType, PinName(FName(*AtLimit)));
+	UTEST_FALSE("A valid root cannot split when appending _X would overflow", Node->CanSplitPin(TooLong));
+	auto* Legacy = NewObject<UK2Node_ActivateComposableCamera>(Graph);
+	Graph->AddNode(Legacy, false, false);
+	const TArray<FName> Names{ FName(*AtLimit) };
+	UEdGraphPin* LegacyRoot = Legacy->CreatePin(EGPD_Input, VectorType, Names[0]);
+	Schema->SplitPin(LegacyRoot, /*bNotify=*/false);
+	MigrateLegacyPins(Legacy->Pins, Names, {});
+	UTEST_EQUAL("Migrated legacy root still matches", LegacyRoot->PinName, TooLong->PinName);
+	RestoreSplitPinsWithoutSyncLoad(Node, Legacy->Pins);
+	RestoreSplitPins(Node, Legacy->Pins, /*bAllowSyncLoad=*/true);
+	UTEST_TRUE("Reconstruction leaves an unrepresentable split as a usable root", TooLong->SubPins.IsEmpty() && !TooLong->bHidden);
+
+	UEdGraphPin* Fits = Node->CreatePin(EGPD_Input, VectorType, PinName(FName(*AtLimit.LeftChop(2))));
+	UTEST_TRUE("A vector with room for _X can still split", Node->CanSplitPin(Fits));
+	Schema->SplitPin(Fits, /*bNotify=*/false);
+	UTEST_EQUAL("A valid vector splits into components", Fits->SubPins.Num(), 3);
+	UTEST_EQUAL("The component fills the available FName text", Fits->SubPins[0]->PinName.ToString().Len(), NAME_SIZE - 1);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCCSParameterPinNameBoundaryTest,
+	"ComposableCameraSystem.Editor.Uncooked.ParameterPinNameBoundary",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCCSParameterPinNameBoundaryTest::RunTest(const FString&)
+{
+	using namespace ComposableCameraK2ParameterPins;
+	const FString AtLimit = FString::ChrN(MaxParameterNameLength, static_cast<TCHAR>(0x955C));
+	const FName Valid(*AtLimit);
+	const FName Numbered(*(AtLimit + TEXT("_2")));
+	const FName Oversized(*(AtLimit + TEXT("A")));
+	UTEST_EQUAL("Unicode name fills the available space", PinName(Valid).ToString().Len(), NAME_SIZE - 1);
+	UTEST_EQUAL("Unicode name round trips", ParameterName(PinName(Valid)), Valid);
+	UTEST_EQUAL("An automatic numeric suffix remains valid", ParameterName(PinName(Numbered)), Numbered);
+	UTEST_TRUE("Oversized names are rejected, never truncated into another pin", PinName(Oversized).IsNone());
+
+	TStrongObjectPtr<UComposableCameraTypeAsset> Asset(NewObject<UComposableCameraTypeAsset>());
+	auto& Param = Asset->ExposedParameters.AddDefaulted_GetRef();
+	Param.ParameterName = Oversized;
+	Param.bRequired = true;
+	auto& Var = Asset->ExposedVariables.AddDefaulted_GetRef();
+	Var.VariableName = FName(*FString::ChrN(NAME_SIZE - 1, TEXT('V')));
+
+	TStrongObjectPtr<UBlueprint> Blueprint(CreateBatch4TestBlueprint(TEXT("BP_CCSParameterPinNameBoundary")));
+	UEdGraph* Graph = Blueprint->UbergraphPages[0];
+	auto* Node = NewObject<UK2Node_ActivateComposableCamera>(Graph);
+	Graph->AddNode(Node, false, false);
+	Node->PostPlacedNewNode();
+	Node->AllocateDefaultPins();
+	auto* AssetPin = Node->FindPinChecked(UK2Node_ActivateComposableCamera::PN_CameraTypeAsset);
+	AssetPin->DefaultObject = Asset.Get();
+	Node->PinDefaultValueChanged(AssetPin);
+	FCompilerResultsLog Required;
+	Required.SetSilentMode(true);
+	Node->ValidateNodeDuringCompilation(Required);
+	UTEST_EQUAL("Only the required oversized input is reported", Required.NumErrors, 1);
+
+	Node->AddOverridePin(Var.VariableName);
+	FCompilerResultsLog Requested;
+	Requested.SetSilentMode(true);
+	Node->ValidateNodeDuringCompilation(Requested);
+	UTEST_EQUAL("Requested variable also produces a compiler diagnostic", Requested.NumErrors, 2);
+	UTEST_TRUE("No malformed pin was created", Node->GetDynamicParameterPinNames().IsEmpty());
+	UTEST_EQUAL("The original parameter remains editable", Param.ParameterName, Oversized);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FCCSBatch4DeletedK2NodeUndoSafetyTest,
 	"ComposableCameraSystem.Batch4.Uncooked.DeletedK2NodeUndoSafety",

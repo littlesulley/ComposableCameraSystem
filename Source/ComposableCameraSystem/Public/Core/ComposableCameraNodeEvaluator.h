@@ -458,6 +458,7 @@ public:
 	void ExecuteBeginPlay();
 	void StopEvaluation();
 	void Teardown();
+	bool IsTornDown() const { return bTornDown; }
 	void AddReferencedObjects(FReferenceCollector& Collector);
 	/** Report TemplateNode to GC and FArchiveReplaceObjectRef (keeps template alive and updated across BP reinstancing). */
 	void AddTemplateReference(FReferenceCollector& Collector);

@@ -730,7 +730,8 @@ int32 UComposableCameraBlueprintLibrary::AddWorldCameraPatchWithHandles(
 			}
 		}
 
-		if (UComposableCameraPatchHandle* Handle = GlobalMgr->AddPatch(PatchAsset, PlayerParams, Parameters))
+		if (UComposableCameraPatchHandle* Handle = GlobalMgr->AddPatch(PatchAsset, PlayerParams, Parameters);
+			Handle && !Handle->WasRequestIgnored())
 		{
 			++AffectedCount;
 			if (OutSpawnedHandles)

@@ -1314,6 +1314,9 @@ void FComposableCameraEvaluator::InitializeNodes()
 		{
 			NodeEval->AssignIdentity(NodeEval->GetTemplateNode(), this, NodeEval->GetRuntimeNodeIndex());
 			NodeEval->Initialize();
+			// A node can unregister its host during initialization. Initializing the
+			// next node would undo the teardown it just received.
+			if (NodeEval->IsTornDown()) return;
 		}
 	}
 
@@ -1323,6 +1326,7 @@ void FComposableCameraEvaluator::InitializeNodes()
 		{
 			ComputeEval->AssignIdentity(ComputeEval->GetTemplateNode(), this, ComputeEval->GetRuntimeNodeIndex());
 			ComputeEval->Initialize();
+			if (ComputeEval->IsTornDown()) return;
 		}
 	}
 

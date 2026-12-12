@@ -141,7 +141,7 @@ public:
 	void ReconcileTargetLevelVisibility();
 	void HandlePackageSaved(const FString& PackageFileName, UPackage* SavedPackage, FObjectPostSaveContext SaveContext);
 	void HandlePreBeginPIE(bool bIsSimulating);
-	bool ApplyWorkingDataToLevel();
+	bool ApplyWorkingDataToLevel(bool bLeavingLevel = false);
 	bool SaveWorkingData();
 	bool CanDiscardWorkingData() const;
 	bool DiscardWorkingData();
@@ -260,6 +260,16 @@ protected:
 	TObjectPtr<UComposableCameraMeshLayerToolSettings> Settings;
 	/** Nontransactional checkpoint; reflected Layer asset references remain GC-visible. */
 	TObjectPtr<UComposableCameraMeshLayerToolSettings> SavedDocument;
+	// Recycled editor modes can retain a locked level's unapplied edits while it stays loaded.
+	struct FLockedLevelDraft
+	{
+		TObjectPtr<UComposableCameraMeshLayerToolSettings> Document;
+		TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor> Actor;
+		uint64 ActorRevision = 0;
+	};
+	TMap<TWeakObjectPtr<ULevel>, FLockedLevelDraft> LockedDrafts;
+	FDelegateHandle DraftWorldCleanupHandle;
+	FDelegateHandle DraftLevelCleanupHandle;
 	TObjectPtr<UComposableCameraMeshLayerSelection> SelectionEditor;
 	TWeakObjectPtr<ULevel> TargetLevel;
 	TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor> StorageActor;

@@ -6,6 +6,7 @@
 #include "ComposableCameraSystemEditorModule.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
 #include "Editor.h"
+#include "EditorSupportDelegates.h"
 #include "EditorModeManager.h"
 #include "EditorModes.h"
 #include "EditorViewportClient.h"
@@ -70,9 +71,24 @@ FComposableCameraMeshLayerEdMode::FComposableCameraMeshLayerEdMode()
 {
 	StrokeCoverage->EnablePreparedPreview();
 	OpeningRegionCoverage->EnableRegionOnlyPreview();
+	// Layer overrides can reference level actors. Release them on unload even when the mode is inactive.
+	// LevelRemovedFromWorld also fires when hiding a loaded level. Only purge on actual cleanup.
+	DraftLevelCleanupHandle = FEditorSupportDelegates::PrepareToCleanseEditorObject.AddLambda(
+		[this](UObject* Object) { if (ULevel* Level = Cast<ULevel>(Object)) { LockedDrafts.Remove(Level); } });
+	DraftWorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddLambda(
+		[this](UWorld* World, bool, bool)
+		{
+			for (auto It = LockedDrafts.CreateIterator(); It; ++It)
+			{
+				ULevel* Level = It.Key().Get();
+				if (!Level || Level->GetWorld() == World || Level->GetOuter() == World) { It.RemoveCurrent(); }
+			}
+		});
 }
 FComposableCameraMeshLayerEdMode::~FComposableCameraMeshLayerEdMode()
 {
+	FWorldDelegates::OnWorldCleanup.Remove(DraftWorldCleanupHandle);
+	FEditorSupportDelegates::PrepareToCleanseEditorObject.Remove(DraftLevelCleanupHandle);
 	ResetOtherLevelPreviews();
 	UnbindLifecycleDelegates();
 	UnbindInternalDelegates();
@@ -555,10 +571,9 @@ void FComposableCameraMeshLayerEdMode::Exit()
 	// StorageActor automatically on mode exit without a destructive modal disk-save prompt.
 	UWorld* CurrentWorld = GetSafeWorld();
 	if (CanFlushTargetLevel() && CurrentWorld && CurrentWorld->ContainsLevel(TargetLevel.Get())
-		&& !FLevelUtils::IsLevelLocked(TargetLevel.Get())
 		&& (IsDirty() || NeedsFlushToStorageActor()))
 	{
-		ApplyWorkingDataToLevel();
+		ApplyWorkingDataToLevel(/*bLeavingLevel=*/true);
 	}
 
 	bExiting = true;
@@ -621,6 +636,7 @@ void FComposableCameraMeshLayerEdMode::AddReferencedObjects(FReferenceCollector&
 {
 	Collector.AddReferencedObject(Settings);
 	Collector.AddReferencedObject(SavedDocument);
+	for (auto& Pair : LockedDrafts) { Collector.AddReferencedObject(Pair.Value.Document); }
 	Collector.AddReferencedObject(SelectionEditor);
 	FEdMode::AddReferencedObjects(Collector);
 }
@@ -1586,10 +1602,9 @@ void FComposableCameraMeshLayerEdMode::HandleTargetLevelChanged()
 		return;
 	}
 	if ((IsDirty() || NeedsFlushToStorageActor()) && CanFlushTargetLevel()
-		&& World->ContainsLevel(TargetLevel.Get())
-		&& !FLevelUtils::IsLevelLocked(TargetLevel.Get()))
+		&& World->ContainsLevel(TargetLevel.Get()))
 	{
-		ApplyWorkingDataToLevel();
+		ApplyWorkingDataToLevel(/*bLeavingLevel=*/true);
 	}
 	ResetOtherLevelPreviews();
 	CancelInteraction();
@@ -1675,11 +1690,10 @@ void FComposableCameraMeshLayerEdMode::HandlePreLevelRemovedFromWorld(ULevel* Re
 		&& RemovedLevel == TargetLevel.Get()
 		&& !RemovedLevel->bIsBeingRemoved
 		&& RemovedLevel->bIsVisible
-		&& !IsTargetLevelLocked()
 		&& (IsDirty() || NeedsFlushToStorageActor()))
 	{
 		TGuardValue<bool> LevelRemovalGuard(bInLevelRemovalCallback, true);
-		ApplyWorkingDataToLevel();
+		ApplyWorkingDataToLevel(/*bLeavingLevel=*/true);
 	}
 }
 
@@ -1827,9 +1841,9 @@ void FComposableCameraMeshLayerEdMode::ReconcileTargetLevelVisibility()
 		&& !TargetLevel->bIsBeingRemoved)
 	{
 		TGuardValue<bool> LevelRemovalGuard(bInLevelRemovalCallback, true);
-		if (!IsTargetLevelLocked() && (IsDirty() || NeedsFlushToStorageActor()))
+		if (IsDirty() || NeedsFlushToStorageActor())
 		{
-			ApplyWorkingDataToLevel();
+			ApplyWorkingDataToLevel(/*bLeavingLevel=*/true);
 		}
 		DetachWorkingDocument();
 	}

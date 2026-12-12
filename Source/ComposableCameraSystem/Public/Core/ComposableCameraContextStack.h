@@ -214,9 +214,8 @@ private:
 	UPROPERTY(Transient)
 	TArray<FComposableCameraContextEntry> Entries;
 
-	/** Contexts that have been popped but are kept alive during their pop transition.
-	 * Their retired roots are observed weakly while captured snapshots retain camera ownership.
-	 * Pruned after the final snapshot releases the retired root. */
+	/** Popped contexts retain patch ownership until their last snapshot is released,
+	 * including snapshots whose original root has been replaced by pruning. */
 	UPROPERTY(Transient)
 	TArray<FComposableCameraContextEntry> PendingDestroyEntries;
 

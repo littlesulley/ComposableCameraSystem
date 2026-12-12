@@ -10,7 +10,9 @@
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "Debug/ComposableCameraDebugPanelData.h"
 #include "Engine/World.h"
+#include "Misc/ScopeExit.h"
 #include "Templates/UnrealTemplate.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Patches/ComposableCameraPatchEnvelope.h"
 #include "Patches/ComposableCameraPatchHandle.h"
 #include "Patches/ComposableCameraPatchInstance.h"
@@ -335,9 +337,26 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 
 	bDestroyedByTeardown = false;
 
+	// Initialize can request the same asset before publication, or reset the
+	// instance that is running its own restart. Never expose a partial instance.
+	const uint64 BuildSerial = TeardownSerial;
+	const bool bSingleInstance = EffectivePolicy != EComposableCameraPatchSingleInstancePolicy::AllowMultiple;
+	if (bSingleInstance)
+	{
+		if (InitializingPatches.Contains(PatchAsset)) return nullptr;
+		InitializingPatches.Add(PatchAsset);
+	}
+	ON_SCOPE_EXIT
+	{
+		if (bSingleInstance && BuildSerial == TeardownSerial)
+		{
+			InitializingPatches.Pop(EAllowShrinking::No);
+		}
+	};
+
 	// Single-instance concurrency policies (skip frame-polled instances so explicit one-shot AddPatch
 	// and continuous RequestPatchThisFrame remain independent unless explicitly sharing policy).
-	if (EffectivePolicy != EComposableCameraPatchSingleInstancePolicy::AllowMultiple)
+	if (bSingleInstance)
 	{
 		for (UComposableCameraPatchInstance* Existing : ActivePatches)
 		{
@@ -353,7 +372,7 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 					|| Existing->Phase == EComposableCameraPatchPhase::Active)
 				{
 					UComposableCameraPatchHandle* ExistingHandle = NewObject<UComposableCameraPatchHandle>(this);
-					ExistingHandle->BindInstance(Existing);
+					ExistingHandle->BindInstance(Existing, /*bInRequestIgnored=*/true);
 					return ExistingHandle;
 				}
 				continue;
@@ -393,12 +412,22 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 						return (A.LayerIndex != B.LayerIndex) ? (A.LayerIndex < B.LayerIndex) : (A.PushSequence < B.PushSequence);
 					});
 				}
-				if (Existing->Evaluator.IsValid())
+				// Initialize callbacks may pop the owning context or expire this patch.
+				// Keep the instance and its evaluator alive across both callbacks.
+				const TStrongObjectPtr<UComposableCameraPatchInstance> InstancePin(Existing);
+				if (const TSharedPtr<FComposableCameraEvaluator> Evaluator = Existing->Evaluator)
 				{
-					ConfigureEvaluatorExternalContext(*Existing->Evaluator, EffectiveScale, Params);
-					Existing->Evaluator->SourceParameterBlock = ParameterBlock;
-					Existing->Evaluator->ResetState(FTransform::Identity, &ParameterBlock);
-					Existing->Evaluator->BeginPlayEvaluator();
+					ConfigureEvaluatorExternalContext(*Evaluator, EffectiveScale, Params);
+					Evaluator->ResetState(FTransform::Identity, &ParameterBlock);
+					if (Existing->Evaluator != Evaluator || Existing->Phase == EComposableCameraPatchPhase::Expired)
+					{
+						return nullptr;
+					}
+					Evaluator->BeginPlayEvaluator();
+					if (Existing->Evaluator != Evaluator || Existing->Phase == EComposableCameraPatchPhase::Expired)
+					{
+						return nullptr;
+					}
 				}
 				UComposableCameraPatchHandle* RestartedHandle = NewObject<UComposableCameraPatchHandle>(this);
 				RestartedHandle->BindInstance(Existing);
@@ -433,6 +462,7 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 
 	// Build the runtime instance and pure non-Actor FComposableCameraEvaluator (zero SpawnActor).
 	UComposableCameraPatchInstance* Instance = NewObject<UComposableCameraPatchInstance>(this);
+	const TStrongObjectPtr<UComposableCameraPatchInstance> InstancePin(Instance);
 	if (IsValid(PatchAsset->RemainCondition))
 	{
 		Instance->ConditionInstance = DuplicateObject<UComposableCameraPatchConditionBase>(
@@ -440,10 +470,22 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 	}
 	AComposableCameraPlayerCameraManager* OwningPCM = GetTypedOuter<AComposableCameraPlayerCameraManager>();
 	TSharedRef<FComposableCameraEvaluator> Evaluator = MakeShared<FComposableCameraEvaluator>();
+	// Expose the evaluator's UObject references to the instance's GC walk
+	// before user code runs, without adding a half-built patch to ActivePatches.
+	Instance->SourcePatchAsset = PatchAsset;
+	Instance->Evaluator = Evaluator;
 	ConfigureEvaluatorExternalContext(*Evaluator, EffectiveScale, Params);
 	Evaluator->BindContext(/*InManager=*/OwningPCM, /*InContextOwner=*/Instance);
 	Evaluator->BuildFromTypeAsset(PatchAsset, ParameterBlock);
-	Evaluator->BeginPlayEvaluator();
+	if (BuildSerial == TeardownSerial)
+	{
+		Evaluator->BeginPlayEvaluator();
+	}
+	if (BuildSerial != TeardownSerial)
+	{
+		DestroyPatchEvaluator(Instance);
+		return nullptr;
+	}
 
 	// Release world effects when the owning context stops evaluating this Patch (for example, on suspend).
 	if (OwningPCM)
@@ -451,11 +493,9 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 		OwningPCM->RegisterEvaluatorForEvaluation(Evaluator);
 	}
 
-	Instance->SourcePatchAsset = PatchAsset;
 	// Cache the asset name once for per-Apply Insights trace scope so the
 	// hot path doesn't allocate an FString every frame per active patch.
 	Instance->PatchAssetTraceName = PatchAsset->GetName();
-	Instance->Evaluator = Evaluator;
 	Instance->LayerIndex = EffectiveLayer;
 	Instance->PushSequence = NextPushSequence++;
 	Instance->ExpirationType = EffectiveExpirationType;
@@ -799,6 +839,8 @@ void UComposableCameraPatchManager::DestroyAll()
 		return;
 	}
 	bDestroyedByTeardown = true;
+	++TeardownSerial;
+	InitializingPatches.Reset();
 	TGuardValue<bool> DestroyingGuard(bDestroyingAllPatches, true);
 	while (!ActivePatches.IsEmpty())
 	{
