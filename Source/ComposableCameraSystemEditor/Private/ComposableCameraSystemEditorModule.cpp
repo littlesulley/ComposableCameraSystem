@@ -15,7 +15,23 @@
 #include "EdGraphUtilities.h"
 #include "IAssetTools.h"
 #include "ISequencerModule.h"
+#include "AssetTools/ComposableCameraTransitionTableEditor.h"
 #include "AssetTools/ComposableCameraTypeAssetEditor.h"
+#include "Core/ComposableCameraEvaluator.h"
+#include "Core/ComposableCameraInstance.h"
+#include "Core/ComposableCameraRuntimeDataBlock.h"
+#include "DataAssets/ComposableCameraTransitionTableDataAsset.h"
+#include "DataAssets/ComposableCameraTypeAsset.h"
+#include "Kismet2/StructureEditorUtils.h"
+#include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
+#include "Modifiers/ComposableCameraModifierRuntimeState.h"
+#include "MovieScene/ComposableCameraInstanceData.h"
+#include "Nodes/ComposableCameraCameraNodeBase.h"
+#include "Patches/ComposableCameraPatchInstance.h"
+#include "StructUtils/UserDefinedStruct.h"
+#include "StructUtilsDelegates.h"
+#include "UObject/UObjectIterator.h"
+#include "Toolkits/ComposableCameraTypeAssetEditorToolkit.h"
 #include "Customizations/ComposableCameraInternalVariableCustomization.h"
 #include "Customizations/ComposableCameraMeshProfileCustomization.h"
 #include "Customizations/ComposableCameraModifierDetails.h"
@@ -48,11 +64,198 @@
 #include "Utilities/ComposableCameraMeshLayerTool.h"
 #include "Utilities/ComposableCameraViewportTransformClipboard.h"
 
-class UComposableCameraTypeAsset;
-
 #define LOCTEXT_NAMESPACE "FComposableCameraSystemEditorModule"
 
 DEFINE_LOG_CATEGORY(LogComposableCameraSystemEditor);
+
+/** Module-level listener that invalidates cached compiled layouts and runtime struct slots
+ *  in PreChange before UUserDefinedStruct in-place recompile grows or frees struct layouts,
+ *  and refreshes affected evaluators / standalone nodes via
+ *  UE::StructUtils::Delegates::OnUserDefinedStructReinstanced after FStructUtilsEditorModule
+ *  has restored all FInstancedStruct / FInstancedPropertyBag references. */
+class FComposableCameraUserDefinedStructChangeListener final : public FStructureEditorUtils::INotifyOnStructChanged
+{
+public:
+	virtual void PreChange(
+		const UUserDefinedStruct* ChangedStruct,
+		FStructureEditorUtils::EStructureEditorChangeInfo /*Info*/) override
+	{
+		PendingStructs.RemoveAll([](const TWeakObjectPtr<const UUserDefinedStruct>& Weak)
+		{
+			return !Weak.IsValid();
+		});
+		if (IsValid(ChangedStruct))
+		{
+			PendingStructs.AddUnique(TWeakObjectPtr<const UUserDefinedStruct>(ChangedStruct));
+		}
+
+		for (TObjectIterator<UComposableCameraTypeAsset> It; It; ++It)
+		{
+			if (IsValid(*It))
+			{
+				It->InvalidateCompiledLayoutForStructChange(ChangedStruct);
+			}
+		}
+
+		for (TObjectIterator<UComposableCameraInstance> It; It; ++It)
+		{
+			if (IsValid(*It) && !It->IsTemplate())
+			{
+				It->GetEvaluator().HandleUserDefinedStructPreChange(ChangedStruct);
+			}
+		}
+
+		for (TObjectIterator<UComposableCameraPatchInstance> It; It; ++It)
+		{
+			if (IsValid(*It) && !It->IsTemplate() && It->Evaluator.IsValid())
+			{
+				It->Evaluator->HandleUserDefinedStructPreChange(ChangedStruct);
+			}
+		}
+
+		for (TObjectIterator<UComposableCameraLevelSequenceComponent> It; It; ++It)
+		{
+			if (IsValid(*It) && !It->IsTemplate())
+			{
+				It->HandleUserDefinedStructPreChange(ChangedStruct);
+			}
+		}
+
+		for (TObjectIterator<UComposableCameraCameraNodeBase> It; It; ++It)
+		{
+			if (IsValid(*It) && !It->IsTemplate())
+			{
+				It->OnUserDefinedStructPreChange(ChangedStruct);
+			}
+		}
+
+		for (TObjectIterator<UComposableCameraModifierRuntimeState> It; It; ++It)
+		{
+			if (IsValid(*It) && !It->IsTemplate())
+			{
+				It->HandleUserDefinedStructPreChange(ChangedStruct);
+			}
+		}
+
+		UE::ComposableCameras::NotifyCameraInstanceTrackInstancesUserDefinedStructPreChange(ChangedStruct);
+	}
+
+	virtual void PostChange(
+		const UUserDefinedStruct* /*ChangedStruct*/,
+		FStructureEditorUtils::EStructureEditorChangeInfo /*Info*/) override
+	{
+		// Intentionally a no-op: FStructUtilsEditorModule::PostChange runs VisitReferencedObjects
+		// to restore FInstancedStruct / FInstancedPropertyBag from STRUCT_REINST_* back to
+		// ChangedStruct and then broadcasts UE::StructUtils::Delegates::OnUserDefinedStructReinstanced.
+		// Running our refresh here races TSet iteration order against FStructUtilsEditorModule::PostChange
+		// and risks recompiling TypeAssets while InitialValueBag still points to STRUCT_REINST_*.
+		// Refresh is driven from HandleUserDefinedStructReinstanced() instead.
+	}
+
+	void HandleUserDefinedStructReinstanced(const UUserDefinedStruct& ChangedStruct)
+	{
+		const TWeakObjectPtr<const UUserDefinedStruct> ChangedWeak(&ChangedStruct);
+		PendingStructs.RemoveAll([&ChangedWeak](const TWeakObjectPtr<const UUserDefinedStruct>& Weak)
+		{
+			return !Weak.IsValid() || Weak == ChangedWeak;
+		});
+		CompletedStructs.RemoveAll([](const TWeakObjectPtr<const UUserDefinedStruct>& Weak)
+		{
+			return !Weak.IsValid();
+		});
+		CompletedStructs.AddUnique(ChangedWeak);
+
+		// For nested UDS edits (InnerUDS inside OuterUDS), FUserDefinedStructureCompilerUtils::CompileStruct
+		// runs PreChange(Inner) -> PreChange(Outer) -> Compile -> PostChange(Inner) -> PostChange(Outer).
+		// Defer evaluator refresh while a dependent outer UDS in PendingStructs has not yet run
+		// FStructUtilsEditorModule::PostChange / VisitReferencedObjects to restore outer InitialValueBags.
+		bool bHasPendingDependentStruct = false;
+		for (const TWeakObjectPtr<const UUserDefinedStruct>& PendingWeak : PendingStructs)
+		{
+			const UUserDefinedStruct* Pending = PendingWeak.Get();
+			if (!IsValid(Pending))
+			{
+				continue;
+			}
+			for (const TWeakObjectPtr<const UUserDefinedStruct>& CompletedWeak : CompletedStructs)
+			{
+				const UUserDefinedStruct* Completed = CompletedWeak.Get();
+				if (!IsValid(Completed))
+				{
+					continue;
+				}
+				TSet<const UScriptStruct*> Visited;
+				if (FComposableCameraRuntimeDataBlock::DoesStructReferenceStruct(Pending, Completed, Visited))
+				{
+					bHasPendingDependentStruct = true;
+					break;
+				}
+			}
+			if (bHasPendingDependentStruct)
+			{
+				break;
+			}
+		}
+
+		if (bHasPendingDependentStruct)
+		{
+			return;
+		}
+
+		TArray<TWeakObjectPtr<const UUserDefinedStruct>> ToFlush = MoveTemp(CompletedStructs);
+		CompletedStructs.Reset();
+
+		// Drop any TypeAsset CachedCompiledLayout that another listener may have compiled
+		// while a nested UDS was still mid-reinstantiation before refreshing evaluators.
+		for (const TWeakObjectPtr<const UUserDefinedStruct>& WeakStruct : ToFlush)
+		{
+			if (const UUserDefinedStruct* Struct = WeakStruct.Get(); IsValid(Struct))
+			{
+				for (TObjectIterator<UComposableCameraTypeAsset> It; It; ++It)
+				{
+					if (IsValid(*It))
+					{
+						It->InvalidateCompiledLayoutForStructChange(Struct);
+					}
+				}
+			}
+		}
+
+		for (const TWeakObjectPtr<const UUserDefinedStruct>& WeakStruct : ToFlush)
+		{
+			if (const UUserDefinedStruct* Struct = WeakStruct.Get(); IsValid(Struct))
+			{
+				for (TObjectIterator<UComposableCameraInstance> It; It; ++It)
+				{
+					if (IsValid(*It) && !It->IsTemplate())
+					{
+						It->GetEvaluator().HandleUserDefinedStructPostChange(Struct);
+					}
+				}
+
+				for (TObjectIterator<UComposableCameraPatchInstance> It; It; ++It)
+				{
+					if (IsValid(*It) && !It->IsTemplate() && It->Evaluator.IsValid())
+					{
+						It->Evaluator->HandleUserDefinedStructPostChange(Struct);
+					}
+				}
+
+				for (TObjectIterator<UComposableCameraCameraNodeBase> It; It; ++It)
+				{
+					if (IsValid(*It) && !It->IsTemplate())
+					{
+						It->OnUserDefinedStructPostChange(Struct);
+					}
+				}
+			}
+		}
+	}
+
+private:
+	TArray<TWeakObjectPtr<const UUserDefinedStruct>> PendingStructs;
+	TArray<TWeakObjectPtr<const UUserDefinedStruct>> CompletedStructs;
+};
 
 FComposableCameraSystemEditorModule::~FComposableCameraSystemEditorModule() = default;
 
@@ -132,6 +335,7 @@ void FComposableCameraSystemEditorModule::StartupModule()
 	// Initialize the editor style early so ClassIcon / ClassThumbnail brushes
 	// are registered before the Content Browser renders any asset tiles.
 	FComposableCameraEditorStyle::Initialize();
+	FComposableCameraTypeAssetEditorCommands::Register();
 
 	RegisterDetailsCustomizations();
 	RegisterNodeGraphPinFactory();
@@ -142,6 +346,16 @@ void FComposableCameraSystemEditorModule::StartupModule()
 	FComposableCameraMeshLayerTool::Register();
 	FComposableCameraViewportTransformClipboard::Register();
 	RegisterRewindDebuggerSupport();
+	UserDefinedStructChangeListener = MakeUnique<FComposableCameraUserDefinedStructChangeListener>();
+	FModuleManager::Get().LoadModule(TEXT("StructUtilsEditor"));
+	UserDefinedStructReinstancedHandle = UE::StructUtils::Delegates::OnUserDefinedStructReinstanced.AddLambda(
+		[Listener = UserDefinedStructChangeListener.Get()](const UUserDefinedStruct& ChangedStruct)
+		{
+			if (Listener)
+			{
+				Listener->HandleUserDefinedStructReinstanced(ChangedStruct);
+			}
+		});
 
 	// Shot Editor - registers the nomad tab spawner with
 	// FGlobalTabmanager + binds the runtime-side FOpenShotEditor delegate
@@ -181,6 +395,12 @@ void FComposableCameraSystemEditorModule::ShutdownModule()
 		if (const TSharedPtr<ISequencer> Sequencer = WeakSequencer.Pin()) Sequencer->OnCloseEvent().RemoveAll(this);
 	}
 	UMovieSceneComposableCameraInstanceSection::OnGetEditorValue.Unbind();
+	if (UserDefinedStructReinstancedHandle.IsValid())
+	{
+		UE::StructUtils::Delegates::OnUserDefinedStructReinstanced.Remove(UserDefinedStructReinstancedHandle);
+		UserDefinedStructReinstancedHandle.Reset();
+	}
+	UserDefinedStructChangeListener.Reset();
 	UnregisterRewindDebuggerSupport();
 
 #if WITH_EDITOR
@@ -207,6 +427,7 @@ void FComposableCameraSystemEditorModule::ShutdownModule()
 	UnregisterGraphNodeFactory();
 	UnregisterNodeGraphPinFactory();
 	UnregisterDetailsCustomizations();
+	FComposableCameraTypeAssetEditorCommands::Unregister();
 	FComposableCameraEditorStyle::Shutdown();
 }
 
@@ -350,6 +571,16 @@ CreateComposableCameraTypeAssetEditor(const EToolkitMode::Type Mode,
 	UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
 	UComposableCameraTypeAssetEditor* AssetEditor = NewObject<UComposableCameraTypeAssetEditor>(AssetEditorSubsystem, NAME_None, RF_Transient);
 	AssetEditor->Initialize(TypeAsset);
+	return AssetEditor;
+}
+
+UComposableCameraTransitionTableEditor* FComposableCameraSystemEditorModule::
+CreateComposableCameraTransitionTableEditor(const EToolkitMode::Type /*Mode*/,
+	const TSharedPtr<IToolkitHost>& /*InitToolkitHost*/, UComposableCameraTransitionTableDataAsset* TransitionTable)
+{
+	UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>();
+	UComposableCameraTransitionTableEditor* AssetEditor = NewObject<UComposableCameraTransitionTableEditor>(AssetEditorSubsystem, NAME_None, RF_Transient);
+	AssetEditor->Initialize(TransitionTable);
 	return AssetEditor;
 }
 

@@ -246,7 +246,7 @@ bool FComposableCameraMeshBudgetedStrokeTest::RunTest(const FString&)
 		Reference.AuthoringIndex->Reset();
 		Mode.Settings->Tool = EComposableCameraMeshDrawTool::Brush;
 		Mode.BeginStroke(); Mode.HoverHit.ImpactPoint = FVector(120, 80, 0); Mode.QueuePaintAtHover(nullptr);
-		TestTrue(TEXT("Reorder reference stamp projects"), Reference.AddProjectedBrushStamp(Mode.HoverHit, Layer));
+		TestTrue(TEXT("Reorder reference stamp projects"), Reference.AddProjectedBrushStamp(Mode.HoverHit, Layer, nullptr, nullptr, /*bDedupFreehandOverlap=*/false));
 		Mode.InputKey(nullptr, nullptr, EKeys::LeftMouseButton, IE_Released);
 		Mode.AdvancePainting(1, 0.0);
 		TestTrue(TEXT("Reorder begins while native stroke stages remain pending"), Mode.bStrokeReleased && !!Mode.StrokeTask);
@@ -303,7 +303,7 @@ bool FComposableCameraMeshBudgetedStrokeTest::RunTest(const FString&)
 		Mode.Settings->Tool = EComposableCameraMeshDrawTool::Brush;
 		Mode.BeginStroke(); Mode.HoverHit.ImpactPoint = FVector(300, 0, 0); Mode.QueuePaintAtHover(nullptr);
 		TestTrue(TEXT("Undo source reference projects the same accepted stamp"),
-			Reference.AddProjectedBrushStamp(Mode.HoverHit, Mode.Settings->GetActiveLayerId()));
+			Reference.AddProjectedBrushStamp(Mode.HoverHit, Mode.Settings->GetActiveLayerId(), nullptr, nullptr, /*bDedupFreehandOverlap=*/false));
 		Mode.AdvancePainting(1, 0.0, false);
 		Mode.PrepareUndo();
 		TestTrue(TEXT("Undo preparation finishes accepted source and closes its transaction without derived work"),
@@ -334,14 +334,14 @@ bool FComposableCameraMeshBudgetedStrokeTest::RunTest(const FString&)
 		Reference.Settings->WorkingData = Mode.Settings->WorkingData; Reference.AuthoringIndex->Reset();
 		Reference.Settings->BrushRadius = Mode.Settings->BrushRadius;
 		FHitResult ReferenceHit = Mode.HoverHit;
-		ReferenceHit.ImpactPoint = FVector(330, 100, 0); Reference.AddProjectedBrushStamp(ReferenceHit, Layer);
-		ReferenceHit.ImpactPoint = FVector(390, 100, 0); Reference.AddProjectedBrushStamp(ReferenceHit, Layer);
+		ReferenceHit.ImpactPoint = FVector(330, 100, 0); Reference.AddProjectedBrushStamp(ReferenceHit, Layer, nullptr, nullptr, /*bDedupFreehandOverlap=*/false);
+		ReferenceHit.ImpactPoint = FVector(390, 100, 0); Reference.AddProjectedBrushStamp(ReferenceHit, Layer, nullptr, nullptr, /*bDedupFreehandOverlap=*/false);
 		const auto FirstRapidStroke = Reference.Settings->WorkingData;
 		Mode.BeginStroke();
 		TestEqual(TEXT("A rapid second press keeps source projection out of the mouse callback"),
 			Mode.Settings->WorkingData.Indices.Num(), IndicesBeforePress);
 		Mode.HoverHit.ImpactPoint = FVector(420, 180, 0); Mode.QueuePaintAtHover(nullptr);
-		Reference.AddProjectedBrushStamp(Mode.HoverHit, Layer);
+		Reference.AddProjectedBrushStamp(Mode.HoverHit, Layer, nullptr, nullptr, /*bDedupFreehandOverlap=*/false);
 		Mode.InputKey(nullptr, nullptr, EKeys::LeftMouseButton, IE_Released);
 		TestTrue(TEXT("Second rapid stroke retains its own captured input"), Mode.DeferredStrokes.Num() == 1
 			&& Mode.DeferredStrokes[0].Stamps.Num() == 1 && Mode.DeferredStrokes[0].bReleased);

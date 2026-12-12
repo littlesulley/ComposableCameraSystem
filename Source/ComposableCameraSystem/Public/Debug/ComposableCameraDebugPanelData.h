@@ -232,4 +232,7 @@ struct FComposableCameraContextStackSnapshot
 
 	/** Number of pending-destroy entries. */
 	int32 PendingDestroyCount = 0;
+
+	/** Compact single-line summary when a UComposableCameraAutoDirectorComponent is active on the local player/pawn (empty otherwise). */
+	FString AutoDirectorSummary;
 };

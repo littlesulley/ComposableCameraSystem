@@ -62,8 +62,15 @@ void FComposableCameraTypeAssetEditorToolkit::OnPIEStarted(bool bIsSimulating)
 	bIsPIEActive = true;
 	ClearRuntimePreviewer(ERuntimePreviewerStatus::NoCamera);
 
-	// Start the debug ticker - polls every frame while PIE is active.
-	DebugTickerHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FComposableCameraTypeAssetEditorToolkit::DebugTick));
+	// Start the debug ticker - remove any prior handle first so repeated
+	// OnPIEStarted calls never leak an orphaned ticker.
+	if (DebugTickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(DebugTickerHandle);
+		DebugTickerHandle.Reset();
+	}
+	DebugTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::DebugTick));
 
 	// Auto-bind if exactly one matching camera instance is found.
 	TArray<TWeakObjectPtr<UComposableCameraInstance>> Instances = FindMatchingCameraInstances();

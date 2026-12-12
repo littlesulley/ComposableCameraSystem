@@ -256,6 +256,17 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 	TMap<FComposableCameraPinKey, int32> LiveEditOverrideOffsets;
 #endif
 
+	/** Reusable dynamic override slot freed by ReleaseOverrideSlot(). */
+	struct FReleasedOverrideSlot
+	{
+		int32 Offset = INDEX_NONE;
+		EComposableCameraPinType PinType = EComposableCameraPinType::Float;
+		int32 Size = 0;
+		TObjectPtr<UScriptStruct> StructType = nullptr;
+		bool bIsStructSlot = false;
+	};
+	TArray<FReleasedOverrideSlot> FreeOverrideSlots;
+
 	/** Bound FScriptDelegates for exposed Delegate parameters across Camera and Compute nodes. */
 	TMap<FComposableCameraPinKey, FScriptDelegate> DelegateBindings;
 
@@ -405,7 +416,7 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 			// recorded StructType pins down the exact USTRUCT identity.
 			if constexpr (ExpectedType == EComposableCameraPinType::Struct)
 			{
-				if (Shape->StructType != T::StaticStruct())
+				if (Shape->StructType != T::StaticStruct() || !IsBytewiseSafeStruct(T::StaticStruct()))
 				{
 					return T{};
 				}
@@ -508,7 +519,7 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 			// Symmetric struct-type defense. See ReadValue.
 			if constexpr (ExpectedType == EComposableCameraPinType::Struct)
 			{
-				if (Shape->StructType != T::StaticStruct())
+				if (Shape->StructType != T::StaticStruct() || !IsBytewiseSafeStruct(T::StaticStruct()))
 				{
 					return;
 				}
@@ -674,6 +685,15 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 		EComposableCameraPinType PinType,
 		UScriptStruct* StructType);
 
+	/**
+	 * Event-time helper: remove Key from OverrideMap, immediately clear any strong GC
+	 * references / non-POD struct storage and zero POD bytes, and recycle the slot in
+	 * FreeOverrideSlots for future GetOrAllocateOverrideSlot() calls of the same shape.
+	 */
+	void ReleaseOverrideSlot(
+		TMap<FComposableCameraPinKey, int32>& OverrideMap,
+		const FComposableCameraPinKey& Key);
+
 	/** Read an internal variable by name. */
 	template<typename T>
 	T ReadInternalVariable(FName VariableName) const
@@ -810,7 +830,36 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraRuntimeDataBlock
 	/** Export current canonical references to byte snapshots. Never import stale bytes. */
 	void RefreshReferenceSlot(int32 Offset);
 	void RefreshAllReferenceSlots();
+	/** Shape-validated zero-allocation slot transfer from SourceBlock[SourceOffset] into this[DestOffset] (POD, StructSlot, ActorRef, ObjectRef). */
+	bool CopySlotFrom(const FComposableCameraRuntimeDataBlock& SourceBlock, int32 SourceOffset, int32 DestOffset);
+	/** CopySlotFrom + mirror into ResetSeed* tables so PerFrameVariableResetOps preserves live parent-driven bResetEveryFrame values. */
+	bool CopySlotFromIncludingResetSeed(const FComposableCameraRuntimeDataBlock& SourceBlock, int32 SourceOffset, int32 DestOffset);
 	void AddReferencedObjects(FReferenceCollector& Collector);
+#if WITH_EDITOR
+	/** Returns true when Candidate equals Target or transitively contains Target via struct/array/set/map properties. */
+	static bool DoesStructReferenceStruct(
+		const UScriptStruct* Candidate,
+		const UScriptStruct* Target,
+		TSet<const UScriptStruct*>& Visited);
+	/** Returns true when a UStruct/UClass (or any of its struct/container properties) transitively references Target. */
+	static bool DoesUStructReferenceStruct(
+		const UStruct* Candidate,
+		const UScriptStruct* Target,
+		TSet<const UScriptStruct*>& Visited);
+	/** Returns true when StructMemory of StructType statically references Target or holds a nested FInstancedStruct referencing Target. */
+	static bool DoesStructMemoryReferenceStruct(
+		const UStruct* StructType,
+		const void* StructMemory,
+		const UScriptStruct* Target);
+	/** Returns true when an FInstancedStruct slot statically or dynamically (nested FInstancedStruct) references Target. */
+	static bool DoesInstancedStructReferenceStruct(
+		const FInstancedStruct& Slot,
+		const UScriptStruct* Target);
+	/** Returns true when any slot, shape, seed slot, or recycled override slot in this block references Target. */
+	bool DoesReferenceStruct(const UScriptStruct* Target) const;
+	/** Reset any StructSlots / ResetSeedStructSlots / FreeOverrideSlots / byte-storage Struct slots referencing ChangedStruct while its old layout is still intact. Returns true if anything matched/reset. */
+	bool ResetStructSlotsForStructChange(const UScriptStruct* ChangedStruct);
+#endif
 
 	/** Check if storage has been allocated.
 	 *

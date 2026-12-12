@@ -17,6 +17,7 @@
 #include "Serialization/StructuredArchiveAdapters.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/LazyObjectPtr.h"
+#include "UObject/SoftObjectPath.h"
 #include "UObject/SoftObjectPtr.h"
 #include "UObject/UnrealType.h"
 
@@ -130,7 +131,7 @@ namespace
 		FProperty* LeafProp,
 		void* LeafContainer)
 	{
-		if (!DataBlock || Offset < 0 || !LeafProp || !LeafContainer)
+		if (!DataBlock || Offset < 0 || !LeafProp || !LeafContainer || LeafProp->ArrayDim != 1)
 		{
 			return;
 		}
@@ -139,6 +140,36 @@ namespace
 		{
 			return;
 		}
+
+		auto AssignObjectChecked = [](const FObjectPropertyBase* ObjProp, void* DestPtr, UObject* RawVal)
+		{
+			UObject* WriteValue = IsValid(RawVal) ? RawVal : nullptr;
+			if (WriteValue)
+			{
+				if (const FClassProperty* ClassProp = CastField<FClassProperty>(ObjProp))
+				{
+					UClass* AsClass = Cast<UClass>(WriteValue);
+					if (!AsClass || (ClassProp->MetaClass && !AsClass->IsChildOf(ClassProp->MetaClass)))
+					{
+						WriteValue = nullptr;
+					}
+				}
+				else if (const FSoftClassProperty* SoftClassProp = CastField<FSoftClassProperty>(ObjProp))
+				{
+					UClass* AsClass = Cast<UClass>(WriteValue);
+					if (!AsClass || (SoftClassProp->MetaClass && !AsClass->IsChildOf(SoftClassProp->MetaClass)))
+					{
+						WriteValue = nullptr;
+					}
+				}
+				else if (ObjProp->PropertyClass && !WriteValue->IsA(ObjProp->PropertyClass))
+				{
+					WriteValue = nullptr;
+				}
+			}
+			ObjProp->SetObjectPropertyValue(DestPtr, WriteValue);
+		};
+
 		void* Dest = LeafProp->ContainerPtrToValuePtr<void>(LeafContainer);
 		switch (Pin.PinType)
 		{
@@ -149,7 +180,8 @@ namespace
 			}
 			break;
 		case EComposableCameraPinType::Int32:
-			if (const FNumericProperty* NumProp = CastField<FNumericProperty>(LeafProp))
+			if (const FNumericProperty* NumProp = CastField<FNumericProperty>(LeafProp);
+				NumProp && NumProp->IsInteger())
 			{
 				NumProp->SetIntPropertyValue(Dest, static_cast<int64>(DataBlock->ReadValue<int32>(Offset)));
 			}
@@ -175,31 +207,41 @@ namespace
 			}
 			break;
 		case EComposableCameraPinType::Vector2D:
-			if (LeafProp->GetSize() == sizeof(FVector2D))
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(LeafProp);
+				StructProp && StructProp->Struct == TBaseStructure<FVector2D>::Get()
+				&& StructProp->GetSize() == sizeof(FVector2D))
 			{
 				*static_cast<FVector2D*>(Dest) = DataBlock->ReadValue<FVector2D>(Offset);
 			}
 			break;
 		case EComposableCameraPinType::Vector3D:
-			if (LeafProp->GetSize() == sizeof(FVector))
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(LeafProp);
+				StructProp && StructProp->Struct == TBaseStructure<FVector>::Get()
+				&& StructProp->GetSize() == sizeof(FVector))
 			{
 				*static_cast<FVector*>(Dest) = DataBlock->ReadValue<FVector>(Offset);
 			}
 			break;
 		case EComposableCameraPinType::Vector4:
-			if (LeafProp->GetSize() == sizeof(FVector4))
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(LeafProp);
+				StructProp && StructProp->Struct == TBaseStructure<FVector4>::Get()
+				&& StructProp->GetSize() == sizeof(FVector4))
 			{
 				*static_cast<FVector4*>(Dest) = DataBlock->ReadValue<FVector4>(Offset);
 			}
 			break;
 		case EComposableCameraPinType::Rotator:
-			if (LeafProp->GetSize() == sizeof(FRotator))
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(LeafProp);
+				StructProp && StructProp->Struct == TBaseStructure<FRotator>::Get()
+				&& StructProp->GetSize() == sizeof(FRotator))
 			{
 				*static_cast<FRotator*>(Dest) = DataBlock->ReadValue<FRotator>(Offset);
 			}
 			break;
 		case EComposableCameraPinType::Transform:
-			if (LeafProp->GetSize() == sizeof(FTransform))
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(LeafProp);
+				StructProp && StructProp->Struct == TBaseStructure<FTransform>::Get()
+				&& StructProp->GetSize() == sizeof(FTransform))
 			{
 				*static_cast<FTransform*>(Dest) = DataBlock->ReadValue<FTransform>(Offset);
 			}
@@ -215,39 +257,57 @@ namespace
 				const int64 Val = DataBlock->ReadValue<int64>(Offset);
 				if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(LeafProp))
 				{
-					EnumProp->GetUnderlyingProperty()->SetIntPropertyValue(Dest, Val);
+					if (const FNumericProperty* UnderlyingProp = EnumProp->GetUnderlyingProperty();
+						UnderlyingProp && UnderlyingProp->IsInteger()
+						&& (!Pin.EnumType || EnumProp->GetEnum() == Pin.EnumType))
+					{
+						UnderlyingProp->SetIntPropertyValue(Dest, Val);
+					}
 				}
-				else if (const FNumericProperty* NumProp = CastField<FNumericProperty>(LeafProp))
+				else if (const FNumericProperty* NumProp = CastField<FNumericProperty>(LeafProp);
+					NumProp && NumProp->IsInteger()
+					&& (!Pin.EnumType || !NumProp->IsEnum() || NumProp->GetIntPropertyEnum() == Pin.EnumType))
 				{
 					NumProp->SetIntPropertyValue(Dest, Val);
 				}
 				break;
 			}
 		case EComposableCameraPinType::Actor:
-			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(LeafProp))
+			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(LeafProp);
+				ObjProp && !ObjProp->HasAnyPropertyFlags(CPF_InstancedReference))
 			{
-				ObjProp->SetObjectPropertyValue(Dest, DataBlock->ReadValue<AActor*>(Offset));
+				AssignObjectChecked(ObjProp, Dest, DataBlock->ReadValue<AActor*>(Offset));
 			}
 			break;
 		case EComposableCameraPinType::Object:
-			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(LeafProp))
+			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(LeafProp);
+				ObjProp && !ObjProp->HasAnyPropertyFlags(CPF_InstancedReference))
 			{
-				ObjProp->SetObjectPropertyValue(Dest, DataBlock->ReadValue<UObject*>(Offset));
+				AssignObjectChecked(ObjProp, Dest, DataBlock->ReadValue<UObject*>(Offset));
 			}
 			break;
 		case EComposableCameraPinType::Struct:
-			if (const FStructProperty* StructProp = CastField<FStructProperty>(LeafProp))
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(LeafProp); StructProp && StructProp->Struct)
 			{
 				if (DataBlock->IsStructSlotOffset(Offset))
 				{
-					if (const FInstancedStruct* Slot = DataBlock->TryGetStructSlot(Offset, StructProp->Struct))
+					if (Shape->StructType == StructProp->Struct)
 					{
-						StructProp->Struct->CopyScriptStruct(Dest, Slot->GetMemory());
+						if (const FInstancedStruct* Slot = DataBlock->TryGetStructSlot(Offset, StructProp->Struct))
+						{
+							StructProp->Struct->CopyScriptStruct(Dest, Slot->GetMemory());
+						}
 					}
 				}
-				else if (Offset + StructProp->GetSize() <= DataBlock->Storage.Num())
+				else if (Shape->StructType == StructProp->Struct
+					&& Shape->Size == StructProp->GetSize()
+					&& StructProp->Struct->GetStructureSize() == Shape->Size
+					&& IsBytewiseSafeStruct(StructProp->Struct)
+					&& Offset >= 0
+					&& Shape->Size > 0
+					&& Offset <= DataBlock->Storage.Num() - Shape->Size)
 				{
-					StructProp->Struct->CopyScriptStruct(Dest, DataBlock->Storage.GetData() + Offset);
+					FMemory::Memcpy(Dest, DataBlock->Storage.GetData() + Offset, Shape->Size);
 				}
 			}
 			break;
@@ -325,11 +385,28 @@ namespace
 		}
 		if (const auto* Struct = CastField<FStructProperty>(Property))
 		{
+			// Structs with custom text export (FInstancedStruct, FInstancedPropertyBag,
+			// FDateTime, FTimespan) carry their payload outside reflected fields.
+			const bool bCustomExport = Struct->Struct
+				&& (Struct->Struct->StructFlags & STRUCT_ExportTextItemNative) != 0
+				&& !Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference);
 			FString Result;
-			for (TFieldIterator<FProperty> It(Struct->Struct); It; ++It)
-				if (!It->HasAnyPropertyFlags(CPF_Transient | CPF_Deprecated))
-					Result += TEXT("|") + It->GetName() + TEXT("=") + ValueSignature(*It, It->ContainerPtrToValuePtr<void>(Value), Owner, Depth + 1);
-			return Result;
+			bool bHasReflectedFields = false;
+			if (!bCustomExport && Struct->Struct)
+			{
+				for (TFieldIterator<FProperty> It(Struct->Struct); It; ++It)
+				{
+					if (!It->HasAnyPropertyFlags(CPF_Transient | CPF_Deprecated))
+					{
+						bHasReflectedFields = true;
+						Result += TEXT("|") + It->GetName() + TEXT("=") + ValueSignature(*It, It->ContainerPtrToValuePtr<void>(Value), Owner, Depth + 1);
+					}
+				}
+			}
+			if (bHasReflectedFields)
+			{
+				return Result;
+			}
 		}
 		if (const auto* Array = CastField<FArrayProperty>(Property))
 		{
@@ -417,19 +494,38 @@ namespace
 			if (Reference->IsIn(Root)) { Owned.AddUnique(Reference); return *this; }
 			AActor* Actor = Cast<AActor>(Reference);
 			if (!Actor) Actor = Reference->GetTypedOuter<AActor>();
-			if (!Actor || !Actor->GetWorld()) return *this;
-			const bool bIsPIE = Actor->GetWorld()->WorldType == EWorldType::PIE;
-			if (bToRuntime ? (bIsPIE && (!TargetWorld || Actor->GetWorld() == TargetWorld)) : !bIsPIE) return *this;
-			AActor* Counterpart = bToRuntime ? EditorUtilities::GetSimWorldCounterpartActor(Actor) : EditorUtilities::GetEditorWorldCounterpartActor(Actor);
-			if (bToRuntime && TargetWorld && (!Counterpart || Counterpart->GetWorld() != TargetWorld))
+			if (Actor && Actor->GetWorld())
 			{
-				Counterpart = nullptr;
-				for (TActorIterator<AActor> It(TargetWorld); It; ++It)
-					if (Actor->GetActorGuid().IsValid() && It->GetActorGuid() == Actor->GetActorGuid()) { Counterpart = *It; break; }
+				const bool bIsPIE = Actor->GetWorld()->WorldType == EWorldType::PIE
+					|| (!bToRuntime && bClearMissing && TargetWorld && Actor->GetWorld() == TargetWorld);
+				if (bToRuntime ? (bIsPIE && (!TargetWorld || Actor->GetWorld() == TargetWorld)) : !bIsPIE) return *this;
+				AActor* Counterpart = bToRuntime ? EditorUtilities::GetSimWorldCounterpartActor(Actor) : EditorUtilities::GetEditorWorldCounterpartActor(Actor);
+				if (bToRuntime && TargetWorld && (!Counterpart || Counterpart->GetWorld() != TargetWorld))
+				{
+					Counterpart = nullptr;
+					for (TActorIterator<AActor> It(TargetWorld); It; ++It)
+						if (Actor->GetActorGuid().IsValid() && It->GetActorGuid() == Actor->GetActorGuid()) { Counterpart = *It; break; }
+				}
+				UObject* Replacement = Reference == Actor ? Counterpart : Counterpart ? FindObject<UObject>(Counterpart, *Reference->GetPathName(Actor)) : nullptr;
+				if (Replacement) Reference = Replacement;
+				else { bAllMapped = false; if (bClearMissing) Reference = nullptr; }
+				return *this;
 			}
-			UObject* Replacement = Reference == Actor ? Counterpart : Counterpart ? FindObject<UObject>(Counterpart, *Reference->GetPathName(Actor)) : nullptr;
-			if (Replacement) Reference = Replacement;
-			else { bAllMapped = false; if (bClearMissing) Reference = nullptr; }
+			// Non-Actor PIE-world-outered UObject (e.g. UWorld, ULevel, UWorldSubsystem, runtime camera/node).
+			UWorld* RefWorld = Cast<UWorld>(Reference);
+			if (!RefWorld) RefWorld = Reference->GetTypedOuter<UWorld>();
+			if (!RefWorld) RefWorld = Reference->GetWorld();
+			const bool bMatchesSourceWorld = TargetWorld
+				&& (Reference == TargetWorld || Reference->IsIn(TargetWorld) || RefWorld == TargetWorld);
+			const bool bIsPIEWorldObject = (RefWorld && RefWorld->WorldType == EWorldType::PIE) || bMatchesSourceWorld;
+			if (!bToRuntime && bIsPIEWorldObject)
+			{
+				bAllMapped = false;
+				if (bClearMissing)
+				{
+					Reference = nullptr;
+				}
+			}
 			return *this;
 		}
 		virtual FArchive& operator<<(FLazyObjectPtr& Value) override
@@ -439,13 +535,86 @@ namespace
 		}
 		virtual FArchive& operator<<(FSoftObjectPtr& Value) override
 		{
-			if (UObject* Object = Value.Get()) { *this << Object; Value = Object; }
+			if (UObject* Object = Value.Get())
+			{
+				*this << Object;
+				Value = Object;
+				return *this;
+			}
+			FSoftObjectPath Path = Value.ToSoftObjectPath();
+			if (RemapUnresolvedSoftPath(Path))
+			{
+				if (Path.IsNull())
+				{
+					Value.Reset();
+				}
+				else
+				{
+					Value = FSoftObjectPtr(Path);
+				}
+			}
 			return *this;
 		}
 		virtual FArchive& operator<<(FSoftObjectPath& Value) override
 		{
-			if (UObject* Object = Value.ResolveObject()) { *this << Object; Value = FSoftObjectPath(Object); }
+			if (UObject* Object = Value.ResolveObject())
+			{
+				*this << Object;
+				Value = FSoftObjectPath(Object);
+				return *this;
+			}
+			RemapUnresolvedSoftPath(Value);
 			return *this;
+		}
+		bool RemapUnresolvedSoftPath(FSoftObjectPath& Path)
+		{
+			if (bToRuntime || Path.IsNull())
+			{
+				return false;
+			}
+			int32 PieId = INDEX_NONE;
+			const FString LongPkg = Path.GetLongPackageName();
+			const FString StrippedPkg = UWorld::RemovePIEPrefix(LongPkg, &PieId);
+			int32 AssetPieId = INDEX_NONE;
+			const FString AssetName = Path.GetAssetName();
+			const FString StrippedAsset = UWorld::RemovePIEPrefix(AssetName, &AssetPieId);
+			const bool bMatchesTargetWorldPkg = TargetWorld
+				&& TargetWorld->GetOutermost()
+				&& LongPkg == TargetWorld->GetOutermost()->GetName()
+				&& (TargetWorld->GetOutermost() != GetTransientPackage()
+					|| Path.GetAssetPath().GetAssetName() == TargetWorld->GetFName());
+			const bool bIsPiePath = (PieId != INDEX_NONE) || (AssetPieId != INDEX_NONE) || bMatchesTargetWorldPkg;
+			if (!bIsPiePath)
+			{
+				return false;
+			}
+			if (PieId != INDEX_NONE || AssetPieId != INDEX_NONE)
+			{
+				const FSoftObjectPath StrippedPath(
+					FTopLevelAssetPath(FName(*StrippedPkg), FName(*StrippedAsset)),
+					Path.GetSubPathUtf8String());
+				if (StrippedPath != Path)
+				{
+					if (UObject* EditorCounterpart = StrippedPath.ResolveObject())
+					{
+						UWorld* CounterpartWorld = Cast<UWorld>(EditorCounterpart);
+						if (!CounterpartWorld) CounterpartWorld = EditorCounterpart->GetTypedOuter<UWorld>();
+						if (!CounterpartWorld) CounterpartWorld = EditorCounterpart->GetWorld();
+						if (!CounterpartWorld || CounterpartWorld->WorldType != EWorldType::PIE)
+						{
+							Path = FSoftObjectPath(EditorCounterpart);
+							return true;
+						}
+					}
+				}
+			}
+			bAllMapped = false;
+			if (bClearMissing)
+			{
+				Path.Reset();
+				return true;
+			}
+			return false;
 		}
 		bool Remap(FProperty* Property)
 		{
@@ -458,6 +627,7 @@ namespace
 			else Root->Serialize(*this);
 			for (int32 Index = Property ? 1 : 0; Index < Owned.Num(); ++Index)
 			{
+				if (!IsValid(Owned[Index])) continue;
 				if (Index > 0) Owned[Index]->Serialize(*this);
 				for (TFieldIterator<FProperty> It(Owned[Index]->GetClass()); It; ++It)
 					RehashContainers(*It, It->ContainerPtrToValuePtr<void>(Owned[Index].Get()));
@@ -474,6 +644,10 @@ namespace
 	};
 	bool RemapWorldReferences(UObject* Root, bool bToRuntime, bool bClearMissing, UWorld* TargetWorld = nullptr, FProperty* Property = nullptr)
 	{
+		if (!IsValid(Root))
+		{
+			return true;
+		}
 		return FWorldReferenceRemapper(Root, bToRuntime, bClearMissing, TargetWorld).Remap(Property);
 	}
 	bool ContainsObject(const FProperty* Property, const void* Value, const UObject* Object, bool bElement = false)
@@ -594,6 +768,212 @@ namespace
 	}
 }
 
+FComposableCameraLiveEditSession::FComposableCameraLiveEditSession()
+{
+	ObjectsReinstancedHandle = FCoreUObjectDelegates::OnObjectsReinstanced.AddRaw(
+		this, &FComposableCameraLiveEditSession::HandleObjectsReinstanced);
+}
+
+FComposableCameraLiveEditSession::~FComposableCameraLiveEditSession()
+{
+	if (ObjectsReinstancedHandle.IsValid())
+	{
+		FCoreUObjectDelegates::OnObjectsReinstanced.Remove(ObjectsReinstancedHandle);
+		ObjectsReinstancedHandle.Reset();
+	}
+}
+
+void FComposableCameraLiveEditSession::HandleObjectsReinstanced(
+	const FCoreUObjectDelegates::FReplacementObjectMap& ReplacementMap)
+{
+	if (Nodes.IsEmpty() && SourceTemplates.IsEmpty() && RuntimeNodes.IsEmpty())
+	{
+		return;
+	}
+
+	bool bAnyChanged = false;
+
+	auto RemapWeak = [&ReplacementMap, &bAnyChanged](TWeakObjectPtr<UComposableCameraCameraNodeBase>& WeakNode) -> bool
+	{
+		UObject* Raw = WeakNode.Get(/*bEvenIfPendingKill=*/true);
+		if (!Raw)
+		{
+			return false;
+		}
+		if (UObject* const* Replacement = ReplacementMap.Find(Raw))
+		{
+			UComposableCameraCameraNodeBase* NewNode = Cast<UComposableCameraCameraNodeBase>(*Replacement);
+			WeakNode = IsValid(NewNode) ? NewNode : nullptr;
+			bAnyChanged = true;
+			return true;
+		}
+		if (!IsValid(Raw))
+		{
+			WeakNode.Reset();
+			bAnyChanged = true;
+			return true;
+		}
+		return false;
+	};
+
+	auto RemapStrong = [&ReplacementMap, &bAnyChanged](TObjectPtr<UComposableCameraCameraNodeBase>& StrongNode, bool& bOutStateMutated) -> bool
+	{
+		UObject* Raw = StrongNode.Get();
+		if (!Raw)
+		{
+			return false;
+		}
+		if (UObject* const* Replacement = ReplacementMap.Find(Raw))
+		{
+			UComposableCameraCameraNodeBase* NewNode = Cast<UComposableCameraCameraNodeBase>(*Replacement);
+			if (IsValid(NewNode))
+			{
+				NewNode->SetFlags(RF_Transient);
+				NewNode->ClearFlags(RF_Public | RF_Standalone | RF_Transactional);
+				StrongNode = NewNode;
+				bAnyChanged = true;
+				bOutStateMutated = true;
+				return true;
+			}
+			StrongNode = nullptr;
+			bAnyChanged = true;
+			bOutStateMutated = true;
+			return false;
+		}
+		if (!IsValid(Raw))
+		{
+			StrongNode = nullptr;
+			bAnyChanged = true;
+			bOutStateMutated = true;
+			return false;
+		}
+		return true;
+	};
+
+	for (TWeakObjectPtr<UComposableCameraCameraNodeBase>& WeakTemplate : SourceTemplates)
+	{
+		RemapWeak(WeakTemplate);
+	}
+	for (TWeakObjectPtr<UComposableCameraCameraNodeBase>& WeakRuntime : RuntimeNodes)
+	{
+		RemapWeak(WeakRuntime);
+	}
+
+	for (FNodeState& State : Nodes)
+	{
+		bool bStateMutated = false;
+		bStateMutated |= RemapWeak(State.SourceTemplate);
+		bStateMutated |= RemapWeak(State.RuntimeNode);
+
+		const bool bEditValid = RemapStrong(State.EditingNode, bStateMutated);
+		const bool bBaseValid = RemapStrong(State.BaselineNode, bStateMutated);
+		const bool bAccValid = RemapStrong(State.AcceptedNode, bStateMutated);
+
+		const bool bProxiesValid = bEditValid && bBaseValid && bAccValid
+			&& IsValid(State.EditingNode) && IsValid(State.BaselineNode) && IsValid(State.AcceptedNode)
+			&& State.EditingNode->GetClass() == State.BaselineNode->GetClass()
+			&& State.EditingNode->GetClass() == State.AcceptedNode->GetClass();
+
+		if (!bProxiesValid)
+		{
+			if (State.EditingNode || State.BaselineNode || State.AcceptedNode
+				|| !State.ChangedProperties.IsEmpty() || !State.OverrideProperties.IsEmpty()
+				|| State.bMuteChanged || State.bMuteOverridden)
+			{
+				bAnyChanged = true;
+			}
+			State.EditingNode = nullptr;
+			State.BaselineNode = nullptr;
+			State.AcceptedNode = nullptr;
+			State.SourceDefaults.Reset();
+			State.SourceValues.Reset();
+			State.AcceptedValues.Reset();
+			State.ChangedProperties.Reset();
+			State.OverrideProperties.Reset();
+			State.bMuteChanged = false;
+			State.bMuteOverridden = false;
+		}
+		else if (bStateMutated)
+		{
+			UClass* ProxyClass = State.EditingNode->GetClass();
+			auto PruneMap = [ProxyClass](TMap<FName, FString>& Map)
+			{
+				for (auto It = Map.CreateIterator(); It; ++It)
+				{
+					if (!IsLiveEditProperty(FindFProperty<FProperty>(ProxyClass, It.Key())))
+					{
+						It.RemoveCurrent();
+					}
+				}
+			};
+			auto PruneSet = [ProxyClass](TSet<FName>& Set)
+			{
+				for (auto It = Set.CreateIterator(); It; ++It)
+				{
+					if (!IsLiveEditProperty(FindFProperty<FProperty>(ProxyClass, *It)))
+					{
+						It.RemoveCurrent();
+					}
+				}
+			};
+			PruneMap(State.SourceDefaults);
+			PruneMap(State.SourceValues);
+			PruneMap(State.AcceptedValues);
+			PruneSet(State.ChangedProperties);
+			PruneSet(State.OverrideProperties);
+
+			const UComposableCameraTypeAsset* Asset = SourceAsset.Get();
+			const UComposableCameraCameraNodeBase* Template = State.SourceTemplate.Get();
+			for (TFieldIterator<FProperty> It(ProxyClass); It; ++It)
+			{
+				if (!IsLiveEditProperty(*It))
+				{
+					continue;
+				}
+				const FName PropName = It->GetFName();
+				if (!State.AcceptedValues.Contains(PropName))
+				{
+					State.AcceptedValues.Add(PropName, Signature(*It, State.EditingNode.Get()));
+				}
+				if (!State.SourceDefaults.Contains(PropName) || !State.SourceValues.Contains(PropName))
+				{
+					const FProperty* TemplateProp = (IsValid(Asset) && IsValid(Template))
+						? FindFProperty<FProperty>(Template->GetClass(), PropName)
+						: nullptr;
+					if (TemplateProp)
+					{
+						if (!State.SourceDefaults.Contains(PropName))
+						{
+							State.SourceDefaults.Add(PropName, SourceDefault(Asset, Template, PropName));
+						}
+						if (!State.SourceValues.Contains(PropName))
+						{
+							State.SourceValues.Add(PropName, Signature(TemplateProp, Template));
+						}
+					}
+					else
+					{
+						if (!State.SourceDefaults.Contains(PropName))
+						{
+							State.SourceDefaults.Add(PropName, FString());
+						}
+						if (!State.SourceValues.Contains(PropName))
+						{
+							State.SourceValues.Add(PropName, Signature(*It, State.EditingNode.Get()));
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if (bAnyChanged)
+	{
+		++SessionRevision;
+		OnSessionInvalidated.ExecuteIfBound();
+	}
+}
+
 bool FComposableCameraLiveEditSession::IsLiveEditProperty(const FProperty* Property)
 {
 	return Property && Property->GetOwnerClass() != UComposableCameraCameraNodeBase::StaticClass()
@@ -645,6 +1025,7 @@ bool FComposableCameraLiveEditSession::BindCamera(UComposableCameraInstance* InC
 	SelectedNodeIndex = INDEX_NONE;
 	for (int32 Index : StartNodeOrder) SelectNode(Index);
 	SelectedNodeIndex = StartNodeOrder.IsEmpty() ? INDEX_NONE : StartNodeOrder[0];
+	++SessionRevision;
 	return true;
 }
 TArray<int32> FComposableCameraLiveEditSession::GetNodeIndices() const { return StartNodeOrder; }
@@ -652,7 +1033,8 @@ bool FComposableCameraLiveEditSession::SelectNode(int32 Index)
 {
 	if (!IsLive() || !StartNodeOrder.Contains(Index)) return false;
 	SelectedNodeIndex = Index;
-	if (FindSelectedState()) return true;
+	if (const FNodeState* Existing = FindSelectedState()) return IsValid(Existing->EditingNode);
+	if (!SourceTemplates.IsValidIndex(Index) || !SourceTemplates[Index].IsValid()) return false;
 	const FComposableCameraEvaluator& Eval = Camera->GetEvaluator();
 	FNodeState& State = Nodes.AddDefaulted_GetRef();
 	State.RuntimeIndex = Index;
@@ -699,6 +1081,11 @@ bool FComposableCameraLiveEditSession::SelectNode(int32 Index)
 		CopyValue(*It, State.EditingNode.Get(), State.AcceptedNode.Get());
 		State.AcceptedValues.Add(It->GetFName(), Signature(*It, State.EditingNode.Get()));
 	}
+	const bool bRuntimeMuted = Eval.IsCameraNodeMuted(Index);
+	State.EditingNode->bIsMuted = bRuntimeMuted;
+	State.BaselineNode->bIsMuted = bRuntimeMuted;
+	State.AcceptedNode->bIsMuted = bRuntimeMuted;
+	State.bBaselineMuted = bRuntimeMuted;
 	CaptureSourceValues(State);
 	return true;
 }
@@ -714,14 +1101,16 @@ UComposableCameraCameraNodeBase* FComposableCameraLiveEditSession::GetEditingNod
 UComposableCameraCameraNodeBase* FComposableCameraLiveEditSession::GetEditingNode(int32 Index) const
 {
 	const auto* State = Nodes.FindByPredicate([Index](const FNodeState& Entry) { return Entry.RuntimeIndex == Index; });
-	return State ? State->EditingNode.Get() : nullptr;
+	return (State && IsValid(State->EditingNode)) ? State->EditingNode.Get() : nullptr;
 }
 int32 FComposableCameraLiveEditSession::FindEditingNode(UObject* Object, FName& Name) const
 {
+	if (!IsValid(Object)) return INDEX_NONE;
 	for (const FNodeState& State : Nodes)
 	{
+		if (!IsValid(State.EditingNode)) continue;
 		if (Object == State.EditingNode) return State.RuntimeIndex;
-		if (!Object || !Object->IsIn(State.EditingNode.Get())) continue;
+		if (!Object->IsIn(State.EditingNode.Get())) continue;
 		for (TFieldIterator<FProperty> It(State.EditingNode->GetClass()); It; ++It)
 		{
 			if (!IsLiveEditProperty(*It)) continue;
@@ -730,8 +1119,79 @@ int32 FComposableCameraLiveEditSession::FindEditingNode(UObject* Object, FName& 
 	}
 	return INDEX_NONE;
 }
-bool FComposableCameraLiveEditSession::HasChanges() const { return Nodes.ContainsByPredicate([](const FNodeState& State) { return !State.ChangedProperties.IsEmpty(); }); }
-bool FComposableCameraLiveEditSession::HasOverrides() const { return Nodes.ContainsByPredicate([](const FNodeState& State) { return !State.OverrideProperties.IsEmpty(); }); }
+bool FComposableCameraLiveEditSession::HasChanges() const
+{
+	return Nodes.ContainsByPredicate([](const FNodeState& State)
+	{
+		return !State.ChangedProperties.IsEmpty() || State.bMuteChanged;
+	});
+}
+bool FComposableCameraLiveEditSession::HasOverrides() const
+{
+	return Nodes.ContainsByPredicate([](const FNodeState& State)
+	{
+		return !State.OverrideProperties.IsEmpty() || State.bMuteOverridden;
+	});
+}
+
+bool FComposableCameraLiveEditSession::IsNodeMuted(int32 NodeIndex) const
+{
+	if (const FNodeState* State = Nodes.FindByPredicate([NodeIndex](const FNodeState& Entry) { return Entry.RuntimeIndex == NodeIndex; }))
+	{
+		return IsValid(State->EditingNode) && State->EditingNode->bIsMuted;
+	}
+	if (IsLive())
+	{
+		return Camera->GetEvaluator().IsCameraNodeMuted(NodeIndex);
+	}
+	return false;
+}
+
+bool FComposableCameraLiveEditSession::SetNodeMuted(int32 NodeIndex, bool bMuted, FString& OutReason)
+{
+	if (!IsLive())
+	{
+		OutReason = TEXT("PIE ended or camera unavailable");
+		return false;
+	}
+	if (!SelectNode(NodeIndex))
+	{
+		OutReason = TEXT("Runtime node unavailable");
+		return false;
+	}
+	FNodeState* State = FindSelectedState();
+	if (!State || !State->SourceTemplate.IsValid() || !IsValid(State->EditingNode) || !IsValid(State->AcceptedNode))
+	{
+		OutReason = TEXT("Runtime node unavailable");
+		return false;
+	}
+	FComposableCameraEvaluator& Eval = Camera->GetEvaluator();
+	if (Eval.GetCameraNodeTemplate(State->RuntimeIndex) != State->SourceTemplate.Get())
+	{
+		OutReason = TEXT("Runtime node unavailable");
+		return false;
+	}
+
+	Eval.SetCameraNodeMuted(State->RuntimeIndex, bMuted);
+	State->EditingNode->bIsMuted = bMuted;
+	State->AcceptedNode->bIsMuted = bMuted;
+	State->bMuteOverridden = true;
+	State->bMuteChanged = (bMuted != State->bBaselineMuted);
+	OutReason = bMuted
+		? TEXT("Node muted in PIE trial. Apply to Asset saves mute state; Reset resumes baseline.")
+		: TEXT("Node unmuted in PIE trial. Apply to Asset saves state; Reset resumes baseline.");
+	return true;
+}
+
+bool FComposableCameraLiveEditSession::ToggleSelectedNodeMuted(FString& OutReason)
+{
+	if (SelectedNodeIndex == INDEX_NONE)
+	{
+		OutReason = TEXT("Select a node first");
+		return false;
+	}
+	return SetNodeMuted(SelectedNodeIndex, !IsNodeMuted(SelectedNodeIndex), OutReason);
+}
 bool FComposableCameraLiveEditSession::IsLive() const
 {
 	const auto* Cam = Camera.Get();
@@ -740,7 +1200,7 @@ bool FComposableCameraLiveEditSession::IsLive() const
 bool FComposableCameraLiveEditSession::CanEditProperty(FName Name, FString& Reason) const
 {
 	const auto* State = FindSelectedState();
-	if (!IsLive() || !State || !State->SourceTemplate.IsValid()) { Reason = TEXT("PIE ended or camera unavailable"); return false; }
+	if (!IsLive() || !State || !State->SourceTemplate.IsValid() || !IsValid(State->EditingNode)) { Reason = TEXT("PIE ended or camera unavailable"); return false; }
 	const FComposableCameraEvaluator& Eval = Camera->GetEvaluator();
 	const FProperty* Property = FindFProperty<FProperty>(State->SourceTemplate->GetClass(), Name);
 	const bool bSlotMatches = Eval.GetCameraNodeTemplate(State->RuntimeIndex) == State->SourceTemplate.Get()
@@ -751,7 +1211,7 @@ bool FComposableCameraLiveEditSession::CanEditProperty(FName Name, FString& Reas
 }
 bool FComposableCameraLiveEditSession::WriteRuntimeProperty(FNodeState& State, FName Name, UObject* Values, bool bRestoring)
 {
-	if (!IsLive() || !State.SourceTemplate.IsValid()) return false;
+	if (!IsLive() || !State.SourceTemplate.IsValid() || !IsValid(State.EditingNode)) return false;
 	FComposableCameraEvaluator& Eval = Camera->GetEvaluator();
 	if (Eval.GetCameraNodeTemplate(State.RuntimeIndex) != State.SourceTemplate.Get()) return false;
 	if (State.RuntimeNode.IsValid() && Eval.GetMutableCameraNodeUObject(State.RuntimeIndex) != State.RuntimeNode.Get()) return false;
@@ -763,6 +1223,7 @@ bool FComposableCameraLiveEditSession::WriteRuntimeProperty(FNodeState& State, F
 	}
 	else
 	{
+		if (!IsValid(Values)) return false;
 		TStrongObjectPtr<UComposableCameraCameraNodeBase> Candidate(NewObject<UComposableCameraCameraNodeBase>(GetTransientPackage(), Values->GetClass(), NAME_None, RF_Transient));
 		CopyValue(Property, Values, Candidate.Get());
 		if (!RemapWorldReferences(Candidate.Get(), true, false, Camera->GetWorld(), Property)) return false;
@@ -774,8 +1235,18 @@ bool FComposableCameraLiveEditSession::WriteRuntimeProperty(FNodeState& State, F
 bool FComposableCameraLiveEditSession::ApplyProperty(FName Name, FString& Reason)
 {
 	auto* State = FindSelectedState();
-	if (!State || !State->AcceptedValues.Contains(Name)) return false;
+	if (!State || !IsValid(State->EditingNode) || !IsValid(State->AcceptedNode) || !IsValid(State->BaselineNode)
+		|| !State->AcceptedValues.Contains(Name))
+	{
+		Reason = TEXT("Runtime node unavailable");
+		return false;
+	}
 	FProperty* Property = FindFProperty<FProperty>(State->EditingNode->GetClass(), Name);
+	if (!Property)
+	{
+		Reason = TEXT("Runtime node property unavailable");
+		return false;
+	}
 	if (!CanEditProperty(Name, Reason))
 	{
 		CopyValue(Property, State->AcceptedNode.Get(), State->EditingNode.Get());
@@ -788,6 +1259,7 @@ bool FComposableCameraLiveEditSession::ApplyProperty(FName Name, FString& Reason
 		return false;
 	}
 	CopyValue(Property, State->EditingNode.Get(), State->AcceptedNode.Get());
+	State->ScrubbedPieSignatures.Remove(Name);
 	State->AcceptedValues[Name] = Signature(Property, State->EditingNode.Get());
 	State->OverrideProperties.Add(Name);
 	if (Signature(Property, State->EditingNode.Get()) == Signature(Property, State->BaselineNode.Get())) State->ChangedProperties.Remove(Name);
@@ -798,10 +1270,12 @@ void FComposableCameraLiveEditSession::CaptureSourceValues(FNodeState& State)
 {
 	const auto* Asset = SourceAsset.Get();
 	const auto* Template = State.SourceTemplate.Get();
-	if (!Asset || !Template) return;
+	if (!IsValid(Asset) || !IsValid(Template)) return;
+	State.bSourceMuted = Template->bIsMuted;
 	for (const auto& Pair : State.AcceptedValues)
 	{
 		const FProperty* Property = FindFProperty<FProperty>(Template->GetClass(), Pair.Key);
+		if (!Property) continue;
 		State.SourceDefaults.Add(Pair.Key, SourceDefault(Asset, Template, Pair.Key));
 		State.SourceValues.Add(Pair.Key, Signature(Property, Template));
 	}
@@ -810,66 +1284,156 @@ bool FComposableCameraLiveEditSession::ApplyToAsset(FString& Reason)
 {
 	auto* Asset = SourceAsset.Get();
 	if (!Asset || !HasChanges()) { Reason = TEXT("No pending changes or source asset unavailable"); return false; }
-	auto* Graph = Cast<UComposableCameraNodeGraph>(Asset->EditorGraph);
-	if (Graph)
-	{
-		Graph->HydrateFromTypeAsset();
-	}
+
+	// Phase 1: Pure read-only validation against Asset and any already-hydrated graph nodes.
+	// Never rebuild or materialize Asset->EditorGraph before validation passes so failed Apply
+	// leaves existing Comment/Reroute nodes and null EditorGraph completely untouched.
+	auto* ExistingGraph = Cast<UComposableCameraNodeGraph>(Asset->EditorGraph);
 	TArray<TStrongObjectPtr<UComposableCameraCameraNodeBase>> Candidates;
 	Candidates.SetNum(Nodes.Num());
 	for (int32 Index = 0; Index < Nodes.Num(); ++Index)
 	{
 		const FNodeState& State = Nodes[Index];
-		if (State.ChangedProperties.IsEmpty()) continue;
+		if (State.ChangedProperties.IsEmpty() && !State.bMuteChanged) continue;
 		const auto* Template = State.SourceTemplate.Get();
-		if (!Template || !Asset->NodeTemplates.Contains(Template)) { Reason = TEXT("Source node removed or rebuilt; pending values retained"); return false; }
+		if (!Template || !Asset->NodeTemplates.Contains(Template) || !IsValid(State.EditingNode) || !IsValid(State.BaselineNode)) { Reason = TEXT("Source node removed or rebuilt; pending values retained"); return false; }
+		if (State.bMuteChanged && Template->bIsMuted != State.bSourceMuted) { Reason = TEXT("Source value changed since trial began; pending values retained"); return false; }
 		Candidates[Index].Reset(DuplicateObject<UComposableCameraCameraNodeBase>(State.SourceTemplate.Get(), GetTransientPackage()));
 		auto* Candidate = Candidates[Index].Get();
 		Candidate->SetFlags(RF_Transient);
 		Candidate->ClearFlags(RF_Public | RF_Standalone | RF_Transactional);
+		if (State.bMuteChanged)
+		{
+			Candidate->bIsMuted = State.EditingNode->bIsMuted;
+		}
 		for (FName Name : State.ChangedProperties)
 		{
 			FProperty* Property = FindFProperty<FProperty>(Template->GetClass(), Name);
-			if (!IsLiveEditProperty(Property) || SourceDefault(Asset, Template, Name) != State.SourceDefaults[Name] || Signature(Property, Template) != State.SourceValues[Name]) { Reason = TEXT("Source value changed since trial began; pending values retained"); return false; }
+			const FString* SavedSourceDefault = State.SourceDefaults.Find(Name);
+			const FString* SavedSourceValue = State.SourceValues.Find(Name);
+			if (!IsLiveEditProperty(Property)
+				|| !SavedSourceDefault
+				|| !SavedSourceValue
+				|| SourceDefault(Asset, Template, Name) != *SavedSourceDefault
+				|| Signature(Property, Template) != *SavedSourceValue)
+			{
+				Reason = (!SavedSourceDefault || !SavedSourceValue)
+					? TEXT("Source baseline snapshot missing for edited property (node class changed since trial began); pending values retained")
+					: TEXT("Source value changed since trial began; pending values retained");
+				return false;
+			}
+			if (const FString* ScrubbedSig = State.ScrubbedPieSignatures.Find(Name);
+				ScrubbedSig && *ScrubbedSig == Signature(Property, State.EditingNode.Get()))
+			{
+				Reason = TEXT("An edited PIE-only actor/object was cleared when PIE ended. Choose an authoring actor/asset before Apply.");
+				return false;
+			}
 			CopyValue(Property, State.EditingNode.Get(), Candidate);
-			if (!RemapWorldReferences(Candidate, false, false, nullptr, Property)) { Reason = TEXT("An edited PIE-only actor/object has no saved counterpart. Choose an authoring actor/asset before Apply."); return false; }
+			if (!RemapWorldReferences(Candidate, false, false, Camera.IsValid() ? Camera->GetWorld() : nullptr, Property)) { Reason = TEXT("An edited PIE-only actor/object has no saved counterpart. Choose an authoring actor/asset before Apply."); return false; }
 		}
 		const UComposableCameraNodeGraphNode* Target = nullptr;
-		if (Graph)
-			for (const UEdGraphNode* Raw : Graph->Nodes)
+		if (ExistingGraph)
+		{
+			for (const UEdGraphNode* Raw : ExistingGraph->Nodes)
 			{
 				const auto* Node = Cast<UComposableCameraNodeGraphNode>(Raw);
 				if (Node && Node->NodeTemplate == Template) { Target = Node; break; }
 			}
-		if (Graph && !Target) { Reason = TEXT("Source graph node unavailable; pending values retained"); return false; }
+		}
 		if (!PreservesDrivenPins(Asset, Template, Candidate, Target)) { Reason = TEXT("Apply would remove or change a wired / exposed pin. Reset this schema change first; pending values retained."); return false; }
 	}
-	if (!Graph)
-	{
-		Graph = NewObject<UComposableCameraNodeGraph>(Asset, NAME_None, RF_Transactional);
-		Graph->Schema = UComposableCameraNodeGraphSchema::StaticClass();
-		Graph->OwningTypeAsset = Asset;
-		Asset->EditorGraph = Graph;
-		Graph->RebuildFromTypeAsset();
-	}
+
+	// Phase 2: Prepare graph & resolve targets. Existing graph rebuilds are deferred until
+	// inside the transaction so Undo / Cancel can roll them back atomically.
+	UComposableCameraNodeGraph* Graph = ExistingGraph;
+	bool bNeedsExistingGraphRebuild = false;
 	TArray<UComposableCameraNodeGraphNode*> Targets;
-	for (const FNodeState& State : Nodes)
+
+	auto ResolveTargets = [&](UComposableCameraNodeGraph* InGraph, bool bValidateDrivenPins) -> bool
 	{
-		UComposableCameraNodeGraphNode* Target = nullptr;
-		if (!State.ChangedProperties.IsEmpty())
+		Targets.Reset();
+		Targets.Reserve(Nodes.Num());
+		for (int32 Index = 0; Index < Nodes.Num(); ++Index)
 		{
-			for (UEdGraphNode* Raw : Graph->Nodes)
+			const FNodeState& State = Nodes[Index];
+			UComposableCameraNodeGraphNode* Target = nullptr;
+			if (!State.ChangedProperties.IsEmpty() || State.bMuteChanged)
 			{
-				auto* Node = Cast<UComposableCameraNodeGraphNode>(Raw);
-				if (Node && Node->NodeTemplate == State.SourceTemplate.Get()) { Target = Node; break; }
+				for (UEdGraphNode* Raw : InGraph->Nodes)
+				{
+					auto* Node = Cast<UComposableCameraNodeGraphNode>(Raw);
+					if (Node && Node->NodeTemplate == State.SourceTemplate.Get()) { Target = Node; break; }
+				}
+				if (!Target)
+				{
+					Reason = TEXT("Source graph node unavailable; pending values retained");
+					return false;
+				}
+				if (bValidateDrivenPins && !PreservesDrivenPins(Asset, State.SourceTemplate.Get(), Candidates[Index].Get(), Target))
+				{
+					Reason = TEXT("Apply would remove or change a wired / exposed pin. Reset this schema change first; pending values retained.");
+					return false;
+				}
 			}
-			if (!Target) { Reason = TEXT("Source graph node unavailable; pending values retained"); return false; }
+			Targets.Add(Target);
 		}
-		Targets.Add(Target);
+		return true;
+	};
+
+	// A lazily materialized graph is built and validated OUTSIDE the transaction and attached
+	// only on success: it is derived from the unchanged asset, so Undo must keep it (with all
+	// its nodes) instead of nulling EditorGraph out from under open editors / later Apply calls.
+	// A failed validation simply discards it (never assigned).
+	const bool bMaterializeGraph = (Graph == nullptr);
+	if (bMaterializeGraph)
+	{
+		UComposableCameraNodeGraph* NewGraph = NewObject<UComposableCameraNodeGraph>(Asset, NAME_None, RF_Transactional);
+		NewGraph->Schema = UComposableCameraNodeGraphSchema::StaticClass();
+		NewGraph->OwningTypeAsset = Asset;
+		NewGraph->RebuildFromTypeAsset();
+		if (!ResolveTargets(NewGraph, /*bValidateDrivenPins=*/false))
+		{
+			return false;
+		}
+		Asset->EditorGraph = NewGraph;
+		Graph = NewGraph;
 	}
-	const FScopedTransaction Transaction(LOCTEXT("ApplyTrial", "Apply PIE camera trial to asset"));
-	Asset->Modify();
-	Graph->Modify();
+
+	// Graph hydration / rebuild / pin writes run inside the transaction so Undo and Phase 2
+	// failures roll back graph state atomically.
+	FScopedTransaction Transaction(LOCTEXT("ApplyTrial", "Apply PIE camera trial to asset"));
+	if (bMaterializeGraph)
+	{
+		Asset->Modify();
+		Graph->Modify();
+	}
+	else
+	{
+		Asset->Modify();
+		Graph->Modify();
+		if (Graph->HydrateFromTypeAsset())
+		{
+			if (!ResolveTargets(Graph, /*bValidateDrivenPins=*/true))
+			{
+				Transaction.Cancel();
+				return false;
+			}
+		}
+		else
+		{
+			bNeedsExistingGraphRebuild = true;
+		}
+	}
+
+	if (bNeedsExistingGraphRebuild)
+	{
+		Graph->RebuildFromTypeAsset();
+		if (!ResolveTargets(Graph, /*bValidateDrivenPins=*/false))
+		{
+			Transaction.Cancel();
+			return false;
+		}
+	}
 	{
 		TGuardValue<bool> SyncGuard(Graph->bIsSyncingToTypeAsset, true);
 		for (int32 Index = 0; Index < Nodes.Num(); ++Index)
@@ -879,6 +1443,10 @@ bool FComposableCameraLiveEditSession::ApplyToAsset(FString& Reason)
 			Targets[Index]->Modify();
 			auto* Template = State.SourceTemplate.Get();
 			Template->Modify();
+			if (State.bMuteChanged)
+			{
+				Template->bIsMuted = Candidates[Index]->bIsMuted;
+			}
 			for (FName Name : State.ChangedProperties)
 			{
 				FProperty* Property = FindFProperty<FProperty>(Template->GetClass(), Name);
@@ -923,8 +1491,24 @@ bool FComposableCameraLiveEditSession::ApplyToAsset(FString& Reason)
 	Asset->MarkPackageDirty();
 	for (FNodeState& State : Nodes)
 	{
-		for (FName Name : State.ChangedProperties) CopyValue(FindFProperty<FProperty>(State.EditingNode->GetClass(), Name), State.EditingNode.Get(), State.BaselineNode.Get());
+		if (IsValid(State.EditingNode) && IsValid(State.BaselineNode))
+		{
+			for (FName Name : State.ChangedProperties)
+			{
+				if (FProperty* Property = FindFProperty<FProperty>(State.EditingNode->GetClass(), Name))
+				{
+					CopyValue(Property, State.EditingNode.Get(), State.BaselineNode.Get());
+				}
+			}
+			if (State.bMuteChanged)
+			{
+				State.bBaselineMuted = State.EditingNode->bIsMuted;
+				State.BaselineNode->bIsMuted = State.bBaselineMuted;
+			}
+		}
 		State.ChangedProperties.Reset();
+		State.ScrubbedPieSignatures.Reset();
+		State.bMuteChanged = false;
 		CaptureSourceValues(State);
 	}
 	Reason = TEXT("Applied authoring defaults. Save the asset. Trial stays active; Reset resumes graph / Modifier drivers.");
@@ -933,10 +1517,49 @@ bool FComposableCameraLiveEditSession::ApplyToAsset(FString& Reason)
 bool FComposableCameraLiveEditSession::Reset()
 {
 	for (FNodeState& State : Nodes)
+	{
+		const bool bHasValidProxies = IsValid(State.EditingNode) && IsValid(State.BaselineNode) && IsValid(State.AcceptedNode);
+		if (State.bMuteOverridden)
+		{
+			if (IsLive() && State.SourceTemplate.IsValid())
+			{
+				FComposableCameraEvaluator& Eval = Camera->GetEvaluator();
+				if (Eval.GetCameraNodeTemplate(State.RuntimeIndex) == State.SourceTemplate.Get())
+				{
+					Eval.SetCameraNodeMuted(State.RuntimeIndex, State.bBaselineMuted);
+				}
+			}
+			if (IsValid(State.EditingNode)) State.EditingNode->bIsMuted = State.bBaselineMuted;
+			if (IsValid(State.AcceptedNode)) State.AcceptedNode->bIsMuted = State.bBaselineMuted;
+			if (IsValid(State.BaselineNode)) State.BaselineNode->bIsMuted = State.bBaselineMuted;
+			State.bMuteChanged = false;
+			State.bMuteOverridden = false;
+		}
 		for (FName Name : State.OverrideProperties.Array())
 		{
+			if (!bHasValidProxies)
+			{
+				if (IsLive() && State.SourceTemplate.IsValid())
+				{
+					FComposableCameraEvaluator& Eval = Camera->GetEvaluator();
+					if (Eval.GetCameraNodeTemplate(State.RuntimeIndex) == State.SourceTemplate.Get())
+					{
+						Eval.RemoveNodeLiveEditProperty(State.RuntimeIndex, Name);
+						Eval.RefreshNodeLiveEditState(State.RuntimeIndex, Name);
+					}
+				}
+				State.ChangedProperties.Remove(Name);
+				State.OverrideProperties.Remove(Name);
+				continue;
+			}
 			const bool bWroteRuntime = IsLive() && WriteRuntimeProperty(State, Name, State.BaselineNode.Get(), true);
 			FProperty* Property = FindFProperty<FProperty>(State.EditingNode->GetClass(), Name);
+			if (!Property)
+			{
+				State.ChangedProperties.Remove(Name);
+				State.OverrideProperties.Remove(Name);
+				continue;
+			}
 			if (bWroteRuntime)
 			{
 				if (State.RuntimeNode.IsValid())
@@ -965,10 +1588,12 @@ bool FComposableCameraLiveEditSession::Reset()
 			}
 			CopyValue(Property, State.EditingNode.Get(), State.BaselineNode.Get());
 			CopyValue(Property, State.BaselineNode.Get(), State.AcceptedNode.Get());
-			State.AcceptedValues[Name] = Signature(Property, State.EditingNode.Get());
+			State.AcceptedValues.FindOrAdd(Name) = Signature(Property, State.EditingNode.Get());
 			State.ChangedProperties.Remove(Name);
 			State.OverrideProperties.Remove(Name);
+			State.ScrubbedPieSignatures.Remove(Name);
 		}
+	}
 	if (HasOverrides()) return false;
 	// Undo / concurrent source edits invalidate old conflict snapshots. A complete
 	// Reset starts a fresh trial against the current authoring state.
@@ -977,12 +1602,34 @@ bool FComposableCameraLiveEditSession::Reset()
 }
 void FComposableCameraLiveEditSession::DetachRuntime()
 {
+	UWorld* SourceWorld = Camera.IsValid() ? Camera->GetWorld() : nullptr;
 	Camera.Reset();
 	for (auto& Node : RuntimeNodes) Node.Reset();
 	for (FNodeState& State : Nodes)
 	{
 		State.RuntimeNode.Reset();
-		for (auto* Proxy : { State.EditingNode.Get(), State.BaselineNode.Get(), State.AcceptedNode.Get() }) RemapWorldReferences(Proxy, false, true);
+		// Record per-property PIE-only scrubs on the editing proxy so a post-PIE Apply never
+		// silently overwrites authored Editor references with the cleared (null) value.
+		if (UComposableCameraCameraNodeBase* Editing = State.EditingNode.Get(); IsValid(Editing))
+		{
+			for (FName Name : State.ChangedProperties)
+			{
+				if (FProperty* Prop = FindFProperty<FProperty>(Editing->GetClass(), Name))
+				{
+					if (!RemapWorldReferences(Editing, false, true, SourceWorld, Prop))
+					{
+						State.ScrubbedPieSignatures.Add(Name, Signature(Prop, Editing));
+					}
+				}
+			}
+		}
+		for (auto* Proxy : { State.EditingNode.Get(), State.BaselineNode.Get(), State.AcceptedNode.Get() })
+		{
+			if (IsValid(Proxy))
+			{
+				RemapWorldReferences(Proxy, false, true, SourceWorld);
+			}
+		}
 	}
 }
 FString FComposableCameraLiveEditSession::DescribeProperties() const

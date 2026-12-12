@@ -46,6 +46,7 @@ namespace UE::ComposableCamera::MeshEditor
 	};
 
 	/** Reap ready orphan tasks. Shutdown is the only path permitted to wait, before DLL unload. */
+	void StartupPreviewGeometryBuilds();
 	void InitializePreviewGeometryBuilds();
 	void PumpPreviewGeometryBuilds();
 	void ShutdownPreviewGeometryBuilds();

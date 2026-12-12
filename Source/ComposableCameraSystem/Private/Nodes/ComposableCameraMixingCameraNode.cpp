@@ -10,6 +10,25 @@
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Math/ComposableCameraMath.h"
+#include "Misc/ScopeExit.h"
+
+namespace
+{
+	constexpr int32 MixingCameraMaxNestingDepth = 8;
+
+	struct FMixingCameraInitRecursionState
+	{
+		TArray<const UComposableCameraTypeAsset*, TInlineAllocator<16>> ActiveTypeAssets;
+		TArray<const UClass*, TInlineAllocator<16>> ActiveCameraClasses;
+		int32 CurrentDepth = 0;
+
+		static FMixingCameraInitRecursionState& Get()
+		{
+			thread_local FMixingCameraInitRecursionState State;
+			return State;
+		}
+	};
+}
 
 void UComposableCameraMixingCameraNode::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
 {
@@ -36,6 +55,35 @@ void UComposableCameraMixingCameraNode::OnInitialize_Implementation()
 		return;
 	}
 
+	FMixingCameraInitRecursionState& RecursionState = FMixingCameraInitRecursionState::Get();
+	const UComposableCameraTypeAsset* OwnerTypeAsset = OwningEvaluator
+		? OwningEvaluator->SourceTypeAsset.Get()
+		: GetTypedOuter<UComposableCameraTypeAsset>();
+	const UClass* OwnerCameraClass = OwningEvaluator
+		? OwningEvaluator->SourceCameraClass.Get()
+		: nullptr;
+	const bool bPushedOwnerAsset = OwnerTypeAsset && !RecursionState.ActiveTypeAssets.Contains(OwnerTypeAsset);
+	if (bPushedOwnerAsset)
+	{
+		RecursionState.ActiveTypeAssets.Add(OwnerTypeAsset);
+	}
+	const bool bPushedOwnerClass = OwnerCameraClass && !RecursionState.ActiveCameraClasses.Contains(OwnerCameraClass);
+	if (bPushedOwnerClass)
+	{
+		RecursionState.ActiveCameraClasses.Add(OwnerCameraClass);
+	}
+	ON_SCOPE_EXIT
+	{
+		if (bPushedOwnerAsset)
+		{
+			RecursionState.ActiveTypeAssets.RemoveSingleSwap(OwnerTypeAsset, EAllowShrinking::No);
+		}
+		if (bPushedOwnerClass)
+		{
+			RecursionState.ActiveCameraClasses.RemoveSingleSwap(OwnerCameraClass, EAllowShrinking::No);
+		}
+	};
+
 	ChildEvaluators.Reserve(Cameras.Num());
 	for (const FComposableCameraMixingCameraNodeCameraDefinition& Definition : Cameras)
 	{
@@ -44,6 +92,56 @@ void UComposableCameraMixingCameraNode::OnInitialize_Implementation()
 			ChildEvaluators.Add(nullptr);
 			continue;
 		}
+
+		const UComposableCameraTypeAsset* ChildTypeAsset = Definition.CameraTypeAsset.Get();
+		const UClass* ChildCameraClass = ChildTypeAsset ? nullptr : Definition.CameraClass.Get();
+		if (RecursionState.CurrentDepth >= MixingCameraMaxNestingDepth)
+		{
+			UE_LOG(LogComposableCameraSystem, Error,
+				TEXT("MixingCameraNode::OnInitialize aborted child '%s': nesting depth exceeds maximum limit (%d)."),
+				ChildTypeAsset ? *ChildTypeAsset->GetName() : *GetNameSafe(ChildCameraClass),
+				MixingCameraMaxNestingDepth);
+			ChildEvaluators.Add(nullptr);
+			continue;
+		}
+		if (ChildTypeAsset && RecursionState.ActiveTypeAssets.Contains(ChildTypeAsset))
+		{
+			UE_LOG(LogComposableCameraSystem, Error,
+				TEXT("MixingCameraNode::OnInitialize aborted child '%s': circular camera reference detected."),
+				*ChildTypeAsset->GetName());
+			ChildEvaluators.Add(nullptr);
+			continue;
+		}
+		if (ChildCameraClass && RecursionState.ActiveCameraClasses.Contains(ChildCameraClass))
+		{
+			UE_LOG(LogComposableCameraSystem, Error,
+				TEXT("MixingCameraNode::OnInitialize aborted child class '%s': circular camera reference detected."),
+				*ChildCameraClass->GetName());
+			ChildEvaluators.Add(nullptr);
+			continue;
+		}
+
+		if (ChildTypeAsset)
+		{
+			RecursionState.ActiveTypeAssets.Add(ChildTypeAsset);
+		}
+		else if (ChildCameraClass)
+		{
+			RecursionState.ActiveCameraClasses.Add(ChildCameraClass);
+		}
+		++RecursionState.CurrentDepth;
+		ON_SCOPE_EXIT
+		{
+			--RecursionState.CurrentDepth;
+			if (ChildTypeAsset)
+			{
+				RecursionState.ActiveTypeAssets.Pop(EAllowShrinking::No);
+			}
+			else if (ChildCameraClass)
+			{
+				RecursionState.ActiveCameraClasses.Pop(EAllowShrinking::No);
+			}
+		};
 
 		FTransform InitialTransform = Definition.ActivationParams.InitialTransform;
 		if (Definition.ActivationParams.bPreserveCameraPose)
@@ -229,6 +327,31 @@ void UComposableCameraMixingCameraNode::OnLiveEditRefresh(FName PropertyName)
 	OnTeardown();
 	OnInitialize();
 }
+
+bool UComposableCameraMixingCameraNode::OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct)
+{
+	bool bAffected = Super::OnUserDefinedStructPreChange(ChangedStruct);
+	for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+	{
+		if (Child.IsValid() && Child->HandleUserDefinedStructPreChange(ChangedStruct))
+		{
+			bAffected = true;
+		}
+	}
+	return bAffected;
+}
+
+void UComposableCameraMixingCameraNode::OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct)
+{
+	Super::OnUserDefinedStructPostChange(ChangedStruct);
+	for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+	{
+		if (Child.IsValid())
+		{
+			Child->HandleUserDefinedStructPostChange(ChangedStruct);
+		}
+	}
+}
 #endif
 
 void UComposableCameraMixingCameraNode::OnEvaluationStopped()
@@ -339,16 +462,22 @@ bool UComposableCameraMixingCameraNode::NormalizeWeights(TArray<float>& Weights)
 
 void UComposableCameraMixingCameraNode::TickCameras(TArray<FComposableCameraPose>& Poses, float DeltaTime)
 {
-	for (int32 Index = 0; Index < ChildEvaluators.Num(); Index++)
+	// A child tick can re-enter teardown / live-edit refresh on this node and reset
+	// ChildEvaluators. Pin each child and re-validate before writing the result.
+	const int32 ExpectedNum = ChildEvaluators.Num();
+	for (int32 Index = 0; Index < ExpectedNum; Index++)
 	{
-		if (ChildEvaluators[Index].IsValid())
+		if (ChildEvaluators.Num() != ExpectedNum || !Poses.IsValidIndex(Index))
 		{
-			Poses[Index] = ChildEvaluators[Index]->TickEvaluator(DeltaTime);
+			return;
 		}
-		else
+		const TSharedPtr<FComposableCameraEvaluator> Child = ChildEvaluators[Index];
+		FComposableCameraPose ChildPose = Child.IsValid() ? Child->TickEvaluator(DeltaTime) : FComposableCameraPose();
+		if (ChildEvaluators.Num() != ExpectedNum || ChildEvaluators[Index] != Child || !Poses.IsValidIndex(Index))
 		{
-			Poses[Index] = FComposableCameraPose();
+			return;
 		}
+		Poses[Index] = MoveTemp(ChildPose);
 	}
 }
 
@@ -516,6 +645,32 @@ namespace
 		}
 
 	protected:
+#if WITH_EDITOR
+		virtual bool OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct) override
+		{
+			bool bAnyAffected = false;
+			for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+			{
+				if (Child.IsValid() && Child->HandleUserDefinedStructPreChange(ChangedStruct))
+				{
+					bAnyAffected = true;
+				}
+			}
+			return bAnyAffected;
+		}
+
+		virtual void OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct) override
+		{
+			for (TSharedPtr<FComposableCameraEvaluator>& Child : ChildEvaluators)
+			{
+				if (Child.IsValid())
+				{
+					Child->HandleUserDefinedStructPostChange(ChangedStruct);
+				}
+			}
+		}
+#endif
+
 		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
 		{
 			const auto* T = GetNodeTemplate();
@@ -547,6 +702,36 @@ namespace
 				ContextOwner = PCM;
 			}
 
+			FMixingCameraInitRecursionState& RecursionState = FMixingCameraInitRecursionState::Get();
+			const FComposableCameraEvaluator* OwnerEval = GetOwningEvaluator();
+			const UComposableCameraTypeAsset* OwnerTypeAsset = OwnerEval
+				? OwnerEval->SourceTypeAsset.Get()
+				: T->GetTypedOuter<UComposableCameraTypeAsset>();
+			const UClass* OwnerCameraClass = OwnerEval
+				? OwnerEval->SourceCameraClass.Get()
+				: nullptr;
+			const bool bPushedOwnerAsset = OwnerTypeAsset && !RecursionState.ActiveTypeAssets.Contains(OwnerTypeAsset);
+			if (bPushedOwnerAsset)
+			{
+				RecursionState.ActiveTypeAssets.Add(OwnerTypeAsset);
+			}
+			const bool bPushedOwnerClass = OwnerCameraClass && !RecursionState.ActiveCameraClasses.Contains(OwnerCameraClass);
+			if (bPushedOwnerClass)
+			{
+				RecursionState.ActiveCameraClasses.Add(OwnerCameraClass);
+			}
+			ON_SCOPE_EXIT
+			{
+				if (bPushedOwnerAsset)
+				{
+					RecursionState.ActiveTypeAssets.RemoveSingleSwap(OwnerTypeAsset, EAllowShrinking::No);
+				}
+				if (bPushedOwnerClass)
+				{
+					RecursionState.ActiveCameraClasses.RemoveSingleSwap(OwnerCameraClass, EAllowShrinking::No);
+				}
+			};
+
 			ChildEvaluators.Reserve(T->Cameras.Num());
 			for (const FComposableCameraMixingCameraNodeCameraDefinition& Definition : T->Cameras)
 			{
@@ -555,6 +740,56 @@ namespace
 					ChildEvaluators.Add(nullptr);
 					continue;
 				}
+
+				const UComposableCameraTypeAsset* ChildTypeAsset = Definition.CameraTypeAsset.Get();
+				const UClass* ChildCameraClass = ChildTypeAsset ? nullptr : Definition.CameraClass.Get();
+				if (RecursionState.CurrentDepth >= MixingCameraMaxNestingDepth)
+				{
+					UE_LOG(LogComposableCameraSystem, Error,
+						TEXT("FMixingCameraNodeEvaluator::OnInitialize aborted child '%s': nesting depth exceeds maximum limit (%d)."),
+						ChildTypeAsset ? *ChildTypeAsset->GetName() : *GetNameSafe(ChildCameraClass),
+						MixingCameraMaxNestingDepth);
+					ChildEvaluators.Add(nullptr);
+					continue;
+				}
+				if (ChildTypeAsset && RecursionState.ActiveTypeAssets.Contains(ChildTypeAsset))
+				{
+					UE_LOG(LogComposableCameraSystem, Error,
+						TEXT("FMixingCameraNodeEvaluator::OnInitialize aborted child '%s': circular camera reference detected."),
+						*ChildTypeAsset->GetName());
+					ChildEvaluators.Add(nullptr);
+					continue;
+				}
+				if (ChildCameraClass && RecursionState.ActiveCameraClasses.Contains(ChildCameraClass))
+				{
+					UE_LOG(LogComposableCameraSystem, Error,
+						TEXT("FMixingCameraNodeEvaluator::OnInitialize aborted child class '%s': circular camera reference detected."),
+						*ChildCameraClass->GetName());
+					ChildEvaluators.Add(nullptr);
+					continue;
+				}
+
+				if (ChildTypeAsset)
+				{
+					RecursionState.ActiveTypeAssets.Add(ChildTypeAsset);
+				}
+				else if (ChildCameraClass)
+				{
+					RecursionState.ActiveCameraClasses.Add(ChildCameraClass);
+				}
+				++RecursionState.CurrentDepth;
+				ON_SCOPE_EXIT
+				{
+					--RecursionState.CurrentDepth;
+					if (ChildTypeAsset)
+					{
+						RecursionState.ActiveTypeAssets.Pop(EAllowShrinking::No);
+					}
+					else if (ChildCameraClass)
+					{
+						RecursionState.ActiveCameraClasses.Pop(EAllowShrinking::No);
+					}
+				};
 
 				FTransform InitialTransform = Definition.ActivationParams.InitialTransform;
 				if (Definition.ActivationParams.bPreserveCameraPose)
@@ -675,11 +910,22 @@ namespace
 				return;
 			}
 
-			for (int32 i = 0; i < ChildEvaluators.Num(); ++i)
+			const int32 ExpectedNum = ChildEvaluators.Num();
+			for (int32 i = 0; i < ExpectedNum; ++i)
 			{
-				PosesScratch[i] = ChildEvaluators[i].IsValid()
-					? ChildEvaluators[i]->TickEvaluator(DeltaTime)
-					: FComposableCameraPose();
+				// Pin the child: a re-entrant teardown / live-edit refresh during its tick can
+				// drop the sole owner (UAF) and empty PosesScratch (OOB write).
+				const TSharedPtr<FComposableCameraEvaluator> Child = ChildEvaluators[i];
+				FComposableCameraPose ChildPose = Child.IsValid() ? Child->TickEvaluator(DeltaTime) : FComposableCameraPose();
+				if (ChildEvaluators.Num() != ExpectedNum
+					|| PosesScratch.Num() != ExpectedNum
+					|| RotationsScratch.Num() != ExpectedNum
+					|| Weights.Num() != ExpectedNum
+					|| ChildEvaluators[i] != Child)
+				{
+					return;
+				}
+				PosesScratch[i] = MoveTemp(ChildPose);
 			}
 
 			if (!NormalizeChildWeights(Weights, NormalizationMethodIn.Get(DB)))

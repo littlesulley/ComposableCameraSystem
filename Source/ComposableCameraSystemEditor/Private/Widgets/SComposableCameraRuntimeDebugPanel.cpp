@@ -37,6 +37,7 @@ void SComposableCameraRuntimeDebugPanel::Construct(const FArguments& InArgs)
 		ECurveEaseFunction::Linear);
 	FocusAnimation.JumpToEnd();
 
+	const TWeakPtr<SComposableCameraRuntimeDebugPanel> WeakSelf = SharedThis(this);
 	ChildSlot
 	[
 		SNew(SBorder)
@@ -80,9 +81,10 @@ void SComposableCameraRuntimeDebugPanel::Construct(const FArguments& InArgs)
 					.ColorAndOpacity(FStyleColors::ForegroundHeader)
 					.Justification(ETextJustify::Center)
 					.AutoWrapText(true)
-					.Visibility_Lambda([this]()
+					.Visibility_Lambda([WeakSelf]()
 					{
-						return VisibleNodes.IsEmpty()
+						const TSharedPtr<SComposableCameraRuntimeDebugPanel> Self = WeakSelf.Pin();
+						return !Self.IsValid() || Self->VisibleNodes.IsEmpty()
 							? EVisibility::HitTestInvisible
 							: EVisibility::Collapsed;
 					})

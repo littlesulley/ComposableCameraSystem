@@ -25,6 +25,12 @@ void SGraphPinComposableCameraRowName::Construct(const FArguments& InArgs, UEdGr
 SGraphPinComposableCameraRowName::~SGraphPinComposableCameraRowName()
 {
 	UnbindFromOwningNodeDelegate();
+	if (RowCombo.IsValid())
+	{
+		RowCombo->SetIsOpen(false);
+		RowCombo.Reset();
+	}
+	DefaultValueContainer.Reset();
 }
 
 TSharedRef<SWidget> SGraphPinComposableCameraRowName::GetDefaultValueWidget()
@@ -36,6 +42,7 @@ TSharedRef<SWidget> SGraphPinComposableCameraRowName::GetDefaultValueWidget()
 	// DataTable-pin changes. Keeping the outer stable means SGraphPin's
 	// internal layout doesn't have to know anything about the swap.
 	SAssignNew(DefaultValueContainer, SBox)
+		.Visibility(this, &SGraphPin::GetDefaultValueVisibility)
 		.MinDesiredWidth(120.f)
 		.MaxDesiredWidth(260.f)
 		[BuildInnerDefaultValueWidget()];
@@ -49,7 +56,11 @@ TSharedRef<SWidget> SGraphPinComposableCameraRowName::BuildInnerDefaultValueWidg
 	// If we end up in the text-fallback branch we want RowCombo cleared so
 	// HandleDataTablePinChanged's "RefreshOptions on the existing combo"
 	// fast path isn't accidentally taken against a dead widget.
-	RowCombo.Reset();
+	if (RowCombo.IsValid())
+	{
+		RowCombo->SetIsOpen(false);
+		RowCombo.Reset();
+	}
 
 	// When we cannot resolve a literal DataTable we fall back to a plain
 	// text box so the author can still type a row name by hand. This
@@ -58,9 +69,9 @@ TSharedRef<SWidget> SGraphPinComposableCameraRowName::BuildInnerDefaultValueWidg
 	if (!HasResolvedDataTable())
 	{
 		return SNew(SEditableTextBox)
-			.Text_Lambda([this]() { return GetCurrentRowNameText(); })
-			.ToolTipText_Lambda([this]() { return GetWidgetTooltip(); })
-			.IsReadOnly_Lambda([this]() { return !GetDefaultValueIsEditable(); })
+			.Text(this, &SGraphPinComposableCameraRowName::GetCurrentRowNameText)
+			.ToolTipText(this, &SGraphPinComposableCameraRowName::GetWidgetTooltip)
+			.IsReadOnly(this, &SGraphPinComposableCameraRowName::IsPinDefaultValueReadOnly)
 			.OnTextCommitted(this, &SGraphPinComposableCameraRowName::OnFallbackTextCommitted)
 			.SelectAllTextWhenFocused(true)
 			.RevertTextOnEscape(true);
@@ -71,11 +82,11 @@ TSharedRef<SWidget> SGraphPinComposableCameraRowName::BuildInnerDefaultValueWidg
 		.OnGenerateWidget(this, &SGraphPinComposableCameraRowName::OnGenerateRowOptionWidget)
 		.OnSelectionChanged(this, &SGraphPinComposableCameraRowName::OnRowOptionSelected)
 		.ContentPadding(FMargin(2.f, 0.f))
-		.ToolTipText_Lambda([this]() { return GetWidgetTooltip(); })
-		.IsEnabled(this, &SGraphPin::GetDefaultValueIsEditable)
+		.ToolTipText(this, &SGraphPinComposableCameraRowName::GetWidgetTooltip)
+		.IsEnabled(this, &SGraphPinComposableCameraRowName::IsPinDefaultValueEditable)
 		.Content()
 		[SNew(STextBlock)
-			.Text_Lambda([this]() { return GetCurrentRowNameText(); })];
+			.Text(this, &SGraphPinComposableCameraRowName::GetCurrentRowNameText)];
 }
 
 // Owning K2 Node Access 
@@ -157,6 +168,7 @@ void SGraphPinComposableCameraRowName::OnRowOptionSelected(TSharedPtr<FString> I
 	}
 
 	const FScopedTransaction Transaction(LOCTEXT("SetRowName", "Set Row Name"));
+	ThisPin->Modify();
 	if (const UEdGraphSchema* Schema = ThisPin->GetSchema())
 	{
 		Schema->TrySetDefaultValue(*ThisPin, NewValueString);
@@ -190,6 +202,7 @@ void SGraphPinComposableCameraRowName::OnFallbackTextCommitted(const FText& NewT
 	}
 
 	const FScopedTransaction Transaction(LOCTEXT("SetRowNameFallback", "Set Row Name"));
+	ThisPin->Modify();
 	if (const UEdGraphSchema* Schema = ThisPin->GetSchema())
 	{
 		Schema->TrySetDefaultValue(*ThisPin, NewValueString);
@@ -243,6 +256,17 @@ FText SGraphPinComposableCameraRowName::GetWidgetTooltip() const
 		"Assign a DataTable on this node to get a searchable list of row "
 		"names. Until then you can type the row name by hand - it will be "
 		"looked up at runtime.");
+}
+
+bool SGraphPinComposableCameraRowName::IsPinDefaultValueEditable() const
+{
+	const UEdGraphPin* Pin = GetPinObj();
+	return Pin && !Pin->bWasTrashed && !Pin->bDefaultValueIsReadOnly;
+}
+
+bool SGraphPinComposableCameraRowName::IsPinDefaultValueReadOnly() const
+{
+	return !IsPinDefaultValueEditable();
 }
 
 // Live Refresh 

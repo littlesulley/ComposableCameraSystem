@@ -296,6 +296,10 @@ namespace ComposableCameraDebugPanelPrivate
 	float ComputeStackIslandHeight(const FComposableCameraContextStackSnapshot& Snap)
 	{
 		float H = KCardPadY * 2.f + KHeaderH;
+		if (!Snap.AutoDirectorSummary.IsEmpty())
+		{
+			H += KRowH + KDividerAdvance;
+		}
 		if (Snap.Contexts.IsEmpty())
 		{
 			return H + KRowH;
@@ -336,6 +340,15 @@ namespace ComposableCameraDebugPanelPrivate
 		DrawTextClipped(Ctx, Layer, TEXT("Context Stack & Blend Tree"), Ctx.SansBoldFont,
 			InnerLeft, CursorY, MetaLeft - 6.f, CTextMuted);
 		CursorY += KHeaderH;
+
+		if (!Snap.AutoDirectorSummary.IsEmpty())
+		{
+			DrawTextClipped(Ctx, Layer, FString::Printf(TEXT("AutoDir  %s"), *Snap.AutoDirectorSummary),
+				Ctx.MonoFont, InnerLeft, CursorY, InnerRight, CAccentSkyText);
+			CursorY += KRowH;
+			DrawRect(Ctx, Layer, FVector2D(InnerLeft, CursorY + 2.f), FVector2D(InnerW, 1.f), CDivider);
+			CursorY += KDividerAdvance;
+		}
 
 		if (Snap.Contexts.IsEmpty())
 		{
@@ -543,7 +556,7 @@ namespace ComposableCameraDebugPanelPrivate
 		}
 
 		const UComposableCameraInstance* CameraInstance = PCM->GetRunningCamera();
-		if (!CameraInstance)
+		if (!IsValid(CameraInstance))
 		{
 			return;
 		}
@@ -884,7 +897,7 @@ namespace ComposableCameraDebugPanelPrivate
 
 		auto IsRelevantToCamera = [&](const FComposableCameraViewportDebugLegendEntry& E) -> bool
 		{
-			if (!RunningCamera)
+			if (!IsValid(RunningCamera))
 			{
 				return false;
 			}

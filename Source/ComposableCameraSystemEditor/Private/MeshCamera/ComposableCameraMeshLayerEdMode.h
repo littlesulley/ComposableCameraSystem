@@ -8,11 +8,14 @@
 #include "ScopedTransaction.h"
 #include "MeshCamera/ComposableCameraMeshLayerRendering.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceTypes.h"
+#include "UObject/ObjectSaveContext.h"
+#include "WorldPartition/WorldPartitionHandle.h"
 
 class AComposableCameraMeshSurfaceStorageActor;
 class FComposableCameraMeshLayerModeToolkit;
 class UComposableCameraMeshLayerToolSettings;
 class UComposableCameraMeshLayerSelection;
+class UComposableCameraMeshProfile;
 class ULevel;
 class UWorld;
 namespace UE::ComposableCamera::MeshEditor { class FMeshLayerEditPreview; class FMeshLayerAuthoringIndex; class FMeshLayerStrokeCoverage; class FMeshLayerDocumentBuild; }
@@ -58,12 +61,27 @@ public:
 		bool bHasLastPosition = false, bReleased = false;
 	};
 
+	/** Weak-referenced probe hit snapshot so cached diagnostics never block GC or dangle on deleted assets/unloaded levels. */
+	struct FProbeMatchedLayer
+	{
+		FGuid LayerId;
+		FName LayerName = NAME_None;
+		int32 LayerOrder = INDEX_NONE;
+		int32 Priority = 0;
+		TWeakObjectPtr<UComposableCameraMeshProfile> Profile;
+		FVector SurfacePosition = FVector::ZeroVector;
+		double VerticalDistance = 0.0;
+		TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor> StorageActor;
+
+		static FProbeMatchedLayer FromQueryResult(const FComposableCameraMeshLayerQueryResult& QueryResult);
+	};
+
 	struct FProbeDiagnosticResult
 	{
 		bool bHasGroundHit = false;
 		FVector GroundPoint = FVector::ZeroVector;
 		FVector GroundNormal = FVector::UpVector;
-		TArray<FComposableCameraMeshLayerQueryResult> MatchedLayers;
+		TArray<FProbeMatchedLayer> MatchedLayers;
 		FGuid NearestRejectedLayerId;
 		FName NearestRejectedLayerName = NAME_None;
 		double NearestRejectedDistance = 0.0;
@@ -117,12 +135,21 @@ public:
 	void DeleteSelectedShape();
 	FText GetTargetLevelDisplayText() const;
 	void HandleTargetLevelChanged();
+	void HandlePreLevelRemovedFromWorld(ULevel* RemovedLevel, UWorld* InWorld);
+	void HandleLevelRemovedFromWorld(ULevel* RemovedLevel, UWorld* InWorld);
+	void HandleLevelAddedToWorld(ULevel* AddedLevel, UWorld* InWorld);
+	void ReconcileTargetLevelVisibility();
+	void HandlePackageSaved(const FString& PackageFileName, UPackage* SavedPackage, FObjectPostSaveContext SaveContext);
+	void HandlePreBeginPIE(bool bIsSimulating);
 	bool ApplyWorkingDataToLevel();
 	bool SaveWorkingData();
 	bool CanDiscardWorkingData() const;
 	bool DiscardWorkingData();
 	bool IsDirty() const { return bDirty || bPendingSaveNeedsDiscard; }
 	bool IsCreatingShapes() const { return !PendingShapes.IsEmpty(); }
+	bool HasActiveTargetLevel() const;
+	bool CanFlushTargetLevel() const;
+	bool IsDocumentDetached() const { return bDocumentDetached; }
 	bool IsTargetLevelLocked() const;
 	FText GetStatusText() const;
 	FText GetCompactSummaryText() const;
@@ -163,9 +190,13 @@ public:
 	void UpdateEditPreview();
 	void RefreshDocumentState();
 	bool InitializeWorkingDocument();
+	void DetachWorkingDocument();
 	void CaptureSavedDocument();
 	void RefreshPendingSaveState();
+	void CleanupUnusedCreatedStorageActorIfClean();
 	void MarkLayerDataDirty();
+	void MarkTargetPackageDirtyForPendingEdits();
+	bool NeedsFlushToStorageActor() const;
 	AComposableCameraMeshSurfaceStorageActor* FindStorageActor() const;
 	AComposableCameraMeshSurfaceStorageActor* FindOrCreateStorageActor();
 
@@ -197,23 +228,24 @@ public:
 		const FHitResult& CenterHit,
 		const FGuid& LayerId,
 		FBox2D* OutDirtyBounds = nullptr,
-		bool* bOutSubtractedOverlap = nullptr);
+		bool* bOutSubtractedOverlap = nullptr,
+		bool bDedupFreehandOverlap = true);
 	bool EraseBrushStamp(const FHitResult& CenterHit, const FGuid& LayerId, FBox2D* OutDirtyBounds = nullptr);
-	void RemoveOrphanedTriangles();
+	void RemoveOrphanedTriangles(bool bCompactUnusedVertices = true);
 
 	// ---- Authored shape pipeline ----
 	bool QueueShapeCreation(FComposableCameraMeshAuthoredShape Shape, UWorld* World);
 	void AdvanceShapeCreation(bool bFlush = false);
 	bool FlushPendingShapes();
 	void CancelPendingShapes();
-	void RetirePendingShape(int32 Index);
+	void RetirePendingShape(int32 Index, bool bCleanupUnusedStorageActor = true);
 	void RequestLiveShapePreview(FComposableCameraMeshAuthoredShape Shape);
 	void AdvanceLiveShapePreview();
 	void CancelLiveShapePreview();
 	const UE::ComposableCamera::MeshEditor::FResolvedSurfaceLayerMesh& GetPendingShapePreview(int32 Index) const;
 	void ApplyCreatedShape(FComposableCameraMeshSurfaceAuthoringData Data,
 		UE::ComposableCamera::MeshEditor::FResolvedSurfaceVisualization Resolved, const FGuid& ShapeId, bool bPartial,
-		UE::ComposableCamera::MeshEditor::FPreparedEditPreview* Prepared = nullptr, bool bFull = true);
+		UE::ComposableCamera::MeshEditor::FPreparedEditPreview* Prepared = nullptr, bool bFull = true, bool bTransact = true);
 	void BeginShape();
 	void UpdateShapePreview();
 	bool CommitShape(TConstArrayView<FVector2D> Outline);
@@ -223,18 +255,26 @@ public:
 	void RebuildShapeOverlays();
 
 protected:
+	bool CanMutateWorkingDocument() const;
+
 	TObjectPtr<UComposableCameraMeshLayerToolSettings> Settings;
 	/** Nontransactional checkpoint; reflected Layer asset references remain GC-visible. */
 	TObjectPtr<UComposableCameraMeshLayerToolSettings> SavedDocument;
 	TObjectPtr<UComposableCameraMeshLayerSelection> SelectionEditor;
 	TWeakObjectPtr<ULevel> TargetLevel;
 	TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor> StorageActor;
+	/** Keeps a legacy spatially-loaded World Partition storage actor loaded while editing its Level. */
+	mutable FWorldPartitionReference LoadedStorageActorRef;
 	/** A failed package save can already have applied unsaved data to this actor. */
 	TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor> PendingSaveActor;
 	bool bPendingSaveCreatedActor = false;
 	bool bPendingSaveNeedsDiscard = false;
 	FTransform AnchorTransform = FTransform::Identity;
 	FGuid SavedRevision;
+	FGuid LastAppliedRevision;
+	TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor> LastAppliedActor;
+	uint64 LastAppliedActorRevision = 0;
+	FGuid CurrentDocumentSessionId;
 	FGuid SelectedShapeId;
 	FComposableCameraMeshAuthoredShape EditShape;
 	FVector2D EditDragStart = FVector2D::ZeroVector;
@@ -281,6 +321,9 @@ protected:
 		bool bEnabled = true;
 	};
 	TArray<FCachedCoverageLayer> CachedCoverageLayers;
+	int32 CachedCoverageIndicesNum = 0;
+	int32 CachedCoverageVerticesNum = 0;
+	int32 CachedCoverageShapesNum = 0;
 	double OpeningCellSize = 10.0;
 	bool bOpeningIndexInstalled = false;
 	uint64 LastDocumentTickFrame = MAX_uint64;
@@ -317,12 +360,20 @@ protected:
 	bool bDirty = false;
 	bool bVisualizationDirty = true;
 	bool bEditPreviewDirty = true;
+	bool bDocumentDetached = false;
+	bool bInLevelRemovalCallback = false;
+	bool bReconcilingTargetLevelVisibility = false;
 	bool bExiting = false;
 	FDelegateHandle PreSaveWorldHandle;
-	FDelegateHandle PostSaveWorldHandle;
+	FDelegateHandle PreSaveExternalActorsHandle;
+	FDelegateHandle PrepareWorldsForExplicitSaveHandle;
+	FDelegateHandle PackageSavedHandle;
 	FDelegateHandle PreBeginPIEHandle;
 	FDelegateHandle NewCurrentLevelHandle;
+	FDelegateHandle PreLevelRemovedHandle;
 	FDelegateHandle LevelRemovedHandle;
+	FDelegateHandle LevelAddedHandle;
+	FDelegateHandle LevelActorListChangedHandle;
 	mutable FComposableCameraMeshSurfaceRuntimeData ProbeRuntimeCache;
 	mutable FGuid ProbeCacheRevision;
 	FProbeDiagnosticResult LastProbeResult;

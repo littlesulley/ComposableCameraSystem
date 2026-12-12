@@ -61,7 +61,7 @@ namespace
 
 	const UWorld* ResolveCallbackWorld(const UCanvas* Canvas, const APlayerController* PC)
 	{
-		if (PC)
+		if (IsValid(PC))
 		{
 			return PC->GetWorld();
 		}
@@ -75,7 +75,7 @@ namespace
 	bool IsRuntimeCallback(const UCanvas* Canvas, const APlayerController* PC)
 	{
 		const UWorld* World = ResolveCallbackWorld(Canvas, PC);
-		return World && World->IsGameWorld();
+		return World && !World->bIsTearingDown && World->IsGameWorld();
 	}
 
 	// ---------------------------------------------------------------------
@@ -342,24 +342,39 @@ namespace
 
 		UComposableCameraCompositionFramingNode::PruneStaleActiveInstances();
 
+		if (!IsValid(PC))
+		{
+			PC = nullptr;
+		}
 		const FSceneView* SceneView = UCanvasObj->SceneView;
 		const UWorld* TargetWorld = PC
 			? PC->GetWorld()
 			: ((SceneView && SceneView->Family && SceneView->Family->Scene)
 				? SceneView->Family->Scene->GetWorld()
 				: nullptr);
+		if (!TargetWorld || TargetWorld->bIsTearingDown)
+		{
+			return;
+		}
 		if (!PC && TargetWorld && GEngine)
 		{
 			if (SceneView && SceneView->PlayerIndex != INDEX_NONE)
 			{
 				if (ULocalPlayer* LP = GEngine->GetLocalPlayerFromControllerId(const_cast<UWorld*>(TargetWorld), SceneView->PlayerIndex))
 				{
-					PC = LP->PlayerController;
+					if (IsValid(LP->PlayerController))
+					{
+						PC = LP->PlayerController;
+					}
 				}
 			}
 			if (!PC)
 			{
-				PC = TargetWorld->GetFirstPlayerController();
+				APlayerController* FirstPC = TargetWorld->GetFirstPlayerController();
+				if (IsValid(FirstPC))
+				{
+					PC = FirstPC;
+				}
 			}
 		}
 
@@ -399,7 +414,7 @@ namespace
 		}
 
 		FMinimalViewInfo VI;
-		if (PC && PC->PlayerCameraManager)
+		if (IsValid(PC) && IsValid(PC->PlayerCameraManager))
 		{
 			PC->PlayerCameraManager->GetCameraViewPoint(VI.Location, VI.Rotation);
 			VI.FOV = PC->PlayerCameraManager->GetFOVAngle();
@@ -424,7 +439,8 @@ namespace
 			return;
 		}
 		const float TanHalfHOR = FMath::Tan(FMath::DegreesToRadians(VI.FOV * 0.5f));
-		const AActor* ActiveViewTarget = (PC && PC->PlayerCameraManager) ? PC->GetViewTarget() : nullptr;
+		const AActor* ActivePCM = IsValid(PC) ? PC->PlayerCameraManager.Get() : nullptr;
+		const AActor* ActiveViewTarget = (IsValid(PC) && IsValid(PC->PlayerCameraManager)) ? PC->GetViewTarget() : nullptr;
 
 		for (const FComposableCameraCompositionFramingNodeEvaluator* Eval
 			: FComposableCameraCompositionFramingNodeEvaluator::GetActiveEvaluators())
@@ -442,7 +458,7 @@ namespace
 				if (const UObject* Owner = Eval->GetEvaluationContextOwner())
 				{
 					const AActor* HostActor = Cast<AActor>(Owner) ? Cast<AActor>(Owner) : Owner->GetTypedOuter<AActor>();
-					if (HostActor && HostActor != ActiveViewTarget)
+					if (HostActor && HostActor != ActiveViewTarget && HostActor != ActivePCM)
 					{
 						continue;
 					}
@@ -455,7 +471,7 @@ namespace
 			: UComposableCameraCompositionFramingNode::GetActiveInstances())
 		{
 			const UComposableCameraCompositionFramingNode* Node = Weak.Get();
-			if (!Node)
+			if (!IsValid(Node))
 			{
 				continue;
 			}
@@ -469,7 +485,7 @@ namespace
 			{
 				if (const AActor* HostActor = Node->GetTypedOuter<AActor>())
 				{
-					if (HostActor != ActiveViewTarget)
+					if (HostActor != ActiveViewTarget && HostActor != ActivePCM)
 					{
 						continue;
 					}

@@ -1,9 +1,11 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Cameras/ComposableCameraCameraBase.h"
+#include <atomic>
 
 #include "Camera/CameraComponent.h"
 #include "Engine/PostProcessUtils.h"
+#include "Templates/Atomic.h"
 #include "UObject/UObjectGlobals.h"
 
 namespace ComposableCameraPosePrivate
@@ -27,19 +29,42 @@ namespace ComposableCameraPosePrivate
 		FCriticalSection Mutex;
 		TArray<TSharedPtr<FPostProcessSettings>> Slots;
 		int32 Cursor = 0;
-		bool bPoolActive = true;
+		std::atomic<bool> bPoolActive { true };
+		std::atomic<uint32> PoolGeneration { 1 };
 		FDelegateHandle PreGCDelegateHandle;
 		const FPostProcessSettings DefaultSettings;
 
-		FORCEINLINE bool IsExclusivelyOwnedBySinglePose(const TSharedPtr<FPostProcessSettings>& Payload) const
+		FORCEINLINE bool IsExclusivelyOwnedBySinglePose(
+			const TSharedPtr<FPostProcessSettings>& Payload,
+			uint32 PayloadPoolGeneration) const
 		{
-			return Payload.IsValid() && (bPoolActive ? (Payload.GetSharedReferenceCount() == 2) : Payload.IsUnique());
+			if (!Payload.IsValid())
+			{
+				return false;
+			}
+			if (PayloadPoolGeneration != 0
+				&& bPoolActive.load(std::memory_order_acquire)
+				&& PayloadPoolGeneration == PoolGeneration.load(std::memory_order_acquire))
+			{
+				return Payload.GetSharedReferenceCount() == 2;
+			}
+			return Payload.IsUnique();
 		}
 
-		TSharedPtr<FPostProcessSettings> AcquireInitialized(const FPostProcessSettings* CopyFrom)
+		TSharedPtr<FPostProcessSettings> AcquireInitialized(
+			const FPostProcessSettings* CopyFrom,
+			uint32& OutPoolGeneration)
 		{
 			FScopeLock Lock(&Mutex);
-			bPoolActive = true;
+			if (!bPoolActive.load(std::memory_order_relaxed))
+			{
+				OutPoolGeneration = 0;
+				return CopyFrom
+					? MakeShared<FPostProcessSettings>(*CopyFrom)
+					: MakeShared<FPostProcessSettings>(DefaultSettings);
+			}
+
+			OutPoolGeneration = PoolGeneration.load(std::memory_order_relaxed);
 			const int32 Num = Slots.Num();
 			for (int32 i = 0; i < Num; ++i)
 			{
@@ -87,7 +112,13 @@ namespace ComposableCameraPosePrivate
 		void Startup()
 		{
 			FScopeLock Lock(&Mutex);
-			bPoolActive = true;
+			if (!bPoolActive.load(std::memory_order_relaxed))
+			{
+				uint32 NextGen = PoolGeneration.load(std::memory_order_relaxed) + 1;
+				if (NextGen == 0) { NextGen = 1; }
+				PoolGeneration.store(NextGen, std::memory_order_release);
+			}
+			bPoolActive.store(true, std::memory_order_release);
 			if (!PreGCDelegateHandle.IsValid())
 			{
 				PreGCDelegateHandle = FCoreUObjectDelegates::GetPreGarbageCollectDelegate().AddRaw(
@@ -98,6 +129,7 @@ namespace ComposableCameraPosePrivate
 		void Shutdown()
 		{
 			FScopeLock Lock(&Mutex);
+			bPoolActive.store(false, std::memory_order_release);
 			if (PreGCDelegateHandle.IsValid())
 			{
 				FCoreUObjectDelegates::GetPreGarbageCollectDelegate().Remove(PreGCDelegateHandle);
@@ -105,7 +137,9 @@ namespace ComposableCameraPosePrivate
 			}
 			Slots.Empty();
 			Cursor = 0;
-			bPoolActive = false;
+			uint32 NextGen = PoolGeneration.load(std::memory_order_relaxed) + 1;
+			if (NextGen == 0) { NextGen = 1; }
+			PoolGeneration.store(NextGen, std::memory_order_release);
 		}
 	};
 
@@ -136,23 +170,23 @@ namespace ComposableCameraPosePrivate
 FPostProcessSettings& FComposableCameraPose::EnsureMutablePostProcessSettings()
 {
 	auto& Pool = ComposableCameraPosePrivate::GetPostProcessPayloadPool();
-	if (Pool.IsExclusivelyOwnedBySinglePose(PostProcessPayload))
+	if (Pool.IsExclusivelyOwnedBySinglePose(PostProcessPayload, PostProcessPayloadPoolGeneration))
 	{
 		return *PostProcessPayload;
 	}
-	PostProcessPayload = Pool.AcquireInitialized(PostProcessPayload.Get());
+	PostProcessPayload = Pool.AcquireInitialized(PostProcessPayload.Get(), PostProcessPayloadPoolGeneration);
 	return *PostProcessPayload;
 }
 
 void FComposableCameraPose::SetPostProcessSettings(const FPostProcessSettings& InSettings)
 {
 	auto& Pool = ComposableCameraPosePrivate::GetPostProcessPayloadPool();
-	if (Pool.IsExclusivelyOwnedBySinglePose(PostProcessPayload))
+	if (Pool.IsExclusivelyOwnedBySinglePose(PostProcessPayload, PostProcessPayloadPoolGeneration))
 	{
 		*PostProcessPayload = InSettings;
 		return;
 	}
-	PostProcessPayload = Pool.AcquireInitialized(&InSettings);
+	PostProcessPayload = Pool.AcquireInitialized(&InSettings, PostProcessPayloadPoolGeneration);
 }
 
 void FComposableCameraPose::AddStructReferencedObjects(FReferenceCollector& Collector) const
@@ -352,19 +386,45 @@ void FComposableCameraPose::BlendBy(const FComposableCameraPose& Other, float Ot
 		return;
 	}
 
-	// Both poses carry post-process payloads: fade source-only overrides toward DefaultSettings
-	// while blending Other-overridden settings from SourcePP (when overridden on both) or DefaultSettings.
+	// Both poses carry post-process payloads: sanitize each side against DefaultSettings so
+	// un-overridden fields carry exact defaults, then perform a single linear blend from
+	// CleanSource toward CleanOther by OtherWeight. This produces exact (1-w)*Source + w*Other
+	// for fields overridden on both sides (no midpoint dip toward default), (1-w)*Source + w*Default
+	// for source-only overrides, and (1-w)*Default + w*Other for other-only overrides.
+	const FPostProcessSettings& DefaultPP = ComposableCameraPosePrivate::GetPostProcessPayloadPool().DefaultSettings;
 	const FPostProcessSettings SourcePP = *PostProcessPayload;
+
+	FPostProcessSettings CleanSource = DefaultPP;
+	FPostProcessUtils::OverridePostProcessSettings(CleanSource, SourcePP);
+	CleanSource.bOverride_DepthOfFieldFocalDistance = SourcePP.bOverride_DepthOfFieldFocalDistance;
+	CleanSource.bOverride_DepthOfFieldMatteBoxFlags = SourcePP.bOverride_DepthOfFieldMatteBoxFlags;
+	CleanSource.bOverride_LensFlareTints            = SourcePP.bOverride_LensFlareTints;
+	CleanSource.bOverride_MobileHQGaussian          = SourcePP.bOverride_MobileHQGaussian;
+
+	FPostProcessSettings CleanOther = DefaultPP;
+	FPostProcessUtils::OverridePostProcessSettings(CleanOther, OtherPP);
+	CleanOther.bOverride_DepthOfFieldFocalDistance  = OtherPP.bOverride_DepthOfFieldFocalDistance;
+	CleanOther.bOverride_DepthOfFieldMatteBoxFlags  = OtherPP.bOverride_DepthOfFieldMatteBoxFlags;
+	CleanOther.bOverride_LensFlareTints             = OtherPP.bOverride_LensFlareTints;
+	CleanOther.bOverride_MobileHQGaussian           = OtherPP.bOverride_MobileHQGaussian;
+
 	FPostProcessSettings& MutableThisPP = EnsureMutablePostProcessSettings();
-	MutableThisPP = ComposableCameraPosePrivate::GetPostProcessPayloadPool().DefaultSettings;
-	FPostProcessUtils::BlendPostProcessSettings(MutableThisPP, SourcePP, 1.f - OtherWeight);
-	FPostProcessUtils::BlendPostProcessSettings(MutableThisPP, OtherPP, OtherWeight);
+	MutableThisPP = MoveTemp(CleanSource);
+	FPostProcessUtils::BlendPostProcessSettings(MutableThisPP, CleanOther, OtherWeight);
+
+	if (SourcePP.bOverride_LensFlareTints && !OtherPP.bOverride_LensFlareTints)
+	{
+		for (uint32 i = 0; i < 8; ++i)
+		{
+			MutableThisPP.LensFlareTints[i] = FMath::Lerp(SourcePP.LensFlareTints[i], DefaultPP.LensFlareTints[i], OtherWeight);
+		}
+	}
 
 	MutableThisPP.bOverride_DepthOfFieldFocalDistance |= (SourcePP.bOverride_DepthOfFieldFocalDistance | OtherPP.bOverride_DepthOfFieldFocalDistance);
 	MutableThisPP.bOverride_DepthOfFieldMatteBoxFlags |= (SourcePP.bOverride_DepthOfFieldMatteBoxFlags | OtherPP.bOverride_DepthOfFieldMatteBoxFlags);
 	MutableThisPP.bOverride_LensFlareTints            |= (SourcePP.bOverride_LensFlareTints | OtherPP.bOverride_LensFlareTints);
 
-	if (OtherPP.bOverride_MobileHQGaussian)
+	if (OtherPP.bOverride_MobileHQGaussian && OtherWeight >= 0.5f)
 	{
 		MutableThisPP.bOverride_MobileHQGaussian = true;
 		MutableThisPP.bMobileHQGaussian          = OtherPP.bMobileHQGaussian;
@@ -373,6 +433,11 @@ void FComposableCameraPose::BlendBy(const FComposableCameraPose& Other, float Ot
 	{
 		MutableThisPP.bOverride_MobileHQGaussian = true;
 		MutableThisPP.bMobileHQGaussian          = SourcePP.bMobileHQGaussian;
+	}
+	else if (OtherPP.bOverride_MobileHQGaussian)
+	{
+		MutableThisPP.bOverride_MobileHQGaussian = true;
+		MutableThisPP.bMobileHQGaussian          = OtherPP.bMobileHQGaussian;
 	}
 }
 

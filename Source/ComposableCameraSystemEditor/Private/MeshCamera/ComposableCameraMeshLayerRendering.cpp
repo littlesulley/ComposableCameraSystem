@@ -2,6 +2,7 @@
 
 #include "MeshCamera/ComposableCameraMeshLayerRendering.h"
 
+#include "ComposableCameraSystemEditorModule.h"
 #include "DynamicMeshBuilder.h"
 #include "HAL/PlatformTime.h"
 #include "EditorModes.h"
@@ -646,8 +647,16 @@ namespace UE::ComposableCamera::MeshEditor
 		const FVector2D Size = ProjectedBounds.GetSize();
 		const double Area = Size.X * Size.Y;
 		const double DesiredCellSize = SnapshotCellSize > 0.0 ? SnapshotCellSize : GetAuthoringVisualizationCellSize(ProjectedBounds);
+		const bool bPartialAppendSlice = (AppendFrom == 0 && SnapshotBounds != nullptr && DirtyBounds && DirtyBounds->bIsValid);
+		if (bPartialAppendSlice && Visualization.LocalBounds.bIsValid && Visualization.CellSize > 0.0
+			&& DesiredCellSize > Visualization.CellSize * 1.25)
+		{
+			UE_LOG(LogComposableCameraSystemEditor, Warning,
+				TEXT("Append-only partial visualization slice requested CellSize %.3f > 1.25x existing %.3f; preserving existing coverage grid."),
+				DesiredCellSize, Visualization.CellSize);
+		}
 		S.Stats.bFullRebuild = !DirtyBounds || !DirtyBounds->bIsValid || !Visualization.LocalBounds.bIsValid
-			|| DesiredCellSize > Visualization.CellSize * 1.25;
+			|| (!bPartialAppendSlice && DesiredCellSize > Visualization.CellSize * 1.25);
 		if (S.Stats.bFullRebuild)
 		{
 			Visualization.Reset(); Visualization.CellSize = DesiredCellSize;

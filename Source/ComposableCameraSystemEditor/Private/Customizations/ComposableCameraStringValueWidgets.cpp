@@ -3,9 +3,10 @@
 #include "Customizations/ComposableCameraStringValueWidgets.h"
 
 #include "DetailLayoutBuilder.h"
-#include "SEnumCombo.h"
+#include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Styling/SlateColor.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Input/SNumericEntryBox.h"
 #include "Widgets/SBoxPanel.h"
@@ -419,6 +420,7 @@ namespace ComposableCameraStringValueWidgets
 		case EComposableCameraPinType::Name:
 		{
 			return SNew(SEditableTextBox)
+				.MaximumLength(NAME_SIZE - 1)
 				.Text_Lambda([GetString]() -> FText
 				{
 					return FText::FromString(GetString());
@@ -427,7 +429,12 @@ namespace ComposableCameraStringValueWidgets
 				{
 					if (CommitType != ETextCommit::OnCleared)
 					{
-						SetString(NewText.ToString());
+						FString NameStr = NewText.ToString();
+						if (NameStr.Len() >= NAME_SIZE)
+						{
+							NameStr.LeftInline(NAME_SIZE - 1, EAllowShrinking::No);
+						}
+						SetString(NameStr);
 					}
 				})
 				.HintText(LOCTEXT("NameHint", "Enter FName"))
@@ -445,30 +452,104 @@ namespace ComposableCameraStringValueWidgets
 					.ColorAndOpacity(FSlateColor::UseSubduedForeground());
 			}
 
-			return SNew(SEnumComboBox, EnumType)
-				.CurrentValue_Lambda([GetString, EnumType]() -> int32
+			const TWeakObjectPtr<UEnum> WeakEnumType(EnumType);
+			auto ResolveEnumIndex = [](const UEnum* LiveEnum, const FString& Val) -> int32
+			{
+				if (!IsValid(LiveEnum))
 				{
-					const FString Val = GetString();
-					if (Val.IsEmpty() || !EnumType)
-					{
-						return 0;
-					}
-					int64 Parsed = EnumType->GetValueByNameString(Val);
-					if (Parsed == INDEX_NONE)
-					{
-						Parsed = Val.IsNumeric() ? FCString::Atoi64(*Val) : 0;
-					}
-					return static_cast<int32>(Parsed);
-				})
-				.OnEnumSelectionChanged_Lambda([SetString, EnumType](int32 NewIndex, ESelectInfo::Type)
+					return INDEX_NONE;
+				}
+				if (Val.IsEmpty())
 				{
-					if (EnumType)
+					return LiveEnum->GetIndexByValue(0);
+				}
+				const int32 ByNameIndex = LiveEnum->GetIndexByNameString(Val);
+				if (ByNameIndex != INDEX_NONE)
+				{
+					return ByNameIndex;
+				}
+				int64 Parsed = LiveEnum->GetValueByNameString(Val);
+				if (Parsed == INDEX_NONE)
+				{
+					Parsed = Val.IsNumeric() ? FCString::Atoi64(*Val) : 0;
+				}
+				return LiveEnum->GetIndexByValue(Parsed);
+			};
+
+			return SNew(SComboButton)
+				.ContentPadding(FMargin(4.f, 1.f))
+				.OnGetMenuContent_Lambda([SetString, WeakEnumType]() -> TSharedRef<SWidget>
+				{
+					const UEnum* LiveEnum = WeakEnumType.Get();
+					if (!IsValid(LiveEnum))
 					{
-						const FName EntryName = EnumType->GetNameByValue(static_cast<int64>(NewIndex));
-						SetString(EntryName.ToString());
+						return SNew(STextBlock)
+							.Text(LOCTEXT("InvalidEnum", "(Invalid Enum)"))
+							.Font(IDetailLayoutBuilder::GetDetailFontItalic())
+							.ColorAndOpacity(FSlateColor::UseSubduedForeground());
 					}
+
+					FMenuBuilder MenuBuilder(/*bInShouldCloseWindowAfterMenuSelection=*/true, nullptr);
+					const int32 NumEntries = FMath::Max(0, LiveEnum->NumEnums() - 1);
+					for (int32 Index = 0; Index < NumEntries; ++Index)
+					{
+						if (LiveEnum->HasMetaData(TEXT("Hidden"), Index)
+							|| LiveEnum->HasMetaData(TEXT("Spacer"), Index)
+							|| LiveEnum->GetNameStringByIndex(Index).EndsWith(TEXT("_MAX")))
+						{
+							continue;
+						}
+
+						const int64 EntryValue = LiveEnum->GetValueByIndex(Index);
+						const FString FallbackName = LiveEnum->GetNameByIndex(Index).ToString();
+						MenuBuilder.AddMenuEntry(
+							LiveEnum->GetDisplayNameTextByIndex(Index),
+							LiveEnum->GetToolTipTextByIndex(Index),
+							FSlateIcon(),
+							FUIAction(FExecuteAction::CreateLambda([SetString, WeakEnumType, EntryValue, FallbackName]()
+							{
+								if (const UEnum* CurrentEnum = WeakEnumType.Get(); IsValid(CurrentEnum))
+								{
+									const FName EntryName = CurrentEnum->GetNameByValue(EntryValue);
+									SetString(EntryName.IsNone() ? FallbackName : EntryName.ToString());
+								}
+							})));
+					}
+
+					return MenuBuilder.MakeWidget();
 				})
-				.Font(IDetailLayoutBuilder::GetDetailFont());
+				.ButtonContent()
+				[
+					SNew(STextBlock)
+					.Font(IDetailLayoutBuilder::GetDetailFont())
+					.Text_Lambda([GetString, WeakEnumType, ResolveEnumIndex]() -> FText
+					{
+						const UEnum* LiveEnum = WeakEnumType.Get();
+						if (!IsValid(LiveEnum))
+						{
+							return LOCTEXT("InvalidEnum", "(Invalid Enum)");
+						}
+						const FString Val = GetString();
+						const int32 Index = ResolveEnumIndex(LiveEnum, Val);
+						if (Index != INDEX_NONE && Index < LiveEnum->NumEnums())
+						{
+							return LiveEnum->GetDisplayNameTextByIndex(Index);
+						}
+						return Val.IsEmpty() ? FText::GetEmpty() : FText::FromString(Val);
+					})
+					.ToolTipText_Lambda([GetString, WeakEnumType, ResolveEnumIndex]() -> FText
+					{
+						const UEnum* LiveEnum = WeakEnumType.Get();
+						if (!IsValid(LiveEnum))
+						{
+							return FText::GetEmpty();
+						}
+						const int32 Index = ResolveEnumIndex(LiveEnum, GetString());
+						return (Index != INDEX_NONE && Index < LiveEnum->NumEnums())
+							? LiveEnum->GetToolTipTextByIndex(Index)
+							: FText::GetEmpty();
+					})
+				];
 		}
 
 		case EComposableCameraPinType::Actor:

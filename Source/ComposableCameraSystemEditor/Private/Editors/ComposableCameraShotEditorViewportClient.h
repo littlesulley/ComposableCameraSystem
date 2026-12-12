@@ -135,7 +135,8 @@ public:
 	void SetActiveShot(FComposableCameraShot* InShot, UObject* InHost);
 	void SetAuthoringSession(TSharedPtr<FComposableCameraShotAuthoringSession> Session);
 	bool IsEditingGesture() const;
-	FShotEditorDiagnostic GetPreviewDiagnostic() const { return ActiveShot && ActiveHost.IsValid() ? PreviewDiagnostic : FShotEditorDiagnostic{}; }
+	FShotEditorDiagnostic GetPreviewDiagnostic() const { return HasValidActiveShot() ? PreviewDiagnostic : FShotEditorDiagnostic{}; }
+	bool HasValidActiveShot() const { return ActiveShot != nullptr && ActiveHost.IsValid(); }
 	virtual UWorld* GetWorld() const override;
 
 	/** Viewport mode (Drag / Free - see EShotEditorMode in

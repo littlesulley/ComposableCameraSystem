@@ -66,6 +66,7 @@ void UComposableCameraControlRotateNode::EnsureInputBinding(AActor* EffectiveRot
 void UComposableCameraControlRotateNode::OnTickNode_Implementation(
 	float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
+	DeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
 	AActor* EffectiveRotationInputActor = ComposableCameraSystem::ResolveActorInput(
 		RotationInputActorSource, RotationInputActor.Get(), GetOwningPlayerCameraManager(), this);
 	EnsureInputBinding(EffectiveRotationInputActor);
@@ -461,6 +462,7 @@ namespace
 
 		virtual void OnTick(float DeltaTime, const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose) override
 		{
+			DeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
 			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
 			AActor* EffectiveActor = ComposableCameraSystem::ResolveActorInput(
 				RotationInputActorSourceIn.Get(DB),

@@ -15,17 +15,38 @@ class FReferenceCollector;
 
 namespace UE::ComposableCameras::Private
 {
-	/** TBaseStructure also covers native engine structs without StaticStruct(). */
+	/** TBaseStructure covers native engine structs without StaticStruct();
+	 *  fallback to T::StaticStruct() covers custom C++ POD USTRUCTs. */
 	template<typename T, typename = void>
-	struct TParameterStructType
-	{
-		static UScriptStruct* Get() { return nullptr; }
-	};
+	struct THasBaseStructure : std::false_type {};
 
 	template<typename T>
-	struct TParameterStructType<T, std::void_t<decltype(TBaseStructure<T>::Get())>>
+	struct THasBaseStructure<T, std::void_t<decltype(TBaseStructure<T>::Get())>> : std::true_type {};
+
+	template<typename T, typename = void>
+	struct THasStaticStruct : std::false_type {};
+
+	template<typename T>
+	struct THasStaticStruct<T, std::void_t<decltype(T::StaticStruct())>> : std::true_type {};
+
+	template<typename T>
+	struct TParameterStructType
 	{
-		static UScriptStruct* Get() { return TBaseStructure<T>::Get(); }
+		static UScriptStruct* Get()
+		{
+			if constexpr (THasBaseStructure<T>::value)
+			{
+				return TBaseStructure<T>::Get();
+			}
+			else if constexpr (THasStaticStruct<T>::value)
+			{
+				return T::StaticStruct();
+			}
+			else
+			{
+				return nullptr;
+			}
+		}
 	};
 }
 
@@ -370,6 +391,10 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraParameterBlock
 
 	void AddReferencedObjects(FReferenceCollector& Collector);
 	void PostSerialize(const FArchive& Ar);
+#if WITH_EDITOR
+	/** Reset and remove any StructValues or byte-stored Struct Values matching or nesting ChangedStruct before in-place UserDefinedStruct edits mutate its layout. Returns true if anything matched/removed. */
+	bool ResetStructValuesForStructChange(const UScriptStruct* ChangedStruct);
+#endif
 
 	/**
 	 * Engine reflection hook. Called automatically by `AddPropertyReferencesWithStructARO`

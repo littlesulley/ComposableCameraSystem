@@ -3,6 +3,7 @@
 #include "Core/ComposableCameraContextStack.h"
 
 #include "ComposableCameraSystemModule.h"
+#include "Core/ComposableCameraAutoDirectorComponent.h"
 #include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraEvaluationTree.h"
 #include "Core/ComposableCameraInstance.h"
@@ -395,15 +396,19 @@ void UComposableCameraContextStack::RetireContext(FComposableCameraContextEntry 
 
 void UComposableCameraContextStack::PruneRetiredContexts()
 {
-	for (int32 Index = PendingDestroyEntries.Num() - 1; Index >= 0; --Index)
+	while (true)
 	{
-		if (!PendingDestroyEntries[Index].RetiredRoot.IsValid())
+		const int32 FoundIdx = PendingDestroyEntries.IndexOfByPredicate(
+			[](const FComposableCameraContextEntry& Entry) { return !Entry.RetiredRoot.IsValid(); });
+		if (FoundIdx == INDEX_NONE)
 		{
-			if (PendingDestroyEntries[Index].Director)
-			{
-				PendingDestroyEntries[Index].Director->DestroyAllPatches();
-			}
-			PendingDestroyEntries.RemoveAt(Index, 1, EAllowShrinking::No);
+			break;
+		}
+		FComposableCameraContextEntry Entry = MoveTemp(PendingDestroyEntries[FoundIdx]);
+		PendingDestroyEntries.RemoveAt(FoundIdx, 1, EAllowShrinking::No);
+		if (Entry.Director)
+		{
+			Entry.Director->DestroyAllPatches();
 		}
 	}
 }
@@ -555,6 +560,14 @@ void UComposableCameraContextStack::BuildDebugSnapshot(FComposableCameraContextS
 	OutSnapshot.Contexts.Reset();
 	OutSnapshot.LiveStackDepth     = Entries.Num();
 	OutSnapshot.PendingDestroyCount = PendingDestroyEntries.Num();
+	OutSnapshot.AutoDirectorSummary.Reset();
+	if (const AComposableCameraPlayerCameraManager* OwningPCM = Cast<AComposableCameraPlayerCameraManager>(GetOuter()))
+	{
+		if (const UComposableCameraAutoDirectorComponent* AutoDir = UComposableCameraAutoDirectorComponent::FindForCameraManager(OwningPCM))
+		{
+			OutSnapshot.AutoDirectorSummary = AutoDir->BuildDebugSummary();
+		}
+	}
 
 	OutSnapshot.Contexts.Reserve(Entries.Num() + PendingDestroyEntries.Num());
 

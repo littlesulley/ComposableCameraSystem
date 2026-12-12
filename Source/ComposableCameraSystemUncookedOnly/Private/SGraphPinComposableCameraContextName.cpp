@@ -19,26 +19,36 @@ void SGraphPinComposableCameraContextName::Construct(const FArguments& InArgs, U
 	SGraphPin::Construct(SGraphPin::FArguments(), InGraphPinObj);
 }
 
+SGraphPinComposableCameraContextName::~SGraphPinComposableCameraContextName()
+{
+	if (ContextCombo.IsValid())
+	{
+		ContextCombo->SetIsOpen(false);
+		ContextCombo.Reset();
+	}
+}
+
 TSharedRef<SWidget> SGraphPinComposableCameraContextName::GetDefaultValueWidget()
 {
 	RefreshContextOptions();
 
 	return SNew(SBox)
+		.Visibility(this, &SGraphPin::GetDefaultValueVisibility)
 		.MinDesiredWidth(120.f)
 		.MaxDesiredWidth(260.f)
 		[SAssignNew(ContextCombo, SSearchableComboBox)
 				.OptionsSource(&ContextOptions)
 				.OnGenerateWidget(this, &SGraphPinComposableCameraContextName::OnGenerateOptionWidget)
 				.OnSelectionChanged(this, &SGraphPinComposableCameraContextName::OnOptionSelected)
-				.OnComboBoxOpening_Lambda([this]() { RefreshContextOptions(); if (ContextCombo.IsValid()) { ContextCombo->RefreshOptions(); } })
+				.OnComboBoxOpening(this, &SGraphPinComposableCameraContextName::OnComboBoxOpening)
 				.ContentPadding(FMargin(2.f, 0.f))
 				.ToolTipText(LOCTEXT("ContextNameTooltip",
 					"Pick a context name from Project Settings > Composable Camera System. "
 					"Select 'None' to use the default context."))
-				.IsEnabled(this, &SGraphPin::GetDefaultValueIsEditable)
+				.IsEnabled(this, &SGraphPinComposableCameraContextName::IsPinDefaultValueEditable)
 				.Content()
 				[SNew(STextBlock)
-					.Text_Lambda([this]() { return GetCurrentContextNameText(); })]];
+					.Text(this, &SGraphPinComposableCameraContextName::GetCurrentContextNameText)]];
 }
 
 // Data Resolution 
@@ -60,6 +70,15 @@ void SGraphPinComposableCameraContextName::RefreshContextOptions()
 }
 
 // Combo Callbacks 
+
+void SGraphPinComposableCameraContextName::OnComboBoxOpening()
+{
+	RefreshContextOptions();
+	if (ContextCombo.IsValid())
+	{
+		ContextCombo->RefreshOptions();
+	}
+}
 
 TSharedRef<SWidget> SGraphPinComposableCameraContextName::OnGenerateOptionWidget(TSharedPtr<FString> InOption)
 {
@@ -87,6 +106,7 @@ void SGraphPinComposableCameraContextName::OnOptionSelected(TSharedPtr<FString> 
 	}
 
 	const FScopedTransaction Transaction(LOCTEXT("SetContextName", "Set Context Name"));
+	ThisPin->Modify();
 	if (const UEdGraphSchema* Schema = ThisPin->GetSchema())
 	{
 		Schema->TrySetDefaultValue(*ThisPin, NewValueString);
@@ -111,6 +131,12 @@ FText SGraphPinComposableCameraContextName::GetCurrentContextNameText() const
 		}
 	}
 	return FText::FromName(NAME_None);
+}
+
+bool SGraphPinComposableCameraContextName::IsPinDefaultValueEditable() const
+{
+	const UEdGraphPin* Pin = GetPinObj();
+	return Pin && !Pin->bWasTrashed && !Pin->bDefaultValueIsReadOnly;
 }
 
 #undef LOCTEXT_NAMESPACE

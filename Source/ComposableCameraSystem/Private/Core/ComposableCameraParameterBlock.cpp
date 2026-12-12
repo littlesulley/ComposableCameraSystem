@@ -8,6 +8,9 @@
 #include "UObject/SoftObjectPath.h"
 #include "UObject/UObjectGlobals.h"
 #include "UObject/UnrealType.h"
+#if WITH_EDITOR
+#include "Core/ComposableCameraRuntimeDataBlock.h"
+#endif
 
 namespace ComposableCameraParameterBlockPrivate
 {
@@ -167,16 +170,7 @@ void FComposableCameraParameterBlock::AddReferencedObjects(FReferenceCollector& 
 	// `FComposableCameraRuntimeDataBlock::AddReferencedObjects`.
 	for (auto& Pair : StructValues)
 	{
-		FInstancedStruct& Slot = Pair.Value;
-		if (Slot.IsValid())
-		{
-			if (const UScriptStruct* Struct = Slot.GetScriptStruct())
-			{
-				TObjectPtr<UScriptStruct> TypeRef = const_cast<UScriptStruct*>(Struct);
-				Collector.AddReferencedObject(TypeRef);
-				Collector.AddPropertyReferencesWithStructARO(Struct, Slot.GetMutableMemory());
-			}
-		}
+		Pair.Value.AddStructReferencedObjects(Collector);
 	}
 	// FScriptDelegate stores its bound target in a TWeakObjectPtr. GC does not
 	// keep that object alive on its own. Without this walk, a delegate whose
@@ -193,9 +187,64 @@ void FComposableCameraParameterBlock::AddReferencedObjects(FReferenceCollector& 
 		{
 			TObjectPtr<UObject> StrongRef = Bound;
 			Collector.AddReferencedObject(StrongRef);
+			// FArchiveReplaceObjectRef / BP reinstancing redirects the collected reference in place;
+			// rebind (or unbind on kill) so the delegate never keeps pointing at the trashed instance.
+			if (StrongRef.Get() != Bound)
+			{
+				if (UObject* Redirected = StrongRef.Get())
+				{
+					Pair.Value.BindUFunction(Redirected, Pair.Value.GetFunctionName());
+				}
+				else
+				{
+					Pair.Value.Unbind();
+				}
+			}
 		}
 	}
 }
+
+#if WITH_EDITOR
+bool FComposableCameraParameterBlock::ResetStructValuesForStructChange(const UScriptStruct* ChangedStruct)
+{
+	const bool bWildcard = (ChangedStruct == nullptr);
+	bool bAnyReset = false;
+
+	for (auto It = StructValues.CreateIterator(); It; ++It)
+	{
+		FInstancedStruct& Slot = It.Value();
+		if (Slot.IsValid() && (bWildcard || FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(Slot, ChangedStruct)))
+		{
+			Slot.Reset();
+			It.RemoveCurrent();
+			bAnyReset = true;
+		}
+	}
+
+	TSet<const UScriptStruct*> Visited;
+	for (auto It = Values.CreateIterator(); It; ++It)
+	{
+		const FComposableCameraParameterValue& Entry = It.Value();
+		if (Entry.PinType == EComposableCameraPinType::Struct)
+		{
+			bool bMatches = bWildcard;
+			if (!bMatches && Entry.StructType)
+			{
+				Visited.Reset();
+				bMatches = FComposableCameraRuntimeDataBlock::DoesStructReferenceStruct(
+					Entry.StructType.Get(), ChangedStruct, Visited);
+			}
+			if (bMatches)
+			{
+				It.RemoveCurrent();
+				bAnyReset = true;
+			}
+		}
+	}
+
+	return bAnyReset;
+}
+#endif
 
 bool FComposableCameraParameterBlock::ApplyStringValue(
 	FComposableCameraParameterBlock& OutBlock,

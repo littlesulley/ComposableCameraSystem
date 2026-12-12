@@ -174,6 +174,144 @@ bool FCCSReviewLegacyVariableTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCCSReviewPCMPreBeginplayCallbackIsolationTest,
+	"ComposableCameraSystem.Review.PCM.PreBeginplayCallbackIsolation",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FCCSReviewPCMPreBeginplayCallbackIsolationTest::RunTest(const FString&)
+{
+	const FName BaseContext(TEXT("ReviewCallbackBase"));
+	const FName OverlayContext(TEXT("ReviewCallbackOverlay"));
+	TGuardValue<TArray<FName>> Contexts(GetMutableDefault<UComposableCameraProjectSettings>()->ContextNames,
+		TArray<FName>{BaseContext, OverlayContext});
+	FReviewLifecycleWorld TestWorld;
+	auto* PC = TestWorld.World->SpawnActor<AComposableCameraReviewLifecycleController>();
+	auto* OverlayObserver = TestWorld.World->SpawnActor<AComposableCameraReviewLifecycleController>();
+	auto* PCM = TestWorld.World->SpawnActor<AComposableCameraPlayerCameraManager>();
+	UTEST_TRUE("Callback fixtures exist", PC && OverlayObserver && PCM);
+	int32 BaseCallbacks = 0;
+	int32 OverlayCallbacks = 0;
+	TWeakObjectPtr<UComposableCameraInstance> LastBaseCamera;
+	TWeakObjectPtr<UComposableCameraInstance> LastOverlayCamera;
+	ON_SCOPE_EXIT
+	{
+		PC->RetiredCallback = nullptr;
+		OverlayObserver->RetiredCallback = nullptr;
+		PC->PlayerCameraManager = nullptr;
+	};
+	PC->PlayerCameraManager = PCM;
+	PCM->InitializeFor(PC);
+	// Reuse the reflected one-camera callback fixture without adding a UFUNCTION.
+	PC->RetiredCallback = [&](UComposableCameraInstance* Camera)
+	{
+		++BaseCallbacks;
+		LastBaseCamera = Camera;
+	};
+	OverlayObserver->RetiredCallback = [&](UComposableCameraInstance* Camera)
+	{
+		++OverlayCallbacks;
+		LastOverlayCamera = Camera;
+	};
+	FOnCameraFinishConstructed BaseEvent;
+	BaseEvent.BindDynamic(PC, &AComposableCameraReviewLifecycleController::ObserveCameraRetired);
+	FOnCameraFinishConstructed OverlayEvent;
+	OverlayEvent.BindDynamic(OverlayObserver, &AComposableCameraReviewLifecycleController::ObserveCameraRetired);
+
+	UComposableCameraInstance* BaseCamera = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
+		static_cast<UComposableCameraTransitionDataAsset*>(nullptr), {}, BaseEvent, BaseContext);
+	UTEST_NOT_NULL("Base camera activated", BaseCamera);
+	UTEST_EQUAL("Base construction callback runs once", BaseCallbacks, 1);
+	UTEST_TRUE("Base callback receives activated instance", LastBaseCamera.Get() == BaseCamera);
+	for (int32 ExpectedCallbacks = 2; ExpectedCallbacks <= 3; ++ExpectedCallbacks)
+	{
+		BaseCamera = PCM->ReactivateCurrentCamera(nullptr);
+		UTEST_NOT_NULL("Base camera reactivated", BaseCamera);
+		UTEST_EQUAL("Construction callback survives consecutive reactivation", BaseCallbacks, ExpectedCallbacks);
+		UTEST_TRUE("Reactivation callback receives replacement instance", LastBaseCamera.Get() == BaseCamera);
+	}
+
+	UComposableCameraInstance* OverlayCamera = PCM->ActivateNewCamera(AComposableCameraCameraBase::StaticClass(),
+		static_cast<UComposableCameraTransitionDataAsset*>(nullptr), {}, OverlayEvent, OverlayContext);
+	UTEST_NOT_NULL("Overlay camera activated", OverlayCamera);
+	UTEST_EQUAL("Overlay construction callback runs once", OverlayCallbacks, 1);
+	UTEST_EQUAL("Overlay activation does not replay base callback", BaseCallbacks, 3);
+	OverlayCamera = PCM->ReactivateCurrentCamera(nullptr);
+	UTEST_NOT_NULL("Overlay camera reactivated", OverlayCamera);
+	UTEST_EQUAL("Overlay reactivation uses its own callback", OverlayCallbacks, 2);
+	UTEST_TRUE("Overlay callback receives replacement instance", LastOverlayCamera.Get() == OverlayCamera);
+
+	PCM->SetCameraPreBeginplayEvent(OverlayCamera, FOnCameraFinishConstructed{});
+	UTEST_FALSE("Empty delegate removes only overlay binding", PCM->PreBeginplayEventsByCamera.Contains(OverlayCamera));
+	UTEST_TRUE("Suspended base binding remains", PCM->PreBeginplayEventsByCamera.Contains(BaseCamera));
+	UTEST_NOT_NULL("Cleared overlay still reactivates", PCM->ReactivateCurrentCamera(nullptr));
+	UTEST_EQUAL("Cleared overlay callback is not replayed", OverlayCallbacks, 2);
+
+	PCM->PopCameraContext(OverlayContext);
+	UTEST_TRUE("Pop restores original suspended base instance", PCM->GetRunningCamera() == BaseCamera);
+	BaseCamera = PCM->ReactivateCurrentCamera(nullptr);
+	UTEST_NOT_NULL("Resumed base reactivates", BaseCamera);
+	UTEST_EQUAL("Resumed base replays its own callback", BaseCallbacks, 4);
+	UTEST_EQUAL("Resumed base never replays overlay callback", OverlayCallbacks, 2);
+	UTEST_TRUE("Resumed callback receives replacement base", LastBaseCamera.Get() == BaseCamera);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCCSReviewPCMPreBeginplayCallbackCacheTest,
+	"ComposableCameraSystem.Review.PCM.PreBeginplayCallbackCache",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FCCSReviewPCMPreBeginplayCallbackCacheTest::RunTest(const FString&)
+{
+	TGuardValue<TArray<FName>> Contexts(GetMutableDefault<UComposableCameraProjectSettings>()->ContextNames,
+		TArray<FName>{TEXT("ReviewCallbackCacheBase")});
+	FReviewLifecycleWorld TestWorld;
+	auto* PC = TestWorld.World->SpawnActor<AComposableCameraReviewLifecycleController>();
+	auto* OtherObserver = TestWorld.World->SpawnActor<AComposableCameraReviewLifecycleController>();
+	auto* PCM = TestWorld.World->SpawnActor<AComposableCameraPlayerCameraManager>();
+	UTEST_TRUE("Cache fixtures exist", PC && OtherObserver && PCM);
+	ON_SCOPE_EXIT
+	{
+		PC->RetiredCallback = nullptr;
+		OtherObserver->RetiredCallback = nullptr;
+		PC->PlayerCameraManager = nullptr;
+	};
+	PC->PlayerCameraManager = PCM;
+	PCM->InitializeFor(PC);
+	FOnCameraFinishConstructed Event;
+	Event.BindDynamic(PC, &AComposableCameraReviewLifecycleController::ObserveCameraRetired);
+	FOnCameraFinishConstructed ReplacementEvent;
+	ReplacementEvent.BindDynamic(OtherObserver, &AComposableCameraReviewLifecycleController::ObserveCameraRetired);
+	auto* LiveCamera = NewObject<UComposableCameraInstance>(PCM);
+	auto* OtherCamera = NewObject<UComposableCameraInstance>(PCM);
+	auto* StaleCameraA = NewObject<UComposableCameraInstance>(PCM);
+	auto* StaleCameraB = NewObject<UComposableCameraInstance>(PCM);
+	PCM->SetCameraPreBeginplayEvent(LiveCamera, Event);
+	PCM->SetCameraPreBeginplayEvent(OtherCamera, Event);
+	PCM->SetCameraPreBeginplayEvent(StaleCameraA, Event);
+	PCM->SetCameraPreBeginplayEvent(StaleCameraB, Event);
+	UTEST_EQUAL("Four distinct camera bindings stored", PCM->PreBeginplayEventsByCamera.Num(), 4);
+	PCM->SetCameraPreBeginplayEvent(LiveCamera, ReplacementEvent);
+	UTEST_EQUAL("Replacing a callback preserves entry count", PCM->PreBeginplayEventsByCamera.Num(), 4);
+	UTEST_TRUE("Replacement belongs only to target camera",
+		PCM->PreBeginplayEventsByCamera.FindChecked(LiveCamera).IsBoundToObject(OtherObserver));
+	UTEST_TRUE("Other camera retains original callback",
+		PCM->PreBeginplayEventsByCamera.FindChecked(OtherCamera).IsBoundToObject(PC));
+
+	const TWeakObjectPtr<UComposableCameraInstance> StaleKeyA(StaleCameraA);
+	const TWeakObjectPtr<UComposableCameraInstance> StaleKeyB(StaleCameraB);
+	StaleCameraA->MarkAsGarbage();
+	StaleCameraB->MarkAsGarbage();
+	UTEST_FALSE("First garbage camera key is invalid", StaleKeyA.IsValid());
+	UTEST_FALSE("Second garbage camera key is invalid", StaleKeyB.IsValid());
+	PCM->SetCameraPreBeginplayEvent(nullptr, Event);
+	UTEST_EQUAL("Null-target write prunes stale keys without adding a key", PCM->PreBeginplayEventsByCamera.Num(), 2);
+	UTEST_FALSE("First stale key removed", PCM->PreBeginplayEventsByCamera.Contains(StaleKeyA));
+	UTEST_FALSE("Second stale key removed", PCM->PreBeginplayEventsByCamera.Contains(StaleKeyB));
+	UTEST_TRUE("Live binding survives stale-key pruning", PCM->PreBeginplayEventsByCamera.Contains(LiveCamera));
+	UTEST_TRUE("Other live binding survives stale-key pruning", PCM->PreBeginplayEventsByCamera.Contains(OtherCamera));
+	PCM->SetCameraPreBeginplayEvent(StaleCameraA, Event);
+	UTEST_EQUAL("Garbage target cannot be reinserted", PCM->PreBeginplayEventsByCamera.Num(), 2);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCCSReviewMixingScratchTest,
 	"ComposableCameraSystem.Review.Mixing.ReusesEvaluationBuffers",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

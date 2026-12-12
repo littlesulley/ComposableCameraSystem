@@ -392,7 +392,7 @@ FVector2D FComposableCameraShotEditorViewportClient::PixelToNormalizedScreen(int
 void FComposableCameraShotEditorViewportClient::DrawHandles(FViewport& InViewport, FCanvas& Canvas)
 {
 	CachedHandles.Reset();
-	if (!ActiveShot)
+	if (!HasValidActiveShot())
 	{
 		return;
 	}

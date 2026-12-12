@@ -24,6 +24,27 @@ namespace ComposableCameraEvaluationTreePrivate
 		return ++OperationSerial;
 	}
 
+	// Evaluation and pruning must agree about a missing source. A snapshot can
+	// outlive its camera. An already captured frozen pose remains usable.
+	bool HasBlendSource(const FComposableCameraEvaluationTreeNode* Source)
+	{
+		if (Source && Source->IsReferenceLeaf())
+		{
+			const auto& Reference = Source->AsReferenceLeaf();
+			Source = Reference.SnapshotRoot.Get();
+			if (Source && Reference.bFrozen && Reference.LastEvaluatedFrameCounter != MAX_uint64)
+			{
+				return true;
+			}
+		}
+		if (Source && Source->IsLeaf())
+		{
+			const UComposableCameraInstance* Camera = Source->AsLeaf().RunningCamera.Get();
+			return IsValid(Camera) && !Camera->IsRetired();
+		}
+		return Source != nullptr;
+	}
+
 	TSharedPtr<FComposableCameraTransitionEvaluator> WrapDirectTransitionForTree(
 		UComposableCameraTransitionBase* InTransition,
 		UObject* ContextOwner)
@@ -150,7 +171,7 @@ void FComposableCameraEvaluationTreeReferenceLeafNodeWrapper::EvaluateInto(float
 		return;
 	}
 
-	if (bFrozen)
+	if (bFrozen && LastEvaluatedFrameCounter != MAX_uint64)
 	{
 		OutPose = CachedPose;
 		return;
@@ -163,12 +184,13 @@ void FComposableCameraEvaluationTreeReferenceLeafNodeWrapper::EvaluateInto(float
 		return;
 	}
 
+	const float EffectiveDeltaTime = bFrozen ? 0.f : DeltaTime;
 	const TSharedPtr<FComposableCameraEvaluationTreeNode> SnapshotToEvaluate = SnapshotRoot;
 	const TObjectPtr<UComposableCameraPatchManager> CapturedPatchManager = SourcePatchManager;
-	SnapshotToEvaluate->EvaluateInto(DeltaTime, OutPose);
+	SnapshotToEvaluate->EvaluateInto(EffectiveDeltaTime, OutPose);
 	if (IsValid(CapturedPatchManager))
 	{
-		OutPose = CapturedPatchManager->Apply(DeltaTime, OutPose, /*bDeduplicateWithinFrame=*/true);
+		OutPose = CapturedPatchManager->Apply(EffectiveDeltaTime, OutPose, /*bDeduplicateWithinFrame=*/true);
 	}
 	CachedPose = OutPose;
 	LastEvaluatedFrameCounter = CurrentFrame;
@@ -221,17 +243,10 @@ void FComposableCameraEvaluationTreeInnerNodeWrapper::EvaluateInto(float DeltaTi
 	FComposableCameraPose TargetPose;
 	TargetNode->EvaluateInto(EffectiveDeltaTime, TargetPose);
 
-	const bool bSourceLeafDead = SourceNode
-		&& SourceNode->IsLeaf()
-		&& (!IsValid(SourceNode->AsLeaf().RunningCamera) || SourceNode->AsLeaf().RunningCamera->IsRetired());
-	const bool bSourceRefLeafEmpty = SourceNode
-		&& SourceNode->IsReferenceLeaf()
-		&& !SourceNode->AsReferenceLeaf().bFrozen
-		&& !SourceNode->AsReferenceLeaf().SnapshotRoot.IsValid();
 	const bool bHasActiveTransition = EvaluatedTransitionEval
 		? !EvaluatedTransitionEval->IsFinished()
 		: (LegacyEvaluatedTransition && !LegacyEvaluatedTransition->IsFinished());
-	if (!SourceNode || bSourceLeafDead || bSourceRefLeafEmpty || !bHasActiveTransition)
+	if (!bHasActiveTransition || !ComposableCameraEvaluationTreePrivate::HasBlendSource(SourceNode.Get()))
 	{
 		CachedBlendedPose = TargetPose;
 		LastEvaluatedFrameCounter = CurrentFrame;
@@ -568,6 +583,7 @@ void UComposableCameraEvaluationTree::OnActivateNewCameraWithReferenceSource(
 		{
 			FComposableCameraPose UnusedPrevPose;
 			SourceDirector->ResolveTransitionSourcePoses(RefWrapper.CachedPose, UnusedPrevPose);
+			RefWrapper.LastEvaluatedFrameCounter = GFrameCounter;
 		}
 
 		TSharedPtr<FComposableCameraEvaluationTreeNode> RefLeaf = MakeShared<FComposableCameraEvaluationTreeNode>();
@@ -658,6 +674,7 @@ void UComposableCameraEvaluationTree::OnResumeCurrentTreeWithReferenceSource(
 	{
 		FComposableCameraPose UnusedPrevPose;
 		SourceDirector->ResolveTransitionSourcePoses(RefWrapper.CachedPose, UnusedPrevPose);
+		RefWrapper.LastEvaluatedFrameCounter = GFrameCounter;
 	}
 
 	TSharedPtr<FComposableCameraEvaluationTreeNode> RefLeaf = MakeShared<FComposableCameraEvaluationTreeNode>();
@@ -767,23 +784,7 @@ TSharedPtr<FComposableCameraEvaluationTreeNode> UComposableCameraEvaluationTree:
 			const bool bTransitionDone = Inner.TransitionEvaluator
 				? (!Inner.bFrozen && Inner.TransitionEvaluator->IsFinished())
 				: (!Inner.Transition || (!Inner.bFrozen && Inner.Transition->IsFinished()));
-			const bool bNeedsCollapse = !Inner.LeftNode || bTransitionDone;
-			bool bSourceDestroyed = false;
-			if (!bNeedsCollapse)
-			{
-				if (Inner.LeftNode->IsLeaf())
-				{
-					bSourceDestroyed = !IsValid(Inner.LeftNode->AsLeaf().RunningCamera.Get());
-				}
-				else if (Inner.LeftNode->IsReferenceLeaf())
-				{
-					// Source Director lifetime is irrelevant; the captured root owns its leaves.
-					bSourceDestroyed = !Inner.LeftNode->AsReferenceLeaf().bFrozen
-						&& !Inner.LeftNode->AsReferenceLeaf().SnapshotRoot.IsValid();
-				}
-			}
-
-			if (bNeedsCollapse || bSourceDestroyed)
+			if (bTransitionDone || !ComposableCameraEvaluationTreePrivate::HasBlendSource(Inner.LeftNode.Get()))
 			{
 				// Release only this source path when exclusively owned; shared DAG snapshots retain their edges.
 				if (bExclusivelyOwned)
@@ -1189,39 +1190,46 @@ void UComposableCameraEvaluationTree::AddTreeReferencedObjects(
 		Pose.AddStructReferencedObjects(Collector);
 	};
 
-	if (Node->IsLeaf())
+	// Lock only this node's own fields; copy child pointers under the lock and recurse
+	// after releasing it so shared DAG subtrees can never deadlock across GC workers.
+	TSharedPtr<FComposableCameraEvaluationTreeNode> ChildA;
+	TSharedPtr<FComposableCameraEvaluationTreeNode> ChildB;
 	{
-		FComposableCameraEvaluationTreeLeafNodeWrapper& Leaf = Node->AsLeaf();
-		Collector.AddReferencedObject(Leaf.RunningCamera);
-		// Leaf wrapper has no cached pose of its own. The live camera owns
-		// `CameraPose` as a UPROPERTY, so its UObject contents are GC-walked
-		// through the camera UObject's normal reflection.
-	}
-	else if (Node->IsReferenceLeaf())
-	{
-		FComposableCameraEvaluationTreeReferenceLeafNodeWrapper& RefLeaf = Node->AsReferenceLeaf();
-		// RefLeaf owns cameras / transitions indirectly through its
-		// captured SnapshotRoot subtree. We must recurse so everything
-		// reachable from the snapshot stays GC-pinned, even if the
-		// originating director has already been popped off the stack.
-		// DebugSourceDirector is a weak ref and isn't collected here.
-		Collector.AddReferencedObject(RefLeaf.SourcePatchManager);
-		AddTreeReferencedObjects(RefLeaf.SnapshotRoot, Collector, VisitedNodes);
-		WalkPose(RefLeaf.CachedPose);
-	}
-	else if (Node->IsInner())
-	{
-		FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Node->AsInner();
-		if (Inner.TransitionEvaluator)
+		UE::TUniqueLock<UE::FMutex> Lock(Node->GCReferenceMutex.Mutex);
+		if (Node->IsLeaf())
 		{
-			Inner.TransitionEvaluator->AddReferencedObjects(Collector);
+			FComposableCameraEvaluationTreeLeafNodeWrapper& Leaf = Node->AsLeaf();
+			Collector.AddReferencedObject(Leaf.RunningCamera);
+			// Leaf wrapper has no cached pose of its own. The live camera owns
+			// `CameraPose` as a UPROPERTY, so its UObject contents are GC-walked
+			// through the camera UObject's normal reflection.
 		}
-		if (Inner.Transition)
+		else if (Node->IsReferenceLeaf())
 		{
-			Collector.AddReferencedObject(Inner.Transition);
+			FComposableCameraEvaluationTreeReferenceLeafNodeWrapper& RefLeaf = Node->AsReferenceLeaf();
+			// RefLeaf owns cameras / transitions indirectly through its captured
+			// SnapshotRoot subtree; recurse so everything reachable stays GC-pinned
+			// even if the originating director has already been popped.
+			Collector.AddReferencedObject(RefLeaf.SourcePatchManager);
+			WalkPose(RefLeaf.CachedPose);
+			ChildA = RefLeaf.SnapshotRoot;
 		}
-		AddTreeReferencedObjects(Inner.LeftNode, Collector, VisitedNodes);
-		AddTreeReferencedObjects(Inner.RightNode, Collector, VisitedNodes);
-		WalkPose(Inner.CachedBlendedPose);
+		else if (Node->IsInner())
+		{
+			FComposableCameraEvaluationTreeInnerNodeWrapper& Inner = Node->AsInner();
+			if (Inner.TransitionEvaluator)
+			{
+				Inner.TransitionEvaluator->AddReferencedObjects(Collector);
+			}
+			if (Inner.Transition)
+			{
+				Collector.AddReferencedObject(Inner.Transition);
+			}
+			WalkPose(Inner.CachedBlendedPose);
+			ChildA = Inner.LeftNode;
+			ChildB = Inner.RightNode;
+		}
 	}
+	AddTreeReferencedObjects(ChildA, Collector, VisitedNodes);
+	AddTreeReferencedObjects(ChildB, Collector, VisitedNodes);
 }

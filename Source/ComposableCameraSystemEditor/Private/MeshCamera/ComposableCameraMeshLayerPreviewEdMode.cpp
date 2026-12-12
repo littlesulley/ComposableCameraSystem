@@ -5,6 +5,7 @@
 #include "EngineUtils.h"
 #include "CoreGlobals.h"
 #include "Editor.h"
+#include "Engine/Level.h"
 #include "Engine/World.h"
 #include "HAL/PlatformTime.h"
 #include "LevelEditorViewport.h"
@@ -86,6 +87,12 @@ void FComposableCameraMeshLayerPreviewEdMode::AdvancePreview()
 	for (TActorIterator<AComposableCameraMeshSurfaceStorageActor> Iterator(World); Iterator; ++Iterator)
 	{
 		AComposableCameraMeshSurfaceStorageActor* StorageActor = *Iterator;
+		const ULevel* StorageLevel = IsValid(StorageActor) ? StorageActor->GetLevel() : nullptr;
+		if (!StorageLevel || !StorageLevel->bIsVisible || StorageLevel->bIsBeingRemoved
+			|| StorageLevel->bIsDisassociatingLevel || StorageActor->IsActorBeingDestroyed())
+		{
+			continue;
+		}
 		const TWeakObjectPtr<AComposableCameraMeshSurfaceStorageActor> StorageKey(StorageActor);
 		FPreviewCache* Cache = Previews.Find(StorageKey);
 		if (Cache && Cache->PreviewActor.IsStale())

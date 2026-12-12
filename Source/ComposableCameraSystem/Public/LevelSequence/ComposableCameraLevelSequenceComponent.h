@@ -44,6 +44,17 @@ struct FComposableCameraSequencerPatchOverlay
 	UPROPERTY()
 	FComposableCameraParameterBlock LatestParameters;
 
+	/** Latest ExposedVariables block sampled for this section. Kept separate from LatestParameters:
+	 *  parameters and variables are distinct slot namespaces and may share a name. */
+	UPROPERTY()
+	FComposableCameraParameterBlock LatestVariables;
+
+	/** Snapshot of last-applied persistent (!bResetEveryFrame) exposed variables
+	 *  so unchanged Sequencer channel values do not clobber runtime graph mutations.
+	 *  Walked via UComposableCameraLevelSequenceComponent::AddReferencedObjects. */
+	UPROPERTY()
+	FComposableCameraParameterBlock LastAppliedVariablesSnapshot;
+
 	/** Envelope alpha at the current frame, computed by the caller via
 	 *  PatchEnvelope::ComputeStatelessAlpha. 0 = no contribution, 1 = full. */
 	float Alpha = 0.f;
@@ -51,6 +62,9 @@ struct FComposableCameraSequencerPatchOverlay
 	/** PatchAsset and compiled EvaluationRevision used to build Evaluator. Rebuilt on mismatch. */
 	TWeakObjectPtr<class UComposableCameraPatchTypeAsset> BuiltPatchAsset;
 	uint32 BuiltRevision = 0;
+
+	/** True once initial persistent exposed variables have been snapshotted for Evaluator. */
+	bool bHasAppliedInitialVariables = false;
 };
 
 /**
@@ -104,6 +118,10 @@ class COMPOSABLECAMERASYSTEM_API UComposableCameraLevelSequenceComponent : publi
 {
 	GENERATED_BODY()
 	friend class FCCSReviewLegacyVariableTest;
+	friend class FComposableCameraBatch7LevelSequenceSubGraphUDSPreChangeTest;
+	friend class FComposableCameraBatch7InstanceInputsNoResetEveryFramePinTest;
+	friend class FComposableCameraBatch10WeakObjectPtrKeyFuncsTest;
+	friend class FComposableCameraBatch10SequencerPatchPersistentVariableTest;
 
 public:
 	UComposableCameraLevelSequenceComponent();
@@ -124,6 +142,7 @@ public:
 	UPROPERTY()
 	TObjectPtr<UMovieSceneComposableCameraInstanceTrack> CameraInstanceOwner;
 	void EvaluateCameraInstance(const UComposableCameraInstanceData& Values, float DeltaTime, bool bReset);
+	void FlushPendingSequencerPatchOverlays();
 	void ReleaseCameraInstance();
 	bool HasCameraInstanceResult() const { return bHasCameraInstanceResult; }
 	void InvalidateCameraInstanceResult() { bHasCameraInstanceResult = false; }
@@ -156,6 +175,8 @@ public:
 
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+	/** Tear down or scrub any internal/overlay evaluators and cached structs referencing ChangedStruct before in-place layout recompile. */
+	void HandleUserDefinedStructPreChange(const UScriptStruct* ChangedStruct);
 #endif
 
 	// --- Sequencer-facing API --------------------------------------------
@@ -216,11 +237,21 @@ public:
 		UMovieSceneComposableCameraPatchSection* Section,
 		const FComposableCameraParameterBlock& Parameters,
 		float EnvelopeAlpha);
+	/** Same as above with separate ExposedParameters / ExposedVariables blocks. */
+	void SetSequencerPatchOverlay(
+		UMovieSceneComposableCameraPatchSection* Section,
+		const FComposableCameraParameterBlock& Parameters,
+		const FComposableCameraParameterBlock& Variables,
+		float EnvelopeAlpha);
 
 	/** Remove an overlay registration when the section leaves its range or
 	 *  when the TrackInstance shuts down. Destroys the cached evaluator actor.
 	 *  Idempotent. Safe to call on a section that wasn't registered. */
 	void RemoveSequencerPatchOverlay(UMovieSceneComposableCameraPatchSection* Section);
+	void RemoveSequencerPatchOverlay(const TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>& SectionKey);
+
+	/** Prune any overlay entries whose section weak key has become stale/invalid. */
+	void RemoveStaleSequencerPatchOverlays();
 
 	/** Capture this LS Component's currently-registered Sequencer patch overlays
 	 *  as Debug Panel snapshot rows. Called by the panel's `BuildPatchesLines`
@@ -232,8 +263,12 @@ public:
 	 *  populated so the renderer can prefix "[Seq]" / suffix "on Actor". */
 	void BuildSequencerPatchSnapshot(TArray<struct FComposableCameraPatchSnapshot>& OutPatches) const;
 
+	using FRegisteredComponentSet = TSet<
+		TWeakObjectPtr<UComposableCameraLevelSequenceComponent>,
+		TWeakObjectPtrSetKeyFuncs<TWeakObjectPtr<UComposableCameraLevelSequenceComponent>>>;
+
 	/** Active registered LS components (game-thread only), avoiding GetObjectsOfClass scans in debug inspectors. */
-	static const TSet<TWeakObjectPtr<UComposableCameraLevelSequenceComponent>>& GetRegisteredComponents();
+	static const FRegisteredComponentSet& GetRegisteredComponents();
 
 	// --- Sequencer Shot Override (driven by Shot TrackInstance) -----------
 	//
@@ -260,9 +295,25 @@ private:
 	UPROPERTY(Transient)
 	FComposableCameraParameterBlock ReusableEvaluationBlock;
 
+	/** Reused ExposedVariables block for EvaluateOnce (separate namespace from ReusableEvaluationBlock). */
+	UPROPERTY(Transient)
+	FComposableCameraParameterBlock ReusableVariableEvaluationBlock;
+
+	/** TypeAsset EvaluationRevision latched when the free-standing InternalEvaluator was built. */
+	uint32 FreeStandingTypeRevision = 0;
+
+	/** Reused across ApplySequencerPatchOverlays ticks so persistent-variable filtering avoids per-frame TMap heap churn. */
+	UPROPERTY(Transient)
+	FComposableCameraParameterBlock ReusableOverlayEvaluationBlock;
+
 	/** Snapshot of last-applied Variables bag values so un-animated persistent ExposedVariables keep graph mutations across ticks. */
 	UPROPERTY(Transient)
 	FComposableCameraParameterBlock LastAppliedVariablesSnapshot;
+
+	/** Transient snapshot of last-applied Variables bag for bCameraInstanceDriven mode so
+	 *  persistent (!bResetEveryFrame) exposed variables preserve runtime SetVariable mutations. */
+	UPROPERTY(Transient)
+	FInstancedPropertyBag LastAppliedInstanceVariables;
 
 	/** Cached first CompositionFramingNodeEvaluator in InternalEvaluator's Arena (invalidated with InternalEvaluator). */
 	FComposableCameraCompositionFramingNodeEvaluator* CachedFramingEvaluator = nullptr;
@@ -273,6 +324,7 @@ private:
 	bool bHasCameraInstanceInitialTransform = false;
 	uint32 CameraInstanceTypeRevision = 0;
 	bool bHasCameraInstanceResult = false;
+	bool bSequencerPatchOverlayDirty = false;
 
 	/** Local evaluation switch; see SetEvaluationEnabled. */
 	bool bEvaluationEnabled = false;
@@ -283,7 +335,7 @@ private:
 	/** Spawn InternalCamera if it doesn't exist yet, then call
 	 *  ConstructCameraFromTypeAsset with the current bag values. Safe to call
 	 *  repeatedly; reuses an existing camera when the TypeAsset hasn't changed. */
-	void EnsureInternalCamera();
+	void EnsureInternalCamera(const UComposableCameraInstanceData* InstanceValues = nullptr);
 
 	/** Destroy InternalCamera and spawn a fresh one. Called from
 	 *  PostEditChangeProperty when TypeAsset changes. */
@@ -304,6 +356,12 @@ private:
 	/** Release the internal evaluator and all Sequencer patch/shot overlays. */
 	void DestroyInternalCamera();
 	void ReleaseInternalEvaluatorOnly();
+
+	/** Apply ExposedParameters, bResetEveryFrame ExposedVariables, and changed/initial persistent
+	 *  ExposedVariables from Overlay.LatestParameters onto Overlay.Evaluator's runtime data block. */
+	void ApplyOverlayParameterInputs(
+		const class UComposableCameraPatchTypeAsset& Asset,
+		FComposableCameraSequencerPatchOverlay& Overlay);
 
 	/** Apply every active patch overlay (sorted by the section's resolved LayerIndex)
 	 *  onto `InOutPose`. Returns true when at least one overlay with Alpha > 0 applied. */
@@ -331,7 +389,14 @@ private:
 	 *  the inner Evaluator actor would be GC-blind. The section pointer
 	 *  itself stays alive via Sequencer's own TrackInstance / SectionInterface
 	 *  ownership while it's a live edit target. */
-	TMap<TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>, FComposableCameraSequencerPatchOverlay> SequencerPatchOverlays;
+	using FSequencerPatchOverlayMap = TMap<
+		TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>,
+		FComposableCameraSequencerPatchOverlay,
+		FDefaultSetAllocator,
+		TWeakObjectPtrMapKeyFuncs<
+			TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>,
+			FComposableCameraSequencerPatchOverlay>>;
+	FSequencerPatchOverlayMap SequencerPatchOverlays;
 
 	/** Runtime player cache used for Sequencer-aware DeltaTime scaling. Weak
 	 *  because players can disappear during Sequencer rebuild / PIE teardown. */

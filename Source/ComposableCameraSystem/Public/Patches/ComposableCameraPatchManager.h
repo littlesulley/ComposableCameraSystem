@@ -53,6 +53,20 @@ public:
 		const FComposableCameraParameterBlock& ParameterBlock);
 
 	/**
+	 * Frame-polled continuous Patch activation (inspired by GameplayCameras' RequestCameraShakeThisFrame).
+	 *
+	 * Call once per frame while a continuous shake/overlay (sprinting, beam weapon, sliding, machinery)
+	 * should remain active. The first call creates a frame-polled instance that ramps in via EnterDuration;
+	 * subsequent frame calls keep it alive and refresh Scale / PlaySpace / ParameterBlock; the first Apply
+	 * pass after callers stop invoking RequestPatchThisFrame automatically transitions it to Exiting via
+	 * ExitDuration — requiring zero manual UComposableCameraPatchHandle storage or cleanup.
+	 */
+	void RequestPatchThisFrame(
+		UComposableCameraPatchTypeAsset* PatchAsset,
+		const FComposableCameraPatchActivateParams& Params,
+		const FComposableCameraParameterBlock& ParameterBlock);
+
+	/**
 	 * Manually retire a Patch.
 	 *
 	 * Live patches flip to Exiting and are removed by Apply after the exit
@@ -125,6 +139,12 @@ public:
 
 	int32 GetActivePatchCount() const { return ActivePatches.Num(); }
 
+	/** Monotonic counter incremented each time Apply steps active patches. */
+	uint64 GetApplyCounter() const { return ApplyCounter; }
+
+	/** True after DestroyAll() tears down active patches until a new patch is added. */
+	bool WasDestroyedByTeardown() const { return bDestroyedByTeardown; }
+
 	/** Capture the current ActivePatches array as a value-type snapshot consumed by
 	 *  the debug HUD / dump commands. Walks ActivePatches in iteration order
 	 *  (sorted by LayerIndex asc, PushSequence asc. Same order Apply uses). */
@@ -141,7 +161,9 @@ private:
 
 	bool bApplyingPatches = false;
 	bool bDestroyingAllPatches = false;
+	bool bDestroyedByTeardown = false;
 	uint64 LastEnvelopeStepFrame = MAX_uint64;
+	uint64 ApplyCounter = 0;
 
 	/** Monotonic counter. Assigned to each new instance's PushSequence on insert. */
 	UPROPERTY(Transient)

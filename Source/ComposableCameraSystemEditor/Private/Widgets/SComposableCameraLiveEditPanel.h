@@ -22,8 +22,13 @@ public:
 	void TryAutoBindCamera();
 	virtual ~SComposableCameraLiveEditPanel() override;
 	virtual void Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime) override;
+	virtual FReply OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent) override;
 	virtual void AddReferencedObjects(FReferenceCollector& Collector) override;
 	virtual FString GetReferencerName() const override { return TEXT("SComposableCameraLiveEditPanel"); }
+#if WITH_DEV_AUTOMATION_TESTS
+	FComposableCameraLiveEditSession& GetSessionForTesting() { return Session; }
+	void RefreshDescriptionsForTesting() { RefreshDescriptions(); }
+#endif
 
 private:
 #if WITH_DEV_AUTOMATION_TESTS
@@ -31,6 +36,7 @@ private:
 #endif
 	TSharedRef<SWidget> BuildCameraMenu();
 	void RebuildNodePanels();
+	void OnSessionInvalidated();
 	void OnNodeSelectionChanged(const FGraphPanelSelectionSet& Selection);
 	void ShowNodeParameters(int32 PanelIndex);
 	void OnObjectPropertyChanged(UObject* Object, FPropertyChangedEvent& Event);
@@ -63,4 +69,5 @@ private:
 	FText RuntimeParameterLabel;
 	FText Status;
 	double NextRefreshTime = 0;
+	uint64 ObservedSessionRevision = 0;
 };

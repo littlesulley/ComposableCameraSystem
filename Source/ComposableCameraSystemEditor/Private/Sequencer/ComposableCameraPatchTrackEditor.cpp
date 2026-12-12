@@ -179,15 +179,19 @@ TSharedPtr<SWidget> FComposableCameraPatchTrackEditor::BuildOutlinerEditWidget(c
 	const int32 RowIndex = Params.TrackInsertRowIndex;
 	auto OnClickedCallback = [WeakTrack, WeakSequencer, RowIndex]() -> FReply
 	{
+		TSharedPtr<ISequencer> Seq = WeakSequencer.Pin();
+		UMovieSceneComposableCameraPatchTrack* PatchTrack = Cast<UMovieSceneComposableCameraPatchTrack>(WeakTrack.Get());
+		UMovieScene* Scene = PatchTrack ? PatchTrack->GetTypedOuter<UMovieScene>() : nullptr;
+		if (!Seq.IsValid() || Seq->IsReadOnly() || !PatchTrack || !Scene || Scene->IsReadOnly())
+		{
+			return FReply::Handled();
+		}
 		// Use our own playhead-positioning helper instead of the engine's
 		// FSequencerUtilities::CreateNewSection - see CreatePatchSectionAtPlayhead
 		// header comment for the InfiniteKeyAreas / no-reposition issues that
 		// motivated the local replacement.
-		if (UMovieSceneComposableCameraPatchTrack* PatchTrack = Cast<UMovieSceneComposableCameraPatchTrack>(WeakTrack.Get()))
-		{
-			FScopedTransaction Transaction(LOCTEXT("AddPatchSection", "Add Composable Camera Patch Section"));
-			CreatePatchSectionAtPlayhead(PatchTrack, WeakSequencer.Pin(), RowIndex);
-		}
+		FScopedTransaction Transaction(LOCTEXT("AddPatchSection", "Add Composable Camera Patch Section"));
+		CreatePatchSectionAtPlayhead(PatchTrack, Seq, RowIndex);
 		return FReply::Handled();
 	};
 	return UE::Sequencer::MakeAddButton(LOCTEXT("AddSection", "Section"),
@@ -374,16 +378,20 @@ namespace
 		{
 			return;
 		}
-		for (const FMovieSceneChannelEntry& Entry: SectionObject->GetChannelProxy().GetAllEntries())
+		FMovieSceneChannelProxy& ChannelProxy = SectionObject->GetChannelProxy();
+		for (const FMovieSceneChannelEntry& Entry : ChannelProxy.GetAllEntries())
 		{
-			for (FMovieSceneChannel* Channel: Entry.GetChannels())
+			const FName ChannelTypeName = Entry.GetChannelTypeName();
+			const TArrayView<FMovieSceneChannel* const> Channels = Entry.GetChannels();
+			for (int32 ChannelIndex = 0; ChannelIndex < Channels.Num(); ++ChannelIndex)
 			{
+				FMovieSceneChannel* Channel = Channels[ChannelIndex];
 				if (!Channel)
 				{
 					continue;
 				}
 				FComposableCameraPatchSectionInterface::FInitialChannelData ChannelData;
-				ChannelData.Channel = Channel;
+				ChannelData.ChannelHandle = ChannelProxy.MakeHandle(ChannelTypeName, ChannelIndex);
 				Channel->GetKeys(TRange<FFrameNumber>::All(), &ChannelData.Times, &ChannelData.Handles);
 				if (ChannelData.Handles.Num() > 0)
 				{
@@ -404,7 +412,8 @@ namespace
 		TArray<FFrameNumber> NewTimes;
 		for (const FComposableCameraPatchSectionInterface::FInitialChannelData& ChannelData: InitialKeyData)
 		{
-			if (!ChannelData.Channel)
+			FMovieSceneChannel* Channel = ChannelData.ChannelHandle.Get();
+			if (!Channel)
 			{
 				continue;
 			}
@@ -415,7 +424,7 @@ namespace
 				const int32 ScaledOffset = FMath::FloorToInt(Offset * DilationFactor);
 				NewTimes.Add(Origin + FFrameNumber(ScaledOffset));
 			}
-			ChannelData.Channel->SetKeyTimes(ChannelData.Handles, NewTimes);
+			Channel->SetKeyTimes(ChannelData.Handles, NewTimes);
 		}
 	}
 }
@@ -510,9 +519,17 @@ void FComposableCameraPatchSectionInterface::ResizeSection(ESequencerSectionResi
 void FComposableCameraPatchSectionInterface::BeginDilateSection()
 {
 	// Snapshot for engine Ctrl+drag too - engine's FDilateSection rewrites
-	// channel times itself but we still want to update our own range.
+	// channel times itself, and refreshing InitialKeyData ensures switching
+	// from Ctrl+drag to plain resize never references stale handles or times.
 	UMovieSceneSection* SectionObject = GetSectionObject();
-	InitialResizeRange = SectionObject ? SectionObject->GetRange() : TRange<FFrameNumber>::Empty();
+	if (!SectionObject)
+	{
+		InitialResizeRange = TRange<FFrameNumber>::Empty();
+		InitialKeyData.Reset();
+		return;
+	}
+	InitialResizeRange = SectionObject->GetRange();
+	SnapshotKeyData(SectionObject, InitialKeyData);
 }
 
 void FComposableCameraPatchSectionInterface::DilateSection(const TRange<FFrameNumber>& NewRange, float DilationFactor)
@@ -721,7 +738,10 @@ void FComposableCameraPatchSectionInterface::PromoteParameterToChannel(FParamete
 {
 	TSharedPtr<ISequencer> SequencerPtr = WeakSequencer.Pin();
 	UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(WeakSection.Get());
-	if (!SequencerPtr.IsValid() || !PatchSection)
+	UMovieScene* Scene = PatchSection ? PatchSection->GetTypedOuter<UMovieScene>() : nullptr;
+	if (!SequencerPtr.IsValid() || SequencerPtr->IsReadOnly()
+		|| !PatchSection || PatchSection->IsLocked() || PatchSection->IsReadOnly()
+		|| !Scene || Scene->IsReadOnly())
 	{
 		return;
 	}
@@ -773,7 +793,13 @@ void FComposableCameraPatchSectionInterface::PromoteParameterToChannel(FParamete
 
 bool FComposableCameraPatchSectionInterface::CanPromoteParameter(FParameterMenuEntry Entry) const
 {
-	return WeakSequencer.IsValid() && WeakSection.IsValid() && !Entry.bAlreadyKeyed;
+	TSharedPtr<ISequencer> SequencerPtr = WeakSequencer.Pin();
+	UMovieSceneComposableCameraPatchSection* PatchSection = Cast<UMovieSceneComposableCameraPatchSection>(WeakSection.Get());
+	UMovieScene* Scene = PatchSection ? PatchSection->GetTypedOuter<UMovieScene>() : nullptr;
+	return SequencerPtr.IsValid() && !SequencerPtr->IsReadOnly()
+		&& PatchSection && !PatchSection->IsLocked() && !PatchSection->IsReadOnly()
+		&& Scene && !Scene->IsReadOnly()
+		&& !Entry.bAlreadyKeyed;
 }
 
 #undef LOCTEXT_NAMESPACE

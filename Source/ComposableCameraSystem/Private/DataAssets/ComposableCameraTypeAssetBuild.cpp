@@ -440,7 +440,7 @@ EComposableCameraBuildStatus UComposableCameraTypeAsset::CollectBuildMessages(
 							Status = EComposableCameraBuildStatus::SuccessWithWarnings;
 						}
 					}
-					else if (!Pin.bRequired && !bHasDefaultValue && !bHasPropertyDefault)
+					else if (!Pin.bRequired && !bHasDefaultValue && !bHasPropertyDefault && Pin.PinType != EComposableCameraPinType::Actor && Pin.PinType != EComposableCameraPinType::Object && Pin.PinType != EComposableCameraPinType::Delegate)
 					{
 						FComposableCameraBuildMessage Msg;
 						Msg.Severity = 1;
@@ -572,7 +572,7 @@ EComposableCameraBuildStatus UComposableCameraTypeAsset::CollectBuildMessages(
 							Status = EComposableCameraBuildStatus::SuccessWithWarnings;
 						}
 					}
-					else if (!Pin.bRequired && !bHasDefaultValue && !bHasPropertyDefault)
+					else if (!Pin.bRequired && !bHasDefaultValue && !bHasPropertyDefault && Pin.PinType != EComposableCameraPinType::Actor && Pin.PinType != EComposableCameraPinType::Object && Pin.PinType != EComposableCameraPinType::Delegate)
 					{
 						FComposableCameraBuildMessage Msg;
 						Msg.Severity = 1;

@@ -103,6 +103,17 @@ public:
 	UPROPERTY()
 	float CurrentAlpha = 0.f;
 
+	/** Effective intensity multiplier (>= 0). Values in [0..1] attenuate blend weight; values > 1 boost Evaluator->ExternalAmplitudeScale. */
+	UPROPERTY()
+	float Scale = 1.f;
+
+	/** True when managed by RequestPatchThisFrame: automatically transitions to Exiting on the first Apply pass without a fresh poll. */
+	UPROPERTY()
+	bool bFramePolled = false;
+
+	/** Set to true on each RequestPatchThisFrame call and consumed during non-duplicate Apply passes. */
+	bool bPolledSinceLastApply = false;
+
 	/** The CurrentAlpha at the moment Phase flipped to Exiting. The exit ramp
 	 *  scales the eased curve by this value so a Patch retired mid-Entering
 	 *  fades out from wherever it had reached, instead of popping to 1 first.

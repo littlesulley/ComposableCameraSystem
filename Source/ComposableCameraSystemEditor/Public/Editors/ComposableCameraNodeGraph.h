@@ -62,8 +62,10 @@ public:
 	 *  EditorGraph from OwningTypeAsset via TemplateGuid (preserving Comments, Reroutes,
 	 *  and exact layout without calling RemoveNode or dirtying the package). Returns
 	 *  false when the persisted graph is empty or missing templates so the caller can
-	 *  fall back to RebuildFromTypeAsset. */
-	bool HydrateFromTypeAsset();
+	 *  fall back to RebuildFromTypeAsset. When bRunBuildAndMutate is false (PostLoad),
+	 *  only transient template pointers are bound: no GUID repair, reroute propagation,
+	 *  Build(), or build-message mutation runs before OwningTypeAsset::PostLoad completes. */
+	bool HydrateFromTypeAsset(bool bRunBuildAndMutate = true);
 
 	/** Rebuild live UEdGraph nodes and wires from OwningTypeAsset's durable serialized arrays. */
 	void RebuildFromTypeAsset();

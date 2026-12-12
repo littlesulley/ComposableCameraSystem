@@ -48,8 +48,10 @@ enum class EComposableCameraModifierValueKind : uint8
  * Compact per-property snapshot replacing whole-node DuplicateObject clones.
  *
  * Continuous and POD values (up to FTransform 96B) live inline in PodBytes with
- * zero heap and zero UObject allocations; UObject and non-POD USTRUCT values use
- * reflected ObjectValue / StructValue fields so GC tracks them automatically.
+ * zero heap and zero UObject allocations; UObject, non-POD USTRUCT, and generic
+ * properties (containers, FString, FText, interfaces, soft refs via a transient
+ * Shell UObject) use reflected ObjectValue / StructValue fields so GC and
+ * FBlueprintCompileReinstancer track and destroy them safely.
  */
 USTRUCT()
 struct FComposableCameraModifierPropertyValue
@@ -64,9 +66,6 @@ struct FComposableCameraModifierPropertyValue
 	UPROPERTY(Transient)
 	TObjectPtr<UObject> ObjectValue;
 
-	/** Fallback for rare non-POD non-struct properties (e.g. FString / FText / TSoftObjectPtr). */
-	TSharedPtr<void> DynamicPropertyStorage;
-
 	bool bValid = false;
 
 	void Reset()
@@ -74,7 +73,6 @@ struct FComposableCameraModifierPropertyValue
 		PodBytes.Reset();
 		StructValue.Reset();
 		ObjectValue = nullptr;
-		DynamicPropertyStorage.Reset();
 		bValid = false;
 	}
 };
@@ -163,6 +161,9 @@ struct FComposableCameraModifierNodeState
 
 	FComposableCameraEvaluator* OwningEvaluator = nullptr;
 
+	/** Cached class-chain layout hash for detecting BP/UDS recompiles before dereferencing cached FProperty* or FieldOffset. */
+	uint64 CachedClassLayoutHash = 0;
+
 	UPROPERTY(Transient)
 	TArray<FComposableCameraModifierPropertyState> Properties;
 };
@@ -211,11 +212,27 @@ public:
 	void BuildDebugSnapshot(
 		TArray<FComposableCameraModifierPropertyDebugSnapshot>& Out) const;
 
+#if WITH_EDITOR
+	/** Clear cached snapshots and override slots referencing ChangedStruct (or stale layouts) before in-place UserDefinedStruct edits mutate memory layout. */
+	void HandleUserDefinedStructPreChange(const UScriptStruct* ChangedStruct);
+	/** Returns true when any active property binding references TargetStruct or has a stale class layout hash. */
+	bool HasPropertyReferencingStruct(const UScriptStruct* TargetStruct) const;
+#endif
+
 private:
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FComposableCameraBatch7ModifierRuntimeStateRevalidationTest;
+	friend class FComposableCameraBatch9ModifierGenericPropertyShellTest;
+#endif
 	UPROPERTY(Transient)
 	TArray<FComposableCameraModifierNodeState> NodeStates;
 
 	bool bSuppressNotifications = false;
+
+	/** Validate cached FProperty* / FieldOffset / snapshots against RefNode->GetClass() layout hash without resizing NodeState.Properties. */
+	void RevalidateNodePropertyBindings(
+		FComposableCameraModifierNodeState& NodeState,
+		const UComposableCameraCameraNodeBase* RefNode);
 
 	void ReconcileModifiersInternal(
 		FComposableCameraEvaluator& Evaluator,

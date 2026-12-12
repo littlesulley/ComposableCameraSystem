@@ -163,6 +163,128 @@ void UComposableCameraTransitionTableDataAsset::PreloadPresets()
 	}
 }
 
+int32 UComposableCameraTransitionTableDataAsset::ScoreEntryForPair(
+	const FComposableCameraTransitionTableEntry& Entry,
+	const UComposableCameraTypeAsset* Source,
+	const UComposableCameraTypeAsset* Target,
+	bool* OutMatchedReverse)
+{
+	if (OutMatchedReverse)
+	{
+		*OutMatchedReverse = false;
+	}
+
+	int32 EntryScore = 0;
+	{
+		const int32 FwdSrc = ScoreEndpointMatch(Entry.bMatchAnySource, Entry.SourceTypeAsset, Entry.SourceTagQuery, Source);
+		const int32 FwdDst = ScoreEndpointMatch(Entry.bMatchAnyTarget, Entry.TargetTypeAsset, Entry.TargetTagQuery, Target);
+		if (FwdSrc > 0 && FwdDst > 0)
+		{
+			EntryScore = FwdSrc + FwdDst;
+		}
+	}
+	if (Entry.bBidirectional)
+	{
+		const int32 RevSrc = ScoreEndpointMatch(Entry.bMatchAnyTarget, Entry.TargetTypeAsset, Entry.TargetTagQuery, Source);
+		const int32 RevDst = ScoreEndpointMatch(Entry.bMatchAnySource, Entry.SourceTypeAsset, Entry.SourceTagQuery, Target);
+		if (RevSrc > 0 && RevDst > 0)
+		{
+			const int32 RevScore = RevSrc + RevDst;
+			if (RevScore > EntryScore)
+			{
+				EntryScore = RevScore;
+				if (OutMatchedReverse)
+				{
+					*OutMatchedReverse = true;
+				}
+			}
+		}
+	}
+	return EntryScore;
+}
+
+FComposableCameraTransitionPairEvaluation UComposableCameraTransitionTableDataAsset::EvaluatePairDetailed(
+	const UComposableCameraTypeAsset* Source,
+	const UComposableCameraTypeAsset* Target) const
+{
+	FComposableCameraTransitionPairEvaluation Result;
+	if (!Source && !Target)
+	{
+		return Result;
+	}
+
+	struct FMatchedCandidate
+	{
+		int32 EntryIndex = INDEX_NONE;
+		int32 Score = 0;
+		bool bReverse = false;
+		UComposableCameraTransitionBase* Transition = nullptr;
+	};
+	TArray<FMatchedCandidate, TInlineAllocator<8>> ValidCandidates;
+
+	for (int32 EntryIdx = 0; EntryIdx < Entries.Num(); ++EntryIdx)
+	{
+		const FComposableCameraTransitionTableEntry& Entry = Entries[EntryIdx];
+		bool bReverse = false;
+		const int32 EntryScore = ScoreEntryForPair(Entry, Source, Target, &bReverse);
+		if (EntryScore <= 0)
+		{
+			continue;
+		}
+
+		if (!Entry.Transition && Entry.TransitionPreset.IsNull())
+		{
+			Result.SkippedEmptyTransitionEntryIndices.Add(EntryIdx);
+			continue;
+		}
+
+		UComposableCameraTransitionBase* Resolved = Entry.ResolveEntryTransition();
+		if (!Resolved)
+		{
+			Result.SkippedEmptyTransitionEntryIndices.Add(EntryIdx);
+			continue;
+		}
+
+		ValidCandidates.Add({ EntryIdx, EntryScore, bReverse, Resolved });
+		if (EntryScore > Result.WinningScore)
+		{
+			Result.WinningScore = EntryScore;
+			Result.WinningEntryIndex = EntryIdx;
+			Result.bMatchedViaReverseDirection = bReverse;
+			Result.ResolvedTransition = Resolved;
+			Result.ResolutionSource = EComposableCameraTransitionResolutionSource::ExplicitTableEntry;
+		}
+	}
+
+	if (Result.WinningEntryIndex != INDEX_NONE)
+	{
+		for (const FMatchedCandidate& Cand : ValidCandidates)
+		{
+			if (Cand.EntryIndex != Result.WinningEntryIndex && Cand.Score == Result.WinningScore)
+			{
+				Result.ShadowedEqualScoreEntryIndices.Add(Cand.EntryIndex);
+			}
+		}
+		return Result;
+	}
+
+	if (Source && Source->ExitTransition)
+	{
+		Result.ResolvedTransition = Source->ExitTransition.Get();
+		Result.ResolutionSource = EComposableCameraTransitionResolutionSource::SourceExitFallback;
+		return Result;
+	}
+	if (Target && Target->EnterTransition)
+	{
+		Result.ResolvedTransition = Target->EnterTransition.Get();
+		Result.ResolutionSource = EComposableCameraTransitionResolutionSource::TargetEnterFallback;
+		return Result;
+	}
+
+	Result.ResolutionSource = EComposableCameraTransitionResolutionSource::HardCut;
+	return Result;
+}
+
 UComposableCameraTransitionBase* UComposableCameraTransitionTableDataAsset::FindTransition(
 	const UComposableCameraTypeAsset* Source,
 	const UComposableCameraTypeAsset* Target) const
@@ -182,25 +304,7 @@ UComposableCameraTransitionBase* UComposableCameraTransitionTableDataAsset::Find
 			continue;
 		}
 
-		int32 EntryScore = 0;
-		{
-			const int32 FwdSrc = ScoreEndpointMatch(Entry.bMatchAnySource, Entry.SourceTypeAsset, Entry.SourceTagQuery, Source);
-			const int32 FwdDst = ScoreEndpointMatch(Entry.bMatchAnyTarget, Entry.TargetTypeAsset, Entry.TargetTagQuery, Target);
-			if (FwdSrc > 0 && FwdDst > 0)
-			{
-				EntryScore = FwdSrc + FwdDst;
-			}
-		}
-		if (Entry.bBidirectional)
-		{
-			const int32 RevSrc = ScoreEndpointMatch(Entry.bMatchAnyTarget, Entry.TargetTypeAsset, Entry.TargetTagQuery, Source);
-			const int32 RevDst = ScoreEndpointMatch(Entry.bMatchAnySource, Entry.SourceTypeAsset, Entry.SourceTagQuery, Target);
-			if (RevSrc > 0 && RevDst > 0)
-			{
-				EntryScore = FMath::Max(EntryScore, RevSrc + RevDst);
-			}
-		}
-
+		const int32 EntryScore = ScoreEntryForPair(Entry, Source, Target);
 		if (EntryScore <= BestScore)
 		{
 			continue;

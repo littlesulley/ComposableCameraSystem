@@ -7,6 +7,7 @@
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
 #include "DetailWidgetRow.h"
+#include "Editor.h"
 #include "IDetailChildrenBuilder.h"
 #include "IDetailPropertyRow.h"
 #include "PropertyHandle.h"
@@ -52,6 +53,15 @@ namespace
 	};
 }
 
+FComposableCameraModifierDetails::~FComposableCameraModifierDetails()
+{
+	if (PostUndoRedoHandle.IsValid())
+	{
+		FEditorDelegates::PostUndoRedo.Remove(PostUndoRedoHandle);
+		PostUndoRedoHandle.Reset();
+	}
+}
+
 TSharedRef<IDetailCustomization> FComposableCameraModifierDetails::MakeInstance()
 {
 	return MakeShared<FComposableCameraModifierDetails>();
@@ -76,11 +86,34 @@ void FComposableCameraModifierDetails::Unregister(FPropertyEditorModule& Propert
 void FComposableCameraModifierDetails::CustomizeDetails(IDetailLayoutBuilder& DetailBuilder)
 {
 	WeakPropertyUtilities = DetailBuilder.GetPropertyUtilities().ToWeakPtr();
+	if (!PostUndoRedoHandle.IsValid())
+	{
+		PostUndoRedoHandle = FEditorDelegates::PostUndoRedo.AddSP(
+			this, &FComposableCameraModifierDetails::HandlePostUndoRedo);
+	}
 	TArray<TWeakObjectPtr<UObject>> CustomizedObjects;
 	DetailBuilder.GetObjectsBeingCustomized(CustomizedObjects);
 	ModifierAsset = CustomizedObjects.Num() == 1
 		? Cast<UComposableCameraNodeModifierDataAsset>(CustomizedObjects[0].Get())
 		: nullptr;
+
+	SnapshotElements.Reset();
+	if (const UComposableCameraNodeModifierDataAsset* Asset = ModifierAsset.Get())
+	{
+		SnapshotApplyMode = Asset->ApplyMode;
+		SnapshotElements.Reserve(Asset->Modifiers.Num());
+		for (const TObjectPtr<UComposableCameraModifierBase>& Entry : Asset->Modifiers)
+		{
+			FModifierElementSnapshot& Snap = SnapshotElements.AddDefaulted_GetRef();
+			Snap.WeakModifier = Entry.Get();
+			if (const UComposableCameraModifierBase* Mod = Entry.Get())
+			{
+				Snap.bUseCustomModifierClass = Mod->bUseCustomModifierClass;
+				Snap.WeakNodeTemplate = Mod->NodeTemplate.Get();
+				Snap.WeakCustomModifier = Mod->CustomModifier.Get();
+			}
+		}
+	}
 
 	const TSharedPtr<IPropertyHandle> ModifiersHandle = DetailBuilder.GetProperty(
 		GET_MEMBER_NAME_CHECKED(UComposableCameraNodeModifierDataAsset, Modifiers));
@@ -720,6 +753,49 @@ void FComposableCameraModifierDetails::RefreshDetails(
 	if (const TSharedPtr<IPropertyUtilities> PropertyUtilities = WeakPropertyUtilities.Pin())
 	{
 		PropertyUtilities->ForceRefresh();
+	}
+}
+
+void FComposableCameraModifierDetails::HandlePostUndoRedo()
+{
+	const UComposableCameraNodeModifierDataAsset* Asset = ModifierAsset.Get();
+	if (!Asset)
+	{
+		return;
+	}
+
+	bool bChanged = (Asset->ApplyMode != SnapshotApplyMode)
+		|| (Asset->Modifiers.Num() != SnapshotElements.Num());
+	if (!bChanged)
+	{
+		for (int32 i = 0; i < SnapshotElements.Num(); ++i)
+		{
+			const FModifierElementSnapshot& Snap = SnapshotElements[i];
+			const UComposableCameraModifierBase* LiveMod = Asset->Modifiers[i].Get();
+			if (Snap.WeakModifier.IsStale() || Snap.WeakModifier.Get() != LiveMod)
+			{
+				bChanged = true;
+				break;
+			}
+			if (LiveMod)
+			{
+				if (LiveMod->bUseCustomModifierClass != Snap.bUseCustomModifierClass
+					|| Snap.WeakNodeTemplate.IsStale() || Snap.WeakNodeTemplate.Get() != LiveMod->NodeTemplate.Get()
+					|| Snap.WeakCustomModifier.IsStale() || Snap.WeakCustomModifier.Get() != LiveMod->CustomModifier.Get())
+				{
+					bChanged = true;
+					break;
+				}
+			}
+		}
+	}
+
+	if (bChanged)
+	{
+		if (const TSharedPtr<IPropertyUtilities> PinnedUtils = WeakPropertyUtilities.Pin())
+		{
+			PinnedUtils->RequestForceRefresh();
+		}
 	}
 }
 

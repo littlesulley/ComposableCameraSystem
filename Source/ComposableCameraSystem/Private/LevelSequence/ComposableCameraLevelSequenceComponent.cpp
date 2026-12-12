@@ -32,9 +32,115 @@
 #include "ObjectTrace.h"
 #endif
 
+#if WITH_EDITOR
+#include "Nodes/ComposableCameraMixingCameraNode.h"
+#include "Nodes/ComposableCameraSubGraphNode.h"
+#include "UObject/UnrealType.h"
+#endif
+
 namespace
 {
-	TSet<TWeakObjectPtr<UComposableCameraLevelSequenceComponent>> GRegisteredLSComponents;
+	UComposableCameraLevelSequenceComponent::FRegisteredComponentSet GRegisteredLSComponents;
+
+	bool AreOverlayParameterBlockEntriesEqual(
+		const FComposableCameraParameterBlock& A,
+		const FComposableCameraParameterBlock& B,
+		FName Name)
+	{
+		const FComposableCameraParameterValue* ValA = A.Values.Find(Name);
+		const FComposableCameraParameterValue* ValB = B.Values.Find(Name);
+		if ((ValA != nullptr) != (ValB != nullptr))
+		{
+			return false;
+		}
+		if (ValA && ValB)
+		{
+			if (ValA->PinType != ValB->PinType
+				|| ValA->StructType != ValB->StructType
+				|| ValA->bHasObjectReference != ValB->bHasObjectReference)
+			{
+				return false;
+			}
+			if (ValA->bHasObjectReference)
+			{
+				return ValA->ObjectReference == ValB->ObjectReference;
+			}
+			return ValA->Data.Num() == ValB->Data.Num()
+				&& (ValA->Data.Num() == 0
+					|| FMemory::Memcmp(ValA->Data.GetData(), ValB->Data.GetData(), ValA->Data.Num()) == 0);
+		}
+
+		const FInstancedStruct* StructA = A.StructValues.Find(Name);
+		const FInstancedStruct* StructB = B.StructValues.Find(Name);
+		if ((StructA != nullptr) != (StructB != nullptr))
+		{
+			return false;
+		}
+		if (StructA && StructB)
+		{
+			if (!StructA->IsValid() || !StructB->IsValid())
+			{
+				return StructA->IsValid() == StructB->IsValid();
+			}
+			if (StructA->GetScriptStruct() != StructB->GetScriptStruct())
+			{
+				return false;
+			}
+			return StructA->GetScriptStruct()->CompareScriptStruct(
+				StructA->GetMemory(), StructB->GetMemory(), PPF_None);
+		}
+		return A.HasValue(Name) == B.HasValue(Name);
+	}
+
+	void CopyParameterBlockEntry(
+		const FComposableCameraParameterBlock& Src,
+		FName Name,
+		FComposableCameraParameterBlock& Dst)
+	{
+		if (const FComposableCameraParameterValue* Val = Src.Values.Find(Name))
+		{
+			FComposableCameraParameterValue Copy = *Val;
+			Dst.StoreValue(Name, MoveTemp(Copy));
+			return;
+		}
+		if (const FInstancedStruct* StructVal = Src.StructValues.Find(Name))
+		{
+			if (StructVal->IsValid())
+			{
+				Dst.SetStruct(Name, StructVal->GetScriptStruct(), StructVal->GetMemory());
+			}
+			else
+			{
+				Dst.RemoveValue(Name);
+			}
+			return;
+		}
+		if (const FScriptDelegate* DelVal = Src.DelegateValues.Find(Name))
+		{
+			Dst.SetDelegate(Name, *DelVal);
+			return;
+		}
+		Dst.RemoveValue(Name);
+	}
+
+	void SnapshotPersistentExposedVariables(
+		const UComposableCameraTypeAsset& Asset,
+		const FComposableCameraParameterBlock& SourceParameters,
+		FComposableCameraParameterBlock& OutSnapshot)
+	{
+		OutSnapshot.Reset();
+		for (const FComposableCameraInternalVariable& Var : Asset.ExposedVariables)
+		{
+			if (Var.VariableName.IsNone() || Var.bResetEveryFrame)
+			{
+				continue;
+			}
+			if (SourceParameters.HasValue(Var.VariableName))
+			{
+				CopyParameterBlockEntry(SourceParameters, Var.VariableName, OutSnapshot);
+			}
+		}
+	}
 
 	bool IsRuntimeSequencePlayerOwningActor(
 		IMovieScenePlayer& Player,
@@ -66,6 +172,220 @@ namespace
 		return TracePose;
 	}
 #endif
+
+#if WITH_EDITOR
+	bool DoesStructReferenceTargetStruct(const UStruct* Candidate, const UScriptStruct* Target, TSet<const UScriptStruct*>& Visited)
+	{
+		if (!Target)
+		{
+			return true;
+		}
+		if (!Candidate)
+		{
+			return false;
+		}
+		return FComposableCameraRuntimeDataBlock::DoesUStructReferenceStruct(Candidate, Target, Visited);
+	}
+
+	bool DoesParameterBlockReferenceStruct(const FComposableCameraParameterBlock& Block, const UScriptStruct* Target)
+	{
+		TSet<const UScriptStruct*> Visited;
+		for (const TPair<FName, FInstancedStruct>& Pair : Block.StructValues)
+		{
+			if (!Target || FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(Pair.Value, Target))
+			{
+				return true;
+			}
+		}
+		for (const TPair<FName, FComposableCameraParameterValue>& Pair : Block.Values)
+		{
+			if (Pair.Value.PinType == EComposableCameraPinType::Struct)
+			{
+				Visited.Reset();
+				if (!Target || DoesStructReferenceTargetStruct(Pair.Value.StructType, Target, Visited))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	bool ScrubParameterBlockForStruct(FComposableCameraParameterBlock& Block, const UScriptStruct* Target)
+	{
+		bool bRemovedAny = false;
+		TSet<const UScriptStruct*> Visited;
+		for (auto It = Block.StructValues.CreateIterator(); It; ++It)
+		{
+			if (!Target || FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(It.Value(), Target))
+			{
+				It.RemoveCurrent();
+				bRemovedAny = true;
+			}
+		}
+		for (auto It = Block.Values.CreateIterator(); It; ++It)
+		{
+			if (It.Value().PinType == EComposableCameraPinType::Struct)
+			{
+				Visited.Reset();
+				if (!Target || DoesStructReferenceTargetStruct(It.Value().StructType, Target, Visited))
+				{
+					It.RemoveCurrent();
+					bRemovedAny = true;
+				}
+			}
+		}
+		return bRemovedAny;
+	}
+
+	bool DoesDataBlockReferenceStruct(const FComposableCameraRuntimeDataBlock& DataBlock, const UScriptStruct* Target)
+	{
+		TSet<const UScriptStruct*> Visited;
+		for (const FInstancedStruct& Slot : DataBlock.StructSlots)
+		{
+			if (Slot.IsValid())
+			{
+				if (!Target || FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(Slot, Target))
+				{
+					return true;
+				}
+			}
+		}
+		for (const FInstancedStruct& Slot : DataBlock.ResetSeedStructSlots)
+		{
+			if (Slot.IsValid())
+			{
+				if (!Target || FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(Slot, Target))
+				{
+					return true;
+				}
+			}
+		}
+		for (const TPair<int32, FComposableCameraRuntimeDataBlock::FSlotShape>& Pair : DataBlock.SlotShapes)
+		{
+			if (Pair.Value.PinType == EComposableCameraPinType::Struct && Pair.Value.StructType)
+			{
+				Visited.Reset();
+				if (!Target || DoesStructReferenceTargetStruct(Pair.Value.StructType, Target, Visited))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	bool DoesTypeAssetReferenceStruct(
+		const UComposableCameraTypeAsset* Asset,
+		const UScriptStruct* Target,
+		TSet<const UComposableCameraTypeAsset*>& VisitedAssets)
+	{
+		if (!Asset || VisitedAssets.Contains(Asset))
+		{
+			return false;
+		}
+		if (!Target)
+		{
+			return true;
+		}
+		VisitedAssets.Add(Asset);
+
+		TSet<const UScriptStruct*> Visited;
+		for (const FComposableCameraExposedParameter& Param : Asset->ExposedParameters)
+		{
+			if (Param.StructType)
+			{
+				Visited.Reset();
+				if (DoesStructReferenceTargetStruct(Param.StructType, Target, Visited))
+				{
+					return true;
+				}
+			}
+		}
+		for (const FComposableCameraInternalVariable& Var : Asset->ExposedVariables)
+		{
+			if (Var.StructType)
+			{
+				Visited.Reset();
+				if (DoesStructReferenceTargetStruct(Var.StructType, Target, Visited))
+				{
+					return true;
+				}
+			}
+		}
+		for (const FComposableCameraInternalVariable& Var : Asset->InternalVariables)
+		{
+			if (Var.StructType)
+			{
+				Visited.Reset();
+				if (DoesStructReferenceTargetStruct(Var.StructType, Target, Visited))
+				{
+					return true;
+				}
+			}
+		}
+		for (const UComposableCameraCameraNodeBase* NodeTemplate : Asset->NodeTemplates)
+		{
+			if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(NodeTemplate))
+			{
+				if (DoesTypeAssetReferenceStruct(SubGraphNode->SubGraphAsset.Get(), Target, VisitedAssets))
+				{
+					return true;
+				}
+			}
+			else if (const UComposableCameraMixingCameraNode* MixNode = Cast<UComposableCameraMixingCameraNode>(NodeTemplate))
+			{
+				for (const FComposableCameraMixingCameraNodeCameraDefinition& Def : MixNode->Cameras)
+				{
+					if (DoesTypeAssetReferenceStruct(Def.CameraTypeAsset.Get(), Target, VisitedAssets))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	bool DoesEvaluatorReferenceStruct(const FComposableCameraEvaluator& Eval, const UScriptStruct* Target)
+	{
+		if (!Target)
+		{
+			return true;
+		}
+		if (DoesParameterBlockReferenceStruct(Eval.SourceParameterBlock, Target))
+		{
+			return true;
+		}
+		if (Eval.OwnedRuntimeDataBlock && DoesDataBlockReferenceStruct(*Eval.OwnedRuntimeDataBlock, Target))
+		{
+			return true;
+		}
+		if (Eval.CompiledLayout.IsValid())
+		{
+			if (DoesDataBlockReferenceStruct(Eval.CompiledLayout->BaseLayoutDataBlock, Target))
+			{
+				return true;
+			}
+			for (const FInstancedStruct& Slot : Eval.CompiledLayout->SeedStructSlotsWithVariables)
+			{
+				if (Slot.IsValid() && FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(Slot, Target))
+				{
+					return true;
+				}
+			}
+		}
+		if (Eval.SourceTypeAsset)
+		{
+			TSet<const UComposableCameraTypeAsset*> VisitedAssets;
+			if (DoesTypeAssetReferenceStruct(Eval.SourceTypeAsset.Get(), Target, VisitedAssets))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+#endif
 }
 
 UComposableCameraLevelSequenceComponent::UComposableCameraLevelSequenceComponent()
@@ -85,7 +405,7 @@ UComposableCameraLevelSequenceComponent::UComposableCameraLevelSequenceComponent
 	//     OnRegister falls back to FindComponentByClass on the owning Actor.
 }
 
-const TSet<TWeakObjectPtr<UComposableCameraLevelSequenceComponent>>& UComposableCameraLevelSequenceComponent::GetRegisteredComponents()
+const UComposableCameraLevelSequenceComponent::FRegisteredComponentSet& UComposableCameraLevelSequenceComponent::GetRegisteredComponents()
 {
 	return GRegisteredLSComponents;
 }
@@ -269,27 +589,61 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 		CameraInstanceInitialTransform = GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity;
 		bHasCameraInstanceInitialTransform = true;
 	}
+	bool bApplyPersistentVariables = bReset;
+	bool bNeedsBeginPlay = false;
+	bool bAlreadyAppliedInputs = false;
 	if (!InternalEvaluator.IsValid() || TypeAssetReference.TypeAsset != Values.Camera.TypeAsset
 		|| CameraInstanceTypeRevision != Values.Camera.TypeAsset->GetEvaluationRevision())
 	{
 		// TypeAsset swap or graph EvaluationRevision bump: rebuild node instances cleanly
 		// while preserving active Sequencer Patch overlays.
+		// Never copy Values.Camera bags (which contain transient runtime AActor* refs)
+		// into the serialized UPROPERTY TypeAssetReference; only sync TypeAsset identity.
 		ReleaseInternalEvaluatorOnly();
-		TypeAssetReference = Values.Camera;
+		TypeAssetReference.TypeAsset = Values.Camera.TypeAsset;
+		TypeAssetReference.Parameters.Reset();
+		TypeAssetReference.Variables.Reset();
 		CameraInstanceTypeRevision = Values.Camera.TypeAsset->GetEvaluationRevision();
-		EnsureInternalCamera();
+		EnsureInternalCamera(&Values);
 		bReset = true;
+		bApplyPersistentVariables = true;
+		bNeedsBeginPlay = true;
+		bAlreadyAppliedInputs = true;
 	}
 	else if (bReset && !Values.bComposition)
 	{
 		// Discontinuous seek / bound-component edit on the same compiled TypeAsset:
 		// cold-reset node properties, interpolators, and SeedStorage in-place with
 		// ZERO World->SpawnActor and ZERO DuplicateObject allocations.
-		TypeAssetReference = Values.Camera;
-		InternalEvaluator->ResetState(CameraInstanceInitialTransform);
+		InternalEvaluator->ResetState(
+			CameraInstanceInitialTransform,
+			nullptr,
+			[this, &Values](FComposableCameraEvaluator& Eval)
+			{
+				if (Eval.OwnedRuntimeDataBlock)
+				{
+					Values.ApplyInputs(
+						*Eval.OwnedRuntimeDataBlock,
+						/*bApplyPersistentVariables=*/true,
+						&LastAppliedInstanceVariables);
+				}
+			});
+		bApplyPersistentVariables = true;
+		bNeedsBeginPlay = true;
+		bAlreadyAppliedInputs = true;
 	}
 	if (!InternalEvaluator.IsValid()) return;
-	if (InternalEvaluator->OwnedRuntimeDataBlock) Values.ApplyInputs(*InternalEvaluator->OwnedRuntimeDataBlock);
+	if (!bAlreadyAppliedInputs && InternalEvaluator->OwnedRuntimeDataBlock)
+	{
+		Values.ApplyInputs(
+			*InternalEvaluator->OwnedRuntimeDataBlock,
+			bApplyPersistentVariables,
+			&LastAppliedInstanceVariables);
+	}
+	if (bNeedsBeginPlay)
+	{
+		InternalEvaluator->BeginPlayEvaluator();
+	}
 	if (Values.bComposition)
 	{
 		const float EffectiveAspect = UE::ComposableCameras::GetEffectiveAspectRatioForCineCamera(OutputCineCameraComponent);
@@ -331,6 +685,7 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 #endif
 	InternalEvaluator->InvalidateTickCache();
 	FComposableCameraPose Pose = InternalEvaluator->TickEvaluator(DeltaTime);
+	bSequencerPatchOverlayDirty = false;
 	const bool bOverlayApplied = !SequencerPatchOverlays.IsEmpty() && ApplySequencerPatchOverlays(Pose, DeltaTime);
 	const EComposableCameraTraceProjectionStatus ProjectionStatus = ProjectPoseToCineCamera(Pose, bOverlayApplied);
 	bHasCameraInstanceResult = (ProjectionStatus == EComposableCameraTraceProjectionStatus::ProjectedToCineCamera);
@@ -339,9 +694,26 @@ void UComposableCameraLevelSequenceComponent::EvaluateCameraInstance(
 #endif
 }
 
+void UComposableCameraLevelSequenceComponent::FlushPendingSequencerPatchOverlays()
+{
+	if (!bCameraInstanceDriven || !bSequencerPatchOverlayDirty || !bHasCameraInstanceResult || !InternalEvaluator.IsValid())
+	{
+		return;
+	}
+	bSequencerPatchOverlayDirty = false;
+	FComposableCameraPose PatchedPose = InternalEvaluator->CameraPose;
+	const bool bOverlayApplied = !SequencerPatchOverlays.IsEmpty() && ApplySequencerPatchOverlays(PatchedPose, 0.f);
+	ProjectPoseToCineCamera(PatchedPose, bOverlayApplied);
+}
+
 void UComposableCameraLevelSequenceComponent::ReleaseCameraInstance()
 {
-	if (bCameraInstanceDriven) DestroyInternalCamera();
+	if (bCameraInstanceDriven)
+	{
+		DestroyInternalCamera();
+	}
+	LastAppliedInstanceVariables.Reset();
+	bSequencerPatchOverlayDirty = false;
 	bHasCameraInstanceResult = false;
 }
 
@@ -350,6 +722,17 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 	if (!TypeAssetReference.TypeAsset)
 	{
 		return;
+	}
+
+	// Detect TypeAsset swap / graph EvaluationRevision bump (e.g. Build in the Camera Graph
+	// editor while this actor ticks in the editor viewport) so we never keep evaluating a stale
+	// compiled layout with the new asset's parameter schema.
+	if (InternalEvaluator.IsValid()
+		&& (InternalEvaluator->SourceTypeAsset.Get() != TypeAssetReference.TypeAsset.Get()
+			|| FreeStandingTypeRevision != TypeAssetReference.TypeAsset->GetEvaluationRevision()))
+	{
+		ReleaseInternalEvaluatorOnly();
+		TypeAssetReference.RebuildBagsFromTypeAsset();
 	}
 
 	EnsureInternalCamera();
@@ -366,13 +749,20 @@ void UComposableCameraLevelSequenceComponent::EvaluateOnce(float DeltaTime)
 	if (InternalEvaluator->OwnedRuntimeDataBlock)
 	{
 		ReusableEvaluationBlock.Reset();
+		ReusableVariableEvaluationBlock.Reset();
 		if (TypeAssetReference.TypeAsset)
 		{
-			ReusableEvaluationBlock.Reserve(TypeAssetReference.TypeAsset->ExposedParameters.Num()
-				+ TypeAssetReference.TypeAsset->ExposedVariables.Num());
+			ReusableEvaluationBlock.Reserve(TypeAssetReference.TypeAsset->ExposedParameters.Num());
+			ReusableVariableEvaluationBlock.Reserve(TypeAssetReference.TypeAsset->ExposedVariables.Num());
 		}
-		TypeAssetReference.BuildParameterBlock(ReusableEvaluationBlock, &LastAppliedVariablesSnapshot);
-		TypeAssetReference.TypeAsset->ApplyParameterInputs(*InternalEvaluator->OwnedRuntimeDataBlock, ReusableEvaluationBlock);
+		// Parameters and variables are separate slot namespaces: apply each only to its own
+		// namespace so a same-named persistent variable is never overwritten by a parameter.
+		TypeAssetReference.BuildParameterAndVariableBlocks(
+			ReusableEvaluationBlock, ReusableVariableEvaluationBlock, &LastAppliedVariablesSnapshot);
+		TypeAssetReference.TypeAsset->ApplyParameterInputs(*InternalEvaluator->OwnedRuntimeDataBlock, ReusableEvaluationBlock,
+			/*bApplyExposedVariables=*/false, /*bApplyExposedParameters=*/true);
+		TypeAssetReference.TypeAsset->ApplyParameterInputs(*InternalEvaluator->OwnedRuntimeDataBlock, ReusableVariableEvaluationBlock,
+			/*bApplyExposedVariables=*/true, /*bApplyExposedParameters=*/false);
 	}
 
 	FComposableCameraPose Pose = InternalEvaluator->TickEvaluator(DeltaTime);
@@ -438,6 +828,79 @@ void UComposableCameraLevelSequenceComponent::PostEditChangeProperty(FPropertyCh
 	// path: when a property track writes to the bag's backing field, the
 	// same per-tick re-apply picks it up automatically. No special hook.
 }
+
+void UComposableCameraLevelSequenceComponent::HandleUserDefinedStructPreChange(const UScriptStruct* ChangedStruct)
+{
+	if (InternalEvaluator.IsValid())
+	{
+		const bool bReferencedBeforePreChange = DoesEvaluatorReferenceStruct(*InternalEvaluator, ChangedStruct);
+		const bool bEvalAffected = InternalEvaluator->HandleUserDefinedStructPreChange(ChangedStruct);
+		if (bEvalAffected || bReferencedBeforePreChange)
+		{
+			ReleaseInternalEvaluatorOnly();
+		}
+	}
+
+	if (ChangedStruct)
+	{
+		ReusableEvaluationBlock.ResetStructValuesForStructChange(ChangedStruct);
+		ReusableVariableEvaluationBlock.ResetStructValuesForStructChange(ChangedStruct);
+		ReusableOverlayEvaluationBlock.ResetStructValuesForStructChange(ChangedStruct);
+		LastAppliedVariablesSnapshot.ResetStructValuesForStructChange(ChangedStruct);
+	}
+	ScrubParameterBlockForStruct(ReusableEvaluationBlock, ChangedStruct);
+	ScrubParameterBlockForStruct(ReusableVariableEvaluationBlock, ChangedStruct);
+	ScrubParameterBlockForStruct(ReusableOverlayEvaluationBlock, ChangedStruct);
+	ScrubParameterBlockForStruct(LastAppliedVariablesSnapshot, ChangedStruct);
+
+	if (const UPropertyBag* BagStruct = LastAppliedInstanceVariables.GetPropertyBagStruct())
+	{
+		TSet<const UScriptStruct*> Visited;
+		if (!ChangedStruct || DoesStructReferenceTargetStruct(BagStruct, ChangedStruct, Visited))
+		{
+			LastAppliedInstanceVariables.Reset();
+		}
+	}
+
+	bool bClearedAnyOverlay = false;
+	for (TPair<TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>, FComposableCameraSequencerPatchOverlay>& Pair : SequencerPatchOverlays)
+	{
+		const bool bParamsMatched = ScrubParameterBlockForStruct(Pair.Value.LatestParameters, ChangedStruct);
+		const bool bVarsMatched = ScrubParameterBlockForStruct(Pair.Value.LatestVariables, ChangedStruct);
+		const bool bSnapshotMatched = ScrubParameterBlockForStruct(Pair.Value.LastAppliedVariablesSnapshot, ChangedStruct);
+		if (ChangedStruct)
+		{
+			Pair.Value.LatestParameters.ResetStructValuesForStructChange(ChangedStruct);
+			Pair.Value.LatestVariables.ResetStructValuesForStructChange(ChangedStruct);
+			Pair.Value.LastAppliedVariablesSnapshot.ResetStructValuesForStructChange(ChangedStruct);
+		}
+		const bool bEvalReferencedBeforePreChange = Pair.Value.Evaluator.IsValid()
+			&& DoesEvaluatorReferenceStruct(*Pair.Value.Evaluator, ChangedStruct);
+		const bool bEvalAffected = Pair.Value.Evaluator.IsValid()
+			&& Pair.Value.Evaluator->HandleUserDefinedStructPreChange(ChangedStruct);
+		if (bParamsMatched || bVarsMatched || bSnapshotMatched || bEvalAffected || bEvalReferencedBeforePreChange)
+		{
+			if (TSharedPtr<FComposableCameraEvaluator> ReleasedOverlay = MoveTemp(Pair.Value.Evaluator))
+			{
+				if (!IsGarbageCollecting())
+				{
+					ReleasedOverlay->StopEvaluation();
+					ReleasedOverlay->TeardownNodes();
+				}
+			}
+			Pair.Value.BuiltPatchAsset.Reset();
+			Pair.Value.BuiltRevision = 0;
+			Pair.Value.LastAppliedVariablesSnapshot.Reset();
+			Pair.Value.bHasAppliedInitialVariables = false;
+			bClearedAnyOverlay = true;
+		}
+	}
+
+	if (bClearedAnyOverlay && bCameraInstanceDriven)
+	{
+		bSequencerPatchOverlayDirty = true;
+	}
+}
 #endif
 
 void UComposableCameraLevelSequenceComponent::SetEvaluationEnabled(bool bEnabled)
@@ -475,7 +938,7 @@ void UComposableCameraLevelSequenceComponent::SetEvaluationEnabled(bool bEnabled
 	}
 }
 
-void UComposableCameraLevelSequenceComponent::EnsureInternalCamera()
+void UComposableCameraLevelSequenceComponent::EnsureInternalCamera(const UComposableCameraInstanceData* InstanceValues)
 {
 	if (InternalEvaluator.IsValid())
 	{
@@ -483,7 +946,7 @@ void UComposableCameraLevelSequenceComponent::EnsureInternalCamera()
 	}
 
 	UWorld* World = GetWorld();
-	UComposableCameraTypeAsset* TypeAsset = TypeAssetReference.TypeAsset;
+	UComposableCameraTypeAsset* TypeAsset = InstanceValues ? InstanceValues->Camera.TypeAsset.Get() : TypeAssetReference.TypeAsset.Get();
 	if (!World || !TypeAsset)
 	{
 		return;
@@ -493,22 +956,65 @@ void UComposableCameraLevelSequenceComponent::EnsureInternalCamera()
 		? CameraInstanceInitialTransform
 		: (GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity);
 
-	FComposableCameraParameterBlock Block;
-	TypeAssetReference.BuildParameterBlock(Block);
-	LastAppliedVariablesSnapshot.Reset();
-	for (const FComposableCameraInternalVariable& Var : TypeAsset->ExposedVariables)
-	{
-		if (!Var.VariableName.IsNone())
-		{
-			UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
-				TypeAssetReference.Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, LastAppliedVariablesSnapshot);
-		}
-	}
-
 	TSharedRef<FComposableCameraEvaluator> NewEvaluator = MakeShared<FComposableCameraEvaluator>();
 	NewEvaluator->ForcePoses(SpawnTransform);
 	NewEvaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/this);
-	NewEvaluator->BuildFromTypeAsset(TypeAsset, Block);
+
+	if (InstanceValues)
+	{
+		// Pass an empty SourceParameterBlock so Frame-0 values (especially AActor* subjects)
+		// are never permanently pinned or replayed before InitializeNodes() on ResetState().
+		// Apply current-frame InstanceValues inside PreInitializeNodeCallback right before InitializeNodes().
+		LastAppliedVariablesSnapshot.Reset();
+		LastAppliedInstanceVariables.Reset();
+		NewEvaluator->BuildFromTypeAsset(
+			TypeAsset,
+			FComposableCameraParameterBlock{},
+			[this, InstanceValues](FComposableCameraEvaluator& Eval)
+			{
+				if (Eval.OwnedRuntimeDataBlock)
+				{
+					InstanceValues->ApplyInputs(
+						*Eval.OwnedRuntimeDataBlock,
+						/*bApplyPersistentVariables=*/true,
+						&LastAppliedInstanceVariables);
+				}
+			});
+	}
+	else
+	{
+		// Never pass Frame-0 values as SourceParameterBlock (it would permanently pin Actor/Object
+		// refs across ResetState). Apply parameters and variables to their own namespaces inside
+		// PreInitializeNodeCallback, and snapshot only persistent (!bResetEveryFrame) variables.
+		FComposableCameraParameterBlock InitParams;
+		FComposableCameraParameterBlock InitVars;
+		LastAppliedVariablesSnapshot.Reset();
+		TypeAssetReference.BuildParameterAndVariableBlocks(InitParams, InitVars, &LastAppliedVariablesSnapshot);
+		// bResetEveryFrame variables are not snapshotted by the call above; persistent ones are.
+
+		NewEvaluator->BuildFromTypeAsset(
+			TypeAsset,
+			FComposableCameraParameterBlock{},
+			[TypeAsset, &InitParams, &InitVars](FComposableCameraEvaluator& Eval)
+			{
+				if (TypeAsset && Eval.OwnedRuntimeDataBlock)
+				{
+					TypeAsset->ApplyParameterInputs(*Eval.OwnedRuntimeDataBlock, InitParams,
+						/*bApplyExposedVariables=*/false, /*bApplyExposedParameters=*/true);
+					TypeAsset->ApplyParameterInputs(*Eval.OwnedRuntimeDataBlock, InitVars,
+						/*bApplyExposedVariables=*/true, /*bApplyExposedParameters=*/false);
+					TypeAsset->ApplyDelegateBindingsToEvaluator(
+						Eval.OwnedRuntimeDataBlock.Get(),
+						Eval.CameraNodes,
+						Eval.ComputeNodes,
+						Eval.ComputeNodeTemplateIndices,
+						InitParams,
+						/*bWarnOnMissingRequired=*/false);
+				}
+			});
+		NewEvaluator->BeginPlayEvaluator();
+	}
+	FreeStandingTypeRevision = TypeAsset->GetEvaluationRevision();
 	InternalEvaluator = NewEvaluator;
 }
 
@@ -528,7 +1034,12 @@ void UComposableCameraLevelSequenceComponent::ReleaseInternalEvaluatorOnly()
 {
 	CachedFramingEvaluator = nullptr;
 	CachedFramingNode.Reset();
+	ReusableEvaluationBlock.Reset();
+	ReusableVariableEvaluationBlock.Reset();
+	ReusableOverlayEvaluationBlock.Reset();
 	LastAppliedVariablesSnapshot.Reset();
+	LastAppliedInstanceVariables.Reset();
+	FreeStandingTypeRevision = 0;
 	if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(InternalEvaluator))
 	{
 		if (!IsGarbageCollecting())
@@ -576,6 +1087,12 @@ void UComposableCameraLevelSequenceComponent::AddReferencedObjects(UObject* InTh
 		Collector.AddPropertyReferencesWithStructARO(
 			FComposableCameraParameterBlock::StaticStruct(),
 			&Pair.Value.LatestParameters);
+		Collector.AddPropertyReferencesWithStructARO(
+			FComposableCameraParameterBlock::StaticStruct(),
+			&Pair.Value.LatestVariables);
+		Collector.AddPropertyReferencesWithStructARO(
+			FComposableCameraParameterBlock::StaticStruct(),
+			&Pair.Value.LastAppliedVariablesSnapshot);
 	}
 
 	Super::AddReferencedObjects(InThis, Collector);
@@ -663,6 +1180,16 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 	const FComposableCameraParameterBlock& Parameters,
 	float EnvelopeAlpha)
 {
+	// Legacy merged block: treat it as both the parameter and the variable source.
+	SetSequencerPatchOverlay(Section, Parameters, Parameters, EnvelopeAlpha);
+}
+
+void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
+	UMovieSceneComposableCameraPatchSection* Section,
+	const FComposableCameraParameterBlock& Parameters,
+	const FComposableCameraParameterBlock& Variables,
+	float EnvelopeAlpha)
+{
 	if (!Section || !Section->PatchAsset)
 	{
 		return;
@@ -684,6 +1211,8 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 		}
 		Overlay.BuiltPatchAsset.Reset();
 		Overlay.BuiltRevision = 0;
+		Overlay.LastAppliedVariablesSnapshot.Reset();
+		Overlay.bHasAppliedInitialVariables = false;
 	}
 
 	// Lazy-spawn the evaluator on first use or after PatchAsset / graph revision change.
@@ -696,26 +1225,59 @@ void UComposableCameraLevelSequenceComponent::SetSequencerPatchOverlay(
 			return;
 		}
 
+		UComposableCameraPatchTypeAsset* PatchAsset = Section->PatchAsset;
+		Overlay.LastAppliedVariablesSnapshot.Reset();
+		Overlay.bHasAppliedInitialVariables = false;
+
 		TSharedRef<FComposableCameraEvaluator> NewEvaluator = MakeShared<FComposableCameraEvaluator>();
 		NewEvaluator->ForcePoses(GetOwner() ? GetOwner()->GetActorTransform() : FTransform::Identity);
 		NewEvaluator->BindContext(/*InManager=*/nullptr, /*InContextOwner=*/this);
-		NewEvaluator->BuildFromTypeAsset(Section->PatchAsset, Parameters);
+		// Pass empty SourceParameterBlock so Frame-0 AActor* refs are never permanently pinned;
+		// apply current-frame Parameters & delegates in PreInitializeNodeCallback before InitializeNodes().
+		NewEvaluator->BuildFromTypeAsset(
+			PatchAsset,
+			FComposableCameraParameterBlock{},
+			[PatchAsset, &Parameters, &Variables](FComposableCameraEvaluator& Eval)
+			{
+				if (PatchAsset && Eval.OwnedRuntimeDataBlock)
+				{
+					PatchAsset->ApplyParameterInputs(
+						*Eval.OwnedRuntimeDataBlock,
+						Parameters,
+						/*bApplyExposedVariables=*/false,
+						/*bApplyExposedParameters=*/true);
+					PatchAsset->ApplyParameterInputs(
+						*Eval.OwnedRuntimeDataBlock,
+						Variables,
+						/*bApplyExposedVariables=*/true,
+						/*bApplyExposedParameters=*/false);
+					PatchAsset->ApplyDelegateBindingsToEvaluator(
+						Eval.OwnedRuntimeDataBlock.Get(),
+						Eval.CameraNodes,
+						Eval.ComputeNodes,
+						Eval.ComputeNodeTemplateIndices,
+						Parameters,
+						/*bWarnOnMissingRequired=*/false);
+				}
+			});
 		NewEvaluator->BeginPlayEvaluator();
 		Overlay.Evaluator = NewEvaluator;
-		Overlay.BuiltPatchAsset = Section->PatchAsset;
+		Overlay.BuiltPatchAsset = PatchAsset;
 		Overlay.BuiltRevision = CurrentAssetRevision;
+		SnapshotPersistentExposedVariables(*PatchAsset, Variables, Overlay.LastAppliedVariablesSnapshot);
+		Overlay.bHasAppliedInitialVariables = true;
 	}
 
 	Overlay.LatestParameters = Parameters;
+	Overlay.LatestVariables = Variables;
 	Overlay.Alpha = FMath::Clamp(EnvelopeAlpha, 0.f, 1.f);
 
-	// Re-layer onto the cached base pose immediately when a paused/same-frame curve edit
-	// updates a managed CameraInstance overlay without advancing the InstanceTrack clock.
-	if (bCameraInstanceDriven && bHasCameraInstanceResult && InternalEvaluator.IsValid())
+	// For bCameraInstanceDriven outputs, defer overlay evaluation to Finalization
+	// (EvaluateCameraInstance / FlushPendingSequencerPatchOverlays) so N active patch
+	// sections do not trigger O(N^2) dt=0 re-evaluations during MovieScene Evaluation phase.
+	if (bCameraInstanceDriven)
 	{
-		FComposableCameraPose PatchedPose = InternalEvaluator->CameraPose;
-		const bool bOverlayApplied = ApplySequencerPatchOverlays(PatchedPose, 0.f);
-		ProjectPoseToCineCamera(PatchedPose, bOverlayApplied);
+		bSequencerPatchOverlayDirty = true;
 	}
 }
 
@@ -724,10 +1286,16 @@ void UComposableCameraLevelSequenceComponent::RemoveSequencerPatchOverlay(
 {
 	if (!Section)
 	{
+		RemoveStaleSequencerPatchOverlays();
 		return;
 	}
+	RemoveSequencerPatchOverlay(TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>(Section));
+}
 
-	FComposableCameraSequencerPatchOverlay* Found = SequencerPatchOverlays.Find(Section);
+void UComposableCameraLevelSequenceComponent::RemoveSequencerPatchOverlay(
+	const TWeakObjectPtr<UMovieSceneComposableCameraPatchSection>& SectionKey)
+{
+	FComposableCameraSequencerPatchOverlay* Found = SequencerPatchOverlays.Find(SectionKey);
 	if (!Found)
 	{
 		return;
@@ -741,13 +1309,103 @@ void UComposableCameraLevelSequenceComponent::RemoveSequencerPatchOverlay(
 			Released->TeardownNodes();
 		}
 	}
-	SequencerPatchOverlays.Remove(Section);
+	SequencerPatchOverlays.Remove(SectionKey);
 
-	if (bCameraInstanceDriven && bHasCameraInstanceResult && InternalEvaluator.IsValid())
+	if (bCameraInstanceDriven)
 	{
-		FComposableCameraPose PatchedPose = InternalEvaluator->CameraPose;
-		const bool bOverlayApplied = !SequencerPatchOverlays.IsEmpty() && ApplySequencerPatchOverlays(PatchedPose, 0.f);
-		ProjectPoseToCineCamera(PatchedPose, bOverlayApplied);
+		bSequencerPatchOverlayDirty = true;
+	}
+}
+
+void UComposableCameraLevelSequenceComponent::RemoveStaleSequencerPatchOverlays()
+{
+	bool bRemovedAny = false;
+	for (auto It = SequencerPatchOverlays.CreateIterator(); It; ++It)
+	{
+		UMovieSceneComposableCameraPatchSection* Section = It.Key().Get();
+		if (!IsValid(Section))
+		{
+			if (TSharedPtr<FComposableCameraEvaluator> Released = MoveTemp(It.Value().Evaluator))
+			{
+				if (!IsGarbageCollecting())
+				{
+					Released->StopEvaluation();
+					Released->TeardownNodes();
+				}
+			}
+			It.RemoveCurrent();
+			bRemovedAny = true;
+		}
+	}
+	if (bRemovedAny && bCameraInstanceDriven)
+	{
+		bSequencerPatchOverlayDirty = true;
+	}
+}
+
+void UComposableCameraLevelSequenceComponent::ApplyOverlayParameterInputs(
+	const UComposableCameraPatchTypeAsset& Asset,
+	FComposableCameraSequencerPatchOverlay& Overlay)
+{
+	if (!Overlay.Evaluator.IsValid() || !Overlay.Evaluator->OwnedRuntimeDataBlock)
+	{
+		return;
+	}
+
+	FComposableCameraRuntimeDataBlock& DataBlock = *Overlay.Evaluator->OwnedRuntimeDataBlock;
+
+	// Always apply ExposedParameters every tick (stateless parameter inputs), and only to the
+	// parameter namespace so a same-named ExposedVariable slot is never clobbered.
+	Asset.ApplyParameterInputs(DataBlock, Overlay.LatestParameters,
+		/*bApplyExposedVariables=*/false, /*bApplyExposedParameters=*/true);
+
+	if (Asset.ExposedVariables.IsEmpty())
+	{
+		Overlay.bHasAppliedInitialVariables = true;
+		return;
+	}
+
+	// Filter ExposedVariables with the same semantics as FComposableCameraTypeAssetReference::BuildParameterBlock:
+	// - bResetEveryFrame == true: always apply every frame (never pin in LastAppliedVariablesSnapshot).
+	// - bResetEveryFrame == false: apply only on first init or when Sequencer value changed vs snapshot.
+	ReusableOverlayEvaluationBlock.Reset();
+	ReusableOverlayEvaluationBlock.Reserve(Asset.ExposedVariables.Num());
+	bool bHasVariablesToApply = false;
+	for (const FComposableCameraInternalVariable& Var : Asset.ExposedVariables)
+	{
+		if (Var.VariableName.IsNone())
+		{
+			continue;
+		}
+		if (Var.bResetEveryFrame)
+		{
+			if (Overlay.LatestVariables.HasValue(Var.VariableName))
+			{
+				CopyParameterBlockEntry(Overlay.LatestVariables, Var.VariableName, ReusableOverlayEvaluationBlock);
+				bHasVariablesToApply = true;
+			}
+			continue;
+		}
+
+		const bool bChanged = !Overlay.bHasAppliedInitialVariables
+			|| !AreOverlayParameterBlockEntriesEqual(Overlay.LastAppliedVariablesSnapshot, Overlay.LatestVariables, Var.VariableName);
+		if (bChanged)
+		{
+			if (Overlay.LatestVariables.HasValue(Var.VariableName))
+			{
+				CopyParameterBlockEntry(Overlay.LatestVariables, Var.VariableName, ReusableOverlayEvaluationBlock);
+				bHasVariablesToApply = true;
+			}
+			CopyParameterBlockEntry(Overlay.LatestVariables, Var.VariableName, Overlay.LastAppliedVariablesSnapshot);
+		}
+	}
+	Overlay.bHasAppliedInitialVariables = true;
+
+	if (bHasVariablesToApply)
+	{
+		Asset.ApplyParameterInputs(DataBlock, ReusableOverlayEvaluationBlock,
+			/*bApplyExposedVariables=*/true, /*bApplyExposedParameters=*/false);
+		ReusableOverlayEvaluationBlock.Reset();
 	}
 }
 
@@ -812,33 +1470,27 @@ bool UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 			ToPrune.Add(WeakKey);
 			continue;
 		}
+		if (UComposableCameraPatchTypeAsset* Asset = Key->PatchAsset)
+		{
+			ApplyOverlayParameterInputs(*Asset, *Overlay);
+		}
 		if (Overlay->Alpha <= 0.f)
 		{
 			// Section is in-range but envelope says no contribution this frame
 			// (e.g. exact section start before any ease has elapsed). Skip blend
-			// to avoid a no-op BlendBy round-trip; the LatestParameters were
-			// still cached so apply on the evaluator's runtime data block so
-			// the next non-zero-alpha frame sees up-to-date values.
-			if (UComposableCameraPatchTypeAsset* Asset = Key->PatchAsset)
-			{
-				if (Overlay->Evaluator->OwnedRuntimeDataBlock)
-				{
-					Asset->ApplyParameterInputs(*Overlay->Evaluator->OwnedRuntimeDataBlock, Overlay->LatestParameters);
-				}
-			}
+			// to avoid a no-op BlendBy round-trip; latest inputs were still synced
+			// above so the next non-zero-alpha frame sees up-to-date values.
 			continue;
 		}
 
-		// Apply latest parameters to the evaluator's runtime data block before
-		// ticking. Same path PatchManager::ApplyParameterBlockToActivePatch
-		// uses, just inlined since we own the evaluator directly here.
-		if (UComposableCameraPatchTypeAsset* Asset = Key->PatchAsset)
+		const float SafeScale = FMath::IsFinite(Key->Params.Scale) ? FMath::Max(0.f, Key->Params.Scale) : 1.f;
+		if (SafeScale <= 0.f)
 		{
-			if (Overlay->Evaluator->OwnedRuntimeDataBlock)
-			{
-				Asset->ApplyParameterInputs(*Overlay->Evaluator->OwnedRuntimeDataBlock, Overlay->LatestParameters);
-			}
+			continue;
 		}
+		Overlay->Evaluator->ExternalAmplitudeScale = FMath::Max(1.f, SafeScale);
+		Overlay->Evaluator->bHasExternalPlaySpaceOverride = Key->Params.bOverridePlaySpace;
+		Overlay->Evaluator->ExternalPlaySpaceRotation = Key->Params.UserPlaySpaceRotation;
 
 		// Tick patch evaluator with the running pose as upstream->blended
 		// pose lerps toward evaluator's output by alpha. Same shape as
@@ -846,7 +1498,7 @@ bool UComposableCameraLevelSequenceComponent::ApplySequencerPatchOverlays(
 		// A render frame can contain several MovieScene subframe samples.
 		Overlay->Evaluator->InvalidateTickCache();
 		const FComposableCameraPose Evaluated = Overlay->Evaluator->TickWithInputPose(DeltaTime, InOutPose);
-		InOutPose.BlendBy(Evaluated, Overlay->Alpha);
+		InOutPose.BlendBy(Evaluated, Overlay->Alpha * FMath::Clamp(SafeScale, 0.f, 1.f));
 		bAnyOverlayApplied = true;
 	}
 

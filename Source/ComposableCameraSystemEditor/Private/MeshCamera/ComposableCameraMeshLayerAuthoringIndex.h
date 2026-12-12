@@ -18,6 +18,7 @@ namespace UE::ComposableCamera::MeshEditor
 		void Reset();
 		void Build(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& InRevision = FGuid());
 		bool IsCurrent(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& InRevision = FGuid()) const;
+		void SetRevision(const FGuid& InRevision) { IndexedRevision = InRevision; }
 		void Append(const FComposableCameraMeshSurfaceAuthoringData& Data, int32 FirstTriangle);
 		void MarkChanged(int32 FirstTriangle, int32 EndTriangle);
 		void RefreshChanged(const FComposableCameraMeshSurfaceAuthoringData& Data);

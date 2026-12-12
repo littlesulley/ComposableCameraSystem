@@ -3,6 +3,8 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Async/Mutex.h"
+#include "Async/UniqueLock.h"
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "Debug/ComposableCameraDebugPanelData.h"
 #include "UObject/Object.h"
@@ -195,6 +197,17 @@ public:
 	/** Access the inner wrapper. Only valid when IsInner() is true. */
 	FComposableCameraEvaluationTreeInnerNodeWrapper& AsInner();
 	const FComposableCameraEvaluationTreeInnerNodeWrapper& AsInner() const;
+
+	/** Copyable per-node mutex: SnapshotRoot subtrees are shared across EvaluationTree UObjects,
+	 *  so parallel GC may walk the same node from two AROs concurrently. Copies get a fresh mutex. */
+	struct FGCMutex
+	{
+		mutable UE::FMutex Mutex;
+		FGCMutex() = default;
+		FGCMutex(const FGCMutex&) {}
+		FGCMutex& operator=(const FGCMutex&) { return *this; }
+	};
+	FGCMutex GCReferenceMutex;
 
 private:
 	friend class UComposableCameraEvaluationTree;

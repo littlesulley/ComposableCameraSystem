@@ -238,9 +238,45 @@ namespace UE::ComposableCameras::ExposedBag
 		}
 
 		const FPropertyBagPropertyDesc* Existing = Bag.FindPropertyDescByName(Name);
-		if (!Existing || !MatchesPinType(*Existing, PinType, StructType, EnumType))
+		const bool bHasContainer = Existing && Existing->ContainerTypes.Num() > 0;
+		const bool bNeedsRebuild = !Existing
+			|| bHasContainer
+			|| !Existing->CachedProperty
+			|| Existing->ValueType != BagType
+			|| Existing->ValueTypeObject != ValueObj
+			|| !MatchesPinType(*Existing, PinType, StructType, EnumType);
+		if (bNeedsRebuild)
 		{
-			Bag.AddProperty(Name, BagType, ValueObj, /*bOverwrite=*/true);
+			// FInstancedPropertyBag::AddProperties(..., bOverwrite=true) only updates
+			// ValueType/ValueTypeObject in place and retains stale ContainerTypes (Array/Set).
+			// Remove container or broken descriptors first so AddProperty builds a clean scalar slot.
+			const bool bRemoved = bHasContainer || (Existing && !Existing->CachedProperty);
+			const FGuid PreservedId = (Existing && !bRemoved) ? Existing->ID : FGuid();
+			if (bRemoved)
+			{
+				Bag.RemovePropertyByName(Name);
+			}
+			// Keep CPF_Interp (Sequencer CanKeyProperty) like AddDescIfSupported; the plain
+			// AddProperty overload builds a CPF_Edit-only descriptor.
+			FPropertyBagPropertyDesc Desc(Name, EPropertyBagContainerType::None, BagType, ValueObj,
+				static_cast<EPropertyFlags>(CPF_Edit | CPF_Interp));
+			if (PreservedId.IsValid())
+			{
+				Desc.ID = PreservedId;
+			}
+			const EPropertyBagAlterationResult AddResult = Bag.AddProperties({ Desc }, /*bOverwrite=*/true);
+			const FPropertyBagPropertyDesc* Rebuilt = Bag.FindPropertyDescByName(Name);
+			if (AddResult != EPropertyBagAlterationResult::Success
+				|| !Rebuilt
+				|| !Rebuilt->CachedProperty
+				|| Rebuilt->ContainerTypes.Num() > 0)
+			{
+				if (OutError)
+				{
+					*OutError = TEXT("Failed to configure scalar property descriptor in FInstancedPropertyBag.");
+				}
+				return false;
+			}
 		}
 
 		if (ValueString.IsEmpty())
@@ -321,9 +357,22 @@ namespace UE::ComposableCameras::ExposedBag
 			}
 			if (const FComposableCameraParameterValue* Pod = Scratch.Values.Find(Name))
 			{
-				return Pod->StructType == StructType
-					&& Pod->Data.Num() == StructType->GetStructureSize()
-					&& Bag.SetValueStruct(Name, FConstStructView(StructType, Pod->Data.GetData())) == EPropertyBagResult::Success;
+				const int32 StructSize = StructType->GetStructureSize();
+				if (Pod->StructType != StructType || Pod->Data.Num() != StructSize)
+				{
+					return false;
+				}
+				const int32 Alignment = FMath::Max(16, StructType->GetMinAlignment());
+				const uint8* SrcPtr = Pod->Data.GetData();
+				if (StructSize > 0 && (reinterpret_cast<UPTRINT>(SrcPtr) % static_cast<UPTRINT>(Alignment)) != 0)
+				{
+					void* AlignedBuf = FMemory::Malloc(StructSize, Alignment);
+					FMemory::Memcpy(AlignedBuf, SrcPtr, StructSize);
+					const bool bOk = Bag.SetValueStruct(Name, FConstStructView(StructType, static_cast<const uint8*>(AlignedBuf))) == EPropertyBagResult::Success;
+					FMemory::Free(AlignedBuf);
+					return bOk;
+				}
+				return Bag.SetValueStruct(Name, FConstStructView(StructType, SrcPtr)) == EPropertyBagResult::Success;
 			}
 			return false;
 		}

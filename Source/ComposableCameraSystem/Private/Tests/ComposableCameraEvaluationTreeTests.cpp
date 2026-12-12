@@ -384,6 +384,53 @@ bool FEvalTreeSourceDestroyedCollapseTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCCSReviewUnavailableReferenceSourceTest,
+	"ComposableCameraSystem.Review.UnavailableReferenceSource",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCCSReviewUnavailableReferenceSourceTest::RunTest(const FString&)
+{
+	ComposableCameraTest::FTestWorld TestWorld;
+	const FVector TargetLocation(400, 100, 90);
+	for (const bool bResume : { false, true })
+	{
+		UComposableCameraDirector* Empty = TestWorld.CreateDirector();
+		UComposableCameraEvaluationTree* Tree = TestWorld.CreateTree();
+		UComposableCameraInstance* Target = TestWorld.SpawnCamera(TargetLocation);
+		if (bResume)
+		{
+			Tree->OnActivateNewCamera(Target, nullptr);
+			Tree->OnResumeCurrentTreeWithReferenceSource(TestWorld.CreateTransition(), Empty, true);
+		}
+		else
+		{
+			Tree->OnActivateNewCameraWithReferenceSource(Target, TestWorld.CreateTransition(), Empty, true);
+		}
+		TestTrue(TEXT("Frozen empty source cuts directly to target"), Tree->Evaluate(0.016f).Position.Equals(TargetLocation));
+		TestTrue(TEXT("No empty transition retained"), Tree->GetRootNode()->IsLeaf());
+	}
+
+	UComposableCameraDirector* Source = TestWorld.CreateDirector();
+	UComposableCameraInstance* Old = TestWorld.SpawnCamera(FVector(850, 0, 0));
+	Source->GetEvaluationTree()->OnActivateNewCamera(Old, nullptr);
+	UComposableCameraEvaluationTree* LiveTree = TestWorld.CreateTree();
+	UComposableCameraInstance* New = TestWorld.SpawnCamera(TargetLocation);
+	LiveTree->OnActivateNewCameraWithReferenceSource(New, TestWorld.CreateTransition(), Source, false);
+	// A genuinely captured pose remains useful after retirement.
+	FComposableCameraPose Captured;
+	Source->EvaluateInto(0.016f, Captured);
+	UComposableCameraEvaluationTree* FrozenTree = TestWorld.CreateTree();
+	FrozenTree->OnActivateNewCameraWithReferenceSource(New, TestWorld.CreateTransition(), Source, true);
+	Old->Retire();
+	TestTrue(TEXT("Frozen cached pose still blends"),
+		FrozenTree->Evaluate(0.016f).Position.Equals((Captured.Position + TargetLocation) * 0.5, 0.01));
+	TestTrue(TEXT("Retired camera inside live snapshot cannot contribute origin"),
+		LiveTree->Evaluate(0.016f).Position.Equals(TargetLocation));
+	TestTrue(TEXT("Dead snapshot pruned"), LiveTree->GetRootNode()->IsLeaf());
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
 
 #undef LOCTEXT_NAMESPACE

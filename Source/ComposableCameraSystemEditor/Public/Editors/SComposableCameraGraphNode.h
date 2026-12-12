@@ -87,8 +87,8 @@ public:
 		bool bParentEnabled) const override;
 
 private:
-	/** The backing graph node (typed accessor to avoid repeated casts). */
-	UComposableCameraNodeGraphNode* CameraGraphNode = nullptr;
+	/** The backing graph node (weak so Slate deferred destruction never dereferences a GC'd node). */
+	TWeakObjectPtr<UComposableCameraNodeGraphNode> CameraGraphNode;
 
 	/** Lazily-built dark runtime tooltip. Reset when hover closes so the next
 	 *  opening reflects any parameter-list shape change. */
@@ -142,4 +142,10 @@ private:
 	void PaintValidationBadge(const FGeometry& AllottedGeometry,
 		FSlateWindowElementList& OutDrawElements,
 		int32 LayerId) const;
+
+	/** Paint a compact [MUTED] pill badge on the title bar when NodeTemplate->bIsMuted is true. */
+	void PaintMutedBadge(const FGeometry& AllottedGeometry,
+		FSlateWindowElementList& OutDrawElements,
+		int32 LayerId,
+		bool bShiftForValidationBadge) const;
 };

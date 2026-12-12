@@ -33,16 +33,22 @@ namespace
 	 *     exists, so InActor is already the right one).
 	 *   - InActor's world is already PIE / Game / EditorPreview (not the
 	 *     persistent editor world that PIE was started from).
-	 *   - No PIE counterpart with matching FName is found.
+	 *   - No active PIE world context exists for the current PIEInstanceID.
 	 *
-	 * Two-pass per PIE world: a fast `StaticFindObject` against the
-	 * `PersistentLevel` outer first (matches the common case where the
-	 * editor actor is package-scoped to the persistent level), then a
-	 * `TActorIterator` walk if the fast lookup misses (covers sublevel /
-	 * streamed actors whose Outer is the streamed level, not the persistent
-	 * level). The iterator pass is bounded by total actor count per PIE world
-	 * but only fires on the slow path; cooked / non-editor paths hit none of
-	 * this and `RemapToPIECounterpartIfNeeded` is a no-op there.
+	 * Returns nullptr when InActor belongs to an Editor world and an active
+	 * PIE world for PIEInstanceID was searched without finding a live PIE
+	 * counterpart (e.g., the PIE actor was destroyed), so an Editor-world
+	 * actor is never leaked into PIE.
+	 *
+	 * Two-pass per PIE world: a fast `StaticFindObjectFast` (excluding
+	 * `EInternalObjectFlags::Garbage`) against the `PersistentLevel` outer
+	 * first (matches the common case where the editor actor is package-scoped
+	 * to the persistent level), then a `TActorIterator` walk if the fast
+	 * lookup misses (covers sublevel / streamed actors whose Outer is the
+	 * streamed level, not the persistent level). The iterator pass is bounded
+	 * by total actor count per PIE world but only fires on the slow path;
+	 * cooked / non-editor paths hit none of this and
+	 * `RemapToPIECounterpartIfNeeded` is a no-op there.
 	 */
 	AActor* RemapToPIECounterpartIfNeeded(AActor* InActor)
 	{
@@ -59,9 +65,8 @@ namespace
 		}
 
 		const FName InActorName = InActor->GetFName();
-		TCHAR NameBuffer[FName::StringBufferSize];
-		InActorName.ToString(NameBuffer);
 		UClass* InActorClass = InActor->GetClass();
+		bool bSearchedPIEWorld = false;
 		for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
 		{
 			if (Ctx.WorldType != EWorldType::PIE || Ctx.PIEInstance != PIEInstanceID)
@@ -69,34 +74,55 @@ namespace
 				continue;
 			}
 			UWorld* PIEWorld = Ctx.World();
-			if (!PIEWorld || !PIEWorld->PersistentLevel)
+			if (!PIEWorld)
 			{
 				continue;
 			}
+			bSearchedPIEWorld = true;
 
-			// Fast path. Same-named actor outered to the matching PIE world's
-			// PersistentLevel without heap FString allocation.
-			if (AActor* PIEActor = Cast<AActor>(StaticFindObject(
-				AActor::StaticClass(), PIEWorld->PersistentLevel, NameBuffer)))
+			// Fast path. Same-named live actor of the exact same class outered to the
+			// matching PIE world's PersistentLevel, only when the Editor actor itself lives
+			// in the Editor PersistentLevel (actor FNames are unique per ULevel only, so a
+			// sublevel actor must never be shadowed by an unrelated PersistentLevel actor).
+			if (PIEWorld->PersistentLevel && InActor->GetLevel() == InWorld->PersistentLevel)
 			{
-				return PIEActor;
+				if (AActor* PIEActor = Cast<AActor>(StaticFindObjectFastSafe(
+					InActorClass,
+					PIEWorld->PersistentLevel,
+					InActorName,
+					/*bExactClass=*/true,
+					RF_NoFlags,
+					EInternalObjectFlags::Garbage)))
+				{
+					if (IsValid(PIEActor) && !PIEActor->IsActorBeingDestroyed())
+					{
+						return PIEActor;
+					}
+				}
 			}
 
 			// Slow path. Sublevel / streamed-level / World Partition runtime
 			// cell actors aren't outered to the persistent level; iterate the
 			// PIE world to find them. Match on FName + class to keep the same
-			// identity contract the fast path uses. TActorIterator skips
-			// pending-kill actors so we don't return zombies.
+			// identity contract the fast path uses.
 			for (TActorIterator<AActor> It(PIEWorld, InActorClass); It; ++It)
 			{
 				if (AActor* Candidate = *It)
 				{
-					if (Candidate->GetFName() == InActorName)
+					if (Candidate->GetFName() == InActorName
+						&& Candidate->GetClass() == InActorClass
+						&& IsValid(Candidate)
+						&& !Candidate->IsActorBeingDestroyed())
 					{
 						return Candidate;
 					}
 				}
 			}
+		}
+
+		if (bSearchedPIEWorld)
+		{
+			return nullptr;
 		}
 #endif
 		return InActor;
@@ -136,31 +162,52 @@ namespace
 		const int32 PIEInstanceID = UE::GetPlayInEditorID();
 		if (GIsEditor && PIEInstanceID != INDEX_NONE && !Soft.IsNull())
 		{
-			// Fast path: if Soft already points at a loaded actor inside the active PIE world,
-			// return it directly without allocating an FString inside ToSoftObjectPath().
-			if (AActor* AlreadyLoaded = Soft.Get())
+			// In PIE, FSoftObjectPtr::Get() delegates to FSoftObjectPath::ResolveObject(),
+			// which already runs FixupForPIE(PIEInstanceID) and rejects Garbage objects via
+			// TWeakObjectPtr::Get().
+			if (AActor* Resolved = Soft.Get(); IsValid(Resolved) && !Resolved->IsActorBeingDestroyed())
 			{
-				const UWorld* ActorWorld = AlreadyLoaded->GetWorld();
-				const UPackage* Pkg = AlreadyLoaded->GetOutermost();
-				if (ActorWorld && ActorWorld->WorldType == EWorldType::PIE
-					&& (!Pkg || Pkg->GetPIEInstanceID() == PIEInstanceID || Pkg->GetPIEInstanceID() == INDEX_NONE))
+				const UWorld* ActorWorld = Resolved->GetWorld();
+				if (ActorWorld && ActorWorld->WorldType == EWorldType::Editor)
 				{
-					return AlreadyLoaded;
+					return RemapToPIECounterpartIfNeeded(Resolved);
+				}
+				const UPackage* Pkg = Resolved->GetOutermost();
+				if (!ActorWorld || ActorWorld->WorldType != EWorldType::PIE
+					|| !Pkg || Pkg->GetPIEInstanceID() == PIEInstanceID || Pkg->GetPIEInstanceID() == INDEX_NONE)
+				{
+					return Resolved;
 				}
 			}
 
-			FSoftObjectPath FixedPath = Soft.ToSoftObjectPath();
-			if (FixedPath.FixupForPIE(PIEInstanceID))
+			// Fallback when Soft.Get() returned nullptr during PIE (for example, a sublevel /
+			// World Partition / cross-map Editor soft-ref whose FixupForPIE path did not match
+			// the active PIE level): resolve the unfixed Editor-world actor in memory and remap
+			// it to a live counterpart in the active PIE world. If the PIE actor was destroyed,
+			// RemapToPIECounterpartIfNeeded finds no live PIE match and returns nullptr without
+			// leaking the Editor-world actor.
+			const FSoftObjectPath RawPath = Soft.ToSoftObjectPath();
+			if (RawPath.IsValid())
 			{
-				if (AActor* PIEActor = Cast<AActor>(FixedPath.ResolveObject()))
+				if (AActor* UnfixedActor = Cast<AActor>(StaticFindObjectSafe(
+					AActor::StaticClass(),
+					nullptr,
+					*RawPath.ToString(),
+					/*bExactClass=*/false));
+					IsValid(UnfixedActor) && !UnfixedActor->IsActorBeingDestroyed())
 				{
-					return PIEActor;
+					const UWorld* UnfixedWorld = UnfixedActor->GetWorld();
+					if (UnfixedWorld && UnfixedWorld->WorldType == EWorldType::Editor)
+					{
+						return RemapToPIECounterpartIfNeeded(UnfixedActor);
+					}
 				}
 			}
+			return nullptr;
 		}
 #endif
 		AActor* Direct = Soft.Get();
-		if (!Direct)
+		if (!IsValid(Direct) || Direct->IsActorBeingDestroyed())
 		{
 			return nullptr;
 		}

@@ -41,6 +41,7 @@ UCLASS()
 class UMovieSceneComposableCameraPatchTrackInstance : public UMovieSceneTrackInstance
 {
 	GENERATED_BODY()
+	friend class FComposableCameraBatch10WeakObjectPtrKeyFuncsTest;
 
 private:
 	struct FOverlayInputKey
@@ -50,7 +51,7 @@ private:
 
 		friend bool operator==(const FOverlayInputKey& A, const FOverlayInputKey& B)
 		{
-			return A.Section == B.Section && A.InstanceHandle == B.InstanceHandle;
+			return A.Section.HasSameIndexAndSerialNumber(B.Section) && A.InstanceHandle == B.InstanceHandle;
 		}
 		friend uint32 GetTypeHash(const FOverlayInputKey& Key)
 		{
@@ -66,5 +67,10 @@ private:
 	TMap<FOverlayInputKey, TWeakObjectPtr<UComposableCameraLevelSequenceComponent>> ActiveOverlayTargets;
 
 	/** Persistent scratch parameter block reused across OnAnimate ticks to avoid per-frame TMap heap churn. */
+	UPROPERTY(Transient)
 	FComposableCameraParameterBlock ScratchParameters;
+
+	/** Separate ExposedVariables scratch (distinct slot namespace from ScratchParameters). */
+	UPROPERTY(Transient)
+	FComposableCameraParameterBlock ScratchVariables;
 };

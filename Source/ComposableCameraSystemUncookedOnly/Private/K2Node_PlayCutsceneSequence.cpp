@@ -16,6 +16,7 @@
 #include "Kismet/KismetSystemLibrary.h"
 
 #include "AsyncActions/AsyncPlayCutsceneSequence.h"
+#include "ComposableCameraK2ParameterPins.h"
 #include "DataAssets/ComposableCameraTransitionDataAsset.h"
 #include "LevelSequence.h"
 #include "MovieSceneSequencePlaybackSettings.h"
@@ -35,6 +36,12 @@ const FName UK2Node_PlayCutsceneSequence::PN_OnCancelled(TEXT("OnCancelled"));
 
 // Pin Allocation 
 
+void UK2Node_PlayCutsceneSequence::PostPasteNode()
+{
+	Super::PostPasteNode();
+	ComposableCameraK2ParameterPins::SyncWorldContextPinAfterPaste(this);
+}
+
 void UK2Node_PlayCutsceneSequence::AllocateDefaultPins()
 {
 	// Exec pins 
@@ -48,6 +55,7 @@ void UK2Node_PlayCutsceneSequence::AllocateDefaultPins()
 	CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, PN_OnCancelled);
 
 	// Input data pins 
+	ComposableCameraK2ParameterPins::CreateWorldContextPinIfNeeded(this);
 
 	// Level Sequence (ULevelSequence*).
 	{
@@ -182,7 +190,8 @@ void UK2Node_PlayCutsceneSequence::ExpandNode(FKismetCompilerContext& CompilerCo
 	CallFactory->AllocateDefaultPins();
 
 	// Wire input pins to the factory call.
-	// WorldContextObject is auto-resolved by the compiler via meta=(WorldContext).
+	// WorldContextObject is forwarded when explicitly exposed or auto-resolved via meta=(WorldContext).
+	ComposableCameraK2ParameterPins::ForwardWorldContextPin(CompilerContext, this, CallFactory);
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_LevelSequence),
 		*CallFactory->FindPinChecked(TEXT("InLevelSequence")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ContextName),

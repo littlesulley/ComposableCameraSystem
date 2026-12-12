@@ -8,6 +8,7 @@
 #include "K2Node_CallFunction.h"
 #include "KismetCompiler.h"
 
+#include "ComposableCameraK2ParameterPins.h"
 #include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraTransitionDataAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
@@ -26,6 +27,8 @@ void UK2Node_ActivateComposableCamera::AllocateDefaultPins()
 {
 	CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Exec, UEdGraphSchema_K2::PN_Execute);
 	CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, UEdGraphSchema_K2::PN_Then);
+
+	ComposableCameraK2ParameterPins::CreateWorldContextPinIfNeeded(this);
 
 	UEdGraphPin* PlayerIndexPin = CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Int, PN_PlayerIndex);
 	PlayerIndexPin->DefaultValue = TEXT("0");
@@ -133,10 +136,20 @@ void UK2Node_ActivateComposableCamera::PinConnectionListChanged(UEdGraphPin* Pin
 		return;
 	}
 
-	if (Pin && Pin->PinName == PN_CameraTypeAsset && Pin->LinkedTo.Num() > 0)
+	if (Pin && Pin->PinName == PN_CameraTypeAsset)
 	{
-		CachedTypeAsset = nullptr;
-		ReconstructNode();
+		if (!Pin->LinkedTo.IsEmpty())
+		{
+			if (CachedTypeAsset != nullptr || UserOverrideNames.Num() > 0 || DynamicParameterPinNames.Num() > 0)
+			{
+				CachedTypeAsset = nullptr;
+				PruneOverridesAndReconstruct(/*bMarkBlueprintModified=*/true);
+			}
+		}
+		else
+		{
+			OnCameraTypeAssetChanged();
+		}
 	}
 }
 
@@ -149,7 +162,7 @@ void UK2Node_ActivateComposableCamera::PostPlacedNewNode()
 void UK2Node_ActivateComposableCamera::OnCameraTypeAssetChanged()
 {
 	UEdGraphPin* AssetPin = FindPin(PN_CameraTypeAsset);
-	UComposableCameraTypeAsset* NewAsset = (AssetPin && AssetPin->DefaultObject)
+	UComposableCameraTypeAsset* NewAsset = (AssetPin && AssetPin->LinkedTo.IsEmpty() && AssetPin->DefaultObject)
 		? Cast<UComposableCameraTypeAsset>(AssetPin->DefaultObject)
 		: nullptr;
 
@@ -167,13 +180,14 @@ UComposableCameraTypeAsset* UK2Node_ActivateComposableCamera::GetParameterSource
 
 void UK2Node_ActivateComposableCamera::RecoverParameterSourceAssetFromOldPins(const TArray<UEdGraphPin*>& OldPins)
 {
-	CachedTypeAsset = RecoverAssetFromObjectPin<UComposableCameraTypeAsset>(OldPins, PN_CameraTypeAsset);
+	CachedTypeAsset = RecoverAssetFromObjectPin<UComposableCameraTypeAsset>(OldPins, PN_CameraTypeAsset, /*bSkipIfLinked=*/true);
 }
 
 void UK2Node_ActivateComposableCamera::GetFixedInputPinNames(TArray<FName, TInlineAllocator<8>>& OutFixedInputNames) const
 {
 	OutFixedInputNames.Append({
 		UEdGraphSchema_K2::PN_Execute,
+		ComposableCameraK2ParameterPins::PN_WorldContextObject,
 		PN_PlayerIndex,
 		PN_CameraTypeAsset,
 		PN_ContextName,
@@ -184,6 +198,13 @@ void UK2Node_ActivateComposableCamera::GetFixedInputPinNames(TArray<FName, TInli
 
 void UK2Node_ActivateComposableCamera::OnPrePostLoadParameterSetup()
 {
+	if (const UEdGraphPin* AssetPin = FindPin(PN_CameraTypeAsset))
+	{
+		if (!AssetPin->LinkedTo.IsEmpty())
+		{
+			CachedTypeAsset = nullptr;
+		}
+	}
 	if (!CachedTypeAsset)
 	{
 		RecoverParameterSourceAssetFromOldPins(Pins);
@@ -237,6 +258,7 @@ void UK2Node_ActivateComposableCamera::ExpandNode(FKismetCompilerContext& Compil
 		GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, ActivateComposableCameraFromTypeAsset)));
 	ActivateNode->AllocateDefaultPins();
 
+	ComposableCameraK2ParameterPins::ForwardWorldContextPin(CompilerContext, this, ActivateNode);
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_PlayerIndex), *ActivateNode->FindPinChecked(TEXT("PlayerIndex")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_CameraTypeAsset), *ActivateNode->FindPinChecked(TEXT("CameraTypeAsset")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ContextName), *ActivateNode->FindPinChecked(TEXT("ContextName")));
@@ -245,7 +267,7 @@ void UK2Node_ActivateComposableCamera::ExpandNode(FKismetCompilerContext& Compil
 	TempBlockVarPin->MakeLinkTo(ActivateNode->FindPinChecked(TEXT("Parameters")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ReturnValue), *ActivateNode->GetReturnValuePin());
 
-	FinalizeExpandedCallNode(CompilerContext, ActivateNode, FirstSetterExec, LastSetterThen);
+	FinalizeExpandedCallNode(CompilerContext, SourceGraph, ActivateNode, TempBlockVarPin, FirstSetterExec, LastSetterThen);
 }
 
 #undef LOCTEXT_NAMESPACE

@@ -214,8 +214,13 @@ namespace
 	static bool TickDraw(float /*DeltaTime*/)
 	{
 		// Master CVar still gates the whole path. Zero cost when off.
-		if (CVarViewportDebugEnabled.GetValueOnGameThread() == 0) { return true; }
-		if (!GEngine)                                             { return true; }
+		if (CVarViewportDebugEnabled.GetValueOnGameThread() == 0)
+		{
+			GAllNodeGizmosThisFrame = false;
+			GAllTransitionGizmosThisFrame = false;
+			return true;
+		}
+		if (!GEngine) { return true; }
 
 		// Refresh the cached "show all" flags once per frame. Every node /
 		// transition override that checks ShouldShowAll*() reads the cached
@@ -231,15 +236,15 @@ namespace
 		{
 			if (Ctx.WorldType != EWorldType::PIE && Ctx.WorldType != EWorldType::Game) { continue; }
 			UWorld* World = Ctx.World();
-			if (!World) { continue; }
+			if (!World || World->bIsTearingDown) { continue; }
 
 			for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
 			{
 				APlayerController* PC = It->Get();
-				if (!PC || !PC->IsLocalController()) { continue; }
+				if (!IsValid(PC) || !PC->IsLocalController()) { continue; }
 
 				auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
-				if (!PCM) { continue; }
+				if (!IsValid(PCM)) { continue; }
 
 				UComposableCameraInstance* RunningCamera = PCM->GetRunningCamera();
 				if (!IsValid(RunningCamera)) { continue; }
@@ -319,38 +324,48 @@ namespace
 		GAllTransitionGizmosThisFrame = CVarViewportDebugTransitionsAll.GetValueOnGameThread() != 0;
 
 		// First try the PC the delegate handed us, then resolve from Canvas->SceneView
-		// (multi-client PIE / split-screen), then fall back to world-context iteration.
+		// (multi-client PIE / split-screen). Never fall back across worlds when PC or
+		// SceneView already scoped this callback to a specific world.
 		AComposableCameraPlayerCameraManager* PCM = nullptr;
-		if (PC)
+		bool bHasScopedWorld = false;
+		if (IsValid(PC))
 		{
+			UWorld* PCWorld = PC->GetWorld();
+			if (!PCWorld || PCWorld->bIsTearingDown) { return; }
+			bHasScopedWorld = true;
 			PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
 		}
-		if (!PCM && Canvas->SceneView)
+		if (!IsValid(PCM) && Canvas->SceneView)
 		{
 			const FSceneView* SV = Canvas->SceneView;
 			UWorld* ViewWorld = (SV->Family && SV->Family->Scene) ? SV->Family->Scene->GetWorld() : nullptr;
+			if (ViewWorld)
+			{
+				bHasScopedWorld = true;
+				if (ViewWorld->bIsTearingDown) { return; }
+			}
 			if (ViewWorld && (ViewWorld->WorldType == EWorldType::PIE || ViewWorld->WorldType == EWorldType::Game))
 			{
 				if (SV->PlayerIndex != INDEX_NONE)
 				{
 					if (ULocalPlayer* LP = GEngine->GetLocalPlayerFromControllerId(ViewWorld, SV->PlayerIndex))
 					{
-						if (LP->PlayerController)
+						if (IsValid(LP->PlayerController))
 						{
 							PCM = Cast<AComposableCameraPlayerCameraManager>(LP->PlayerController->PlayerCameraManager);
-							if (PCM && !PC)
+							if (IsValid(PCM) && !IsValid(PC))
 							{
 								PC = LP->PlayerController;
 							}
 						}
 					}
 				}
-				if (!PCM)
+				if (!IsValid(PCM))
 				{
-					if (APlayerController* ViewPC = ViewWorld->GetFirstPlayerController())
+					if (APlayerController* ViewPC = ViewWorld->GetFirstPlayerController(); IsValid(ViewPC))
 					{
 						PCM = Cast<AComposableCameraPlayerCameraManager>(ViewPC->PlayerCameraManager);
-						if (PCM && !PC)
+						if (IsValid(PCM) && !IsValid(PC))
 						{
 							PC = ViewPC;
 						}
@@ -358,29 +373,29 @@ namespace
 				}
 			}
 		}
-		if (!PCM)
+		if (!IsValid(PCM) && !bHasScopedWorld)
 		{
 			for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
 			{
 				if (Ctx.WorldType != EWorldType::PIE && Ctx.WorldType != EWorldType::Game) { continue; }
 				UWorld* World = Ctx.World();
-				if (!World) { continue; }
+				if (!World || World->bIsTearingDown) { continue; }
 				APlayerController* LocalPC = World->GetFirstPlayerController();
-				if (!LocalPC) { continue; }
-				if (auto* CCSPCM = Cast<AComposableCameraPlayerCameraManager>(LocalPC->PlayerCameraManager))
+				if (!IsValid(LocalPC)) { continue; }
+				if (auto* CCSPCM = Cast<AComposableCameraPlayerCameraManager>(LocalPC->PlayerCameraManager); IsValid(CCSPCM))
 				{
 					PCM = CCSPCM;
-					if (!PC) { PC = LocalPC; }
+					if (!IsValid(PC)) { PC = LocalPC; }
 					break;
 				}
 			}
 		}
-		if (!PCM) { return; }
+		if (!IsValid(PCM)) { return; }
 
 		UComposableCameraInstance* RunningCamera = PCM->GetRunningCamera();
 		if (!IsValid(RunningCamera)) { return; }
 
-		APlayerController* EffectivePC = PC ? PC : PCM->GetOwningPlayerController();
+		APlayerController* EffectivePC = IsValid(PC) ? PC : PCM->GetOwningPlayerController();
 		RunningCamera->DrawCameraDebug2D(Canvas, EffectivePC);
 	}
 
@@ -421,6 +436,8 @@ void FComposableCameraViewportDebug::Shutdown()
 		UDebugDrawService::Unregister(G2DHookHandle);
 		G2DHookHandle.Reset();
 	}
+	GAllNodeGizmosThisFrame = false;
+	GAllTransitionGizmosThisFrame = false;
 #endif
 }
 

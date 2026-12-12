@@ -26,15 +26,17 @@ public:
 	const TArray<FComposableCameraMeshLayerDefinition>& GetLayers() const { return LayerDefinitions; }
 	const FComposableCameraMeshSurfaceRuntimeData& GetRuntimeData() const { return RuntimeData; }
 
-	/** Returns all enabled Layers covering the nearest floor surface. */
+	/** Returns all enabled Layers covering the nearest floor surface (or closest to PreferredWorldDistance when >= 0). */
 	bool QueryLayers(
 		const FVector& WorldPosition,
 		double MaxWorldDistance,
 		double SameSurfaceTolerance,
-		FComposableCameraMeshLayerQueryResults& OutResults) const;
+		FComposableCameraMeshLayerQueryResults& OutResults,
+		double PreferredWorldDistance = -1.0) const;
 
 #if WITH_EDITOR
 	virtual bool IsListedInSceneOutliner() const override { return false; }
+	virtual bool CanChangeIsSpatiallyLoadedFlag() const override { return false; }
 	virtual void PostEditUndo() override;
 	virtual void PostEditUndo(TSharedPtr<ITransactionObjectAnnotation> TransactionAnnotation) override;
 #endif

@@ -11,9 +11,13 @@ namespace
 	static FName ReadTraceName(const UE::Trace::IAnalyzer::FEventData& EventData, const ANSICHAR* FieldName)
 	{
 		FString Value;
-		if (!EventData.GetString(FieldName, Value))
+		if (!EventData.GetString(FieldName, Value) || Value.IsEmpty())
 		{
 			return NAME_None;
+		}
+		if (Value.Len() >= NAME_SIZE)
+		{
+			Value.LeftInline(NAME_SIZE - 1, EAllowShrinking::No);
 		}
 		return FName(*Value);
 	}

@@ -18,6 +18,7 @@
 #include "EditorModeRegistry.h"
 #include "Engine/Engine.h"
 #include "Engine/HitResult.h"
+#include "Engine/Level.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -48,6 +49,7 @@ namespace
 	FDelegateHandle MeshLayerToolStartupCallbackHandle;
 	FDelegateHandle MeshLayerPrePIEEndedHandle;
 	FDelegateHandle MeshLayerPostPIEStartedHandle;
+	FDelegateHandle MeshLayerPreLevelRemovedHandle;
 	bool bMeshLayerPreviewRequested = false;
 	bool bMeshLayerEditModeEntered = false;
 	bool bMeshLayerPIEIsEnding = false;
@@ -268,6 +270,29 @@ namespace
 		UE::ComposableCamera::MeshEditor::SetPreviewViewPIEEnding(false);
 	}
 
+	void HandlePreLevelRemovedFromWorld(ULevel* RemovedLevel, UWorld* /*InWorld*/)
+	{
+		if (!RemovedLevel)
+		{
+			return;
+		}
+		// Destroy transient PIE preview actors belonging to a streaming sublevel before
+		// UWorld::RemoveFromWorld clears Level->OwningWorld so they never leak in Level->Actors.
+		for (auto CacheIterator = MeshLayerPIEPreviewCaches.CreateIterator();
+			CacheIterator;
+			++CacheIterator)
+		{
+			const AComposableCameraMeshSurfaceStorageActor* StorageActor = CacheIterator.Key().Get();
+			const AActor* PreviewActor = CacheIterator.Value().PreviewActor.Get();
+			if ((StorageActor && StorageActor->GetLevel() == RemovedLevel)
+				|| (PreviewActor && PreviewActor->GetLevel() == RemovedLevel))
+			{
+				ReleasePIEPreviewCache(CacheIterator.Value());
+				CacheIterator.RemoveCurrent();
+			}
+		}
+	}
+
 	void BuildPIEPreviewCache(
 		const AComposableCameraMeshSurfaceStorageActor& StorageActor,
 		FMeshLayerPIEPreviewCache& OutCache)
@@ -277,7 +302,10 @@ namespace
 		ReleasePIEPreviewCache(OutCache);
 
 		UWorld* World = StorageActor.GetWorld();
-		if (!World || World->IsBeingCleanedUp() || World->GetNetMode() == NM_DedicatedServer)
+		const ULevel* StorageLevel = StorageActor.GetLevel();
+		if (!World || World->IsBeingCleanedUp() || World->GetNetMode() == NM_DedicatedServer
+			|| !StorageLevel || !StorageLevel->bIsVisible || StorageLevel->bIsBeingRemoved
+			|| StorageLevel->bIsDisassociatingLevel)
 		{
 			return;
 		}
@@ -353,6 +381,12 @@ namespace
 				++Iterator)
 			{
 				AComposableCameraMeshSurfaceStorageActor* StorageActor = *Iterator;
+				const ULevel* StorageLevel = IsValid(StorageActor) ? StorageActor->GetLevel() : nullptr;
+				if (!StorageLevel || !StorageLevel->bIsVisible || StorageLevel->bIsBeingRemoved
+					|| StorageLevel->bIsDisassociatingLevel || StorageActor->IsActorBeingDestroyed())
+				{
+					continue;
+				}
 				FMeshLayerPIEPreviewCache& Cache =
 					MeshLayerPIEPreviewCaches.FindOrAdd(StorageActor);
 				Cache.LastSeenTick = MeshLayerPIEPreviewTickSerial;
@@ -519,7 +553,8 @@ namespace
 
 void FComposableCameraMeshLayerTool::Register()
 {
-	UE::ComposableCamera::MeshEditor::InitializePreviewGeometryBuilds();
+	UE::ComposableCamera::MeshEditor::StartupMeshLayerEditWork();
+	UE::ComposableCamera::MeshEditor::StartupPreviewGeometryBuilds();
 	UE::ComposableCamera::MeshEditor::InitializePreviewViewExtension();
 	if (!MeshLayerPrePIEEndedHandle.IsValid())
 	{
@@ -530,6 +565,11 @@ void FComposableCameraMeshLayerTool::Register()
 	{
 		MeshLayerPostPIEStartedHandle = FEditorDelegates::PostPIEStarted.AddStatic(
 			&HandlePostPIEStarted);
+	}
+	if (!MeshLayerPreLevelRemovedHandle.IsValid())
+	{
+		MeshLayerPreLevelRemovedHandle = FWorldDelegates::PreLevelRemovedFromWorld.AddStatic(
+			&HandlePreLevelRemovedFromWorld);
 	}
 
 	FEditorModeRegistry::Get().RegisterMode<FComposableCameraMeshLayerEdMode>(
@@ -566,14 +606,19 @@ void FComposableCameraMeshLayerTool::Unregister()
 		FEditorDelegates::PostPIEStarted.Remove(MeshLayerPostPIEStartedHandle);
 		MeshLayerPostPIEStartedHandle.Reset();
 	}
-	if (IsEditModeActive())
+	if (MeshLayerPreLevelRemovedHandle.IsValid())
 	{
-		GLevelEditorModeTools().DeactivateMode(FComposableCameraMeshLayerEdMode::ModeId);
+		FWorldDelegates::PreLevelRemovedFromWorld.Remove(MeshLayerPreLevelRemovedHandle);
+		MeshLayerPreLevelRemovedHandle.Reset();
 	}
-	if (IsPreviewModeActive())
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
+	if (GEditor && GLevelEditorModeToolsIsValid())
 	{
-		GLevelEditorModeTools().DeactivateMode(FComposableCameraMeshLayerPreviewEdMode::ModeId);
+		FEditorModeTools& ModeTools = GLevelEditorModeTools();
+		ModeTools.DestroyMode(FComposableCameraMeshLayerEdMode::ModeId);
+		ModeTools.DestroyMode(FComposableCameraMeshLayerPreviewEdMode::ModeId);
 	}
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	UE::ComposableCamera::MeshEditor::ShutdownPreviewGeometryBuilds();
 	UE::ComposableCamera::MeshEditor::ShutdownPreviewViewExtension();
 
@@ -693,9 +738,11 @@ void FComposableCameraMeshLayerTool::UpdateEditorPreviewMode()
 	UpdateRequestedEditorPreviewMode();
 }
 
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
 bool FComposableCameraMeshLayerTool::IsEditModeActive()
 {
 	return !IsEngineExitRequested()
+		&& GLevelEditorModeToolsIsValid()
 		&& GLevelEditorModeTools().IsModeActive(FComposableCameraMeshLayerEdMode::ModeId);
 }
 
@@ -703,8 +750,10 @@ bool FComposableCameraMeshLayerTool::IsPreviewModeActive()
 {
 	return !IsEngineExitRequested()
 		&& (bMeshLayerPreviewRequested
-			|| GLevelEditorModeTools().IsModeActive(
-				FComposableCameraMeshLayerPreviewEdMode::ModeId));
+			|| (GLevelEditorModeToolsIsValid()
+				&& GLevelEditorModeTools().IsModeActive(
+					FComposableCameraMeshLayerPreviewEdMode::ModeId)));
 }
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 #undef LOCTEXT_NAMESPACE

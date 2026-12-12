@@ -13,6 +13,7 @@ class COMPOSABLECAMERASYSTEMUNCOOKEDONLY_API UK2Node_AddCameraModifier : public 
 	GENERATED_BODY()
 
 public:
+	virtual void PostPasteNode() override;
 	virtual void AllocateDefaultPins() override;
 	virtual void PinDefaultValueChanged(UEdGraphPin* Pin) override;
 	virtual void PinConnectionListChanged(UEdGraphPin* Pin) override;

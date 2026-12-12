@@ -170,7 +170,59 @@ namespace
 		return OutEnd > OutStart;
 	}
 
-	TOptional<FGuid> ResolveComposableCameraActorBindingRecursive(UMovieScene& MovieScene,
+	bool IsInstanceDrivenActorTemplate(const UObject* ObjectTemplate)
+	{
+		if (const AComposableCameraLevelSequenceActor* ActorTemplate = Cast<AComposableCameraLevelSequenceActor>(ObjectTemplate))
+		{
+			const UComposableCameraLevelSequenceComponent* Comp =
+				ActorTemplate->FindComponentByClass<UComposableCameraLevelSequenceComponent>();
+			return Comp && Comp->bCameraInstanceDriven;
+		}
+		return false;
+	}
+
+	bool IsInstanceDrivenCameraBinding(const UMovieSceneSequence& Sequence,
+		UMovieScene& MovieScene,
+		const FGuid& BindingGuid)
+	{
+		if (!BindingGuid.IsValid())
+		{
+			return false;
+		}
+
+		if (UMovieSceneComposableCameraInstanceTrack::Find(&MovieScene, BindingGuid) != nullptr)
+		{
+			return true;
+		}
+
+		if (const FMovieSceneSpawnable* Spawnable = MovieScene.FindSpawnable(BindingGuid))
+		{
+			if (IsInstanceDrivenActorTemplate(Spawnable->GetObjectTemplate()))
+			{
+				return true;
+			}
+		}
+
+		if (const FMovieSceneBindingReferences* BindingReferences = Sequence.GetBindingReferences())
+		{
+			for (const FMovieSceneBindingReference& Ref : BindingReferences->GetReferences(BindingGuid))
+			{
+				if (UMovieSceneSpawnableBindingBase* SpawnableBinding =
+					Cast<UMovieSceneSpawnableBindingBase>(Ref.CustomBinding.Get()))
+				{
+					if (IsInstanceDrivenActorTemplate(SpawnableBinding->GetObjectTemplate()))
+					{
+						return true;
+					}
+				}
+			}
+		}
+
+		return false;
+	}
+
+	TOptional<FGuid> ResolveComposableCameraActorBindingRecursive(const UMovieSceneSequence& Sequence,
+		UMovieScene& MovieScene,
 		const FGuid& BindingGuid,
 		TSet<FGuid>& Visiting)
 	{
@@ -180,27 +232,37 @@ namespace
 		}
 		Visiting.Add(BindingGuid);
 
+		if (IsInstanceDrivenCameraBinding(Sequence, MovieScene, BindingGuid))
+		{
+			return {};
+		}
+
 		if (FMovieSceneSpawnable* Spawnable = MovieScene.FindSpawnable(BindingGuid))
 		{
-			if (UMovieSceneComposableCameraInstanceTrack::Find(&MovieScene, BindingGuid))
-			{
-				return {};
-			}
 			const UObject* ObjectTemplate = Spawnable->GetObjectTemplate();
-			if (const AComposableCameraLevelSequenceActor* ActorTemplate = Cast<AComposableCameraLevelSequenceActor>(ObjectTemplate))
+			if (Cast<AComposableCameraLevelSequenceActor>(ObjectTemplate))
 			{
-				const UComposableCameraLevelSequenceComponent* Comp =
-					ActorTemplate->FindComponentByClass<UComposableCameraLevelSequenceComponent>();
-				if (Comp && Comp->bCameraInstanceDriven)
-				{
-					return {};
-				}
 				return BindingGuid;
 			}
 		}
 
 		if (FMovieScenePossessable* Possessable = MovieScene.FindPossessable(BindingGuid))
 		{
+			if (const FMovieSceneBindingReferences* BindingReferences = Sequence.GetBindingReferences())
+			{
+				for (const FMovieSceneBindingReference& Ref : BindingReferences->GetReferences(BindingGuid))
+				{
+					if (UMovieSceneSpawnableBindingBase* SpawnableBinding =
+						Cast<UMovieSceneSpawnableBindingBase>(Ref.CustomBinding.Get()))
+					{
+						if (Cast<AComposableCameraLevelSequenceActor>(SpawnableBinding->GetObjectTemplate()))
+						{
+							return BindingGuid;
+						}
+					}
+				}
+			}
+
 #if WITH_EDITORONLY_DATA
 			const UClass* PossessedClass = Possessable->GetLoadedPossessedObjectClass();
 			if (!PossessedClass)
@@ -216,17 +278,19 @@ namespace
 			const FGuid& ParentGuid = Possessable->GetParent();
 			if (ParentGuid.IsValid())
 			{
-				return ResolveComposableCameraActorBindingRecursive(MovieScene, ParentGuid, Visiting);
+				return ResolveComposableCameraActorBindingRecursive(Sequence, MovieScene, ParentGuid, Visiting);
 			}
 		}
 
 		return {};
 	}
 
-	TOptional<FGuid> ResolveComposableCameraActorBinding(UMovieScene& MovieScene, const FGuid& BindingGuid)
+	TOptional<FGuid> ResolveComposableCameraActorBinding(const UMovieSceneSequence& Sequence,
+		UMovieScene& MovieScene,
+		const FGuid& BindingGuid)
 	{
 		TSet<FGuid> Visiting;
-		return ResolveComposableCameraActorBindingRecursive(MovieScene, BindingGuid, Visiting);
+		return ResolveComposableCameraActorBindingRecursive(Sequence, MovieScene, BindingGuid, Visiting);
 	}
 
 	bool IsSpawnableBinding(const UMovieSceneSequence& Sequence,
@@ -308,9 +372,14 @@ namespace
 		}
 
 		const TOptional<FGuid> StructuralActorBindingGuid =
-			ResolveComposableCameraActorBinding(MovieScene, FixedBindingID.Guid);
+			ResolveComposableCameraActorBinding(Sequence, MovieScene, FixedBindingID.Guid);
 		if (StructuralActorBindingGuid.IsSet())
 		{
+			if (IsInstanceDrivenCameraBinding(Sequence, MovieScene, StructuralActorBindingGuid.GetValue()))
+			{
+				++InOutStats.SkippedNonComposableCamera;
+				return {};
+			}
 			if (IsSpawnableBinding(Sequence, MovieScene, StructuralActorBindingGuid.GetValue()))
 			{
 				return StructuralActorBindingGuid;
@@ -324,6 +393,11 @@ namespace
 			ResolveComposableCameraActorBindingFromRuntimeObjects(Sequencer, CameraBindingID);
 		if (RuntimeActorBindingGuid.IsSet())
 		{
+			if (IsInstanceDrivenCameraBinding(Sequence, MovieScene, RuntimeActorBindingGuid.GetValue()))
+			{
+				++InOutStats.SkippedNonComposableCamera;
+				return {};
+			}
 			if (IsSpawnableBinding(Sequence, MovieScene, RuntimeActorBindingGuid.GetValue()))
 			{
 				return RuntimeActorBindingGuid;

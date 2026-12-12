@@ -51,24 +51,31 @@ void SShotEditorSubjectPicker::Construct(const FArguments& Args)
 	ExpectedActorClass = Args._ActorClass ? Args._ActorClass : AActor::StaticClass();
 	bRequiredInput = Args._RequiredInput;
 	OnError = Args._OnError;
+	const TWeakPtr<SShotEditorSubjectPicker> WeakSelf = SharedThis(this);
 	ChildSlot[SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight()
-		[SNew(SWidgetSwitcher).WidgetIndex_Lambda([this]()
-		{ const auto Session = WeakSession.Pin(); return Session && Session->GetSequence() ? 1 : 0; })
+		[SNew(SWidgetSwitcher).WidgetIndex_Lambda([WeakSelf]()
+		{
+			const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+			const auto Session = Self.IsValid() ? Self->WeakSession.Pin() : nullptr;
+			return Session && Session->GetSequence() ? 1 : 0;
+		})
 		+ SWidgetSwitcher::Slot()[SNew(SObjectPropertyEntryBox).AllowedClass(AActor::StaticClass())
-			.ObjectPath_Lambda([this]()
+			.ObjectPath_Lambda([WeakSelf]()
 			{
-				const auto Session = WeakSession.Pin();
-				AActor* Actor = Session ? Session->ResolveTarget(SubjectIndex) : nullptr;
+				const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+				const auto Session = Self.IsValid() ? Self->WeakSession.Pin() : nullptr;
+				AActor* Actor = Session ? Session->ResolveTarget(Self->SubjectIndex) : nullptr;
 				return Actor ? Actor->GetPathName() : FString();
 			})
-			.OnObjectChanged_Lambda([this](const FAssetData& Asset)
+			.OnObjectChanged_Lambda([WeakSelf](const FAssetData& Asset)
 			{
-				const auto Session = WeakSession.Pin();
+				const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+				const auto Session = Self.IsValid() ? Self->WeakSession.Pin() : nullptr;
 				if (!Session || Session->GetSequence()) return;
 				FString Reason;
-				Session->SetTargetActor(SubjectIndex, Cast<AActor>(Asset.GetAsset()), Reason);
-				OnError.ExecuteIfBound(Reason);
+				Session->SetTargetActor(Self->SubjectIndex, Cast<AActor>(Asset.GetAsset()), Reason);
+				Self->OnError.ExecuteIfBound(Reason);
 			})]
 		+ SWidgetSwitcher::Slot()[SNew(SComboButton).IsEnabled(this, &SShotEditorSubjectPicker::CanPick)
 			.ToolTipText(LOCTEXT("ActorPickerTip", "Choose an existing Sequence binding or reference a Level actor. Use Clear in the menu to remove this input binding."))
@@ -76,27 +83,35 @@ void SShotEditorSubjectPicker::Construct(const FArguments& Args)
 			.ButtonContent()[SNew(STextBlock).Text(this, &SShotEditorSubjectPicker::GetLabel).OverflowPolicy(ETextOverflowPolicy::Ellipsis)]]]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 5.f)
 		[SNew(STextBlock).AutoWrapText(true).Font(FCoreStyle::GetDefaultFontStyle("Regular", 9))
-			.Visibility_Lambda([this]()
+			.Visibility_Lambda([WeakSelf]()
 			{
-				if (!InputPath.IsNone())
+				const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+				if (!Self.IsValid()) return EVisibility::Collapsed;
+				if (!Self->InputPath.IsNone())
 				{
 					return EVisibility::Visible;
 				}
-				const auto Session = WeakSession.Pin();
+				const auto Session = Self->WeakSession.Pin();
 				if (!Session || !Session->GetSequence())
 				{
 					return EVisibility::Collapsed;
 				}
-				const auto Diag = InspectBinding();
+				const auto Diag = Self->InspectBinding();
 				const bool bHasBindingWarning = Diag.Status != EShotSubjectBindingStatus::Resolved
 					&& Diag.Status != EShotSubjectBindingStatus::Unbound
 					&& !Diag.GetMessage().IsEmpty();
 				return bHasBindingWarning ? EVisibility::Visible : EVisibility::Collapsed;
 			})
-			.Text_Lambda([this]() { return InspectBinding().GetMessage(); })
-			.ColorAndOpacity_Lambda([this]()
+			.Text_Lambda([WeakSelf]()
 			{
-				const auto Status = InspectBinding().Status;
+				const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+				return Self.IsValid() ? Self->InspectBinding().GetMessage() : FText::GetEmpty();
+			})
+			.ColorAndOpacity_Lambda([WeakSelf]()
+			{
+				const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+				if (!Self.IsValid()) return FStyleColors::Foreground;
+				const auto Status = Self->InspectBinding().Status;
 				return Status == EShotSubjectBindingStatus::Resolved || Status == EShotSubjectBindingStatus::Unbound
 					? FStyleColors::Foreground : FStyleColors::Warning;
 			})]
@@ -104,12 +119,30 @@ void SShotEditorSubjectPicker::Construct(const FArguments& Args)
 		[SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(6.f, 4.f))
 			+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("LocateSequence", "Locate in Sequence"))
 				.ToolTipText(LOCTEXT("LocateSequenceTip", "Select and reveal this binding in the focused Sequence, including inactive Spawnables. Does not move the playhead."))
-				.IsEnabled_Lambda([this]() { const auto Session = WeakSession.Pin(); return Session && !Session->IsEditing() && GEditor && !GEditor->IsTransactionActive() && InspectBinding().bCanLocateBinding; })
-				.OnClicked_Lambda([this]() { return LocateBinding(false); })]
+				.IsEnabled_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+					const auto Session = Self.IsValid() ? Self->WeakSession.Pin() : nullptr;
+					return Session && !Session->IsEditing() && GEditor && !GEditor->IsTransactionActive() && Self->InspectBinding().bCanLocateBinding;
+				})
+				.OnClicked_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+					return Self.IsValid() ? Self->LocateBinding(false) : FReply::Handled();
+				})]
 			+ SWrapBox::Slot()[SNew(SButton).Text(LOCTEXT("LocateActor", "Locate Actor"))
 				.ToolTipText(LOCTEXT("LocateActorTip", "Select and frame the currently resolved Actor in the level viewport. Does not move the playhead."))
-				.IsEnabled_Lambda([this]() { const auto Session = WeakSession.Pin(); return Session && !Session->IsEditing() && GEditor && !GEditor->IsTransactionActive() && InspectBinding().Actor.IsValid(); })
-				.OnClicked_Lambda([this]() { return LocateBinding(true); })]]];
+				.IsEnabled_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+					const auto Session = Self.IsValid() ? Self->WeakSession.Pin() : nullptr;
+					return Session && !Session->IsEditing() && GEditor && !GEditor->IsTransactionActive() && Self->InspectBinding().Actor.IsValid();
+				})
+				.OnClicked_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorSubjectPicker> Self = WeakSelf.Pin();
+					return Self.IsValid() ? Self->LocateBinding(true) : FReply::Handled();
+				})]]];
 }
 
 bool SShotEditorSubjectPicker::CanPick() const

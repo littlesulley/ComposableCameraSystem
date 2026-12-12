@@ -112,6 +112,11 @@ public:
 		const FTransform& InitialTransform,
 		const FComposableCameraParameterBlock* OptionalParameters = nullptr);
 
+	void ResetState(
+		const FTransform& InitialTransform,
+		const FComposableCameraParameterBlock* OptionalParameters,
+		TFunctionRef<void(FComposableCameraEvaluator&)> PreInitializeNodeCallback);
+
 	/** Overwrite current and previous pose Position + Rotation from Transform. */
 	void ForcePoses(const FTransform& Transform);
 
@@ -182,6 +187,10 @@ public:
 	FComposableCameraNodeEvaluator* GetComputeNodeEvaluator(int32 ComputeIndex) const;
 	const UComposableCameraComputeNodeBase* GetComputeNodeTemplate(int32 ComputeIndex) const;
 
+	bool IsCameraNodeMuted(int32 NodeIndex) const;
+	bool IsComputeNodeMuted(int32 ComputeIndex) const;
+	void SetCameraNodeMuted(int32 NodeIndex, bool bMuted);
+
 	template <typename EvaluatorType>
 	EvaluatorType* FindCameraNodeEvaluatorOfClass(TSubclassOf<UComposableCameraCameraNodeBase> NodeClass) const
 	{
@@ -209,6 +218,10 @@ public:
 	void RemoveNodeLiveEditProperty(int32 NodeIndex, FName PropertyName);
 	void RefreshNodeLiveEditState(int32 NodeIndex, FName PropertyName);
 	bool NodeHasLiveEditOverrides(int32 NodeIndex) const;
+	/** Reset struct slots, parameter struct values, affected compiled layout, and nested evaluators before an in-place UserDefinedStruct layout edit. Returns true iff this evaluator or any child evaluator referenced/reset ChangedStruct (or ChangedStruct == nullptr). */
+	bool HandleUserDefinedStructPreChange(const UScriptStruct* ChangedStruct);
+	/** Re-acquire CompiledLayout and rebind pins after an in-place UserDefinedStruct edit completes (only for evaluators invalidated during PreChange). */
+	void HandleUserDefinedStructPostChange(const UScriptStruct* ChangedStruct);
 #endif
 
 	void AddReferencedObjects(FReferenceCollector& Collector);
@@ -246,6 +259,8 @@ public:
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> CameraNodes;
 	TArray<TObjectPtr<UComposableCameraComputeNodeBase>> ComputeNodes;
 	TArray<int32> ComputeNodeTemplateIndices;
+	TBitArray<TInlineAllocator<2>> MutedCameraNodes;
+	TBitArray<TInlineAllocator<2>> MutedComputeNodes;
 
 	/** Retained for legacy external signature compatibility; populated only for legacy UObject pre/post-tick nodes. */
 	TArray<TObjectPtr<UComposableCameraCameraNodeBase>> PreTickNodes;
@@ -264,6 +279,8 @@ public:
 	FComposableCameraParameterBlock SourceParameterBlock;
 	TObjectPtr<UComposableCameraModifierRuntimeState> ModifierRuntimeState = nullptr;
 	ComposableCameraModifier::T_EffectiveModifier AppliedEffectiveModifiers;
+	/** GC-tracked transient clones of instanced subobject overrides produced by whole-node custom modifiers. */
+	TMap<FComposableCameraPinKey, TObjectPtr<UObject>> OwnedModifierSubobjectOverrides;
 	TObjectPtr<UComposableCameraTransitionBase> EnterTransition = nullptr;
 
 	FComposableCameraPose CameraPose;
@@ -275,15 +292,34 @@ public:
 	float LifeTime = -1.f;
 	float RemainingLifeTime = -1.f;
 
+	/** External amplitude multiplier applied by Patch Scale (> 1.0 boost) or Spatial Shake attenuation. */
+	float ExternalAmplitudeScale = 1.f;
+
+	/** Optional external play-space override (e.g. AddWorldCameraPatch orienting shakes toward epicenter). */
+	bool bHasExternalPlaySpaceOverride = false;
+	FRotator ExternalPlaySpaceRotation = FRotator::ZeroRotator;
+
 	uint64 LastTickedFrameCounter = MAX_uint64;
 	uint64 ResetGeneration = 1;
 	bool bLastTickFramingFailed = false;
 	bool bEvaluationActive = false;
+#if WITH_EDITOR
+	TSet<TWeakObjectPtr<const UScriptStruct>> PendingStructChanges;
+	bool bPendingWildcardStructRefresh = false;
+	/** Derived mirror of (bPendingWildcardStructRefresh || !PendingStructChanges.IsEmpty()) kept in sync for callers/tests. */
+	bool bNeedsCompiledLayoutRefreshAfterStructChange = false;
+#endif
 
 private:
 #if !UE_BUILD_SHIPPING
 	void ClearNodeDebugFlags();
 #endif
+#if WITH_EDITOR
+	void ReplayLiveEditOverridesToDataBlock();
+	void ClearPendingStructChanges();
+	void SyncPendingStructRefreshFlag();
+#endif
+	void ReplayAppliedEffectiveModifiersToDataBlock(bool bNativeEvaluatorsOnly = false);
 	void ApplyOneShotModifiersToSlot(
 		int32 NodeIndex,
 		const ComposableCameraModifier::T_PropertyModifier& PropertyModifiers,

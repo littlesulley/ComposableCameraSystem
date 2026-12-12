@@ -34,6 +34,7 @@ public:
 	virtual FText GetPinNameOverride(const UEdGraphPin& Pin) const override { return FText::GetEmpty(); }
 	virtual bool CanUserDeleteNode() const override { return true; }
 	virtual bool CanDuplicateNode() const override { return true; }
+	virtual bool CanCreateUnderSpecifiedSchema(const UEdGraphSchema* Schema) const override;
 	virtual bool CanSplitPin(const UEdGraphPin* Pin) const override { return false; }
 	virtual bool ShouldDrawNodeAsControlPointOnly(int32& OutInputPinIndex, int32& OutOutputPinIndex) const override
 	{
@@ -43,6 +44,9 @@ public:
 	}
 	virtual UEdGraphPin* GetPassThroughPin(const UEdGraphPin* FromPin) const override;
 	virtual void PinConnectionListChanged(UEdGraphPin* Pin) override;
+	/** UEdGraphNode::BreakAllNodeLinks (node deletion) notifies neighbors only via NodeConnectionListChanged. */
+	virtual void NodeConnectionListChanged() override;
+	virtual void PostPasteNode() override;
 	virtual void PostEditUndo() override;
 
 	UEdGraphPin* GetInputPin() const { return Pins.Num() > 0 ? Pins[0] : nullptr; }

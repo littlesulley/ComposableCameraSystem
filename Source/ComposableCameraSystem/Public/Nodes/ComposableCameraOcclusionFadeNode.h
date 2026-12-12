@@ -321,6 +321,14 @@ private:
 	/** Release every acquisition, preserving other owners and external writes. */
 	void RestoreAllOverrides();
 
+#if WITH_DEV_AUTOMATION_TESTS
+public:
+	static bool IsFadeMaterialOwnershipConstructedForTest();
+	static uint64 GetFadeMaterialOwnershipGetCountForTest();
+	uint64 GetStandaloneFadeOwnerTokenForTest() const { return StandaloneFadeOwnerToken; }
+private:
+#endif
+
 #if !UE_BUILD_SHIPPING
 	/** Frame-snapshot of the sweep endpoints and proximity sphere, written by
 	 *  OnTickNode and read by DrawNodeDebug. */

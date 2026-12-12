@@ -44,7 +44,7 @@ namespace
 		{
 			case EComposableCameraPatchPhase::Entering:
 			{
-				if (Instance->EnterDuration <= 0.f)
+				if (!FMath::IsFinite(Instance->EnterDuration) || Instance->EnterDuration <= 0.f)
 				{
 					Instance->Phase = EComposableCameraPatchPhase::Active;
 					Instance->ElapsedInPhase = 0.f;
@@ -71,7 +71,7 @@ namespace
 			}
 			case EComposableCameraPatchPhase::Exiting:
 			{
-				if (Instance->ExitDuration <= 0.f)
+				if (!FMath::IsFinite(Instance->ExitDuration) || Instance->ExitDuration <= 0.f)
 				{
 					Instance->Phase = EComposableCameraPatchPhase::Expired;
 					Instance->CurrentAlpha = 0.f;
@@ -104,7 +104,7 @@ namespace
 	void TransitionPatchToExiting(UComposableCameraPatchInstance* Instance)
 	{
 		Instance->ExitStartAlpha = Instance->CurrentAlpha;
-		if (Instance->CurrentAlpha <= 0.f || Instance->ExitDuration <= 0.f)
+		if (Instance->CurrentAlpha <= 0.f || !FMath::IsFinite(Instance->ExitDuration) || Instance->ExitDuration <= 0.f)
 		{
 			Instance->Phase = EComposableCameraPatchPhase::Expired;
 			Instance->CurrentAlpha = 0.f;
@@ -123,7 +123,7 @@ namespace
 		{
 			return;
 		}
-		if (ExitDurationOverride >= 0.f)
+		if (FMath::IsFinite(ExitDurationOverride) && ExitDurationOverride >= 0.f)
 		{
 			Instance->ExitDuration = ExitDurationOverride;
 		}
@@ -145,6 +145,48 @@ namespace
 		{
 			Evaluator->StopEvaluation();
 			Evaluator->TeardownNodes();
+		}
+	}
+
+	float SanitizePatchScale(float InScale)
+	{
+		return FMath::IsFinite(InScale) ? FMath::Max(0.f, InScale) : 1.f;
+	}
+
+	/** Non-finite / negative envelope durations would never satisfy `t >= 1` and hang the patch. */
+	float SanitizePatchEnvelopeDuration(float InDuration)
+	{
+		return FMath::IsFinite(InDuration) ? FMath::Max(0.f, InDuration) : 0.f;
+	}
+
+	void ConfigureEvaluatorExternalContext(
+		FComposableCameraEvaluator& Evaluator,
+		float EffectiveScale,
+		const FComposableCameraPatchActivateParams& Params)
+	{
+		// Values in [0..1] scale BlendBy linearly (covering non-noise PostProcess/FOV patches too)
+		// without double-attenuating Noise/Kick nodes; values > 1.0 keep BlendBy in [0..1] while
+		// amplifying procedural Noise/Kick nodes via ExternalAmplitudeScale.
+		Evaluator.ExternalAmplitudeScale = FMath::Max(1.f, EffectiveScale);
+		Evaluator.bHasExternalPlaySpaceOverride = Params.bOverridePlaySpace;
+		Evaluator.ExternalPlaySpaceRotation = Params.UserPlaySpaceRotation;
+	}
+
+	void ResumeEnteringFromPartialAlpha(UComposableCameraPatchInstance* Instance, float NewEnterDuration)
+	{
+		Instance->EnterDuration = NewEnterDuration;
+		const float PreservedAlpha = FMath::Clamp(Instance->CurrentAlpha, 0.f, 1.f);
+		if (NewEnterDuration <= 0.f || PreservedAlpha >= 1.f - UE_KINDA_SMALL_NUMBER)
+		{
+			Instance->Phase = EComposableCameraPatchPhase::Active;
+			Instance->ElapsedInPhase = 0.f;
+			Instance->CurrentAlpha = 1.f;
+		}
+		else
+		{
+			Instance->Phase = EComposableCameraPatchPhase::Entering;
+			// Approximate elapsed time matching PreservedAlpha so reversing mid-exit does not pop to 0.
+			Instance->ElapsedInPhase = PreservedAlpha * NewEnterDuration;
 		}
 	}
 
@@ -257,25 +299,30 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 		: PatchAsset->DefaultDuration;
 
 	if ((EffectiveExpirationType & static_cast<uint8>(EComposableCameraPatchExpirationType::Duration)) != 0
-		&& EffectiveDuration <= 0.f)
+		&& (!FMath::IsFinite(EffectiveDuration) || EffectiveDuration <= 0.f))
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
-			TEXT("PatchManager::AddPatch rejected: Duration channel enabled but resolved Duration <= 0 ('%s')."),
+			TEXT("PatchManager::AddPatch rejected: Duration channel enabled but resolved Duration is not a finite positive value ('%s')."),
 			*PatchAsset->GetName());
 		return nullptr;
 	}
 
-	const float EffectiveEnter = Params.bOverrideEnterDuration
+	const float EffectiveEnter = SanitizePatchEnvelopeDuration(Params.bOverrideEnterDuration
 		? Params.EnterDuration
-		: PatchAsset->DefaultEnterDuration;
+		: PatchAsset->DefaultEnterDuration);
 
-	const float EffectiveExit = Params.bOverrideExitDuration
+	const float EffectiveExit = SanitizePatchEnvelopeDuration(Params.bOverrideExitDuration
 		? Params.ExitDuration
-		: PatchAsset->DefaultExitDuration;
+		: PatchAsset->DefaultExitDuration);
 
 	const int32 EffectiveLayer = Params.bOverrideLayerIndex
 		? Params.LayerIndex
 		: PatchAsset->DefaultLayerIndex;
+
+	const float EffectiveScale = SanitizePatchScale(Params.Scale);
+	const EComposableCameraPatchSingleInstancePolicy EffectivePolicy = Params.bOverrideSingleInstancePolicy
+		? Params.SingleInstancePolicy
+		: PatchAsset->DefaultSingleInstancePolicy;
 
 	UWorld* World = GetWorld();
 	if (!World)
@@ -284,6 +331,104 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 			TEXT("PatchManager::AddPatch rejected: no UWorld reachable from PatchManager (typical for "
 			     "test-only Director instances created without an Outer chain)."));
 		return nullptr;
+	}
+
+	bDestroyedByTeardown = false;
+
+	// Single-instance concurrency policies (skip frame-polled instances so explicit one-shot AddPatch
+	// and continuous RequestPatchThisFrame remain independent unless explicitly sharing policy).
+	if (EffectivePolicy != EComposableCameraPatchSingleInstancePolicy::AllowMultiple)
+	{
+		for (UComposableCameraPatchInstance* Existing : ActivePatches)
+		{
+			if (!Existing || Existing->bFramePolled || Existing->SourcePatchAsset != PatchAsset
+				|| Existing->Phase == EComposableCameraPatchPhase::Expired)
+			{
+				continue;
+			}
+
+			if (EffectivePolicy == EComposableCameraPatchSingleInstancePolicy::IgnoreIfActive)
+			{
+				if (Existing->Phase == EComposableCameraPatchPhase::Entering
+					|| Existing->Phase == EComposableCameraPatchPhase::Active)
+				{
+					UComposableCameraPatchHandle* ExistingHandle = NewObject<UComposableCameraPatchHandle>(this);
+					ExistingHandle->BindInstance(Existing);
+					return ExistingHandle;
+				}
+				continue;
+			}
+
+			if (EffectivePolicy == EComposableCameraPatchSingleInstancePolicy::RestartExisting)
+			{
+				const bool bLayerChanged = (Existing->LayerIndex != EffectiveLayer);
+				Existing->LayerIndex = EffectiveLayer;
+				Existing->ExpirationType = EffectiveExpirationType;
+				Existing->Duration = EffectiveDuration;
+				Existing->bExpireOnCameraChange = Params.bExpireOnCameraChange;
+				Existing->EnterDuration = EffectiveEnter;
+				Existing->ExitDuration = EffectiveExit;
+				Existing->EaseType = PatchAsset->DefaultEaseType;
+				Existing->Scale = EffectiveScale;
+				Existing->Phase = EComposableCameraPatchPhase::Entering;
+				Existing->ElapsedInPhase = 0.f;
+				Existing->ElapsedTimeActive = 0.f;
+				Existing->CurrentAlpha = 0.f;
+				Existing->ExitStartAlpha = 1.f;
+				Existing->ConditionInstance = IsValid(PatchAsset->RemainCondition)
+					? DuplicateObject<UComposableCameraPatchConditionBase>(PatchAsset->RemainCondition, Existing)
+					: nullptr;
+				if (UComposableCameraDirector* OwningDirector = GetTypedOuter<UComposableCameraDirector>())
+				{
+					Existing->RunningCameraAtAdd = OwningDirector->GetRunningCamera();
+				}
+				else if (AComposableCameraPlayerCameraManager* OwningPCMForRestart = GetTypedOuter<AComposableCameraPlayerCameraManager>())
+				{
+					Existing->RunningCameraAtAdd = OwningPCMForRestart->GetRunningCamera();
+				}
+				if (bLayerChanged)
+				{
+					ActivePatches.Sort([](const UComposableCameraPatchInstance& A, const UComposableCameraPatchInstance& B)
+					{
+						return (A.LayerIndex != B.LayerIndex) ? (A.LayerIndex < B.LayerIndex) : (A.PushSequence < B.PushSequence);
+					});
+				}
+				if (Existing->Evaluator.IsValid())
+				{
+					ConfigureEvaluatorExternalContext(*Existing->Evaluator, EffectiveScale, Params);
+					Existing->Evaluator->SourceParameterBlock = ParameterBlock;
+					Existing->Evaluator->ResetState(FTransform::Identity, &ParameterBlock);
+					Existing->Evaluator->BeginPlayEvaluator();
+				}
+				UComposableCameraPatchHandle* RestartedHandle = NewObject<UComposableCameraPatchHandle>(this);
+				RestartedHandle->BindInstance(Existing);
+				return RestartedHandle;
+			}
+
+			if (EffectivePolicy == EComposableCameraPatchSingleInstancePolicy::RefreshAndMaxScale)
+			{
+				Existing->ExpirationType = EffectiveExpirationType;
+				Existing->Duration = EffectiveDuration;
+				Existing->ExitDuration = EffectiveExit;
+				Existing->ElapsedTimeActive = 0.f;
+				Existing->Scale = FMath::Max(Existing->Scale, EffectiveScale);
+				if (Existing->Phase == EComposableCameraPatchPhase::Exiting)
+				{
+					ResumeEnteringFromPartialAlpha(Existing, EffectiveEnter);
+				}
+				if (Existing->Evaluator.IsValid())
+				{
+					ConfigureEvaluatorExternalContext(*Existing->Evaluator, Existing->Scale, Params);
+					if (Existing->Evaluator->OwnedRuntimeDataBlock)
+					{
+						PatchAsset->ApplyParameterInputs(*Existing->Evaluator->OwnedRuntimeDataBlock, ParameterBlock);
+					}
+				}
+				UComposableCameraPatchHandle* RefreshedHandle = NewObject<UComposableCameraPatchHandle>(this);
+				RefreshedHandle->BindInstance(Existing);
+				return RefreshedHandle;
+			}
+		}
 	}
 
 	// Build the runtime instance and pure non-Actor FComposableCameraEvaluator (zero SpawnActor).
@@ -295,6 +440,7 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 	}
 	AComposableCameraPlayerCameraManager* OwningPCM = GetTypedOuter<AComposableCameraPlayerCameraManager>();
 	TSharedRef<FComposableCameraEvaluator> Evaluator = MakeShared<FComposableCameraEvaluator>();
+	ConfigureEvaluatorExternalContext(*Evaluator, EffectiveScale, Params);
 	Evaluator->BindContext(/*InManager=*/OwningPCM, /*InContextOwner=*/Instance);
 	Evaluator->BuildFromTypeAsset(PatchAsset, ParameterBlock);
 	Evaluator->BeginPlayEvaluator();
@@ -326,6 +472,7 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 	Instance->ElapsedInPhase = 0.f;
 	Instance->ElapsedTimeActive = 0.f;
 	Instance->CurrentAlpha = 0.f;
+	Instance->Scale = EffectiveScale;
 	Instance->ExitStartAlpha = 1.f;
 
 	// Cache the Director's RunningCamera at AddPatch time so bExpireOnCameraChange
@@ -364,11 +511,69 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 	Handle->BindInstance(Instance);
 
 	UE_LOG(LogComposableCameraSystem, Verbose,
-		TEXT("PatchManager::AddPatch '%s' (layer=%d, seq=%d, expirationMask=0x%02x)."),
+		TEXT("PatchManager::AddPatch '%s' (layer=%d, seq=%d, expirationMask=0x%02x, scale=%.3f)."),
 		*PatchAsset->GetName(), Instance->LayerIndex, Instance->PushSequence,
-		Instance->ExpirationType);
+		Instance->ExpirationType, Instance->Scale);
 
 	return Handle;
+}
+
+void UComposableCameraPatchManager::RequestPatchThisFrame(
+	UComposableCameraPatchTypeAsset* PatchAsset,
+	const FComposableCameraPatchActivateParams& Params,
+	const FComposableCameraParameterBlock& ParameterBlock)
+{
+	if (bDestroyingAllPatches || !PatchAsset)
+	{
+		return;
+	}
+
+	const float EffectiveScale = SanitizePatchScale(Params.Scale);
+	const float EffectiveEnter = SanitizePatchEnvelopeDuration(Params.bOverrideEnterDuration ? Params.EnterDuration : PatchAsset->DefaultEnterDuration);
+	const float EffectiveExit = SanitizePatchEnvelopeDuration(Params.bOverrideExitDuration ? Params.ExitDuration : PatchAsset->DefaultExitDuration);
+
+	// Look for an existing frame-polled instance of this PatchAsset first.
+	for (UComposableCameraPatchInstance* Existing : ActivePatches)
+	{
+		if (!Existing || !Existing->bFramePolled || Existing->SourcePatchAsset != PatchAsset
+			|| Existing->Phase == EComposableCameraPatchPhase::Expired)
+		{
+			continue;
+		}
+
+		Existing->bPolledSinceLastApply = true;
+		Existing->Scale = EffectiveScale;
+		Existing->ExitDuration = EffectiveExit;
+		if (Existing->Phase == EComposableCameraPatchPhase::Exiting)
+		{
+			ResumeEnteringFromPartialAlpha(Existing, EffectiveEnter);
+		}
+		if (Existing->Evaluator.IsValid())
+		{
+			ConfigureEvaluatorExternalContext(*Existing->Evaluator, EffectiveScale, Params);
+			if (Existing->Evaluator->OwnedRuntimeDataBlock)
+			{
+				PatchAsset->ApplyParameterInputs(*Existing->Evaluator->OwnedRuntimeDataBlock, ParameterBlock);
+			}
+		}
+		return;
+	}
+
+	// No existing frame-polled instance: create one forced onto Manual schedule (lifetime governed by per-frame polling).
+	FComposableCameraPatchActivateParams PolledParams = Params;
+	PolledParams.bOverrideExpirationType = true;
+	PolledParams.ExpirationType = static_cast<uint8>(EComposableCameraPatchExpirationType::Manual);
+	PolledParams.bOverrideSingleInstancePolicy = true;
+	PolledParams.SingleInstancePolicy = EComposableCameraPatchSingleInstancePolicy::AllowMultiple;
+
+	if (UComposableCameraPatchHandle* NewHandle = AddPatch(PatchAsset, PolledParams, ParameterBlock))
+	{
+		if (UComposableCameraPatchInstance* Instance = NewHandle->GetInstance())
+		{
+			Instance->bFramePolled = true;
+			Instance->bPolledSinceLastApply = true;
+		}
+	}
 }
 
 void UComposableCameraPatchManager::ExpirePatch(
@@ -379,7 +584,7 @@ void UComposableCameraPatchManager::ExpirePatch(
 		return;
 	}
 	UComposableCameraPatchInstance* Instance = Handle->GetInstance();
-	if (!Instance)
+	if (!IsValid(Instance) || Instance->GetOuter() != this || !ActivePatches.Contains(Instance))
 	{
 		return;
 	}
@@ -435,10 +640,12 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 	// duplicate steps on the same frame clamp EnvelopeDeltaTime to 0.
 	const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
 	const uint64 CurrentFrame = GFrameCounter;
-	const float EnvelopeDeltaTime = (bDeduplicateWithinFrame && LastEnvelopeStepFrame == CurrentFrame)
+	const bool bIsDuplicateSameFramePass = (bDeduplicateWithinFrame && LastEnvelopeStepFrame == CurrentFrame);
+	const float EnvelopeDeltaTime = bIsDuplicateSameFramePass
 		? 0.f
 		: SafeDeltaTime;
 	LastEnvelopeStepFrame = CurrentFrame;
+	++ApplyCounter;
 
 	// Iterate sorted ActivePatches (LayerIndex asc, PushSequence asc. See AddPatch).
 	// For each patch:
@@ -463,6 +670,16 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 			continue;
 		}
 
+		if (!bIsDuplicateSameFramePass && Instance->bFramePolled)
+		{
+			if (!Instance->bPolledSinceLastApply
+				&& (Instance->Phase == EComposableCameraPatchPhase::Entering
+					|| Instance->Phase == EComposableCameraPatchPhase::Active))
+			{
+				TransitionPatchToExiting(Instance);
+			}
+			Instance->bPolledSinceLastApply = false;
+		}
 		AdvancePatchEnvelope(Instance, EnvelopeDeltaTime);
 		CheckPatchScheduleExpiration(Instance, EnvelopeDeltaTime, Result, CurrentRunningCamera);
 
@@ -475,6 +692,12 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 		{
 			continue;
 		}
+		const float SafeScale = SanitizePatchScale(Instance->Scale);
+		if (SafeScale <= 0.f)
+		{
+			continue;
+		}
+		Evaluator->ExternalAmplitudeScale = FMath::Max(1.f, SafeScale);
 		Evaluator->InvalidateTickCache();
 
 		FComposableCameraPose Evaluated;
@@ -490,7 +713,8 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 		if (Instance->Phase != EComposableCameraPatchPhase::Expired
 			&& Instance->Evaluator == Evaluator)
 		{
-			Result.BlendBy(Evaluated, Instance->CurrentAlpha);
+			const float EffectiveBlendWeight = Instance->CurrentAlpha * FMath::Clamp(SafeScale, 0.f, 1.f);
+			Result.BlendBy(Evaluated, EffectiveBlendWeight);
 		}
 	}
 
@@ -523,7 +747,7 @@ void UComposableCameraPatchManager::ApplyParameterBlockToActivePatch(
 		return;
 	}
 	UComposableCameraPatchInstance* Instance = Handle->GetInstance();
-	if (!Instance)
+	if (!IsValid(Instance) || Instance->GetOuter() != this || !ActivePatches.Contains(Instance))
 	{
 		return;
 	}
@@ -574,6 +798,7 @@ void UComposableCameraPatchManager::DestroyAll()
 	{
 		return;
 	}
+	bDestroyedByTeardown = true;
 	TGuardValue<bool> DestroyingGuard(bDestroyingAllPatches, true);
 	while (!ActivePatches.IsEmpty())
 	{

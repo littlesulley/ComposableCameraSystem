@@ -66,8 +66,35 @@
 void SShotEditorRoot::Construct(const FArguments& InArgs)
 {
 	bPersistViewState = InArgs._PersistViewState;
+	const TWeakPtr<SShotEditorRoot> WeakSelf = SharedThis(this);
 	AuthoringSession = MakeShared<FComposableCameraShotAuthoringSession>();
-	AuthoringSession->OnChanged = [this](bool bStructural) { bAuthoringRefreshPending |= bStructural; };
+	AuthoringSession->OnChanged = [WeakSelf](bool bStructural)
+	{
+		if (const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin())
+		{
+			Self->bAuthoringRefreshPending |= bStructural;
+		}
+	};
+	AuthoringSession->OnBeforeSourceChange = [WeakSelf]()
+	{
+		if (const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin())
+		{
+			if (!Self->bIsDestroying)
+			{
+				Self->ClearBoundShotSourcesImmediately();
+			}
+		}
+	};
+	AuthoringSession->OnSourceRebound = [WeakSelf]()
+	{
+		if (const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin())
+		{
+			Self->SyncFromAuthoringSession();
+		}
+	};
+	PreGCHandle = FCoreUObjectDelegates::GetPreGarbageCollectDelegate().AddSP(this, &SShotEditorRoot::OnPreGarbageCollect);
+	PostGCHandle = FCoreUObjectDelegates::GetPostGarbageCollect().AddSP(this, &SShotEditorRoot::OnPostGarbageCollect);
+	ObjectsReplacedHandle = FCoreUObjectDelegates::OnObjectsReplaced.AddSP(this, &SShotEditorRoot::OnObjectsReplaced);
 	// Build the structure details view BEFORE the Slate tree - its widget
 	// becomes the Advanced page content. NotifyHook = this widget so each
 	// property edit on the Shot routes through our NotifyPreChange /
@@ -136,7 +163,11 @@ void SShotEditorRoot::Construct(const FArguments& InArgs)
 		+ SVerticalBox::Slot()
 		.AutoHeight()
 		.Padding(8.f, 0.f, 8.f, 8.f)
-		[SNew(SBox).Visibility_Lambda([this]() { return bPreviewMaximized ? EVisibility::Collapsed : EVisibility::Visible; })
+		[SNew(SBox).Visibility_Lambda([WeakSelf]()
+			{
+				const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+				return Self.IsValid() && Self->bPreviewMaximized ? EVisibility::Collapsed : EVisibility::Visible;
+			})
 			[AuthoringPanel->BuildNavigation()]]
 
 		// Parameters and preview share the full remaining height; divider adjusts widths.
@@ -145,24 +176,146 @@ void SShotEditorRoot::Construct(const FArguments& InArgs)
 		.Padding(8.f, 0.f, 8.f, 8.f)
 		[SNew(SShotEditorPreviewLayout)
 			.AuthoringFraction(AuthoringFraction)
-			.OnAuthoringFractionChanged_Lambda([this](float Value) { AuthoringFraction = Value; SavePersistedLayoutState(); })
-			.Authoring()[SNew(SBox).Visibility_Lambda([this]() { return bPreviewMaximized ? EVisibility::Collapsed : EVisibility::Visible; })[AuthoringPane]]
+			.OnAuthoringFractionChanged_Lambda([WeakSelf](float Value)
+			{
+				if (const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin())
+				{
+					Self->AuthoringFraction = Value;
+					Self->SavePersistedLayoutState();
+				}
+			})
+			.Authoring()[SNew(SBox).Visibility_Lambda([WeakSelf]()
+			{
+				const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+				return Self.IsValid() && Self->bPreviewMaximized ? EVisibility::Collapsed : EVisibility::Visible;
+			})[AuthoringPane]]
 			.Preview()[PreviewPane]]];
 	Viewport->SetAuthoringSession(AuthoringSession);
 }
 
 SShotEditorRoot::~SShotEditorRoot()
 {
+	bIsDestroying = true;
+	FCoreUObjectDelegates::GetPreGarbageCollectDelegate().Remove(PreGCHandle);
+	FCoreUObjectDelegates::GetPostGarbageCollect().Remove(PostGCHandle);
+	FCoreUObjectDelegates::OnObjectsReplaced.Remove(ObjectsReplacedHandle);
+	PreGCHandle.Reset();
+	PostGCHandle.Reset();
+	ObjectsReplacedHandle.Reset();
+
 	SavePersistedLayoutState();
 	if (bPersistViewState && GConfig) GConfig->Flush(false, GEditorPerProjectIni);
-	AuthoringSession->OnChanged = nullptr;
-	AuthoringSession->EndEdit();
+
+	ClearBoundShotSourcesImmediately();
+	ChildSlot.DetachWidget();
+	if (AuthoringSession)
+	{
+		AuthoringSession->OnChanged = nullptr;
+		AuthoringSession->OnBeforeSourceChange = nullptr;
+		AuthoringSession->OnSourceRebound = nullptr;
+		AuthoringSession->EndEdit();
+	}
+	StructureDetailsView.Reset();
+	InstanceDetailsView.Reset();
+	AuthoringPanel.Reset();
+}
+
+void SShotEditorRoot::ClearBoundShotSourcesImmediately()
+{
+	ActiveShot = nullptr;
+	ActiveHost.Reset();
+	bAuthoringRefreshPending = false;
+	if (StructureDetailsView.IsValid())
+	{
+		StructureDetailsView->SetStructureData(nullptr);
+	}
+	if (InstanceDetailsView.IsValid())
+	{
+		InstanceDetailsView->SetObject(nullptr);
+	}
+	if (AuthoringPanel.IsValid())
+	{
+		AuthoringPanel->ClearImmediately();
+	}
+	if (Viewport.IsValid())
+	{
+		Viewport->SetActiveShot(nullptr, nullptr);
+	}
+}
+
+void SShotEditorRoot::SyncFromAuthoringSession()
+{
+	if (bIsDestroying || !AuthoringSession.IsValid() || bSyncingFromAuthoringSession)
+	{
+		return;
+	}
+	TGuardValue<bool> ReentrancyGuard(bSyncingFromAuthoringSession, true);
+	ActiveShot = AuthoringSession->GetShot();
+	ActiveHost = AuthoringSession->GetHost();
+	bAuthoringRefreshPending = false;
+	OnActiveShotChanged();
+}
+
+void SShotEditorRoot::OnPreGarbageCollect()
+{
+	if (bIsDestroying)
+	{
+		return;
+	}
+	if (ActiveShot && (!ActiveHost.IsValid() || !AuthoringSession.IsValid() || ActiveShot != AuthoringSession->GetShot()))
+	{
+		if (AuthoringSession)
+		{
+			AuthoringSession->EndEdit();
+		}
+		ClearBoundShotSourcesImmediately();
+	}
+}
+
+void SShotEditorRoot::OnPostGarbageCollect()
+{
+	if (bIsDestroying)
+	{
+		return;
+	}
+	if (ActiveShot && (!ActiveHost.IsValid() || !AuthoringSession.IsValid() || ActiveShot != AuthoringSession->GetShot()))
+	{
+		if (AuthoringSession)
+		{
+			AuthoringSession->EndEdit();
+		}
+		ClearBoundShotSourcesImmediately();
+	}
+}
+
+void SShotEditorRoot::OnObjectsReplaced(const TMap<UObject*, UObject*>& ReplacementMap)
+{
+	if (bIsDestroying)
+	{
+		return;
+	}
+	UObject* RawHost = ActiveHost.Get(/*bEvenIfPendingKill=*/true);
+	UObject* RawInstanceValues = AuthoringSession.IsValid() ? AuthoringSession->GetInstanceValues() : nullptr;
+	const bool bStaleActiveShot = ActiveShot && (!ActiveHost.IsValid() || !AuthoringSession.IsValid() || ActiveShot != AuthoringSession->GetShot());
+	const bool bReplacedHost = RawHost && ReplacementMap.Contains(RawHost);
+	const bool bReplacedInstanceValues = RawInstanceValues && ReplacementMap.Contains(RawInstanceValues);
+	if (bStaleActiveShot || bReplacedHost || bReplacedInstanceValues)
+	{
+		if (AuthoringSession)
+		{
+			AuthoringSession->EndEdit();
+		}
+		ClearBoundShotSourcesImmediately();
+	}
 }
 
 void SShotEditorRoot::SetActiveShot(FComposableCameraShot* Shot, UObject* HostObject)
 {
 	if (HostObject != AuthoringSession->GetHost() && !ConfirmDiscardDraft()) return;
-	AuthoringSession->Bind(Shot, HostObject);
+	{
+		TGuardValue<bool> SuppressRebound(bSyncingFromAuthoringSession, true);
+		AuthoringSession->Bind(Shot, HostObject);
+	}
 	ActiveShot = AuthoringSession->GetShot();
 	ActiveHost = AuthoringSession->GetHost();
 	OnActiveShotChanged();
@@ -180,7 +333,10 @@ void SShotEditorRoot::SetActiveShot(FComposableCameraShot* Shot, UObject* HostOb
 bool SShotEditorRoot::StartSequenceDraft(TSharedRef<ISequencer> Sequencer, FString& Error)
 {
 	if (!ConfirmDiscardDraft()) { Error = TEXT("The current draft was kept."); return false; }
-	if (!AuthoringSession->StartSequenceDraft(Sequencer, Error)) return false;
+	{
+		TGuardValue<bool> SuppressRebound(bSyncingFromAuthoringSession, true);
+		if (!AuthoringSession->StartSequenceDraft(Sequencer, Error)) return false;
+	}
 	ActiveShot = AuthoringSession->GetShot(); ActiveHost = AuthoringSession->GetHost();
 	AuthoringPanel->ShowSubjects();
 	OnActiveShotChanged();
@@ -237,9 +393,17 @@ void SShotEditorRoot::OnActiveShotChanged()
 		if (AuthoringSession->IsSequenceDraft() || AuthoringSession->IsGenericInstance()) Viewport->SetMode(EShotEditorMode::Drag);
 	}
 
-	// Details panel: re-bind to the new Shot (or clear if no Shot bound).
+	// Details panel: re-bind to the new Shot (or clear stale non-owning FStructOnScope synchronously
+	// if no valid Shot is bound, while still requesting Refresh so Generic Instance panels rebuild).
 	RefreshDetailsView();
-	if (AuthoringPanel) AuthoringPanel->Refresh();
+	if (AuthoringPanel)
+	{
+		if (!ActiveShot || !ActiveHost.IsValid())
+		{
+			AuthoringPanel->ClearImmediately();
+		}
+		AuthoringPanel->Refresh();
+	}
 }
 
 void SShotEditorRoot::RefreshHostName(bool bForce)
@@ -295,9 +459,14 @@ bool SShotEditorRoot::ConfirmDiscardDraft() const
 
 TSharedRef<SWidget> SShotEditorRoot::BuildViewportPane()
 {
+	const TWeakPtr<SShotEditorRoot> WeakSelf = SharedThis(this);
 	return SNew(SBorder).BorderImage(FAppStyle::GetBrush("Brushes.Background")).Padding(0.f)
 		[SNew(SShotEditorPreviewFrame)
-			.AspectRatio_Lambda([this]() { return FOptionalSize(AuthoringSession->GetPreviewAspectRatio()); })
+			.AspectRatio_Lambda([WeakSelf]()
+			{
+				const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+				return Self.IsValid() && Self->AuthoringSession ? FOptionalSize(Self->AuthoringSession->GetPreviewAspectRatio()) : FOptionalSize(16.f / 9.f);
+			})
 			[SNew(SOverlay)
 				+ SOverlay::Slot()[SAssignNew(Viewport, SShotEditorViewport)]
 				+ SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Top).Padding(8.f)
@@ -306,6 +475,7 @@ TSharedRef<SWidget> SShotEditorRoot::BuildViewportPane()
 
 TSharedRef<SWidget> SShotEditorRoot::BuildViewportFloatingToolbar()
 {
+	const TWeakPtr<SShotEditorRoot> WeakSelf = SharedThis(this);
 	return SNew(SBorder)
 		.BorderImage(FAppStyle::GetBrush("Brushes.Panel"))
 		.BorderBackgroundColor(FLinearColor::White)
@@ -320,9 +490,10 @@ TSharedRef<SWidget> SShotEditorRoot::BuildViewportFloatingToolbar()
 				.ToolTipText(LOCTEXT("ViewportToolbarToggleTooltip",
 					"Show or collapse viewport tools."))
 				[SNew(STextBlock)
-					.Text_Lambda([this]()
+					.Text_Lambda([WeakSelf]()
 					{
-						return bViewportToolbarCollapsed
+						const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+						return Self.IsValid() && Self->bViewportToolbarCollapsed
 							? LOCTEXT("ViewportToolbarExpand", "Tools +")
 							: LOCTEXT("ViewportToolbarCollapse", "Tools -");
 					})]]
@@ -330,10 +501,25 @@ TSharedRef<SWidget> SShotEditorRoot::BuildViewportFloatingToolbar()
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 4.f, 0.f)
 			[SNew(SButton).Tag(FName(TEXT("ShotEditor.MaximizePreview")))
 				.ButtonStyle(FAppStyle::Get(), "SimpleButton")
-				.IsEnabled_Lambda([this]() { return !AuthoringSession->IsEditing() && (!GEditor || !GEditor->IsTransactionActive()); })
+				.IsEnabled_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+					return Self.IsValid() && Self->AuthoringSession && !Self->AuthoringSession->IsEditing() && (!GEditor || !GEditor->IsTransactionActive());
+				})
 				.ToolTipText(LOCTEXT("MaximizePreviewTip", "Hide the authoring pane to enlarge the preview. Restore keeps the previous pane widths."))
-				.OnClicked_Lambda([this]() { bPreviewMaximized = !bPreviewMaximized; return FReply::Handled(); })
-				[SNew(STextBlock).Text_Lambda([this]() { return bPreviewMaximized ? LOCTEXT("RestorePreview", "Restore") : LOCTEXT("MaximizePreview", "Maximize"); })]]
+				.OnClicked_Lambda([WeakSelf]()
+				{
+					if (const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin())
+					{
+						Self->bPreviewMaximized = !Self->bPreviewMaximized;
+					}
+					return FReply::Handled();
+				})
+				[SNew(STextBlock).Text_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+					return Self.IsValid() && Self->bPreviewMaximized ? LOCTEXT("RestorePreview", "Restore") : LOCTEXT("MaximizePreview", "Maximize");
+				})]]
 
 			+ SHorizontalBox::Slot()
 			.AutoWidth()
@@ -422,6 +608,10 @@ void SShotEditorRoot::SavePersistedLayoutState() const
 
 void SShotEditorRoot::NotifyPreChange(FProperty* /*PropertyAboutToChange*/)
 {
+	if (bIsDestroying || !AuthoringSession.IsValid())
+	{
+		return;
+	}
 	// Snapshot pre-edit state for undo via the bare-bones path -
 	// SaveToTransactionBuffer records the snapshot without firing
 	// FCoreUObjectDelegates::OnObjectModified or
@@ -440,6 +630,10 @@ void SShotEditorRoot::NotifyPreChange(FProperty* /*PropertyAboutToChange*/)
 
 void SShotEditorRoot::NotifyPostChange(const FPropertyChangedEvent& PropertyChangedEvent, FProperty* /*PropertyThatChanged*/)
 {
+	if (bIsDestroying || !AuthoringSession.IsValid())
+	{
+		return;
+	}
 	AuthoringSession->NotifyNativePropertyChange(PropertyChangedEvent);
 }
 

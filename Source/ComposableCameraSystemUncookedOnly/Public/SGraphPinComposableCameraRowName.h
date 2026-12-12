@@ -74,6 +74,8 @@ private:
 
 	FText GetCurrentRowNameText() const;
 	FText GetWidgetTooltip() const;
+	bool IsPinDefaultValueEditable() const;
+	bool IsPinDefaultValueReadOnly() const;
 
 	// Live Refresh 
 

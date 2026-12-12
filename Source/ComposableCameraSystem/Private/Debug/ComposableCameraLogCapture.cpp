@@ -2,6 +2,7 @@
 
 #include "Debug/ComposableCameraLogCapture.h"
 
+#include "Engine/World.h"
 #include "HAL/PlatformTime.h"
 #include "Logging/LogMacros.h"
 #include "Misc/CoreMisc.h"
@@ -102,11 +103,27 @@ void FComposableCameraLogCapture::Install()
 		GLog->AddOutputDevice(&Instance);
 		Instance.bInstalled = true;
 	}
+	if (!Instance.PostWorldInitHandle.IsValid())
+	{
+		Instance.PostWorldInitHandle = FWorldDelegates::OnPostWorldInitialization.AddLambda(
+			[](UWorld* World, const UWorld::InitializationValues /*IVS*/)
+			{
+				if (World && (World->WorldType == EWorldType::PIE || World->WorldType == EWorldType::Game))
+				{
+					FComposableCameraLogCapture::Clear();
+				}
+			});
+	}
 }
 
 void FComposableCameraLogCapture::Uninstall()
 {
 	FComposableCameraLogCapture& Instance = Get();
+	if (Instance.PostWorldInitHandle.IsValid())
+	{
+		FWorldDelegates::OnPostWorldInitialization.Remove(Instance.PostWorldInitHandle);
+		Instance.PostWorldInitHandle.Reset();
+	}
 	if (!Instance.bInstalled)
 	{
 		return;
@@ -117,6 +134,12 @@ void FComposableCameraLogCapture::Uninstall()
 	}
 	Instance.bInstalled = false;
 
+	Clear();
+}
+
+void FComposableCameraLogCapture::Clear()
+{
+	FComposableCameraLogCapture& Instance = Get();
 	FScopeLock Lock(&Instance.BufferCS);
 	Instance.RingBuffer.Reset();
 }
@@ -135,6 +158,10 @@ void FComposableCameraLogCapture::Install()
 }
 
 void FComposableCameraLogCapture::Uninstall()
+{
+}
+
+void FComposableCameraLogCapture::Clear()
 {
 }
 

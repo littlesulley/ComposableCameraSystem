@@ -57,6 +57,7 @@ void SComposableCameraSystemEditWindow::Construct(const FArguments& /*InArgs*/)
 	{
 		CollapsedGroups.Add(static_cast<EComposableCameraConsoleControlGroup>(Index));
 	}
+	const TWeakPtr<SComposableCameraSystemEditWindow> WeakSelf = SharedThis(this);
 	ChildSlot
 	[
 		SNew(SBorder).Padding(8).BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
@@ -71,7 +72,11 @@ void SComposableCameraSystemEditWindow::Construct(const FArguments& /*InArgs*/)
 			]
 			+ SVerticalBox::Slot().FillHeight(1)
 			[
-				SNew(SWidgetSwitcher).WidgetIndex_Lambda([this]() { return ActivePageIndex; })
+				SNew(SWidgetSwitcher).WidgetIndex_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+					return Self.IsValid() ? Self->ActivePageIndex : 0;
+				})
 				+ SWidgetSwitcher::Slot()[BuildWelcomePage()]
 				+ SWidgetSwitcher::Slot()[BuildDebuggingPage()]
 				+ SWidgetSwitcher::Slot()[SAssignNew(LiveEditingPanel, SComposableCameraLiveEditPanel)]
@@ -82,14 +87,19 @@ void SComposableCameraSystemEditWindow::Construct(const FArguments& /*InArgs*/)
 
 TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildPageButton(const FText& Label, int32 PageIndex)
 {
+	const TWeakPtr<SComposableCameraSystemEditWindow> WeakSelf = SharedThis(this);
 	return SNew(SCheckBox).Style(FAppStyle::Get(), "ToggleButtonCheckbox").Padding(FMargin(10, 5))
-		.IsChecked_Lambda([this, PageIndex]()
+		.IsChecked_Lambda([WeakSelf, PageIndex]()
 		{
-			return ActivePageIndex == PageIndex ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+			const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+			return Self.IsValid() && Self->ActivePageIndex == PageIndex ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
 		})
-		.OnCheckStateChanged_Lambda([this, PageIndex](ECheckBoxState State)
+		.OnCheckStateChanged_Lambda([WeakSelf, PageIndex](ECheckBoxState State)
 		{
-			if (State == ECheckBoxState::Checked) SwitchPage(PageIndex);
+			if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin(); Self.IsValid() && State == ECheckBoxState::Checked)
+			{
+				Self->SwitchPage(PageIndex);
+			}
 		})
 		[SNew(STextBlock).Text(Label)];
 }
@@ -184,6 +194,7 @@ TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildResourceLink(
 
 TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildDebuggingPage()
 {
+	const TWeakPtr<SComposableCameraSystemEditWindow> WeakSelf = SharedThis(this);
 	return SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
 		[
@@ -193,7 +204,14 @@ TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildDebuggingPage()
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
 		[
 			SNew(SSearchBox).HintText(LOCTEXT("SearchHint", "Search controls, command names or help"))
-			.OnTextChanged_Lambda([this](const FText& Text) { SearchText = Text.ToString(); RebuildGroups(); })
+			.OnTextChanged_Lambda([WeakSelf](const FText& Text)
+			{
+				if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin())
+				{
+					Self->SearchText = Text.ToString();
+					Self->RebuildGroups();
+				}
+			})
 		]
 		+ SVerticalBox::Slot().FillHeight(1)
 		[SNew(SScrollBox) + SScrollBox::Slot()[SAssignNew(GroupsBox, SVerticalBox)]]
@@ -201,7 +219,11 @@ TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildDebuggingPage()
 		[
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(0, 0, 6, 0)
-			[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]() { return Status; })]
+			[SNew(STextBlock).AutoWrapText(true).Text_Lambda([WeakSelf]()
+			{
+				const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+				return Self.IsValid() ? Self->Status : FText::GetEmpty();
+			})]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 			[
 				SNew(SButton).Text(LOCTEXT("OutputLog", "Output Log"))
@@ -232,6 +254,7 @@ void SComposableCameraSystemEditWindow::RebuildGroups()
 {
 	if (!GroupsBox.IsValid()) return;
 	GroupsBox->ClearChildren();
+	const TWeakPtr<SComposableCameraSystemEditWindow> WeakSelf = SharedThis(this);
 	int32 VisibleCount = 0;
 	for (uint8 Index = 0; Index < static_cast<uint8>(EComposableCameraConsoleControlGroup::Count); ++Index)
 	{
@@ -243,16 +266,25 @@ void SComposableCameraSystemEditWindow::RebuildGroups()
 			[
 				SNew(SComboButton).OnGetMenuContent(this, &SComposableCameraSystemEditWindow::BuildWorldMenu)
 				.ToolTipText(LOCTEXT("WorldScope", "Target world for runtime inspection commands only."))
-				.Visibility_Lambda([this]() { return ShouldShowWorldSelector() ? EVisibility::Visible : EVisibility::Collapsed; })
+				.Visibility_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+					return Self.IsValid() && Self->ShouldShowWorldSelector() ? EVisibility::Visible : EVisibility::Collapsed;
+				})
 				.ButtonContent()[SNew(STextBlock).Text(this, &SComposableCameraSystemEditWindow::GetWorldLabel)]
 			];
 			Rows->AddSlot().AutoHeight().Padding(6, 3)
 			[
 				SNew(STextBlock).AutoWrapText(true).ColorAndOpacity(FSlateColor::UseSubduedForeground())
-				.Visibility_Lambda([this]() { return ShouldShowWorldSelector() ? EVisibility::Collapsed : EVisibility::Visible; })
-				.Text_Lambda([this]()
+				.Visibility_Lambda([WeakSelf]()
 				{
-					const UWorld* World = ResolveWorld();
+					const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+					return Self.IsValid() && Self->ShouldShowWorldSelector() ? EVisibility::Collapsed : EVisibility::Visible;
+				})
+				.Text_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+					const UWorld* World = Self.IsValid() ? Self->ResolveWorld() : nullptr;
 					return World && World->IsGameWorld()
 						? FText::Format(LOCTEXT("RuntimeTarget", "Target: {0}"), FText::FromString(World->GetName()))
 						: LOCTEXT("StartPIE", "Start PIE to inspect a running CCS camera.");
@@ -338,10 +370,11 @@ void SComposableCameraSystemEditWindow::RebuildGroups()
 		[
 			SNew(SExpandableArea).InitiallyCollapsed(SearchText.IsEmpty() && CollapsedGroups.Contains(Group))
 			.HeaderPadding(FMargin(6, 4)).Padding(FMargin(2, 1)).AllowAnimatedTransition(false)
-			.OnAreaExpansionChanged_Lambda([this, Group](bool bExpanded)
+			.OnAreaExpansionChanged_Lambda([WeakSelf, Group](bool bExpanded)
 			{
-				if (!SearchText.IsEmpty()) return;
-				if (bExpanded) CollapsedGroups.Remove(Group); else CollapsedGroups.Add(Group);
+				const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+				if (!Self.IsValid() || !Self->SearchText.IsEmpty()) return;
+				if (bExpanded) Self->CollapsedGroups.Remove(Group); else Self->CollapsedGroups.Add(Group);
 			})
 			.HeaderContent()
 			[
@@ -360,6 +393,7 @@ void SComposableCameraSystemEditWindow::RebuildGroups()
 
 TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildControl(const FComposableCameraConsoleControl& Control)
 {
+	const TWeakPtr<SComposableCameraSystemEditWindow> WeakSelf = SharedThis(this);
 	const FString Name = Control.Name;
 	const bool bCommand = Control.Kind == EComposableCameraConsoleControlKind::Command;
 	TSharedPtr<SWrapBox> CommandInputs;
@@ -373,7 +407,11 @@ TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildControl(const FCompo
 				const TOptional<bool> Value = FComposableCameraConsoleControls::ReadToggle(Name);
 				return !Value.IsSet() ? ECheckBoxState::Undetermined : (Value.GetValue() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked);
 			})
-			.OnCheckStateChanged_Lambda([this, Name](ECheckBoxState State) { SetValue(Name, State == ECheckBoxState::Checked ? TEXT("1") : TEXT("0")); })
+			.OnCheckStateChanged_Lambda([WeakSelf, Name](ECheckBoxState State)
+			{
+				if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin())
+					Self->SetValue(Name, State == ECheckBoxState::Checked ? TEXT("1") : TEXT("0"));
+			})
 			[SNew(STextBlock).Text_Lambda([Name]()
 			{
 				const TOptional<bool> Value = FComposableCameraConsoleControls::ReadToggle(Name);
@@ -388,8 +426,16 @@ TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildControl(const FCompo
 				const TOptional<FString> Value = FComposableCameraConsoleControls::ReadValue(Name);
 				return Value.IsSet() ? TOptional<int32>(FCString::Atoi(*Value.GetValue())) : TOptional<int32>();
 			})
-			.OnValueChanged_Lambda([this, Name](int32 Value) { SetValue(Name, FString::FromInt(Value)); })
-			.OnValueCommitted_Lambda([this, Name](int32 Value, ETextCommit::Type) { SetValue(Name, FString::FromInt(Value)); });
+			.OnValueChanged_Lambda([WeakSelf, Name](int32 Value)
+			{
+				if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin())
+					Self->SetValue(Name, FString::FromInt(Value));
+			})
+			.OnValueCommitted_Lambda([WeakSelf, Name](int32 Value, ETextCommit::Type)
+			{
+				if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin())
+					Self->SetValue(Name, FString::FromInt(Value));
+			});
 		break;
 	case EComposableCameraConsoleControlKind::Float:
 	{
@@ -403,14 +449,26 @@ TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildControl(const FCompo
 				const TOptional<FString> Value = FComposableCameraConsoleControls::ReadValue(Name);
 				return Value.IsSet() ? TOptional<float>(FCString::Atof(*Value.GetValue())) : TOptional<float>();
 			})
-			.OnValueChanged_Lambda([this, Name](float Value) { SetValue(Name, FString::SanitizeFloat(Value)); })
-			.OnValueCommitted_Lambda([this, Name](float Value, ETextCommit::Type) { SetValue(Name, FString::SanitizeFloat(Value)); });
+			.OnValueChanged_Lambda([WeakSelf, Name](float Value)
+			{
+				if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin())
+					Self->SetValue(Name, FString::SanitizeFloat(Value));
+			})
+			.OnValueCommitted_Lambda([WeakSelf, Name](float Value, ETextCommit::Type)
+			{
+				if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin())
+					Self->SetValue(Name, FString::SanitizeFloat(Value));
+			});
 		break;
 	}
 	case EComposableCameraConsoleControlKind::Text:
 		Input = SNew(SEditableTextBox).MinDesiredWidth(160)
 			.Text_Lambda([Name]() { return FText::FromString(FComposableCameraConsoleControls::ReadValue(Name).Get(FString())); })
-			.OnTextCommitted_Lambda([this, Name](const FText& Value, ETextCommit::Type) { SetValue(Name, Value.ToString()); });
+			.OnTextCommitted_Lambda([WeakSelf, Name](const FText& Value, ETextCommit::Type)
+			{
+				if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin())
+					Self->SetValue(Name, Value.ToString());
+			});
 		break;
 	case EComposableCameraConsoleControlKind::Command:
 		CommandInputs = SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(4, 2));
@@ -418,15 +476,25 @@ TSharedRef<SWidget> SComposableCameraSystemEditWindow::BuildControl(const FCompo
 		[
 			SNew(SEditableTextBox).MinDesiredWidth(160).HintText(LOCTEXT("Arguments", "Arguments (optional)"))
 			.Text(FText::FromString(CommandArguments.FindRef(Name)))
-			.OnTextChanged_Lambda([this, Name](const FText& Text) { CommandArguments.FindOrAdd(Name) = Text.ToString(); })
+			.OnTextChanged_Lambda([WeakSelf, Name](const FText& Text)
+			{
+				if (const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin())
+					Self->CommandArguments.FindOrAdd(Name) = Text.ToString();
+			})
 		];
 		Input = SNew(SButton).Text(LOCTEXT("Run", "Run"))
-			.OnClicked_Lambda([this, Control]() { return ExecuteCommand(Control); });
+			.OnClicked_Lambda([WeakSelf, Control]()
+			{
+				const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+				return Self.IsValid() ? Self->ExecuteCommand(Control) : FReply::Handled();
+			});
 		break;
 	}
-	Input->SetEnabled(TAttribute<bool>::CreateLambda([this, Control, bCommand]()
+	Input->SetEnabled(TAttribute<bool>::CreateLambda([WeakSelf, Control, bCommand]()
 	{
-		return bCommand ? FComposableCameraConsoleControls::CanExecute(Control, ResolveWorld())
+		const TSharedPtr<SComposableCameraSystemEditWindow> Self = WeakSelf.Pin();
+		if (!Self.IsValid()) return false;
+		return bCommand ? FComposableCameraConsoleControls::CanExecute(Control, Self->ResolveWorld())
 			: FComposableCameraConsoleControls::CanSetValue(Control.Name);
 	}));
 	const FText Tooltip = FText::FromString(Name + TEXT("\n") + Control.Help

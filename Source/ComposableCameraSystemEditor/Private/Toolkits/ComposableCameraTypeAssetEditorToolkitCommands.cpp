@@ -20,8 +20,11 @@
 #include "Core/ComposableCameraDebugSnapshot.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "UObject/UObjectIterator.h"
+#include "Widgets/SComposableCameraFindInGraph.h"
 #include "Widgets/SComposableCameraRuntimeDebugPanel.h"
 #include "Widgets/SComposableCameraRuntimePreviewer.h"
+#include "Framework/Application/SlateApplication.h"
+#include "InputCoreTypes.h"
 
 #include "EdGraph/EdGraph.h"
 #include "EdGraphNode_Comment.h"
@@ -56,6 +59,32 @@
 
 
 #define LOCTEXT_NAMESPACE "ComposableCameraTypeAssetEditorToolkit"
+
+FComposableCameraTypeAssetEditorCommands::FComposableCameraTypeAssetEditorCommands()
+	: TCommands<FComposableCameraTypeAssetEditorCommands>(
+		TEXT("ComposableCameraTypeAssetEditor"),
+		NSLOCTEXT("Contexts", "ComposableCameraTypeAssetEditor", "Composable Camera Type Asset Editor"),
+		NAME_None,
+		FAppStyle::GetAppStyleSetName())
+{
+}
+
+void FComposableCameraTypeAssetEditorCommands::RegisterCommands()
+{
+	UI_COMMAND(
+		ToggleMuteNodes,
+		"Mute / Unmute Nodes",
+		"Toggle bypass (mute) on selected camera or compute nodes.",
+		EUserInterfaceActionType::Button,
+		FInputChord(EKeys::D));
+
+	UI_COMMAND(
+		FindInGraph,
+		"Find in Graph",
+		"Search nodes, pins, and variables in this Camera Type Asset graph.",
+		EUserInterfaceActionType::Button,
+		FInputChord(EModifierKey::Control, EKeys::F));
+}
 
 void FComposableCameraTypeAssetEditorToolkit::CreateGraphEditorCommands()
 {
@@ -92,6 +121,19 @@ void FComposableCameraTypeAssetEditorToolkit::CreateGraphEditorCommands()
 
 	GraphEditorCommands->MapAction(FGraphEditorCommands::Get().CreateComment,
 		FExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::OnCreateComment));
+
+	if (!FComposableCameraTypeAssetEditorCommands::IsRegistered())
+	{
+		FComposableCameraTypeAssetEditorCommands::Register();
+	}
+	GraphEditorCommands->MapAction(FComposableCameraTypeAssetEditorCommands::Get().ToggleMuteNodes,
+		FExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::ToggleMuteSelectedNodes),
+		FCanExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::CanToggleMuteSelectedNodes));
+
+	GraphEditorCommands->MapAction(FComposableCameraTypeAssetEditorCommands::Get().FindInGraph,
+		FExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::SummonFindInGraph));
+	GetToolkitCommands()->MapAction(FComposableCameraTypeAssetEditorCommands::Get().FindInGraph,
+		FExecuteAction::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::SummonFindInGraph));
 
 	const TWeakPtr<FComposableCameraTypeAssetEditorToolkit> WeakToolkit = SharedThis(this);
 	auto MapLayoutCommand = [this, WeakToolkit](
@@ -416,6 +458,93 @@ void FComposableCameraTypeAssetEditorToolkit::OnCreateComment()
 	if (TypeAsset)
 	{
 		TypeAsset->MarkPackageDirty();
+	}
+}
+
+void FComposableCameraTypeAssetEditorToolkit::ToggleMuteSelectedNodes()
+{
+	if (!GraphEditorWidget.IsValid() || !NodeGraph)
+	{
+		return;
+	}
+
+	const FGraphPanelSelectionSet SelectedNodes = GraphEditorWidget->GetSelectedNodes();
+	TArray<UComposableCameraNodeGraphNode*> TargetNodes;
+	bool bAnyUnmuted = false;
+	for (UObject* NodeObj : SelectedNodes)
+	{
+		if (UComposableCameraNodeGraphNode* CamNode = Cast<UComposableCameraNodeGraphNode>(NodeObj))
+		{
+			if (CamNode->NodeTemplate)
+			{
+				TargetNodes.Add(CamNode);
+				if (!CamNode->NodeTemplate->bIsMuted)
+				{
+					bAnyUnmuted = true;
+				}
+			}
+		}
+	}
+	if (TargetNodes.IsEmpty())
+	{
+		return;
+	}
+
+	// If any selected node is currently active (unmuted), mute all selected; otherwise unmute all selected.
+	const bool bTargetMutedState = bAnyUnmuted;
+	const FScopedTransaction Transaction(bTargetMutedState
+		? LOCTEXT("MuteSelectedNodesTx", "Mute Selected Camera Nodes")
+		: LOCTEXT("UnmuteSelectedNodesTx", "Unmute Selected Camera Nodes"));
+
+	NodeGraph->Modify();
+	if (TypeAsset)
+	{
+		TypeAsset->Modify();
+	}
+
+	for (UComposableCameraNodeGraphNode* CamNode : TargetNodes)
+	{
+		CamNode->Modify();
+		CamNode->NodeTemplate->Modify();
+		CamNode->NodeTemplate->bIsMuted = bTargetMutedState;
+	}
+
+	NodeGraph->SyncAndNotifyGraphChanged();
+	if (FindInGraphWidget.IsValid())
+	{
+		FindInGraphWidget->RefreshSearchResults();
+	}
+}
+
+bool FComposableCameraTypeAssetEditorToolkit::CanToggleMuteSelectedNodes() const
+{
+	if (!GraphEditorWidget.IsValid())
+	{
+		return false;
+	}
+	const FGraphPanelSelectionSet SelectedNodes = GraphEditorWidget->GetSelectedNodes();
+	for (UObject* NodeObj : SelectedNodes)
+	{
+		if (const UComposableCameraNodeGraphNode* CamNode = Cast<UComposableCameraNodeGraphNode>(NodeObj))
+		{
+			if (CamNode->NodeTemplate != nullptr)
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void FComposableCameraTypeAssetEditorToolkit::SummonFindInGraph()
+{
+	if (TabManager.IsValid())
+	{
+		TabManager->TryInvokeTab(FindInGraphTabId);
+	}
+	if (FindInGraphWidget.IsValid())
+	{
+		FindInGraphWidget->FocusSearchBox();
 	}
 }
 

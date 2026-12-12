@@ -14,6 +14,7 @@
 #include "MovieScene/ComposableCameraInstanceData.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Widgets/Docking/SDockTab.h"
+#include "Widgets/SNullWidget.h"
 #include "Widgets/SShotEditorRoot.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "Widgets/Notifications/SNotificationList.h"
@@ -31,6 +32,7 @@ namespace
 	 * teardown drops the SharedRef chain).
 	 */
 	TWeakPtr<SShotEditorRoot> GLiveRootWidget;
+	TWeakPtr<SDockTab> GLiveTab;
 }
 
 TSharedRef<SDockTab> FComposableCameraShotEditor::SpawnTab(const FSpawnTabArgs& /*Args*/)
@@ -38,11 +40,13 @@ TSharedRef<SDockTab> FComposableCameraShotEditor::SpawnTab(const FSpawnTabArgs& 
 	TSharedRef<SShotEditorRoot> Root = SNew(SShotEditorRoot);
 	GLiveRootWidget = Root;
 
-	return SNew(SDockTab)
+	TSharedRef<SDockTab> Tab = SNew(SDockTab)
 		.TabRole(ETabRole::NomadTab)
 		.OnCanCloseTab(SDockTab::FCanCloseTab::CreateSP(Root, &SShotEditorRoot::ConfirmDiscardDraft))
 		.Label(LOCTEXT("ShotEditorTabLabel", "Shot Editor"))
 		[Root];
+	GLiveTab = Tab;
+	return Tab;
 }
 
 void FComposableCameraShotEditor::RegisterTabSpawner()
@@ -63,18 +67,34 @@ void FComposableCameraShotEditor::RegisterTabSpawner()
 	FOpenShotEditor::OpenShotEditorDelegate.BindStatic(&FComposableCameraShotEditor::OpenForShot);
 }
 
+TSharedPtr<SDockTab> FComposableCameraShotEditor::FindLiveTab()
+{
+	if (TSharedPtr<SDockTab> LiveTab = GLiveTab.Pin())
+	{
+		return LiveTab;
+	}
+	if (FSlateApplication::IsInitialized())
+	{
+		return FGlobalTabmanager::Get()->FindExistingLiveTab(FTabId(TabId));
+	}
+	return nullptr;
+}
+
 void FComposableCameraShotEditor::UnregisterTabSpawner()
 {
 	FOpenShotEditor::OpenShotEditorDelegate.Unbind();
 
 	if (FSlateApplication::IsInitialized())
 	{
-		if (TSharedPtr<SDockTab> LiveTab = FGlobalTabmanager::Get()->FindExistingLiveTab(FTabId(TabId)))
+		if (TSharedPtr<SDockTab> LiveTab = FindLiveTab())
 		{
+			LiveTab->SetCanCloseTab(SDockTab::FCanCloseTab());
+			LiveTab->SetContent(SNullWidget::NullWidget);
 			LiveTab->RequestCloseTab();
 		}
 		FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(TabId);
 	}
+	GLiveTab.Reset();
 	GLiveRootWidget.Reset();
 }
 

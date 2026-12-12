@@ -85,6 +85,10 @@ public:
 	bool bShowSubjectGuide = false; // View state only: Create or Edit / Subjects selected.
 	/** Structural flag asks the view to rebind after a gesture, never while dragging. */
 	TFunction<void(bool)> OnChanged;
+	/** Fired synchronously BEFORE Bind/StartTemplateDraft/StartTypeDraft resets or replaces owned sources. */
+	TFunction<void()> OnBeforeSourceChange;
+	/** Fired once after Bind/StartTemplateDraft/StartTypeDraft activates the new source. */
+	TFunction<void()> OnSourceRebound;
 	virtual void AddReferencedObjects(FReferenceCollector& Collector) override;
 	virtual FString GetReferencerName() const override { return TEXT("FComposableCameraShotAuthoringSession"); }
 private:
@@ -107,6 +111,8 @@ private:
 	bool bStructuralChange = false;
 	bool bNotifyingHost = false;
 	bool bDraftModified = false;
+	int32 SourceTransitionDepth = 0;
+	bool bFiringSourceRebound = false;
 	mutable FString LastGenericError;
 	mutable FText CachedGenericError;
 	void WriteInputBinding(FName Input, const FMovieSceneObjectBindingID& Binding);

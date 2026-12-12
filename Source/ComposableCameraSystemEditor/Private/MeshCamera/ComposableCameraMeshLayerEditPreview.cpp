@@ -6,6 +6,7 @@
 #include "RenderingThread.h"
 #include "RHICommandList.h"
 #include "Components/SceneComponent.h"
+#include "CoreGlobals.h"
 #include "Engine/Engine.h"
 #include "Engine/Level.h"
 #include "Engine/World.h"
@@ -205,6 +206,15 @@ namespace
 		}
 		return true;
 	}
+	FLinearColor ResolveEditLayerFillColor(const FLinearColor& BaseColor, float OpacityScale)
+	{
+		FLinearColor Result = BaseColor;
+		const float BaseAlpha = FMath::Clamp(Result.A, 0.12f, 0.5f);
+		Result.A = FMath::IsNearlyEqual(OpacityScale, 1.0f)
+			? BaseAlpha
+			: FMath::Clamp(BaseAlpha * OpacityScale, 0.05f, 0.92f);
+		return Result;
+	}
 }
 
 UComposableCameraMeshLayerEditPreviewComponent::UComposableCameraMeshLayerEditPreviewComponent()
@@ -396,6 +406,7 @@ namespace UE::ComposableCamera::MeshEditor
 		TMap<int32, FSharedEditPreviewGeometry> SharedGeometry;
 		int32 TileIndex = 0, Cell = 0;
 		bool bFull = false;
+		bool bMarkInitialized = true;
 	};
 	using FQueuedEditTileResult = FPreparedEditPreviewTile;
 	struct FQueuedEditPreviewUpdate
@@ -410,6 +421,7 @@ namespace UE::ComposableCamera::MeshEditor
 		int32 ActiveTiles = 0, ReadyIndex = 0;
 		bool bAwaitingDocument = false;
 		bool bRestore = false;
+		bool bWasInitialized = false;
 		TSharedRef<std::atomic_bool, ESPMode::ThreadSafe> Alive = MakeShared<std::atomic_bool, ESPMode::ThreadSafe>(true);
 		~FQueuedEditPreviewUpdate() { Alive->store(false, std::memory_order_relaxed); }
 	};
@@ -423,7 +435,14 @@ namespace UE::ComposableCamera::MeshEditor
 	FMeshLayerEditPreview::FMeshLayerEditPreview() = default;
 	void FMeshLayerEditPreview::CancelUpdate()
 	{
-		if (QueuedUpdate) { QueuedUpdate->Alive->store(false, std::memory_order_relaxed); }
+		if (QueuedUpdate)
+		{
+			if (QueuedUpdate->bAwaitingDocument && !QueuedUpdate->bWasInitialized)
+			{
+				bInitialized = false;
+			}
+			QueuedUpdate->Alive->store(false, std::memory_order_relaxed);
+		}
 		if (PendingUpdate || QueuedUpdate)
 		{
 			// Both states own native arrays only. Undo/Discard should cancel promptly,
@@ -453,7 +472,9 @@ namespace UE::ComposableCamera::MeshEditor
 			{
 				const auto* Component = Pair.Value.Get();
 				if (!Component || !Component->GetSharedGeometry()) { return false; }
-				Snapshot->Tiles.Add(Pair.Key, {Component->GetSharedGeometry(), Component->GetFillColor()});
+				const FLinearColor* StoredBase = ComponentBaseColors.Find(Pair.Key);
+				const FLinearColor BaseColor = StoredBase ? *StoredBase : Component->GetFillColor();
+				Snapshot->Tiles.Add(Pair.Key, {Component->GetSharedGeometry(), BaseColor, false});
 			}
 			History.Add(MoveTemp(Snapshot));
 		}
@@ -512,13 +533,15 @@ namespace UE::ComposableCamera::MeshEditor
 		for (const auto& Pair : Components)
 		{
 			const auto* Component = Pair.Value.Get(); const auto* Expected = Snapshot.Tiles.Find(Pair.Key);
-			if (!Component || !Expected || Component->GetSharedGeometry() != Expected->Geometry || Component->GetFillColor() != Expected->Color)
+			const FLinearColor ExpectedColor = Expected ? ResolveEditLayerFillColor(Expected->Color, OpacityScale) : FLinearColor::Transparent;
+			if (!Component || !Expected || Component->GetSharedGeometry() != Expected->Geometry || Component->GetFillColor() != ExpectedColor)
 			{ Changed.Add(FIntPoint(Pair.Key.X, Pair.Key.Y)); }
 		}
 		for (const auto& Pair : Snapshot.Tiles)
 		{
 			const auto* Component = Components.FindRef(Pair.Key).Get();
-			if (!Component || Component->GetSharedGeometry() != Pair.Value.Geometry || Component->GetFillColor() != Pair.Value.Color)
+			const FLinearColor ExpectedColor = ResolveEditLayerFillColor(Pair.Value.Color, OpacityScale);
+			if (!Component || Component->GetSharedGeometry() != Pair.Value.Geometry || Component->GetFillColor() != ExpectedColor)
 			{ Changed.Add(FIntPoint(Pair.Key.X, Pair.Key.Y)); }
 		}
 		TMap<FIntPoint, int32> ReadyIndices;
@@ -558,9 +581,13 @@ namespace UE::ComposableCamera::MeshEditor
 		LastRememberedRevision.Invalidate();
 		if (AActor* PreviewActor = Actor.Get())
 		{
-			if (UWorld* World = PreviewActor->GetWorld(); World && !World->IsBeingCleanedUp()) { PreviewActor->Destroy(); }
+			if (UWorld* World = PreviewActor->GetWorld(); World && !World->IsBeingCleanedUp())
+			{
+				TGuardValue<ITransaction*> SuspendUndo(GUndo, nullptr);
+				PreviewActor->Destroy();
+			}
 		}
-		Actor.Reset(); OwnerLevel.Reset(); Components.Empty(); CellSize = 0.0; ComponentLayerCount = 0; bInitialized = false;
+		Actor.Reset(); OwnerLevel.Reset(); Components.Empty(); ComponentBaseColors.Empty(); CellSize = 0.0; ComponentLayerCount = 0; bInitialized = false;
 	}
 
 	bool FMeshLayerEditPreview::BeginUpdate(ULevel& Level, const FResolvedSurfaceVisualization& Visualization, const FBox2D* DirtyBounds)
@@ -679,7 +706,13 @@ namespace UE::ComposableCamera::MeshEditor
 			|| !GEngine || !GEngine->GeomMaterial || Prepared.CellSize <= 0.0) { Reset(); return false; }
 		if (OwnerLevel.Get() != &Level || (!Actor.IsValid() && !Components.IsEmpty())) { Reset(); }
 		const bool bContinue = QueuedUpdate && QueuedUpdate->bAwaitingDocument && CellSize == Prepared.CellSize;
-		if (!bContinue) { CancelUpdate(); QueuedUpdate = MakeUnique<FQueuedEditPreviewUpdate>(); }
+		if (!bContinue)
+		{
+			const bool bPrevInitialized = bInitialized;
+			CancelUpdate();
+			QueuedUpdate = MakeUnique<FQueuedEditPreviewUpdate>();
+			QueuedUpdate->bWasInitialized = bPrevInitialized;
+		}
 		auto& Work = *QueuedUpdate; Work.bAwaitingDocument = !bComplete;
 		for (auto& Tile : Prepared.Tiles)
 		{
@@ -741,7 +774,11 @@ namespace UE::ComposableCamera::MeshEditor
 		{
 			const FIntPoint Region(It.Key().X, It.Key().Y);
 			if (!Regions.Contains(Region) && (!PreservedRegions || !PreservedRegions->Contains(Region)))
-			{ if (auto* Component = It.Value().Get()) { Component->DestroyComponent(); } It.RemoveCurrent(); }
+			{
+				if (auto* Component = It.Value().Get()) { Component->DestroyComponent(); }
+				ComponentBaseColors.Remove(It.Key());
+				It.RemoveCurrent();
+			}
 		}
 		// One editor/scene update: no ready cursor, per-frame tile budget, or partially visible load.
 		// Components only install shared native geometry; vertex traversal/resource initialization runs off-thread.
@@ -793,6 +830,7 @@ namespace UE::ComposableCamera::MeshEditor
 			if (!PublishedRegions.Contains(Region) && !PreservedRegions.Contains(Region))
 			{
 				if (auto* Component = It.Value().Get()) { Component->DestroyComponent(); }
+				ComponentBaseColors.Remove(It.Key());
 				It.RemoveCurrent();
 			}
 		}
@@ -804,24 +842,11 @@ namespace UE::ComposableCamera::MeshEditor
 		TConstArrayView<FComposableCameraMeshLayerDefinition> Layers, FPreparedEditPreviewTile&& Tile)
 	{
 		PendingUpdate = MakeUnique<FEditPreviewUpdate>();
-		PendingUpdate->Tiles.Add(Tile.Tile); PendingUpdate->bFull = true;
+		PendingUpdate->Tiles.Add(Tile.Tile); PendingUpdate->bFull = true; PendingUpdate->bMarkInitialized = false;
 		PendingUpdate->Geometry = MoveTemp(Tile.Geometry); PendingUpdate->SharedGeometry = MoveTemp(Tile.SharedGeometry);
 		FResolvedSurfaceVisualization Publication; Publication.CellSize = CellSize;
 		AdvanceUpdate(Level, Anchor, Publication, Layers);
 		return OwnerLevel.Get() == &Level;
-	}
-
-	namespace
-	{
-		FLinearColor ResolveEditLayerFillColor(const FLinearColor& BaseColor, float OpacityScale)
-		{
-			FLinearColor Result = BaseColor;
-			const float BaseAlpha = FMath::Clamp(Result.A, 0.12f, 0.5f);
-			Result.A = FMath::IsNearlyEqual(OpacityScale, 1.0f)
-				? BaseAlpha
-				: FMath::Clamp(BaseAlpha * OpacityScale, 0.05f, 0.92f);
-			return Result;
-		}
 	}
 
 	void FMeshLayerEditPreview::SetOpacityScale(float InOpacityScale, TConstArrayView<FComposableCameraMeshLayerDefinition> Layers)
@@ -841,7 +866,33 @@ namespace UE::ComposableCamera::MeshEditor
 		{
 			if (auto* Component = Pair.Value.Get(); Component && Layers.IsValidIndex(Pair.Key.Z))
 			{
+				ComponentBaseColors.Add(Pair.Key, Layers[Pair.Key.Z].DebugColor);
 				Component->SetFillColor(ResolveEditLayerFillColor(Layers[Pair.Key.Z].DebugColor, OpacityScale));
+			}
+		}
+		if (QueuedUpdate)
+		{
+			for (int32 Index = QueuedUpdate->ReadyIndex; Index < QueuedUpdate->Ready.Num(); ++Index)
+			{
+				for (auto& Pair : QueuedUpdate->Ready[Index].SharedGeometry)
+				{
+					if (Layers.IsValidIndex(Pair.Key))
+					{
+						Pair.Value.Color = Layers[Pair.Key].DebugColor;
+						Pair.Value.bUseLayerColor = true;
+					}
+				}
+			}
+		}
+		if (PendingUpdate)
+		{
+			for (auto& Pair : PendingUpdate->SharedGeometry)
+			{
+				if (Layers.IsValidIndex(Pair.Key))
+				{
+					Pair.Value.Color = Layers[Pair.Key].DebugColor;
+					Pair.Value.bUseLayerColor = true;
+				}
 			}
 		}
 	}
@@ -913,7 +964,7 @@ namespace UE::ComposableCamera::MeshEditor
 				{
 					if (Work.Order.IsEmpty())
 					{
-						if (Work.bAwaitingDocument) { return false; } // More final regions can arrive in later Ticks.
+						if (Work.bAwaitingDocument) { bInitialized = true; return false; } // More final regions can arrive in later Ticks.
 						QueuedUpdate.Reset(); bInitialized = true; return true;
 					}
 					if (TimeBudgetSeconds > 0.0)
@@ -934,7 +985,7 @@ namespace UE::ComposableCamera::MeshEditor
 			// Work across publication, because a failed Actor spawn can Reset it.
 			PendingUpdate = MakeUnique<FEditPreviewUpdate>();
 			auto& Result = Work.Ready[Work.ReadyIndex++];
-			PendingUpdate->Tiles.Add(Result.Tile); PendingUpdate->bFull = true;
+			PendingUpdate->Tiles.Add(Result.Tile); PendingUpdate->bFull = true; PendingUpdate->bMarkInitialized = false;
 			PendingUpdate->Geometry = MoveTemp(Result.Geometry);
 			PendingUpdate->SharedGeometry = MoveTemp(Result.SharedGeometry);
 			FResolvedSurfaceVisualization Publication; Publication.CellSize = CellSize;
@@ -994,6 +1045,7 @@ namespace UE::ComposableCamera::MeshEditor
 					const FIntVector Key(Tile.X, Tile.Y, Layer);
 					if (auto* Component = Components.FindRef(Key).Get()) { Component->DestroyComponent(); }
 					Components.Remove(Key);
+					ComponentBaseColors.Remove(Key);
 				}
 			}
 			if ((!Work.Geometry.IsEmpty() || !Work.SharedGeometry.IsEmpty()) && !Actor.IsValid())
@@ -1003,6 +1055,7 @@ namespace UE::ComposableCamera::MeshEditor
 				Parameters.ObjectFlags = RF_Transient | RF_DuplicateTransient;
 				Parameters.bHideFromSceneOutliner = true; Parameters.bTemporaryEditorActor = true;
 				Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				TGuardValue<ITransaction*> SuspendUndo(GUndo, nullptr);
 				AActor* PreviewActor = World->SpawnActor<AActor>(Parameters);
 				if (!PreviewActor) { Reset(); return true; }
 				Actor = PreviewActor;
@@ -1032,6 +1085,7 @@ namespace UE::ComposableCamera::MeshEditor
 			{
 				auto* Component = FindComponent(Pair.Key); const bool bNew = !Component->IsRegistered();
 				const FLinearColor BaseColor = Layers.IsValidIndex(Pair.Key) ? Layers[Pair.Key].DebugColor : FLinearColor::White;
+				ComponentBaseColors.Add(FIntVector(Tile.X, Tile.Y, Pair.Key), BaseColor);
 				const FLinearColor Color = ResolveEditLayerFillColor(BaseColor, OpacityScale);
 				Component->SetGeometry(MoveTemp(Pair.Value.Vertices), MoveTemp(Pair.Value.Indices), Color);
 				if (bNew) { Component->RegisterComponent(); }
@@ -1039,16 +1093,18 @@ namespace UE::ComposableCamera::MeshEditor
 			for (const auto& Pair : Work.SharedGeometry)
 			{
 				auto* Component = FindComponent(Pair.Key); const bool bNew = !Component->IsRegistered();
-				const FLinearColor BaseColor = Layers.IsValidIndex(Pair.Key) ? Layers[Pair.Key].DebugColor : FLinearColor::White;
-				const FLinearColor Color = Pair.Value.bUseLayerColor
-					? ResolveEditLayerFillColor(BaseColor, OpacityScale)
+				const FLinearColor BaseColor = Pair.Value.bUseLayerColor
+					? (Layers.IsValidIndex(Pair.Key) ? Layers[Pair.Key].DebugColor : FLinearColor::White)
 					: Pair.Value.Color;
+				ComponentBaseColors.Add(FIntVector(Tile.X, Tile.Y, Pair.Key), BaseColor);
+				const FLinearColor Color = ResolveEditLayerFillColor(BaseColor, OpacityScale);
 				Component->SetSharedGeometry(Pair.Value.Geometry, Color);
 				if (bNew) { Component->RegisterComponent(); }
 			}
 			++Work.TileIndex; Work.Cell = 0; Work.Geometry.Reset(); Work.SharedGeometry.Reset();
 		}
-		bInitialized = true; PendingUpdate.Reset();
+		if (Work.bMarkInitialized) { bInitialized = true; }
+		PendingUpdate.Reset();
 		return true;
 	}
 

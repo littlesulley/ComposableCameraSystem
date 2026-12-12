@@ -45,6 +45,8 @@ public:
 	virtual void SetViewTarget(AActor* NewViewTarget, FViewTargetTransitionParams TransitionParams = FViewTargetTransitionParams()) override;
 	void SetExplicitViewTargetDirector(UComposableCameraDirector* InDirector);
 	void ClearExplicitViewTargetDirector(UComposableCameraDirector* InDirector);
+	void PushSuppressImplicitViewTargetActivation();
+	void PopSuppressImplicitViewTargetActivation();
 	virtual void ProcessViewRotation(float DeltaTime, FRotator& OutViewRotation, FRotator& OutDeltaRot) override;
 	virtual void DisplayDebug(class UCanvas* Canvas, const class FDebugDisplayInfo& DebugDisplay, float& YL, float& YPos) override;
 
@@ -396,8 +398,14 @@ public:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UComposableCameraActionBase>> CameraActionsPendingAddScratch;
 
-	UPROPERTY(Transient)
-	FOnCameraFinishConstructed CurrentOnPreBeginplayEvent;
+	/** Pre-BeginPlay construct delegate per camera instance, replayed only when THAT instance is
+	 *  reactivated (ReactivateCurrentCamera). A PCM-global "last delegate" was replayed onto
+	 *  whatever camera happened to be running after a context pop (camera hijack). Dynamic
+	 *  delegates hold weak object refs, so no GC reporting is required. Dead keys pruned on write. */
+	TMap<TWeakObjectPtr<UComposableCameraInstance>, FOnCameraFinishConstructed, FDefaultSetAllocator,
+		TWeakObjectPtrMapKeyFuncs<TWeakObjectPtr<UComposableCameraInstance>, FOnCameraFinishConstructed>> PreBeginplayEventsByCamera;
+
+	void SetCameraPreBeginplayEvent(UComposableCameraInstance* Camera, const FOnCameraFinishConstructed& Event);
 
 private:
 	UPROPERTY(Transient)
@@ -424,6 +432,7 @@ private:
 	 *  Super::SetViewTarget as part of its bookkeeping. The guard prevents
 	 *  that from recursing back into implicit activation. */
 	bool bIsImplicitlyActivating { false };
+	int32 ImplicitViewTargetSuppressionCount { 0 };
 
 	UFUNCTION()
 	void ConstructImplicitViewTargetCamera(UComposableCameraInstance* Camera);

@@ -20,12 +20,27 @@ public:
 	{
 		AuthoringFraction = ComposableCameraSystem::ShotEditorLayout::ValidAuthoringFraction(Args._AuthoringFraction);
 		OnAuthoringFractionChanged = Args._OnAuthoringFractionChanged;
+		const TWeakPtr<SShotEditorPreviewLayout> WeakSelf = SharedThis(this);
 		SSplitter::Construct(SSplitter::FArguments().Orientation(Orient_Horizontal)
 			.PhysicalSplitterHandleSize(DividerSize)
-			+ SSplitter::Slot().Value_Lambda([this]() { return AuthoringFraction; }).MinSize(420.f)
-				.OnSlotResized_Lambda([this](float Value) { SetAuthoringFraction(Value); })[Args._Authoring.Widget]
-			+ SSplitter::Slot().Value_Lambda([this]() { return 1.f - AuthoringFraction; }).MinSize(280.f)
-				.OnSlotResized_Lambda([this](float Value) { SetAuthoringFraction(1.f - Value); })[Args._Preview.Widget]);
+			+ SSplitter::Slot().Value_Lambda([WeakSelf]()
+			{
+				const TSharedPtr<SShotEditorPreviewLayout> Self = WeakSelf.Pin();
+				return Self.IsValid() ? Self->AuthoringFraction : .4f;
+			}).MinSize(420.f)
+				.OnSlotResized_Lambda([WeakSelf](float Value)
+				{
+					if (const TSharedPtr<SShotEditorPreviewLayout> Self = WeakSelf.Pin()) Self->SetAuthoringFraction(Value);
+				})[Args._Authoring.Widget]
+			+ SSplitter::Slot().Value_Lambda([WeakSelf]()
+			{
+				const TSharedPtr<SShotEditorPreviewLayout> Self = WeakSelf.Pin();
+				return Self.IsValid() ? 1.f - Self->AuthoringFraction : .6f;
+			}).MinSize(280.f)
+				.OnSlotResized_Lambda([WeakSelf](float Value)
+				{
+					if (const TSharedPtr<SShotEditorPreviewLayout> Self = WeakSelf.Pin()) Self->SetAuthoringFraction(1.f - Value);
+				})[Args._Preview.Widget]);
 	}
 protected:
 	virtual void OnArrangeChildren(const FGeometry& Geometry, FArrangedChildren& Arranged) const override

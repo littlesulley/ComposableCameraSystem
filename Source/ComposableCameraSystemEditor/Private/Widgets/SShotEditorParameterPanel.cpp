@@ -89,12 +89,38 @@ void SShotEditorParameterPanel::RefreshSource(bool bImmediate)
 	if (bImmediate && !Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive())) Rebuild();
 }
 
-SShotEditorParameterPanel::~SShotEditorParameterPanel()
+void SShotEditorParameterPanel::ClearImmediately()
 {
-	Generator->OnRowsRefreshed().RemoveAll(this);
+	HighlightPath.Reset();
+	bRebuildPending = false;
+	bForceNextRebuild = true;
+	BuiltTreeSignature.Reset();
+	if (Generator)
+	{
+		Generator->SetStructure(TSharedPtr<FStructOnScope>());
+	}
+	if (Body)
+	{
+		Body->ClearChildren();
+	}
+	ExpandableRows.Reset();
+	PropertyRows.Reset();
+#if WITH_DEV_AUTOMATION_TESTS
+	RenderedPropertyVisibility.Reset();
+	RenderedPropertyHandles.Reset();
+#endif
 }
 
-void SShotEditorParameterPanel::CollectTreeSignature(TArray<const IDetailTreeNode*>& OutNodes) const
+SShotEditorParameterPanel::~SShotEditorParameterPanel()
+{
+	if (Generator)
+	{
+		Generator->OnRowsRefreshed().RemoveAll(this);
+		Generator->SetStructure(TSharedPtr<FStructOnScope>());
+	}
+}
+
+void SShotEditorParameterPanel::CollectTreeSignature(TArray<TWeakPtr<const IDetailTreeNode>>& OutNodes) const
 {
 	OutNodes.Reset();
 	if (!Generator) return;
@@ -103,7 +129,7 @@ void SShotEditorParameterPanel::CollectTreeSignature(TArray<const IDetailTreeNod
 	{
 		for (const TSharedRef<IDetailTreeNode>& Node : Nodes)
 		{
-			OutNodes.Add(&Node.Get());
+			OutNodes.Add(TWeakPtr<const IDetailTreeNode>(Node));
 			TArray<TSharedRef<IDetailTreeNode>> Children;
 			Node->GetChildren(Children, true);
 			if (!Children.IsEmpty()) Walk(Children);
@@ -119,9 +145,23 @@ void SShotEditorParameterPanel::OnGeneratorRowsRefreshed()
 		RequestRebuild();
 		return;
 	}
-	TArray<const IDetailTreeNode*> CurrentSignature;
+	TArray<TWeakPtr<const IDetailTreeNode>> CurrentSignature;
 	CollectTreeSignature(CurrentSignature);
-	if (CurrentSignature != BuiltTreeSignature)
+	bool bMatches = CurrentSignature.Num() == BuiltTreeSignature.Num();
+	if (bMatches)
+	{
+		for (int32 Index = 0; Index < CurrentSignature.Num(); ++Index)
+		{
+			const TSharedPtr<const IDetailTreeNode> CurrentNode = CurrentSignature[Index].Pin();
+			const TSharedPtr<const IDetailTreeNode> BuiltNode = BuiltTreeSignature[Index].Pin();
+			if (!CurrentNode.IsValid() || CurrentNode != BuiltNode)
+			{
+				bMatches = false;
+				break;
+			}
+		}
+	}
+	if (!bMatches)
 	{
 		RequestRebuild();
 	}
@@ -194,12 +234,20 @@ TSharedPtr<SWidget> SShotEditorParameterPanel::RevealProperty(const FString& Pat
 
 TSharedRef<SWidget> SShotEditorParameterPanel::SubjectGroup(const FText& Label, const FString& Path, TSharedRef<SWidget> Content, bool bExpanded)
 {
+	const TWeakPtr<SShotEditorParameterPanel> WeakSelf = SharedThis(this);
 	const bool bOpen = IsExpanded(Path, bExpanded);
 	const auto Area = SNew(SExpandableArea).Tag(FName(*Path)).InitiallyCollapsed(!bOpen).Padding(0.f)
 		.BodyBorderImage(FAppStyle::GetBrush("NoBorder")).BodyBorderBackgroundColor(FLinearColor::Transparent)
-		.OnAreaExpansionChanged_Lambda([this, Path](bool bExpandedNow) { SetExpansion(Path, bExpandedNow); })
+		.OnAreaExpansionChanged_Lambda([WeakSelf, Path](bool bExpandedNow)
+		{
+			if (const TSharedPtr<SShotEditorParameterPanel> Self = WeakSelf.Pin()) Self->SetExpansion(Path, bExpandedNow);
+		})
 		.HeaderContent()[SNew(SBorder).BorderImage(FAppStyle::GetBrush("WhiteBrush")).Padding(0.f)
-			.BorderBackgroundColor_Lambda([this, Path]() { return HighlightPath == Path ? FLinearColor(.04f, .22f, .19f, .6f) : FLinearColor::Transparent; })
+			.BorderBackgroundColor_Lambda([WeakSelf, Path]()
+			{
+				const TSharedPtr<SShotEditorParameterPanel> Self = WeakSelf.Pin();
+				return Self.IsValid() && Self->HighlightPath == Path ? FLinearColor(.04f, .22f, .19f, .6f) : FLinearColor::Transparent;
+			})
 			[ComposableCameraSystem::ShotEditorStyle::SubsectionHeader(Label)]]
 		.BodyContent()[Content];
 	ExpandableRows.Add(Path, Area);
@@ -272,9 +320,11 @@ void SShotEditorParameterPanel::BuildMotion()
 	AddSpeeds(FindRoot(GET_MEMBER_NAME_CHECKED(FComposableCameraShot, Lens)), TEXT("Lens"), Response);
 	if (const auto Roll = FindRoot(GET_MEMBER_NAME_CHECKED(FComposableCameraShot, RollSpeed)))
 		Response->AddSlot().AutoHeight()[NodeWidget(Roll.ToSharedRef(), TEXT("RollSpeed"))];
-	const TSharedRef<SVerticalBox> FollowResponse = SNew(SVerticalBox).Visibility_Lambda([this]()
+	const TWeakPtr<SShotEditorParameterPanel> WeakSelf = SharedThis(this);
+	const TSharedRef<SVerticalBox> FollowResponse = SNew(SVerticalBox).Visibility_Lambda([WeakSelf]()
 	{
-		const auto* Current = Session->GetShot();
+		const TSharedPtr<SShotEditorParameterPanel> Self = WeakSelf.Pin();
+		const auto* Current = Self.IsValid() ? Self->Session->GetShot() : nullptr;
 		return Current && Current->Placement.Mode == EShotPlacementMode::AnchorAtScreen ? EVisibility::Visible : EVisibility::Collapsed;
 	});
 	FollowResponse->AddSlot().AutoHeight().Padding(6.f, 4.f)[SNew(STextBlock).Text(LOCTEXT("FollowResponse", "Follow screen response")).Font(FAppStyle::GetFontStyle("BoldFont"))];
@@ -290,9 +340,12 @@ void SShotEditorParameterPanel::BuildMotion()
 
 TSharedRef<SWidget> SShotEditorParameterPanel::Group(const FText& Label, TSharedRef<SWidget> Content)
 {
-	return SNew(SBox).WidthOverride_Lambda([this]()
+	const TWeakPtr<SShotEditorParameterPanel> WeakSelf = SharedThis(this);
+	return SNew(SBox).WidthOverride_Lambda([WeakSelf]()
 		{
-			return ComposableCameraSystem::ShotEditorStyle::ColumnWidth(static_cast<float>(GetCachedGeometry().GetLocalSize().X) - 16.f);
+			const TSharedPtr<SShotEditorParameterPanel> Self = WeakSelf.Pin();
+			const float Width = Self.IsValid() ? static_cast<float>(Self->GetCachedGeometry().GetLocalSize().X) - 16.f : 0.f;
+			return ComposableCameraSystem::ShotEditorStyle::ColumnWidth(Width);
 		})[ComposableCameraSystem::ShotEditorStyle::ParameterSection(Label, Content)];
 }
 
@@ -317,9 +370,14 @@ TSharedRef<SWidget> SShotEditorParameterPanel::NodeWidget(TSharedRef<IDetailTree
 			[Widgets.NameWidget.IsValid() ? Widgets.NameWidget.ToSharedRef() : SNullWidget::NullWidget]
 			+ SHorizontalBox::Slot().FillWidth(.60f).VAlign(VAlign_Center)
 			[Widgets.ValueWidget.IsValid() ? Widgets.ValueWidget.ToSharedRef() : SNullWidget::NullWidget];
+	const TWeakPtr<SShotEditorParameterPanel> WeakSelf = SharedThis(this);
 	TSharedRef<SWidget> Row = Widgets.WholeRowWidget.IsValid() ? Widgets.WholeRowWidget.ToSharedRef() : StaticCastSharedRef<SWidget>(Columns);
 	Row = SNew(SBorder).BorderImage(FAppStyle::GetBrush("WhiteBrush")).Padding(0.f)
-		.BorderBackgroundColor_Lambda([this, Path]() { return HighlightPath == Path ? FLinearColor(.04f, .22f, .19f, .6f) : FLinearColor::Transparent; })[Row];
+		.BorderBackgroundColor_Lambda([WeakSelf, Path]()
+		{
+			const TSharedPtr<SShotEditorParameterPanel> Self = WeakSelf.Pin();
+			return Self.IsValid() && Self->HighlightPath == Path ? FLinearColor(.04f, .22f, .19f, .6f) : FLinearColor::Transparent;
+		})[Row];
 
 	TArray<TSharedRef<IDetailTreeNode>> Children;
 	if (!IsInlineShotParameter(Handle)) Node->GetChildren(Children, true);
@@ -329,7 +387,10 @@ TSharedRef<SWidget> SShotEditorParameterPanel::NodeWidget(TSharedRef<IDetailTree
 		for (const auto& Child : Children)
 			Nested->AddSlot().AutoHeight()[NodeWidget(Child, Path + TEXT(".") + ShotParameterName(Child).ToString())];
 		const auto Area = SNew(SExpandableArea).Tag(FName(*Path)).Visibility(Visibility).InitiallyCollapsed(!IsExpanded(Path, false)).Padding(0.f)
-			.OnAreaExpansionChanged_Lambda([this, Path](bool bExpanded) { SetExpansion(Path, bExpanded); })
+			.OnAreaExpansionChanged_Lambda([WeakSelf, Path](bool bExpanded)
+			{
+				if (const TSharedPtr<SShotEditorParameterPanel> Self = WeakSelf.Pin()) Self->SetExpansion(Path, bExpanded);
+			})
 			.HeaderContent()[SNew(SBox).MinDesiredHeight(24.f).Padding(0.f, 1.f)[Row]]
 			.BodyContent()[SNew(SBox).Padding(12.f, 0.f, 0.f, 4.f)[Nested]];
 		ExpandableRows.Add(Path, Area);

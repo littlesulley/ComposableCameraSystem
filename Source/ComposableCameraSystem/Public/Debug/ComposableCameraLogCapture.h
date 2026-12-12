@@ -78,6 +78,9 @@ public:
 	 *  ring-buffer critical section but never for more than a few s. */
 	static void GetRecentEntries(TArray<FComposableCameraLogEntry>& OutEntries);
 
+	/** Clear captured warning/error entries from the ring buffer. */
+	static void Clear();
+
 	/** Max entries the ring buffer keeps. Older entries overflow off the
 	 *  front. Exposed so the panel's height pass can reserve rows up front. */
 	static constexpr int32 MaxCapturedEntries = 16;
@@ -97,6 +100,7 @@ private:
 
 	TArray<FComposableCameraLogEntry> RingBuffer;
 	FCriticalSection                  BufferCS;
+	FDelegateHandle                   PostWorldInitHandle;
 	bool                              bInstalled = false;
 #endif
 };

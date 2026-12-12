@@ -19,9 +19,43 @@
 #if WITH_EDITOR
 #include "Editor.h"
 #include "LevelEditorViewport.h"
+#include "UObject/UObjectIterator.h"
 #endif
 
 #if WITH_EDITOR
+namespace UE::ComposableCameras
+{
+	void NotifyCameraInstanceTrackInstancesUserDefinedStructPreChange(const UScriptStruct* ChangedStruct)
+	{
+		for (TObjectIterator<UMovieSceneComposableCameraInstanceTrackInstance> It; It; ++It)
+		{
+			if (IsValid(*It) && !It->IsTemplate())
+			{
+				It->HandleUserDefinedStructPreChange(ChangedStruct);
+			}
+		}
+	}
+}
+
+void UMovieSceneComposableCameraInstanceTrackInstance::HandleUserDefinedStructPreChange(const UScriptStruct* ChangedStruct)
+{
+	(void)ChangedStruct;
+	for (FComposableCameraInstanceEvaluation& Evaluation : Evaluations)
+	{
+		Evaluation.Fields.Reset();
+		Evaluation.Defaults.Reset();
+		Evaluation.ActorTransforms.Reset();
+		Evaluation.SourceSignature.Invalidate();
+		Evaluation.SectionSignature.Invalidate();
+		if (Evaluation.Values)
+		{
+			Evaluation.Values->Camera.Parameters.Reset();
+			Evaluation.Values->Camera.Variables.Reset();
+		}
+		Evaluation.bReset = true;
+	}
+}
+
 void UMovieSceneComposableCameraInstanceTrackInstance::OnInitialize()
 {
 	FCoreUObjectDelegates::OnObjectPropertyChanged.AddUObject(this, &UMovieSceneComposableCameraInstanceTrackInstance::OnSubjectPropertyChanged);
@@ -32,9 +66,10 @@ void UMovieSceneComposableCameraInstanceTrackInstance::OnSubjectPropertyChanged(
 	if (!Object) return;
 	for (auto& Evaluation : Evaluations)
 	{
-		if (!Evaluation.Values || Evaluation.Values->bComposition) continue;
+		if (!Evaluation.Values || Evaluation.Values->bComposition || !Evaluation.Values->IsTypeInterfaceCurrent()) continue;
 		for (const auto& Field : Evaluation.Fields)
 		{
+			if (!Field.Property || !Field.Value) continue;
 			const auto* Property = CastField<FObjectPropertyBase>(Field.Property);
 			const auto* Actor = Property ? Cast<AActor>(Property->GetObjectPropertyValue(Field.Value)) : nullptr;
 			if (IsValid(Actor) && (Object == Actor || Object->IsIn(Actor)))
@@ -67,6 +102,38 @@ void UMovieSceneComposableCameraInstanceTrackInstance::EvaluateFinalized()
 {
 	const auto* Registry = GetLinker() ? GetLinker()->GetInstanceRegistry() : nullptr;
 	if (!Registry) return;
+	auto ClearEvaluationObjectRefs = [](auto& Eval)
+	{
+		for (const auto& Field : Eval.Fields)
+		{
+			if (!Field.Property || !Field.Value) continue;
+			if (const auto* ObjectProp = CastField<FObjectPropertyBase>(Field.Property);
+				ObjectProp && ObjectProp->PropertyClass && ObjectProp->PropertyClass->IsChildOf(AActor::StaticClass()))
+			{
+				Field.WriteObject(nullptr);
+			}
+		}
+	};
+	auto ClearOrResetEvaluationRefs = [&ClearEvaluationObjectRefs](FComposableCameraInstanceEvaluation& Eval)
+	{
+		if (Eval.Values && Eval.Values->IsTypeInterfaceCurrent())
+		{
+			ClearEvaluationObjectRefs(Eval);
+		}
+		else
+		{
+			Eval.Fields.Reset();
+			Eval.Defaults.Reset();
+			Eval.ActorTransforms.Reset();
+			Eval.SourceSignature.Invalidate();
+			Eval.SectionSignature.Invalidate();
+			if (Eval.Values)
+			{
+				Eval.Values->Camera.Parameters.Reset();
+				Eval.Values->Camera.Variables.Reset();
+			}
+		}
+	};
 	for (auto& Evaluation : Evaluations)
 	{
 		auto* Section = Cast<UMovieSceneComposableCameraInstanceSection>(Evaluation.Input.Section);
@@ -84,7 +151,7 @@ void UMovieSceneComposableCameraInstanceTrackInstance::EvaluateFinalized()
 			const FFrameNumber PeerStart = Peer->HasStartFrame() ? Peer->GetInclusiveStartFrame() : FFrameNumber(MIN_int32);
 			if (PeerStart > Start || (PeerStart == Start && Track->GetAllSections().IndexOfByKey(Peer) > Track->GetAllSections().IndexOfByKey(Section))) bSuppressed = true;
 		}
-		if (bSuppressed) { Evaluation.bReset = true; continue; }
+		if (bSuppressed) { ClearOrResetEvaluationRefs(Evaluation); Evaluation.bReset = true; continue; }
 		const auto& Instance = Registry->GetInstance(Evaluation.Input.InstanceHandle);
 		UComposableCameraLevelSequenceComponent* Output = nullptr;
 		for (const TWeakObjectPtr<UObject> Object : Track->OutputBinding.ResolveBoundObjects(Instance))
@@ -94,8 +161,11 @@ void UMovieSceneComposableCameraInstanceTrackInstance::EvaluateFinalized()
 			if (Output) break;
 		}
 		if (Evaluation.Output.IsValid() && Evaluation.Output.Get() != Output) Evaluation.Output->ReleaseCameraInstance();
-		if (!Output) { Evaluation.Output.Reset(); Evaluation.bReset = true; continue; }
-		const bool bConfigurationChanged = Evaluation.SourceSignature != Track->GetTypedOuter<UMovieScene>()->GetSignature()
+		if (!Output) { ClearOrResetEvaluationRefs(Evaluation); Evaluation.Output.Reset(); Evaluation.bReset = true; continue; }
+		if (!Evaluation.Values) continue;
+		const UMovieScene* OwnerMovieScene = Track->GetTypedOuter<UMovieScene>();
+		const FGuid CurrentSceneSignature = OwnerMovieScene ? OwnerMovieScene->GetSignature() : FGuid();
+		const bool bConfigurationChanged = Evaluation.SourceSignature != CurrentSceneSignature
 			|| Evaluation.SectionSignature != Section->GetSignature() || !Evaluation.Values->IsTypeInterfaceCurrent();
 		if (bConfigurationChanged)
 		{
@@ -107,12 +177,13 @@ void UMovieSceneComposableCameraInstanceTrackInstance::EvaluateFinalized()
 			Evaluation.Defaults.Reset(Evaluation.Fields.Num());
 			for (const auto& Field : Evaluation.Fields) Evaluation.Defaults.Add(Field.ReadNumber());
 			Evaluation.ActorTransforms.Init(FTransform::Identity, Evaluation.Fields.Num());
-			Evaluation.SourceSignature = Track->GetTypedOuter<UMovieScene>()->GetSignature();
+			Evaluation.SourceSignature = CurrentSceneSignature;
 			Evaluation.SectionSignature = Section->GetSignature();
 			Evaluation.bReset = true;
 		}
 		if (!Evaluation.Values->IsTypeInterfaceValid())
 		{
+			ClearOrResetEvaluationRefs(Evaluation);
 			Output->ReleaseCameraInstance();
 			Evaluation.Output.Reset();
 			Evaluation.Clock.Reset();
@@ -167,7 +238,14 @@ void UMovieSceneComposableCameraInstanceTrackInstance::EvaluateFinalized()
 			const auto Sample = Evaluation.Clock.Sample(Context.GetTime(), Context.GetFrameRate(),
 				Context.HasJumped() || FComposableCameraInstanceTime::IsDiscontinuousStatus(Context.GetStatus()),
 				Evaluation.bReset || Evaluation.Output.Get() != Output);
-			if (Sample.bChanged) Output->EvaluateCameraInstance(*Evaluation.Values, Sample.DeltaSeconds, Sample.bReset);
+			if (Sample.bChanged)
+			{
+				Output->EvaluateCameraInstance(*Evaluation.Values, Sample.DeltaSeconds, Sample.bReset);
+			}
+			else
+			{
+				Output->FlushPendingSequencerPatchOverlays();
+			}
 		}
 #if WITH_EDITOR
 		if (GEditor && Output->HasCameraInstanceResult())

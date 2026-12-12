@@ -30,6 +30,8 @@ public:
 	void Construct(const FArguments& Args);
 	/** Rebind handles; collection updates can replace their controls atomically in the same Slate tick. */
 	void RefreshSource(bool bImmediate = false);
+	/** Immediately drop the non-owning FStructOnScope handle and clear rows, bypassing deferred/transaction guards. */
+	void ClearImmediately();
 	TSharedPtr<SWidget> RevealProperty(const FString& Path);
 	virtual ~SShotEditorParameterPanel() override;
 	virtual void Tick(const FGeometry& Geometry, double Time, float DeltaTime) override;
@@ -52,9 +54,9 @@ private:
 	int32 SubjectIndex = INDEX_NONE;
 	bool bRebuildPending = true;
 	bool bForceNextRebuild = true;
-	TArray<const IDetailTreeNode*> BuiltTreeSignature;
+	TArray<TWeakPtr<const IDetailTreeNode>> BuiltTreeSignature;
 	void OnGeneratorRowsRefreshed();
-	void CollectTreeSignature(TArray<const IDetailTreeNode*>& OutNodes) const;
+	void CollectTreeSignature(TArray<TWeakPtr<const IDetailTreeNode>>& OutNodes) const;
 	void RequestRebuild();
 	void Rebuild();
 	TSharedPtr<IDetailTreeNode> FindRoot(FName Name) const;

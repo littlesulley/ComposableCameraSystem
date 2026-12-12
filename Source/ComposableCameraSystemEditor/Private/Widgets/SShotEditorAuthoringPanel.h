@@ -43,6 +43,8 @@ public:
 	void ShowSubjects();
 	bool RevealDiagnostic(const FShotEditorDiagnostic& Diagnostic);
 	void Refresh() { bRefreshPending = true; }
+	/** Immediately drop all non-owning FStructOnScope handles across all parameter panels (safe during GC/teardown/transactions). */
+	void ClearImmediately();
 	virtual void Tick(const FGeometry& Geometry, double Time, float DeltaTime) override;
 #if WITH_DEV_AUTOMATION_TESTS
 	enum class EPage : uint8 { Create, Edit, Sequence, Presets, Advanced };

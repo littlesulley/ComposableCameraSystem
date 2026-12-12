@@ -1,6 +1,6 @@
 # ComposableCameraSystem Execution Flow Examples
 
-Updated: 2026-12-08
+Updated: 2026-12-12
 
 Concise end-to-end traces of the primary runtime and editor control flows.
 
@@ -26,7 +26,7 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
     4. EvaluationTree::ActivateNewCamera(Instance, Transition)
        - Wraps previous root + new Leaf in InnerTransition (or replaces root if instant)
  -> Next DoUpdateCamera(DeltaTime):
-    - ContextStack::EvaluateInto(DeltaTime, OutPose) -> Director::EvaluateInto -> EvaluationTree::EvaluateInto (zero intermediate pose copies; preserves ViewTarget cache if Frame 0 has no active camera)
+    - ContextStack::EvaluateInto(DeltaTime, OutPose) -> Director::EvaluateInto -> EvaluationTree::EvaluateInto (zero intermediate pose copies; preserves the engine ViewTarget on startup and after returning to an empty base)
     - Evaluator::Tick(DeltaTime): PerFrameVariableResetOps -> PreTickNodes -> CameraExecSteps (PinCopyOps -> TickNode -> SetVariable) -> PostTickNodes
     - Director PatchManager::Apply -> PCM Global PatchManager::Apply
     - PopulateCameraViewFromCameraPose -> FillCameraCache (copies FPostProcessSettings only when bLastDesiredViewHadPostProcess)
@@ -40,7 +40,7 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
 1. Gameplay is active on stack [Base("Gameplay")].
 2. Push Cutscene (explicit ContextName or PushTemporaryCameraContext("Cutscene")):
    - ContextStack::EnsureContext / PushTemporaryContext captures Base Director's TreeRoot as SnapshotRoot (COW via CloneFrozenSubtree) + Base Director's SourcePatchManager.
-   - Cutscene Director installs InnerTransition(ReferenceLeaf(SnapshotRoot, SourcePatchManager), NewCutsceneLeaf); if SnapshotRoot was empty, ReferenceLeaf short-circuits directly to TargetPose instead of world origin (0,0,0).
+   - Cutscene Director installs InnerTransition(ReferenceLeaf(SnapshotRoot, SourcePatchManager), NewCutsceneLeaf); an empty root (even if frozen) or retired live source leaf cuts to TargetPose. Evaluation and pruning use the same test.
    - Both Gameplay's live cameras (+ live SourcePatchManager while unfrozen) and Cutscene evaluate during the blend (memoized by GFrameCounter).
    - Once blend finishes, CollapseFinishedTransitions prunes ReferenceLeaf without destroying Gameplay cameras.
    - Gameplay stays suspended underneath on the stack.

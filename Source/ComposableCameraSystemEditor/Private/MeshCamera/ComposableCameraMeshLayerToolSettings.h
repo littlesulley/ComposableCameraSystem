@@ -49,6 +49,10 @@ public:
 	UPROPERTY(Transient)
 	FGuid DocumentRevision;
 
+	/** Transacted session identity per TargetLevel load; rejects cross-level Undo/Redo snapshots. */
+	UPROPERTY(Transient)
+	FGuid DocumentSessionId;
+
 	UPROPERTY(EditAnywhere, NonTransactional, Category = "Drawing")
 	EComposableCameraMeshDrawTool Tool = EComposableCameraMeshDrawTool::Brush;
 

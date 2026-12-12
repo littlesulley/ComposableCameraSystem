@@ -50,6 +50,8 @@ FComposableCameraShotAuthoringSession::~FComposableCameraShotAuthoringSession()
 
 void FComposableCameraShotAuthoringSession::Bind(FComposableCameraShot* Shot, UObject* InHost)
 {
+	if (OnBeforeSourceChange) { OnBeforeSourceChange(); }
+	++SourceTransitionDepth;
 	EndEdit();
 	DraftPreview.Reset();
 	bDraftModified = false;
@@ -80,6 +82,12 @@ void FComposableCameraShotAuthoringSession::Bind(FComposableCameraShot* Shot, UO
 	}
 	bPreviewPending = true;
 	bUseLevelWorld = GetSequence() != nullptr || InHost == Scratch.Get();
+	--SourceTransitionDepth;
+	if (SourceTransitionDepth == 0 && !bFiringSourceRebound && OnSourceRebound)
+	{
+		TGuardValue<bool> ReboundGuard(bFiringSourceRebound, true);
+		OnSourceRebound();
+	}
 }
 
 bool FComposableCameraShotAuthoringSession::StartSequenceDraft(TSharedRef<ISequencer> Sequencer, FString& Reason)
@@ -108,6 +116,8 @@ bool FComposableCameraShotAuthoringSession::StartTemplateDraft(const FComposable
 		Target.CachedBoundsMeshComponent.Reset();
 		Target.CachedBoundsSourceComponentName = NAME_None;
 	}
+	if (OnBeforeSourceChange) { OnBeforeSourceChange(); }
+	++SourceTransitionDepth;
 	DraftSequence = Sequence;
 	if (Sequence)
 	{
@@ -124,6 +134,12 @@ bool FComposableCameraShotAuthoringSession::StartTemplateDraft(const FComposable
 	}
 	DraftName = NewDraftName;
 	CachedSequencer = Sequencer;
+	--SourceTransitionDepth;
+	if (SourceTransitionDepth == 0 && !bFiringSourceRebound && OnSourceRebound)
+	{
+		TGuardValue<bool> ReboundGuard(bFiringSourceRebound, true);
+		OnSourceRebound();
+	}
 	if (OnChanged) OnChanged(true);
 	return true;
 }
@@ -139,6 +155,8 @@ bool FComposableCameraShotAuthoringSession::StartTypeDraft(UComposableCameraType
 	{ Reason = TEXT("Open and focus an editable Level Sequence before creating a Camera Type draft."); return false; }
 	if (IsEditing() || (GEditor && GEditor->IsTransactionActive()))
 	{ Reason = TEXT("Finish the current edit gesture before creating a draft."); return false; }
+	if (OnBeforeSourceChange) { OnBeforeSourceChange(); }
+	++SourceTransitionDepth;
 	DraftSequence = Sequence;
 	SequenceDraft = NewObject<UComposableCameraInstanceData>(GetTransientPackage(), NAME_None, RF_Transient | RF_Transactional);
 	SequenceDraft->InitializeFromType(Type);
@@ -146,6 +164,12 @@ bool FComposableCameraShotAuthoringSession::StartTypeDraft(UComposableCameraType
 	DraftName = FText::Format(LOCTEXT("TypeDraftName", "{0} Draft"), FText::FromString(Type->GetName()));
 	CachedSequencer = Sequencer;
 	DraftPreview = MakeUnique<FComposableCameraInstanceDraftPreview>();
+	--SourceTransitionDepth;
+	if (SourceTransitionDepth == 0 && !bFiringSourceRebound && OnSourceRebound)
+	{
+		TGuardValue<bool> ReboundGuard(bFiringSourceRebound, true);
+		OnSourceRebound();
+	}
 	if (OnChanged) OnChanged(true);
 	return true;
 }

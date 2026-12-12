@@ -204,7 +204,12 @@ UMovieSceneComposableCameraInstanceTrack* Create(TSharedRef<ISequencer> Sequence
 	Sequence->Modify();
 	Scene->Modify();
 	auto* Track = Scene->AddTrack<UMovieSceneComposableCameraInstanceTrack>();
-	if (!Track) { Error = TEXT("Could not create Camera Instance Track."); return nullptr; }
+	if (!Track)
+	{
+		Transaction.Cancel();
+		Error = TEXT("Could not create Camera Instance Track.");
+		return nullptr;
+	}
 	Track->SetDisplayName(Label.IsEmpty() ? FText::FromString(Source->GetName()) : Label);
 	if (Preset) Track->Instance->InitializeFromShot(Preset->Shot, const_cast<UComposableCameraShotAsset*>(Preset));
 	else if (Type) Track->Instance->InitializeFromType(Type);
@@ -215,6 +220,8 @@ UMovieSceneComposableCameraInstanceTrack* Create(TSharedRef<ISequencer> Sequence
 	if (!CameraInstanceOutput::Ensure(Sequencer, *Track, Error))
 	{
 		Scene->RemoveTrack(*Track);
+		Transaction.Cancel();
+		Sequencer->NotifyMovieSceneDataChanged(EMovieSceneDataChangeType::MovieSceneStructureItemsChanged);
 		return nullptr;
 	}
 	if (!ReplaceCameraCut(*Scene, *Track, Range, Error))
@@ -315,8 +322,16 @@ UMovieSceneComposableCameraInstanceTrack* DuplicateAtTime(TSharedRef<ISequencer>
 		ShiftSections(*Copy);
 		if (!Scene->AddGivenTrack(Copy) || !CameraInstanceOutput::Ensure(Sequencer, *Copy, Error))
 		{
+			const FGuid Output = Copy->FindObjectBindingGuid();
+			if (Output.IsValid())
+			{
+				Sequence->UnbindPossessableObjects(Output);
+				Scene->RemoveSpawnable(Output);
+				Scene->RemovePossessable(Output);
+			}
 			Scene->RemoveTrack(*Copy);
 			Transaction.Cancel();
+			Sequencer->NotifyMovieSceneDataChanged(EMovieSceneDataChangeType::MovieSceneStructureItemsChanged);
 			if (Error.IsEmpty()) Error = TEXT("Could not create the duplicate's output camera.");
 			return nullptr;
 		}
@@ -330,8 +345,9 @@ UMovieSceneComposableCameraInstanceTrack* DuplicateAtTime(TSharedRef<ISequencer>
 			{
 				// Roll back only this creation, never an unrelated previous Undo transaction.
 				Sequence->UnbindPossessableObjects(Output);
-				Scene->RemoveSpawnable(Output); Scene->RemovePossessable(Output);
+				Scene->RemoveSpawnable(Output); Scene->RemovePossessable(Output); Scene->RemoveTrack(*Copy);
 				Transaction.Cancel();
+				Sequencer->NotifyMovieSceneDataChanged(EMovieSceneDataChangeType::MovieSceneStructureItemsChanged);
 				Error = TEXT("Could not attach a copied parameter track.");
 				return nullptr;
 			}
@@ -783,7 +799,7 @@ void FComposableCameraInstanceTrackEditor::BuildObjectBindingTrackMenu(FMenuBuil
 			Rows.Add(MoveTemp(Row));
 		}
 
-		auto AddRowEntry = [&WeakOwner, &WeakSeq](FMenuBuilder& TargetMenu, FName Path, const FText& Label)
+		auto AddRowEntry = [WeakOwner, WeakSeq](FMenuBuilder& TargetMenu, FName Path, const FText& Label)
 		{
 			TargetMenu.AddMenuEntry(Label, FText(), FSlateIcon(), FUIAction(FExecuteAction::CreateLambda([WeakOwner, WeakSeq, Path]()
 			{

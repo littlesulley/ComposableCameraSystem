@@ -24,6 +24,7 @@ public:
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments& InArgs, UEdGraphPin* InGraphPinObj);
+	virtual ~SGraphPinComposableCameraContextName();
 
 protected:
 	// SGraphPin 
@@ -37,12 +38,14 @@ private:
 
 	// Combo Box Callbacks 
 
+	void OnComboBoxOpening();
 	TSharedRef<SWidget> OnGenerateOptionWidget(TSharedPtr<FString> InOption);
 	void OnOptionSelected(TSharedPtr<FString> InOption, ESelectInfo::Type InSelectInfo);
 
 	// Display Helpers 
 
 	FText GetCurrentContextNameText() const;
+	bool IsPinDefaultValueEditable() const;
 
 private:
 	/** Current context options shown in the combo. Always has a "None"

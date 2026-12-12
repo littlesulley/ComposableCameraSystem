@@ -56,8 +56,72 @@ public:
 
 	virtual ~FComposableCameraTransitionEvaluator() = default;
 
-	FComposableCameraTransitionEvaluator(const FComposableCameraTransitionEvaluator&) = default;
-	FComposableCameraTransitionEvaluator& operator=(const FComposableCameraTransitionEvaluator&) = default;
+	FComposableCameraTransitionEvaluator(const FComposableCameraTransitionEvaluator& Other)
+		:
+#if !UE_BUILD_SHIPPING
+		LastDebugSource(Other.LastDebugSource)
+		, LastDebugTarget(Other.LastDebugTarget)
+		, LastDebugBlended(Other.LastDebugBlended)
+		,
+#endif
+		TemplateTransition(Other.TemplateTransition)
+		, ContextOwner(Other.ContextOwner)
+		, OwningPCM(Other.OwningPCM)
+		, TransitionClassFName(Other.TransitionClassFName)
+		, TransitionClassTraceName(Other.TransitionClassTraceName)
+		, TransitionTime(Other.TransitionTime)
+		, RemainingTime(Other.RemainingTime)
+		, Percentage(Other.Percentage)
+		, bFinished(Other.bFinished)
+		, bFirstFrame(Other.bFirstFrame)
+		, bRetired(false)
+		, InitParams(Other.InitParams)
+		, InitialSourceRotation(Other.InitialSourceRotation)
+		, InitialTargetRotation(Other.InitialTargetRotation)
+		, InitialRotationDelta(Other.InitialRotationDelta)
+		, PreviousSourceRotation(Other.PreviousSourceRotation)
+		, PreviousTargetRotation(Other.PreviousTargetRotation)
+		, AccumulatedSourceRotationOffset(Other.AccumulatedSourceRotationOffset)
+		, AccumulatedTargetRotationOffset(Other.AccumulatedTargetRotationOffset)
+		, bHasLockedRotationPathState(Other.bHasLockedRotationPathState)
+	{
+		// COW clones never inherit multicast completion delegates or retirement flags.
+	}
+
+	FComposableCameraTransitionEvaluator& operator=(const FComposableCameraTransitionEvaluator& Other)
+	{
+		if (this != &Other)
+		{
+			OnTransitionFinishesDelegate.Clear();
+#if !UE_BUILD_SHIPPING
+			LastDebugSource = Other.LastDebugSource;
+			LastDebugTarget = Other.LastDebugTarget;
+			LastDebugBlended = Other.LastDebugBlended;
+#endif
+			TemplateTransition = Other.TemplateTransition;
+			ContextOwner = Other.ContextOwner;
+			OwningPCM = Other.OwningPCM;
+			TransitionClassFName = Other.TransitionClassFName;
+			TransitionClassTraceName = Other.TransitionClassTraceName;
+			TransitionTime = Other.TransitionTime;
+			RemainingTime = Other.RemainingTime;
+			Percentage = Other.Percentage;
+			bFinished = Other.bFinished;
+			bFirstFrame = Other.bFirstFrame;
+			bRetired = false;
+			InitParams = Other.InitParams;
+			InitialSourceRotation = Other.InitialSourceRotation;
+			InitialTargetRotation = Other.InitialTargetRotation;
+			InitialRotationDelta = Other.InitialRotationDelta;
+			PreviousSourceRotation = Other.PreviousSourceRotation;
+			PreviousTargetRotation = Other.PreviousTargetRotation;
+			AccumulatedSourceRotationOffset = Other.AccumulatedSourceRotationOffset;
+			AccumulatedTargetRotationOffset = Other.AccumulatedTargetRotationOffset;
+			bHasLockedRotationPathState = Other.bHasLockedRotationPathState;
+		}
+		return *this;
+	}
+
 	FComposableCameraTransitionEvaluator(FComposableCameraTransitionEvaluator&&) = default;
 	FComposableCameraTransitionEvaluator& operator=(FComposableCameraTransitionEvaluator&&) = default;
 

@@ -64,12 +64,12 @@ namespace UE::ComposableCamera::MeshEditor
 		FResolvedSurfaceVisualization Retired; if (RetiredCache) { Retired = MoveTemp(*RetiredCache); }
 		const bool bStream = Work->bStreaming;
 		Work->Future = AsyncMeshLayerEdit([Source = MoveTemp(Source), Options = MoveTemp(Options), Saved = MoveTemp(Cache),
-			Retired = MoveTemp(Retired), Job = Work->State, bPublishPreview, LocalFocus, bStream]() mutable
+			Retired = MoveTemp(Retired), Job = Work->State, bPublishPreview, LocalFocus, bStream, Revision]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_ResidentDocumentWorker);
 			FDocumentPreviewResult Result;
 			if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
-			Result.Index.Build(Source);
+			Result.Index.Build(Source, Revision);
 			bool bLoaded = LoadEditorPreview(Saved, Options, Result.Visualization);
 			if (bLoaded && !HasVisualizationPatches(Result.Visualization) && HasRenderableAuthoringCoverage(Source, Options))
 			{
@@ -193,7 +193,7 @@ namespace UE::ComposableCamera::MeshEditor
 		FResolvedSurfaceVisualization Retired;
 		if (RetiredCache) { Retired = MoveTemp(*RetiredCache); }
 		Work->Future = UE::ComposableCamera::MeshEditor::AsyncMeshLayerEdit(
-			[Source = MoveTemp(Source), Options = MoveTemp(Options), Retired = MoveTemp(Retired), Job = Work->State, LocalFocus, bPublishPreview]() mutable
+			[Source = MoveTemp(Source), Options = MoveTemp(Options), Retired = MoveTemp(Retired), Job = Work->State, LocalFocus, bPublishPreview, Revision]() mutable
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_EditDocumentWorker);
 			FDocumentPreviewResult Result;
@@ -238,7 +238,7 @@ namespace UE::ComposableCamera::MeshEditor
 			// The authoring broad phase and retiring the old cache do not contribute
 			// to first visible fill. Finish them after final regions can be published.
 			Source.Vertices = MoveTemp(Triangles.Vertices); Source.Indices = MoveTemp(Triangles.Indices);
-			Result.Index.Build(Source);
+			Result.Index.Build(Source, Revision);
 			Result.Visualization.LocalBounds = Result.Index.GetProjectedBounds(Options);
 			Result.Visualization.CellSize = GetAuthoringVisualizationCellSize(Result.Visualization.LocalBounds);
 			Retired.Reset();
@@ -262,7 +262,7 @@ namespace UE::ComposableCamera::MeshEditor
 			Options[Index].Priority = Layers[Index].Priority;
 		}
 		Work->Future = UE::ComposableCamera::MeshEditor::AsyncMeshLayerEdit(
-			[Saved = Saved, Source = MoveTemp(Source), Options = MoveTemp(Options), Job = Work->State]() mutable
+			[Saved = Saved, Source = MoveTemp(Source), Options = MoveTemp(Options), Job = Work->State, Revision]() mutable
 		{
 			FDocumentPreviewResult Result;
 			if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
@@ -277,7 +277,7 @@ namespace UE::ComposableCamera::MeshEditor
 			if (!Job->Alive.load(std::memory_order_relaxed)) { return Result; }
 			auto Prepared = PrepareEditPreview(Result.Visualization, Options, &Job->Alive);
 			if (Job->Alive.load(std::memory_order_relaxed)) { Job->Ready.Enqueue(MoveTemp(Prepared)); }
-			Result.Index.Build(Source); return Result;
+			Result.Index.Build(Source, Revision); return Result;
 		});
 		return true;
 	}

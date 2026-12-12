@@ -52,6 +52,9 @@ AComposableCameraMeshSurfaceStorageActor::AComposableCameraMeshSurfaceStorageAct
 	bReplicates = false;
 	SetActorHiddenInGame(true);
 	SetCanBeDamaged(false);
+#if WITH_EDITORONLY_DATA
+	bIsSpatiallyLoaded = false;
+#endif
 
 	USceneComponent* SceneRoot = CreateDefaultSubobject<USceneComponent>(TEXT("MeshSurfaceRoot"));
 	SetRootComponent(SceneRoot);
@@ -60,6 +63,9 @@ AComposableCameraMeshSurfaceStorageActor::AComposableCameraMeshSurfaceStorageAct
 void AComposableCameraMeshSurfaceStorageActor::PostLoad()
 {
 	Super::PostLoad();
+#if WITH_EDITORONLY_DATA
+	bIsSpatiallyLoaded = false;
+#endif
 	RuntimeData.RebuildSpatialIndex();
 }
 
@@ -128,14 +134,38 @@ bool AComposableCameraMeshSurfaceStorageActor::QueryLayers(
 	const FVector& WorldPosition,
 	double MaxWorldDistance,
 	double SameSurfaceTolerance,
-	FComposableCameraMeshLayerQueryResults& OutResults) const
+	FComposableCameraMeshLayerQueryResults& OutResults,
+	double PreferredWorldDistance) const
 {
 	OutResults.Reset();
 	const FTransform ActorTransform = GetActorTransform();
+	if (WorldPosition.ContainsNaN()
+		|| !FMath::IsFinite(MaxWorldDistance) || MaxWorldDistance < 0.0
+		|| !FMath::IsFinite(SameSurfaceTolerance) || SameSurfaceTolerance < 0.0
+		|| !FMath::IsFinite(PreferredWorldDistance)
+		|| ActorTransform.ContainsNaN()
+		|| ActorTransform.GetScale3D().GetAbsMin() <= UE_DOUBLE_SMALL_NUMBER)
+	{
+		return false;
+	}
+
 	const FVector LocalOrigin = ActorTransform.InverseTransformPosition(WorldPosition);
 	const FVector LocalDirection = ActorTransform.InverseTransformVector(FVector::DownVector).GetSafeNormal();
 	const double WorldUnitsPerLocalUnit = ActorTransform.TransformVector(LocalDirection).Length();
-	if (WorldUnitsPerLocalUnit <= UE_DOUBLE_SMALL_NUMBER)
+	if (LocalOrigin.ContainsNaN() || LocalDirection.ContainsNaN() || LocalDirection.IsNearlyZero()
+		|| !FMath::IsFinite(WorldUnitsPerLocalUnit) || WorldUnitsPerLocalUnit <= UE_DOUBLE_SMALL_NUMBER)
+	{
+		return false;
+	}
+
+	const double LocalMaxDistance = MaxWorldDistance / WorldUnitsPerLocalUnit;
+	const double LocalSameSurfaceTolerance = SameSurfaceTolerance / WorldUnitsPerLocalUnit;
+	const double PreferredLocalDistance = (PreferredWorldDistance >= 0.0)
+		? (PreferredWorldDistance / WorldUnitsPerLocalUnit)
+		: -1.0;
+	if (!FMath::IsFinite(LocalMaxDistance)
+		|| !FMath::IsFinite(LocalSameSurfaceTolerance)
+		|| !FMath::IsFinite(PreferredLocalDistance))
 	{
 		return false;
 	}
@@ -147,14 +177,15 @@ bool AComposableCameraMeshSurfaceStorageActor::QueryLayers(
 	if (!RuntimeData.QueryLocalRayLayers(
 		LocalOrigin,
 		LocalDirection,
-		MaxWorldDistance / WorldUnitsPerLocalUnit,
-		SameSurfaceTolerance / WorldUnitsPerLocalUnit,
+		LocalMaxDistance,
+		LocalSameSurfaceTolerance,
 		LayerDefinitions,
 		LayerIndices,
 		LocalSurfacePosition,
 		LocalRayDistance,
 		nullptr,
-		&LayerRayDistances))
+		&LayerRayDistances,
+		PreferredLocalDistance))
 	{
 		return false;
 	}
@@ -278,7 +309,14 @@ void AComposableCameraMeshSurfaceStorageActor::RebuildRuntimeData()
 		const FVector3f& V0 = AuthoringData.Vertices[SourceIndex0];
 		const FVector3f& V1 = AuthoringData.Vertices[SourceIndex1];
 		const FVector3f& V2 = AuthoringData.Vertices[SourceIndex2];
-		if (FVector3f::CrossProduct(V1 - V0, V2 - V0).SizeSquared() <= 1e-6f)
+		// NaN/Inf corners make SizeSquared NaN/Inf, which slips past `<= 1e-6f`, poisons the BVH
+		// bounds and breaks std::nth_element's strict weak ordering. Reject them explicitly.
+		if (V0.ContainsNaN() || V1.ContainsNaN() || V2.ContainsNaN())
+		{
+			continue;
+		}
+		const float CrossSq = FVector3f::CrossProduct(V1 - V0, V2 - V0).SizeSquared();
+		if (!FMath::IsFinite(CrossSq) || CrossSq <= 1e-6f)
 		{
 			continue;
 		}

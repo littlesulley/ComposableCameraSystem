@@ -7,11 +7,15 @@
 #include "BlueprintNodeSpawner.h"
 #include "ComposableCameraEdGraphPinTypeUtils.h"
 #include "ComposableCameraK2ParameterPins.h"
+#include "ComposableCameraSystemModule.h"
+#include "Containers/Ticker.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
+#include "DataAssets/ComposableCameraTypeAsset.h"
 #include "EdGraphSchema_K2.h"
 #include "K2Node_CallFunction.h"
+#include "K2Node_ComposableCameraParameterizedBase.h"
 #include "K2Node_TemporaryVariable.h"
 #include "KismetCompiler.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -19,9 +23,11 @@
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "Styling/AppStyle.h"
 #include "Textures/SlateIcon.h"
+#include "UObject/GarbageCollection.h"
 #include "UObject/LinkerLoad.h"
 #include "UObject/SoftObjectPath.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectThreadContext.h"
 #include "UObject/UnrealType.h"
 #include "Utils/ComposableCameraBlueprintLibrary.h"
 
@@ -35,7 +41,41 @@ const FName UK2Node_AddCameraAction::PN_ReturnValue(TEXT("ReturnValue"));
 void UK2Node_AddCameraAction::PostLoad()
 {
 	Super::PostLoad();
+	RecoverActionAssetFromPins(Pins, /*bClearIfEmpty=*/false);
+	EnsureActionAssetPreloaded(CachedActionAsset);
 	SubscribeToAssetChanges();
+
+	bool bNeedsDeferredReconstruct = false;
+	for (const UEdGraphPin* Pin : Pins)
+	{
+		if (Pin && Pin->bOrphanedPin)
+		{
+			bNeedsDeferredReconstruct = true;
+			break;
+		}
+	}
+
+	if (bNeedsDeferredReconstruct)
+	{
+		TWeakObjectPtr<UK2Node_AddCameraAction> WeakThis(this);
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([WeakThis](float) -> bool
+		{
+			if (UK2Node_AddCameraAction* StrongThis = WeakThis.Get())
+			{
+				UEdGraph* Graph = StrongThis->GetGraph();
+				if (IsValid(StrongThis) && IsValid(Graph) && Graph->Nodes.Contains(StrongThis)
+					&& FBlueprintEditorUtils::FindBlueprintForNode(StrongThis) != nullptr)
+				{
+					EnsureActionAssetPreloaded(StrongThis->CachedActionAsset);
+					UE_LOG(LogComposableCameraSystem, Warning,
+						TEXT("K2 %s deferred PostLoad recovery: orphan pin detected; reconstructing now."),
+						*StrongThis->GetClass()->GetName());
+					StrongThis->ReconstructNode();
+				}
+			}
+			return false;
+		}), 0.0f);
+	}
 }
 
 void UK2Node_AddCameraAction::BeginDestroy()
@@ -54,6 +94,13 @@ void UK2Node_AddCameraAction::PostPlacedNewNode()
 	SubscribeToAssetChanges();
 }
 
+void UK2Node_AddCameraAction::PostPasteNode()
+{
+	Super::PostPasteNode();
+	SubscribeToAssetChanges();
+	ComposableCameraK2ParameterPins::SyncWorldContextPinAfterPaste(this);
+}
+
 void UK2Node_AddCameraAction::SubscribeToAssetChanges()
 {
 	if (!HasAnyFlags(RF_ClassDefaultObject) && !PropertyChangedHandle.IsValid())
@@ -66,15 +113,16 @@ void UK2Node_AddCameraAction::SubscribeToAssetChanges()
 void UK2Node_AddCameraAction::HandleObjectPropertyChanged(
 	UObject* Object, FPropertyChangedEvent& /*Event*/)
 {
-	if (bIsReconstructing || !CachedActionAsset || !GetGraph()
+	UEdGraph* Graph = GetGraph();
+	if (bIsReconstructing || !CachedActionAsset || !IsValid(Graph) || !Graph->Nodes.Contains(this)
 		|| (Object != CachedActionAsset
 			&& Object != CachedActionAsset->ActionTemplate.Get()))
 	{
 		return;
 	}
-	ReconstructNode();
-	if (UBlueprint* Blueprint = GetBlueprint())
+	if (UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForNode(this))
 	{
+		ReconstructNode();
 		if (!Blueprint->bBeingCompiled)
 		{
 			FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
@@ -86,6 +134,8 @@ void UK2Node_AddCameraAction::AllocateDefaultPins()
 {
 	CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Exec, UEdGraphSchema_K2::PN_Execute);
 	CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, UEdGraphSchema_K2::PN_Then);
+
+	ComposableCameraK2ParameterPins::CreateWorldContextPinIfNeeded(this);
 
 	FEdGraphPinType ObjectType;
 	ObjectType.PinCategory = UEdGraphSchema_K2::PC_Object;
@@ -103,12 +153,17 @@ void UK2Node_AddCameraAction::AllocateDefaultPins()
 	Super::AllocateDefaultPins();
 }
 
-void UK2Node_AddCameraAction::EnsureActionAssetPreloaded(UComposableCameraActionTypeAsset* ActionAsset)
+namespace
 {
-	const auto PreloadSingleObject = [](UObject* Object)
+	void PreloadSingleActionObject(UObject* Object)
 	{
 		if (!Object)
 		{
+			return;
+		}
+		if (UComposableCameraTypeAsset* TypeAsset = Cast<UComposableCameraTypeAsset>(Object))
+		{
+			UK2Node_ComposableCameraParameterizedBase::EnsureObjectPreloaded(TypeAsset);
 			return;
 		}
 		if (Object->HasAnyFlags(RF_NeedLoad))
@@ -118,22 +173,27 @@ void UK2Node_AddCameraAction::EnsureActionAssetPreloaded(UComposableCameraAction
 				Linker->Preload(Object);
 			}
 		}
-		if (!Object->HasAnyFlags(RF_NeedLoad) && (IsInGameThread() || Object->IsPostLoadThreadSafe()))
+		if (!Object->HasAnyFlags(RF_NeedLoad)
+			&& ComposableCameraK2ParameterPins::CanSynchronouslyLoadAsset()
+			&& (IsInGameThread() || Object->IsPostLoadThreadSafe()))
 		{
 			Object->ConditionalPostLoad();
 		}
-	};
+	}
+}
 
+void UK2Node_AddCameraAction::EnsureActionAssetPreloaded(UComposableCameraActionTypeAsset* ActionAsset)
+{
 	if (!ActionAsset)
 	{
 		return;
 	}
 
-	PreloadSingleObject(ActionAsset);
+	PreloadSingleActionObject(ActionAsset);
 	if (UComposableCameraActionBase* Template = ActionAsset->ActionTemplate.Get())
 	{
-		PreloadSingleObject(Template->GetClass());
-		PreloadSingleObject(Template);
+		PreloadSingleActionObject(Template->GetClass());
+		PreloadSingleActionObject(Template);
 		for (TFieldIterator<FProperty> It(Template->GetClass()); It; ++It)
 		{
 			FProperty* Property = *It;
@@ -147,39 +207,100 @@ void UK2Node_AddCameraAction::EnsureActionAssetPreloaded(UComposableCameraAction
 			UFunction* SignatureFunction = nullptr;
 			if (TryMapPropertyToPinType(Property, PinType, StructType, EnumType, &SignatureFunction))
 			{
-				PreloadSingleObject(StructType);
-				PreloadSingleObject(EnumType);
-				PreloadSingleObject(SignatureFunction);
+				PreloadSingleActionObject(StructType);
+				PreloadSingleActionObject(EnumType);
+				PreloadSingleActionObject(SignatureFunction);
 			}
 			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property))
 			{
-				PreloadSingleObject(ObjProp->PropertyClass);
+				PreloadSingleActionObject(ObjProp->PropertyClass);
 			}
 		}
 	}
 }
 
+void UK2Node_AddCameraAction::RecoverActionAssetFromPins(
+	const TArray<UEdGraphPin*>& InPins, bool bClearIfEmpty)
+{
+	for (const UEdGraphPin* Pin : InPins)
+	{
+		if (!Pin || Pin->PinName != PN_ActionAsset)
+		{
+			continue;
+		}
+		if (!Pin->LinkedTo.IsEmpty())
+		{
+			CachedActionAsset = nullptr;
+		}
+		else if (UComposableCameraActionTypeAsset* Resolved =
+			Cast<UComposableCameraActionTypeAsset>(Pin->DefaultObject))
+		{
+			CachedActionAsset = Resolved;
+		}
+		else if (!Pin->DefaultValue.IsEmpty())
+		{
+			UObject* ResolvedObj = nullptr;
+			if (IsInGameThread() && !IsGarbageCollecting() && !UE::IsSavingPackage(nullptr))
+			{
+				const FSoftObjectPath Path(Pin->DefaultValue);
+				ResolvedObj = Path.ResolveObject();
+				if (!ResolvedObj && ComposableCameraK2ParameterPins::CanSynchronouslyLoadAsset())
+				{
+					ResolvedObj = Path.TryLoad();
+				}
+			}
+			if (UComposableCameraActionTypeAsset* Recovered = Cast<UComposableCameraActionTypeAsset>(ResolvedObj))
+			{
+				CachedActionAsset = Recovered;
+			}
+			else if (bClearIfEmpty && ComposableCameraK2ParameterPins::CanSynchronouslyLoadAsset())
+			{
+				// Only clear when a real load attempt was possible; an unresolved legacy path under
+				// compile-on-load / IsRoutingPostLoad must not wipe a valid cached asset (which would
+				// drop every dynamic parameter pin and orphan their links).
+				CachedActionAsset = nullptr;
+			}
+		}
+		else if (bClearIfEmpty)
+		{
+			CachedActionAsset = nullptr;
+		}
+		break;
+	}
+}
+
 void UK2Node_AddCameraAction::PreloadRequiredAssets()
 {
-	if (!CachedActionAsset)
+	RecoverActionAssetFromPins(Pins, /*bClearIfEmpty=*/false);
+	EnsureActionAssetPreloaded(CachedActionAsset);
+	if (IsInGameThread() && !IsGarbageCollecting() && !UE::IsSavingPackage(nullptr))
 	{
-		if (const UEdGraphPin* Pin = FindPin(PN_ActionAsset))
+		for (const UEdGraphPin* Pin : Pins)
 		{
-			if (Pin->LinkedTo.IsEmpty())
+			if (!Pin
+				|| Pin->Direction != EGPD_Input
+				|| !ComposableCameraK2ParameterPins::IsHardObjectPinCategory(Pin->PinType.PinCategory))
 			{
-				if (UComposableCameraActionTypeAsset* Resolved = Cast<UComposableCameraActionTypeAsset>(Pin->DefaultObject))
-				{
-					CachedActionAsset = Resolved;
-				}
-				else if (!Pin->DefaultValue.IsEmpty())
-				{
-					const FSoftObjectPath Path(Pin->DefaultValue);
-					CachedActionAsset = Cast<UComposableCameraActionTypeAsset>(Path.TryLoad());
-				}
+				continue;
+			}
+			if (Pin->DefaultObject != nullptr)
+			{
+				PreloadSingleActionObject(Pin->DefaultObject);
+				continue;
+			}
+			const FString& CandidatePath = !Pin->DefaultValue.IsEmpty()
+				? Pin->DefaultValue
+				: Pin->AutogeneratedDefaultValue;
+			if (CandidatePath.IsEmpty())
+			{
+				continue;
+			}
+			if (UObject* PreloadedObj = ComposableCameraK2ParameterPins::ResolveHardObjectForPin(Pin->PinType, CandidatePath))
+			{
+				PreloadSingleActionObject(PreloadedObj);
 			}
 		}
 	}
-	EnsureActionAssetPreloaded(CachedActionAsset);
 	Super::PreloadRequiredAssets();
 }
 
@@ -253,33 +374,40 @@ void UK2Node_AddCameraAction::ReallocatePinsDuringReconstruction(
 	TArray<UEdGraphPin*>& OldPins)
 {
 	TGuardValue<bool> Guard(bIsReconstructing, true);
-	for (const UEdGraphPin* Pin : OldPins)
+	RecoverActionAssetFromPins(OldPins, /*bClearIfEmpty=*/true);
+	// PC_Object pins must never carry a DefaultValue string (DefaultValueSimpleValidation hard
+	// error once RewireOldPinsToNewPins copies it). Migrate a legacy path to DefaultObject.
+	for (UEdGraphPin* OldPin : OldPins)
 	{
-		if (!Pin || Pin->PinName != PN_ActionAsset)
+		if (OldPin && OldPin->PinName == PN_ActionAsset && OldPin->LinkedTo.IsEmpty()
+			&& !OldPin->DefaultValue.IsEmpty())
 		{
-			continue;
+			if (!OldPin->DefaultObject && CachedActionAsset)
+			{
+				const FSoftObjectPath LegacyPath(OldPin->DefaultValue);
+				if (LegacyPath == FSoftObjectPath(CachedActionAsset.Get()))
+				{
+					OldPin->DefaultObject = CachedActionAsset;
+					OldPin->AutogeneratedDefaultValue.Empty();
+				}
+			}
+			OldPin->DefaultValue.Empty();
+			OldPin->DefaultTextValue = FText::GetEmpty();
 		}
-		if (!Pin->LinkedTo.IsEmpty())
-		{
-			CachedActionAsset = nullptr;
-		}
-		else if (UComposableCameraActionTypeAsset* Resolved =
-			Cast<UComposableCameraActionTypeAsset>(Pin->DefaultObject))
-		{
-			CachedActionAsset = Resolved;
-		}
-		else if (!Pin->DefaultValue.IsEmpty())
-		{
-			FSoftObjectPath Path(Pin->DefaultValue);
-			CachedActionAsset = Cast<UComposableCameraActionTypeAsset>(Path.TryLoad());
-		}
-		if (CachedActionAsset)
-		{
-			EnsureActionAssetPreloaded(CachedActionAsset);
-		}
-		break;
 	}
-	Super::ReallocatePinsDuringReconstruction(OldPins);
+	if (CachedActionAsset)
+	{
+		EnsureActionAssetPreloaded(CachedActionAsset);
+	}
+	if (!ComposableCameraK2ParameterPins::CanSynchronouslyLoadAsset())
+	{
+		AllocateDefaultPins();
+		ComposableCameraK2ParameterPins::RestoreSplitPinsWithoutSyncLoad(this, OldPins);
+	}
+	else
+	{
+		Super::ReallocatePinsDuringReconstruction(OldPins);
+	}
 }
 
 void UK2Node_AddCameraAction::RefreshAsset()
@@ -292,13 +420,26 @@ void UK2Node_AddCameraAction::RefreshAsset()
 		return;
 	}
 	CachedActionAsset = NewAsset;
-	ReconstructNode();
-	if (UBlueprint* Blueprint = GetBlueprint())
+	if (UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForNode(this))
 	{
+		ReconstructNode();
 		if (!Blueprint->bBeingCompiled)
 		{
 			FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
 		}
+	}
+	else
+	{
+		for (const FName& OldName : DynamicParameterPinNames)
+		{
+			if (UEdGraphPin* OldPin = FindPin(ComposableCameraK2ParameterPins::PinName(OldName), EGPD_Input))
+			{
+				ComposableCameraK2ParameterPins::CollapseConsumedSplitPin(this, OldPin);
+				OldPin->BreakAllPinLinks();
+				RemovePin(OldPin);
+			}
+		}
+		CreateDynamicParameterPins();
 	}
 }
 
@@ -384,8 +525,15 @@ void UK2Node_AddCameraAction::ExpandNode(
 	BlockNode->AllocateDefaultPins();
 	UEdGraphPin* BlockPin = BlockNode->GetVariablePin();
 
-	UEdGraphPin* FirstSetterExec = nullptr;
-	UEdGraphPin* PreviousThen = nullptr;
+	UK2Node_CallFunction* ResetBeforeNode =
+		CompilerContext.SpawnIntermediateNode<UK2Node_CallFunction>(this, SourceGraph);
+	ResetBeforeNode->SetFromFunction(UComposableCameraBlueprintLibrary::StaticClass()->FindFunctionByName(
+		GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, ResetParameterBlock)));
+	ResetBeforeNode->AllocateDefaultPins();
+	BlockPin->MakeLinkTo(ResetBeforeNode->FindPinChecked(TEXT("ParameterBlock")));
+
+	UEdGraphPin* FirstSetterExec = ResetBeforeNode->GetExecPin();
+	UEdGraphPin* PreviousThen = ResetBeforeNode->GetThenPin();
 	for (FName Name : DynamicParameterPinNames)
 	{
 		UEdGraphPin* Input = FindPin(ComposableCameraK2ParameterPins::PinName(Name));
@@ -395,7 +543,7 @@ void UK2Node_AddCameraAction::ExpandNode(
 		}
 		const bool bIsSplitPin = Input->SubPins.Num() > 0;
 		const bool bHasLink = ComposableCameraK2ParameterPins::HasAnyPinLink(Input);
-		const bool bHasSplitEdit = bIsSplitPin && ComposableCameraK2ParameterPins::HasAnyModifiedPinDefault(Input);
+		const bool bHasSplitEdit = bIsSplitPin && !bHasLink && ComposableCameraK2ParameterPins::HasAnyModifiedPinDefault(Input);
 		if (!bHasLink && !bHasSplitEdit)
 		{
 			if (bIsSplitPin)
@@ -420,9 +568,12 @@ void UK2Node_AddCameraAction::ExpandNode(
 		BlockPin->MakeLinkTo(SetterNode->FindPinChecked(TEXT("ParameterBlock")));
 		SetterNode->FindPinChecked(TEXT("ParameterName"))->DefaultValue = Name.ToString();
 		UEdGraphPin* ValuePin = SetterNode->FindPinChecked(TEXT("Value"));
-		ValuePin->PinType = Input->PinType;
 		const bool bIsWildcardSetter =
 			(SetterName == GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, SetParameterBlockValue));
+		if (bIsWildcardSetter)
+		{
+			ValuePin->PinType = Input->PinType;
+		}
 		if (bIsSplitPin)
 		{
 			const bool bTransferred = ComposableCameraK2ParameterPins::TransferSplitPinToSetterValue(
@@ -457,6 +608,7 @@ void UK2Node_AddCameraAction::ExpandNode(
 	AddNode->SetFromFunction(UComposableCameraBlueprintLibrary::StaticClass()->FindFunctionByName(
 		GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, AddActionFromAsset)));
 	AddNode->AllocateDefaultPins();
+	ComposableCameraK2ParameterPins::ForwardWorldContextPin(CompilerContext, this, AddNode);
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_PlayerCameraManager),
 		*AddNode->FindPinChecked(PN_PlayerCameraManager));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ActionAsset),
@@ -466,14 +618,22 @@ void UK2Node_AddCameraAction::ExpandNode(
 	BlockPin->MakeLinkTo(AddNode->FindPinChecked(TEXT("Parameters")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ReturnValue),
 		*AddNode->GetReturnValuePin());
+	UK2Node_CallFunction* ResetAfterNode =
+		CompilerContext.SpawnIntermediateNode<UK2Node_CallFunction>(this, SourceGraph);
+	ResetAfterNode->SetFromFunction(UComposableCameraBlueprintLibrary::StaticClass()->FindFunctionByName(
+		GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, ResetParameterBlock)));
+	ResetAfterNode->AllocateDefaultPins();
+	BlockPin->MakeLinkTo(ResetAfterNode->FindPinChecked(TEXT("ParameterBlock")));
+
 	CompilerContext.MovePinLinksToIntermediate(*GetExecPin(),
 		*(FirstSetterExec ? FirstSetterExec : AddNode->GetExecPin()));
 	if (PreviousThen)
 	{
 		PreviousThen->MakeLinkTo(AddNode->GetExecPin());
 	}
+	AddNode->GetThenPin()->MakeLinkTo(ResetAfterNode->GetExecPin());
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(UEdGraphSchema_K2::PN_Then),
-		*AddNode->GetThenPin());
+		*ResetAfterNode->GetThenPin());
 	BreakAllNodeLinks();
 }
 

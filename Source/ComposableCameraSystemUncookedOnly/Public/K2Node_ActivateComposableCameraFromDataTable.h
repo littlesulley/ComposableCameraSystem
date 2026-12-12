@@ -28,6 +28,7 @@ public:
 	// UEdGraphNode Interface
 	virtual void AllocateDefaultPins() override;
 	virtual void PostReconstructNode() override;
+	virtual void PostPasteNode() override;
 	virtual FText GetTooltipText() const override;
 	virtual FText GetNodeTitle(ENodeTitleType::Type TitleType) const override;
 	virtual FLinearColor GetNodeTitleColor() const override;
@@ -69,7 +70,7 @@ protected:
 private:
 	UComposableCameraTypeAsset* FindCameraTypeInLiteralRow(const TCHAR* ContextString) const;
 	void ResolveCameraTypeFromDataTable();
-	void ClearRowNameIfInvalidForCurrentDataTable();
+	void ClearRowNameIfInvalidForCurrentDataTable(bool bMarkBlueprintModified);
 	void RefreshWatchedDataTableSubscription();
 	void UnsubscribeFromDataTableChanged();
 	void HandleWatchedDataTableChanged();
@@ -85,4 +86,7 @@ private:
 
 	/** Delegate broadcast when the DataTable pin changes. */
 	FOnDataTablePinChanged OnDataTablePinChangedDelegate;
+
+	/** Re-entrancy guard suppressing PinDefaultValueChanged while clearing an invalid RowName. */
+	bool bSuppressPinDefaultValueChanged = false;
 };

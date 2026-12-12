@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Channels/MovieSceneChannelHandle.h"
 #include "Curves/KeyHandle.h"
 #include "ISequencer.h"
 #include "ISequencerSection.h"
@@ -115,7 +116,7 @@ public:
 	 * taking it by reference. Held by value in `InitialKeyData` below. */
 	struct FInitialChannelData
 	{
-		struct FMovieSceneChannel* Channel = nullptr;
+		FMovieSceneChannelHandle ChannelHandle;
 		TArray<FFrameNumber> Times;
 		TArray<FKeyHandle> Handles;
 	};

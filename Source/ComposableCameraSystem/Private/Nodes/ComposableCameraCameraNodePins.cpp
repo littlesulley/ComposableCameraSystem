@@ -7,6 +7,16 @@
 #include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
+#include "Misc/ScopeExit.h"
+#include "UObject/FieldPath.h"
+#include "UObject/FieldPathProperty.h"
+#include "UObject/Script.h"
+#include "UObject/ScriptInterface.h"
+#include "UObject/SoftObjectPtr.h"
+#include "UObject/Stack.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/TextProperty.h"
+#include "UObject/UnrealType.h"
 #if WITH_EDITOR
 #include "Serialization/ArchiveReplaceObjectRef.h"
 #endif
@@ -86,19 +96,6 @@ namespace
 
 namespace ComposableCameraSystem::Private
 {
-#if WITH_EDITORONLY_DATA
-	static uint64 ComputeClassChainLayoutHash(const UClass* Cls)
-	{
-		uint64 Hash = 0xCBF29CE484222325ULL;
-		for (; Cls; Cls = Cls->GetSuperClass())
-		{
-			Hash ^= reinterpret_cast<UPTRINT>(Cls) + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
-			Hash ^= static_cast<uint64>(Cls->FieldPathSerialNumber) + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
-		}
-		return Hash;
-	}
-#endif
-
 	/** Blueprint compilation rebuilds fields in the SAME UClass. Match the whole
 	 * inheritance chain before touching any cached FProperty or byte offset. */
 	struct FPinBindingCacheEntry
@@ -319,7 +316,17 @@ void UComposableCameraCameraNodeBase::AutoDeclareSubobjectPins(
 
 void UComposableCameraCameraNodeBase::AutoApplySubobjectPinValues()
 {
+#if WITH_EDITORONLY_DATA
+	if (!InPlaceModifierPinOverrides.IsEmpty()
+		&& ComputeClassChainLayoutHash(GetClass()) != InPlaceModifierLayoutHash)
+	{
+		RevalidateInPlaceModifierOverrides();
+	}
+#endif
 	CachedActiveSubobjectPinBindings.Reset();
+#if WITH_EDITORONLY_DATA
+	CachedSubobjectBindingsOwnerLayoutHash = ComputeClassChainLayoutHash(GetClass());
+#endif
 	if (!RuntimeDataBlock)
 	{
 		return;
@@ -529,16 +536,23 @@ TSharedRef<const FComposableCameraNodePinBindingTable> UComposableCameraCameraNo
 
 void UComposableCameraCameraNodeBase::SetCompiledPinSlices(
 	TConstArrayView<FComposableCameraCompiledPinCopyOp> InPinCopyOps,
-	TConstArrayView<FComposableCameraCompiledOutputPinSlot> InOutputPins)
+	TConstArrayView<FComposableCameraCompiledOutputPinSlot> InOutputPins,
+	TSharedPtr<const FComposableCameraCompiledLayout> InCompiledLayoutOwner,
+	uint64 InCompiledClassChainLayoutHash)
 {
+	if (!InCompiledLayoutOwner.IsValid())
+	{
+		ClearCompiledPinSlices();
+		return;
+	}
+	CompiledPinLayoutOwner = MoveTemp(InCompiledLayoutOwner);
 	CompiledPinCopyOps = InPinCopyOps;
 	CompiledOutputPins = InOutputPins;
 	bHasCompiledPinSlices = true;
 #if WITH_EDITORONLY_DATA
-	const UClass* Cls = GetClass();
-	CompiledClassChainLayoutHash = (Cls && !Cls->HasAnyClassFlags(CLASS_Native))
-		? ComposableCameraSystem::Private::ComputeClassChainLayoutHash(Cls)
-		: 0;
+	CompiledClassChainLayoutHash = InCompiledClassChainLayoutHash;
+#else
+	(void)InCompiledClassChainLayoutHash;
 #endif
 }
 
@@ -546,11 +560,7 @@ void UComposableCameraCameraNodeBase::SetCompiledPinSlices(
 bool UComposableCameraCameraNodeBase::MatchesCompiledClassLayout() const
 {
 	const UClass* Cls = GetClass();
-	if (!Cls || Cls->HasAnyClassFlags(CLASS_Native))
-	{
-		return true;
-	}
-	return ComposableCameraSystem::Private::ComputeClassChainLayoutHash(Cls) == CompiledClassChainLayoutHash;
+	return Cls != nullptr && ComputeClassChainLayoutHash(Cls) == CompiledClassChainLayoutHash;
 }
 #endif
 
@@ -566,14 +576,24 @@ void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 		return;
 	}
 
-	const bool bUseCompiledFastPath = bHasCompiledPinSlices &&
 #if WITH_EDITORONLY_DATA
-		MatchesCompiledClassLayout() &&
+	if (!InPlaceModifierPinOverrides.IsEmpty()
+		&& ComputeClassChainLayoutHash(GetClass()) != InPlaceModifierLayoutHash)
+	{
+		RevalidateInPlaceModifierOverrides();
+	}
+#endif
+
+	const bool bUseCompiledFastPath = bHasCompiledPinSlices
+		&& CompiledPinLayoutOwner.IsValid()
+		&& (!OwningEvaluator || OwningEvaluator->CompiledLayout.Get() == CompiledPinLayoutOwner.Get())
+#if WITH_EDITORONLY_DATA
+		&& MatchesCompiledClassLayout()
 #endif
 #if WITH_EDITOR
-		RuntimeDataBlock->HasUnmodifiedCompiledBindings();
+		&& RuntimeDataBlock->HasUnmodifiedCompiledBindings();
 #else
-		(RuntimeDataBlock->CompiledBindingMapCount != INDEX_NONE);
+		&& (RuntimeDataBlock->CompiledBindingMapCount != INDEX_NONE);
 #endif
 	if (bUseCompiledFastPath)
 	{
@@ -668,9 +688,24 @@ void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 						}
 					}
 				}
-				else if (Op.SourceDataOffset >= 0 && Op.ByteSize > 0 && StorageSize - Op.SourceDataOffset >= Op.ByteSize)
+				else
 				{
-					FMemory::Memcpy(ValuePtr, StorageData + Op.SourceDataOffset, Op.ByteSize);
+					const FStructProperty* StructProp = CastField<FStructProperty>(Op.BackingProperty);
+					const UScriptStruct* DestStruct = StructProp ? StructProp->Struct.Get() : nullptr;
+					const auto* Shape = RuntimeDataBlock->SlotShapes.Find(Op.SourceDataOffset);
+					if (DestStruct
+						&& IsBytewiseSafeStruct(DestStruct)
+						&& Op.ByteSize > 0
+						&& DestStruct->GetStructureSize() == Op.ByteSize
+						&& Op.SourceDataOffset >= 0
+						&& StorageSize - Op.SourceDataOffset >= Op.ByteSize
+						&& Shape
+						&& Shape->PinType == EComposableCameraPinType::Struct
+						&& Shape->StructType == DestStruct
+						&& Shape->Size == Op.ByteSize)
+					{
+						FMemory::Memcpy(ValuePtr, StorageData + Op.SourceDataOffset, Op.ByteSize);
+					}
 				}
 				break;
 			}
@@ -855,7 +890,8 @@ void UComposableCameraCameraNodeBase::ResolveAllInputPins()
 					// POD struct: byte-storage path.
 					const int32 Size = StructProp->Struct->GetStructureSize();
 					const auto* Shape = RuntimeDataBlock->SlotShapes.Find(Offset);
-					if (Shape && Shape->PinType == EComposableCameraPinType::Struct
+					if (IsBytewiseSafeStruct(StructProp->Struct)
+						&& Shape && Shape->PinType == EComposableCameraPinType::Struct
 						&& Shape->StructType == StructProp->Struct && Shape->Size == Size
 						&& Size > 0
 						&& Offset >= 0
@@ -885,12 +921,23 @@ bool UComposableCameraCameraNodeBase::FindInputPinForModifierProperty(
 		return false;
 	}
 
+	EComposableCameraPinType MappedType = EComposableCameraPinType::Float;
+	UScriptStruct* MappedStruct = nullptr;
+	UEnum* MappedEnum = nullptr;
+	if (!TryMapPropertyToPinType(Property, MappedType, MappedStruct, MappedEnum))
+	{
+		return false;
+	}
+
 	TArray<FComposableCameraNodePinDeclaration> Pins;
 	GatherAllPinDeclarations(Pins);
 	for (const FComposableCameraNodePinDeclaration& Pin : Pins)
 	{
 		if (Pin.Direction == EComposableCameraPinDirection::Input
-			&& Pin.PinName == Property->GetFName())
+			&& Pin.PinName == Property->GetFName()
+			&& Pin.PinType == MappedType
+			&& (Pin.PinType != EComposableCameraPinType::Struct || Pin.StructType == MappedStruct)
+			&& (Pin.PinType != EComposableCameraPinType::Enum || Pin.EnumType == MappedEnum))
 		{
 			OutPin = Pin;
 			return true;
@@ -904,7 +951,10 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 	const FProperty* Property,
 	UObject* Destination) const
 {
-	if (!RuntimeDataBlock || !Property || !Destination)
+	const UClass* OwnerClass = Property ? Property->GetOwnerClass() : nullptr;
+	if (!RuntimeDataBlock || !Property || !Destination
+		|| !OwnerClass || !Destination->IsA(OwnerClass)
+		|| !Property->IsInContainer(Destination->GetClass()))
 	{
 		return false;
 	}
@@ -969,6 +1019,12 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 	}
 	case EComposableCameraPinType::Vector2D:
 	{
+		const FStructProperty* StructProp = CastField<FStructProperty>(Property);
+		if (!StructProp || StructProp->Struct != TBaseStructure<FVector2D>::Get()
+			|| StructProp->GetSize() != static_cast<int32>(sizeof(FVector2D)))
+		{
+			return false;
+		}
 		FVector2D Value = FVector2D::ZeroVector;
 		if (RuntimeDataBlock->TryResolveInputPin<FVector2D>(
 			RuntimeNodeIndex, Pin.PinName, Value))
@@ -980,6 +1036,12 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 	}
 	case EComposableCameraPinType::Vector3D:
 	{
+		const FStructProperty* StructProp = CastField<FStructProperty>(Property);
+		if (!StructProp || StructProp->Struct != TBaseStructure<FVector>::Get()
+			|| StructProp->GetSize() != static_cast<int32>(sizeof(FVector)))
+		{
+			return false;
+		}
 		FVector Value = FVector::ZeroVector;
 		if (RuntimeDataBlock->TryResolveInputPin<FVector>(
 			RuntimeNodeIndex, Pin.PinName, Value))
@@ -991,6 +1053,12 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 	}
 	case EComposableCameraPinType::Vector4:
 	{
+		const FStructProperty* StructProp = CastField<FStructProperty>(Property);
+		if (!StructProp || StructProp->Struct != TBaseStructure<FVector4>::Get()
+			|| StructProp->GetSize() != static_cast<int32>(sizeof(FVector4)))
+		{
+			return false;
+		}
 		FVector4 Value = FVector4(0.f, 0.f, 0.f, 0.f);
 		if (RuntimeDataBlock->TryResolveInputPin<FVector4>(
 			RuntimeNodeIndex, Pin.PinName, Value))
@@ -1002,6 +1070,12 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 	}
 	case EComposableCameraPinType::Rotator:
 	{
+		const FStructProperty* StructProp = CastField<FStructProperty>(Property);
+		if (!StructProp || StructProp->Struct != TBaseStructure<FRotator>::Get()
+			|| StructProp->GetSize() != static_cast<int32>(sizeof(FRotator)))
+		{
+			return false;
+		}
 		FRotator Value = FRotator::ZeroRotator;
 		if (RuntimeDataBlock->TryResolveInputPin<FRotator>(
 			RuntimeNodeIndex, Pin.PinName, Value))
@@ -1013,6 +1087,12 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 	}
 	case EComposableCameraPinType::Transform:
 	{
+		const FStructProperty* StructProp = CastField<FStructProperty>(Property);
+		if (!StructProp || StructProp->Struct != TBaseStructure<FTransform>::Get()
+			|| StructProp->GetSize() != static_cast<int32>(sizeof(FTransform)))
+		{
+			return false;
+		}
 		FTransform Value = FTransform::Identity;
 		if (RuntimeDataBlock->TryResolveInputPin<FTransform>(
 			RuntimeNodeIndex, Pin.PinName, Value))
@@ -1024,6 +1104,11 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 	}
 	case EComposableCameraPinType::Actor:
 	{
+		const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property);
+		if (!ObjProp)
+		{
+			return false;
+		}
 		AActor* Value = nullptr;
 		if (!RuntimeDataBlock->TryResolveInputPin<AActor*>(
 			RuntimeNodeIndex, Pin.PinName, Value))
@@ -1031,12 +1116,17 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 			return false;
 		}
 		AssignObjectPropertyChecked(
-			CastField<FObjectPropertyBase>(Property),
+			ObjProp,
 			ValuePtr, Value, TEXT("Modifier Actor"), Pin.PinName);
 		return true;
 	}
 	case EComposableCameraPinType::Object:
 	{
+		const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property);
+		if (!ObjProp)
+		{
+			return false;
+		}
 		UObject* Value = nullptr;
 		if (!RuntimeDataBlock->TryResolveInputPin<UObject*>(
 			RuntimeNodeIndex, Pin.PinName, Value))
@@ -1044,7 +1134,7 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 			return false;
 		}
 		AssignObjectPropertyChecked(
-			CastField<FObjectPropertyBase>(Property),
+			ObjProp,
 			ValuePtr, Value, TEXT("Modifier Object"), Pin.PinName);
 		return true;
 	}
@@ -1098,7 +1188,9 @@ bool UComposableCameraCameraNodeBase::TryCopyUnderlyingInputPinToProperty(
 
 		const int32 Size = StructProperty->Struct->GetStructureSize();
 		const auto* Shape = RuntimeDataBlock->SlotShapes.Find(Offset);
-		if (!Shape || Shape->PinType != EComposableCameraPinType::Struct
+		if (!IsBytewiseSafeStruct(StructProperty->Struct)
+			|| StructProperty->GetSize() != Size
+			|| !Shape || Shape->PinType != EComposableCameraPinType::Struct
 			|| Shape->StructType != StructProperty->Struct || Shape->Size != Size
 			|| Size <= 0 || Offset < 0 || Offset + Size > RuntimeDataBlock->Storage.Num())
 		{
@@ -1200,6 +1292,13 @@ void UComposableCameraCameraNodeBase::ApplySubobjectPinValuesAndCache(
 		return;
 	}
 
+#if WITH_EDITORONLY_DATA
+	if (CachedSubobjectBindingsOwnerLayoutHash == 0)
+	{
+		CachedSubobjectBindingsOwnerLayoutHash = ComputeClassChainLayoutHash(GetClass());
+	}
+	const uint64 SubobjectClassHash = ComputeClassChainLayoutHash(Subobject->GetClass());
+#endif
 	const FString SubobjectPrefix = SubobjectPropertyName.ToString() + TEXT(".");
 
 	for (TFieldIterator<FProperty> PropIt(Subobject->GetClass()); PropIt; ++PropIt)
@@ -1240,6 +1339,9 @@ void UComposableCameraCameraNodeBase::ApplySubobjectPinValuesAndCache(
 		Cached.PinName = CompoundPinName;
 		Cached.PinType = PinType;
 		Cached.StructType = StructType;
+#if WITH_EDITORONLY_DATA
+		Cached.SubobjectLayoutHash = SubobjectClassHash;
+#endif
 	}
 
 	if (!CachedActiveSubobjectPinBindings.IsEmpty())
@@ -1254,6 +1356,41 @@ void UComposableCameraCameraNodeBase::ResolveCachedSubobjectPins()
 	{
 		return;
 	}
+
+#if WITH_EDITORONLY_DATA
+	if (!InPlaceModifierPinOverrides.IsEmpty()
+		&& ComputeClassChainLayoutHash(GetClass()) != InPlaceModifierLayoutHash)
+	{
+		RevalidateInPlaceModifierOverrides();
+	}
+#endif
+
+#if WITH_EDITORONLY_DATA
+	if (!bIsRebuildingSubobjectPinBindings)
+	{
+		bool bLayoutStale = (CachedSubobjectBindingsOwnerLayoutHash != ComputeClassChainLayoutHash(GetClass()));
+		if (!bLayoutStale)
+		{
+			for (const FCachedSubobjectPinBinding& Binding : CachedActiveSubobjectPinBindings)
+			{
+				if (UObject* Subobject = Binding.Subobject.Get(); IsValid(Subobject))
+				{
+					if (ComputeClassChainLayoutHash(Subobject->GetClass()) != Binding.SubobjectLayoutHash)
+					{
+						bLayoutStale = true;
+						break;
+					}
+				}
+			}
+		}
+		if (bLayoutStale)
+		{
+			TGuardValue<bool> RebuildGuard(bIsRebuildingSubobjectPinBindings, true);
+			AutoApplySubobjectPinValues();
+			return;
+		}
+	}
+#endif
 
 	for (const FCachedSubobjectPinBinding& Binding : CachedActiveSubobjectPinBindings)
 	{
@@ -1397,7 +1534,8 @@ void UComposableCameraCameraNodeBase::ResolveCachedSubobjectPins()
 				{
 					const int32 Size = StructProp->Struct->GetStructureSize();
 					const auto* Shape = RuntimeDataBlock->SlotShapes.Find(Offset);
-					if (Shape && Shape->PinType == EComposableCameraPinType::Struct
+					if (IsBytewiseSafeStruct(StructProp->Struct)
+						&& Shape && Shape->PinType == EComposableCameraPinType::Struct
 						&& Shape->StructType == StructProp->Struct && Shape->Size == Size
 						&& Size > 0
 						&& Offset >= 0
@@ -1551,6 +1689,405 @@ void UComposableCameraCameraNodeBase::SetInternalVariableName(FName VariableName
 // (enum class, underlying width uint8/int32/int64) or FByteProperty
 // (TEnumAsByte, always uint8). Mirrors the enum branch of SetParameterBlockValue
 // in ComposableCameraBlueprintLibrary.h.
+
+UComposableCameraCameraNodeBase::EBPEnumThunkStepResult
+UComposableCameraCameraNodeBase::StepBPEnumThunkInput(FFrame& Stack, int64& OutValue) const
+{
+	OutValue = 0;
+	Stack.MostRecentProperty = nullptr;
+	Stack.MostRecentPropertyAddress = nullptr;
+	Stack.MostRecentPropertyContainer = nullptr;
+
+	if (Stack.Code != nullptr)
+	{
+		const EExprToken NextToken = static_cast<EExprToken>(Stack.PeekCode());
+		switch (NextToken)
+		{
+		case EX_ByteConst:
+		{
+			uint8 ByteVal = 0;
+			Stack.StepCompiledIn<FByteProperty>(&ByteVal);
+			OutValue = static_cast<int64>(ByteVal);
+			return EBPEnumThunkStepResult::ResolvedValue;
+		}
+		case EX_IntConst:
+		case EX_IntConstByte:
+		case EX_IntZero:
+		case EX_IntOne:
+		{
+			int32 IntVal = 0;
+			Stack.StepCompiledIn<FIntProperty>(&IntVal);
+			OutValue = static_cast<int64>(IntVal);
+			return EBPEnumThunkStepResult::ResolvedValue;
+		}
+		case EX_Int64Const:
+		{
+			int64 Int64Val = 0;
+			Stack.StepCompiledIn<FInt64Property>(&Int64Val);
+			OutValue = Int64Val;
+			return EBPEnumThunkStepResult::ResolvedValue;
+		}
+		case EX_UInt64Const:
+		{
+			uint64 UInt64Val = 0;
+			Stack.StepCompiledIn<FUInt64Property>(&UInt64Val);
+			OutValue = static_cast<int64>(UInt64Val);
+			return EBPEnumThunkStepResult::ResolvedValue;
+		}
+		case EX_True:
+		case EX_False:
+		{
+			bool DummyBool = false;
+			Stack.StepCompiledIn<FBoolProperty>(&DummyBool);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_ObjectConst:
+		case EX_NoObject:
+		case EX_Self:
+		{
+			UObject* DummyObj = nullptr;
+			Stack.StepCompiledIn<FObjectPropertyBase>(&DummyObj);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_NoInterface:
+		{
+			FScriptInterface DummyInterface;
+			Stack.StepCompiledIn<FInterfaceProperty>(&DummyInterface);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_NameConst:
+		{
+			FName DummyName = NAME_None;
+			Stack.StepCompiledIn<FNameProperty>(&DummyName);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_FloatConst:
+		{
+			float DummyFloat = 0.f;
+			Stack.StepCompiledIn<FFloatProperty>(&DummyFloat);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_DoubleConst:
+		{
+			double DummyDouble = 0.0;
+			Stack.StepCompiledIn<FDoubleProperty>(&DummyDouble);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_StringConst:
+		case EX_UnicodeStringConst:
+		{
+			FString DummyString;
+			Stack.StepCompiledIn<FStrProperty>(&DummyString);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_VectorConst:
+		{
+			FVector DummyVector = FVector::ZeroVector;
+			Stack.StepCompiledIn<FStructProperty>(&DummyVector);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_Vector3fConst:
+		{
+			FVector3f DummyVector3f = FVector3f::ZeroVector;
+			Stack.StepCompiledIn<FStructProperty>(&DummyVector3f);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_RotationConst:
+		{
+			FRotator DummyRotator = FRotator::ZeroRotator;
+			Stack.StepCompiledIn<FStructProperty>(&DummyRotator);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_TransformConst:
+		{
+			FTransform DummyTransform = FTransform::Identity;
+			Stack.StepCompiledIn<FStructProperty>(&DummyTransform);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_TextConst:
+		{
+			FText DummyText;
+			Stack.StepCompiledIn<FTextProperty>(&DummyText);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_SoftObjectConst:
+		{
+			FSoftObjectPtr DummySoftObject;
+			Stack.StepCompiledIn<FSoftObjectProperty>(&DummySoftObject);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_FieldPathConst:
+		{
+			FFieldPath DummyFieldPath;
+			Stack.StepCompiledIn<FFieldPathProperty>(&DummyFieldPath);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_PropertyConst:
+		{
+			FProperty* DummyProp = nullptr;
+			Stack.StepCompiledIn<FProperty>(&DummyProp);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_SkipOffsetConst:
+		{
+			int32 DummySkip = 0;
+			Stack.StepCompiledIn<FIntProperty>(&DummySkip);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_InstanceDelegate:
+		{
+			FScriptDelegate DummyDelegate;
+			Stack.StepCompiledIn<FDelegateProperty>(&DummyDelegate);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_BitFieldConst:
+		{
+			uint64 DummyBitField = 0;
+			Stack.StepCompiledIn<FBoolProperty>(&DummyBitField);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_StructConst:
+		{
+			uint8* const SavedCode = Stack.Code;
+			Stack.SkipCode(1);
+			const UScriptStruct* LiteralStruct = Cast<UScriptStruct>(Stack.ReadObject());
+			Stack.Code = SavedCode;
+			if (LiteralStruct && LiteralStruct->GetStructureSize() > 0)
+			{
+				FStructOnScope DummyStruct(LiteralStruct);
+				Stack.StepCompiledIn<FStructProperty>(DummyStruct.GetStructMemory());
+			}
+			else
+			{
+				Stack.StepCompiledIn<FStructProperty>(nullptr);
+			}
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_SwitchValue:
+		{
+			constexpr int32 MaxSwitchRecursionDepth = 32;
+			thread_local int32 SwitchRecursionDepth = 0;
+
+			Stack.SkipCode(1);
+			const int32 NumCases = Stack.ReadWord();
+			const CodeSkipSizeType OffsetToEnd = Stack.ReadCodeSkipCount();
+			if (!Stack.Node
+				|| OffsetToEnd > static_cast<CodeSkipSizeType>(Stack.Node->Script.Num())
+				|| SwitchRecursionDepth >= MaxSwitchRecursionDepth)
+			{
+				if (Stack.Node && OffsetToEnd <= static_cast<CodeSkipSizeType>(Stack.Node->Script.Num()))
+				{
+					Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+				}
+				return EBPEnumThunkStepResult::MissingProperty;
+			}
+
+			TGuardValue<int32> DepthGuard(SwitchRecursionDepth, SwitchRecursionDepth + 1);
+
+			Stack.MostRecentProperty = nullptr;
+			Stack.MostRecentPropertyAddress = nullptr;
+			Stack.MostRecentPropertyContainer = nullptr;
+			Stack.Step(Stack.Object, nullptr);
+
+			const FProperty* IndexProperty = Stack.MostRecentProperty;
+			const uint8* IndexAddress = Stack.MostRecentPropertyAddress;
+			if (!IndexProperty || IndexProperty->GetSize() <= 0)
+			{
+				Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+				return EBPEnumThunkStepResult::MissingProperty;
+			}
+
+			const int32 IndexSize = IndexProperty->GetSize();
+			const int32 IndexAlign = FMath::Max(IndexProperty->GetMinAlignment(), 1);
+			alignas(16) uint8 InlineTempIndexMem[64];
+			uint8* LocalTempIndexMem = InlineTempIndexMem;
+			bool bHeapAllocatedIndexMem = false;
+			if (IndexSize > static_cast<int32>(sizeof(InlineTempIndexMem)) || IndexAlign > 16)
+			{
+				LocalTempIndexMem = static_cast<uint8*>(FMemory::Malloc(IndexSize, IndexAlign));
+				bHeapAllocatedIndexMem = true;
+			}
+			IndexProperty->InitializeValue(LocalTempIndexMem);
+			ON_SCOPE_EXIT
+			{
+				IndexProperty->DestroyValue(LocalTempIndexMem);
+				if (bHeapAllocatedIndexMem)
+				{
+					FMemory::Free(LocalTempIndexMem);
+				}
+			};
+
+			bool bMatchedCase = false;
+			EBPEnumThunkStepResult CaseResult = EBPEnumThunkStepResult::MissingProperty;
+			for (int32 CaseIndex = 0; CaseIndex < NumCases; ++CaseIndex)
+			{
+				Stack.Step(Stack.Object, LocalTempIndexMem);
+				const CodeSkipSizeType OffsetToNextCase = Stack.ReadCodeSkipCount();
+
+				if (IndexAddress && IndexProperty->Identical(IndexAddress, LocalTempIndexMem))
+				{
+					CaseResult = StepBPEnumThunkInput(Stack, OutValue);
+					bMatchedCase = true;
+					break;
+				}
+
+				if (OffsetToNextCase >= static_cast<CodeSkipSizeType>(Stack.Node->Script.Num()))
+				{
+					Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+					return EBPEnumThunkStepResult::MissingProperty;
+				}
+				Stack.Code = Stack.Node->Script.GetData() + OffsetToNextCase;
+			}
+
+			if (bMatchedCase)
+			{
+				Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+				return CaseResult;
+			}
+
+			CaseResult = StepBPEnumThunkInput(Stack, OutValue);
+			Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+			return CaseResult;
+		}
+		case EX_ObjToInterfaceCast:
+		case EX_CrossInterfaceCast:
+		{
+			FScriptInterface DummyInterface;
+			Stack.StepCompiledIn<FInterfaceProperty>(&DummyInterface);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_MetaCast:
+		case EX_InterfaceToObjCast:
+		{
+			UObject* DummyObj = nullptr;
+			Stack.StepCompiledIn<FObjectPropertyBase>(&DummyObj);
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_DynamicCast:
+		{
+			uint8* const SavedCode = Stack.Code;
+			Stack.SkipCode(1);
+			const UClass* TargetClass = Cast<UClass>(Stack.ReadObject());
+			Stack.Code = SavedCode;
+			if (TargetClass && TargetClass->HasAnyClassFlags(CLASS_Interface))
+			{
+				FScriptInterface DummyInterface;
+				Stack.StepCompiledIn<FInterfaceProperty>(&DummyInterface);
+			}
+			else
+			{
+				UObject* DummyObj = nullptr;
+				Stack.StepCompiledIn<FObjectPropertyBase>(&DummyObj);
+			}
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_Cast:
+		{
+			const ECastToken CastToken = static_cast<ECastToken>(Stack.Code[1]);
+			switch (CastToken)
+			{
+			case CST_ObjectToInterface:
+			{
+				FScriptInterface DummyInterface;
+				Stack.StepCompiledIn<FInterfaceProperty>(&DummyInterface);
+				break;
+			}
+			case CST_FloatToDouble:
+			{
+				double DummyDouble = 0.0;
+				Stack.StepCompiledIn<FDoubleProperty>(&DummyDouble);
+				break;
+			}
+			case CST_DoubleToFloat:
+			{
+				float DummyFloat = 0.f;
+				Stack.StepCompiledIn<FFloatProperty>(&DummyFloat);
+				break;
+			}
+			case CST_ObjectToBool:
+			case CST_InterfaceToBool:
+			{
+				bool DummyBool = false;
+				Stack.StepCompiledIn<FBoolProperty>(&DummyBool);
+				break;
+			}
+			default:
+			{
+				alignas(16) uint8 DummyCastScratch[32] = {};
+				Stack.StepCompiledIn<FProperty>(DummyCastScratch);
+				break;
+			}
+			}
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_ArrayConst:
+		{
+			uint8* const SavedCode = Stack.Code;
+			Stack.SkipCode(1);
+			FProperty* InnerProp = CastField<FProperty>(Stack.ReadPropertyUnchecked());
+			Stack.Code = SavedCode;
+			Stack.MostRecentProperty = nullptr;
+
+			FScriptArray DummyArray;
+			Stack.StepCompiledIn<FArrayProperty>(&DummyArray);
+			if (InnerProp)
+			{
+				FScriptArrayHelper ArrayHelper = FScriptArrayHelper::CreateHelperFormInnerProperty(InnerProp, &DummyArray);
+				ArrayHelper.EmptyValues();
+			}
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_SetConst:
+		{
+			uint8* const SavedCode = Stack.Code;
+			Stack.SkipCode(1);
+			FProperty* ElemProp = CastField<FProperty>(Stack.ReadPropertyUnchecked());
+			Stack.Code = SavedCode;
+			Stack.MostRecentProperty = nullptr;
+
+			FScriptSet DummySet;
+			Stack.StepCompiledIn<FSetProperty>(&DummySet);
+			if (ElemProp)
+			{
+				FScriptSetHelper SetHelper = FScriptSetHelper::CreateHelperFormElementProperty(ElemProp, &DummySet);
+				SetHelper.EmptyElements();
+			}
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		case EX_MapConst:
+		{
+			uint8* const SavedCode = Stack.Code;
+			Stack.SkipCode(1);
+			FProperty* KeyProp = CastField<FProperty>(Stack.ReadPropertyUnchecked());
+			FProperty* ValProp = CastField<FProperty>(Stack.ReadPropertyUnchecked());
+			Stack.Code = SavedCode;
+			Stack.MostRecentProperty = nullptr;
+
+			FScriptMap DummyMap;
+			Stack.StepCompiledIn<FMapProperty>(&DummyMap);
+			if (KeyProp && ValProp)
+			{
+				FScriptMapHelper MapHelper = FScriptMapHelper::CreateHelperFormInnerProperties(KeyProp, ValProp, &DummyMap);
+				MapHelper.EmptyValues();
+			}
+			return EBPEnumThunkStepResult::InvalidNonEnumLiteral;
+		}
+		default:
+			break;
+		}
+	}
+
+	Stack.StepCompiledIn<FProperty>(nullptr);
+	const FProperty* ValueProperty = Stack.MostRecentProperty;
+	const void* ValuePtr = Stack.MostRecentPropertyAddress;
+	if (ValueProperty == nullptr || ValuePtr == nullptr)
+	{
+		return EBPEnumThunkStepResult::MissingProperty;
+	}
+	return ReadBPEnumPropertyAsInt64(ValueProperty, ValuePtr, OutValue)
+		? EBPEnumThunkStepResult::ResolvedValue
+		: EBPEnumThunkStepResult::InvalidPropertyType;
+}
 
 bool UComposableCameraCameraNodeBase::ReadBPEnumPropertyAsInt64(const FProperty* ValueProperty, const void* ValuePtr, int64& OutValue) const
 {

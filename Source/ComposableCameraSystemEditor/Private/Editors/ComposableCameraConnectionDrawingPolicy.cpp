@@ -4,6 +4,7 @@
 #include "Editors/ComposableCameraNodeGraphNode.h"
 #include "Editors/ComposableCameraRerouteGraphNode.h"
 #include "Editors/ComposableCameraVariableGraphNode.h"
+#include "Nodes/ComposableCameraCameraNodeBase.h"
 
 #include "EdGraph/EdGraph.h"
 #include "EdGraph/EdGraphSchema.h"
@@ -151,6 +152,26 @@ void FComposableCameraConnectionDrawingPolicy::DetermineWiringStyle(UEdGraphPin*
 	// Only highlight exec wires - data wires keep their pin-type color.
 	if (!InputPin || !IsExecPin(OutputPin))
 	{
+		if (HoveredPins.Num() > 0)
+		{
+			ApplyHoverDeemphasis(OutputPin, InputPin, Params.WireThickness, Params.WireColor);
+		}
+		return;
+	}
+
+	// Dim exec wires connected to a muted (bypassed) camera/compute node.
+	const auto IsGraphNodeMuted = [](const UEdGraphNode* Candidate) -> bool
+	{
+		if (const UComposableCameraNodeGraphNode* CamNode = Cast<UComposableCameraNodeGraphNode>(Candidate))
+		{
+			return CamNode->NodeTemplate && CamNode->NodeTemplate->bIsMuted;
+		}
+		return false;
+	};
+	if (IsGraphNodeMuted(SourceNode) || IsGraphNodeMuted(TargetNode))
+	{
+		Params.WireColor = FLinearColor(0.55f, 0.55f, 0.58f, 0.42f);
+		Params.WireThickness = 1.5f;
 		if (HoveredPins.Num() > 0)
 		{
 			ApplyHoverDeemphasis(OutputPin, InputPin, Params.WireThickness, Params.WireColor);

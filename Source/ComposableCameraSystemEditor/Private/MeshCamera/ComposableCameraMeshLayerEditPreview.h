@@ -152,6 +152,8 @@ namespace UE::ComposableCamera::MeshEditor
 		FGuid LastRememberedRevision;
 		// 32 x 32 coverage cells per spatial tile; Z identifies the Layer row.
 		TMap<FIntVector, TWeakObjectPtr<UComposableCameraMeshLayerEditPreviewComponent>> Components;
+		// Unscaled base DebugColor per live component so RememberRevision/Restore stays invariant to OpacityScale changes.
+		TMap<FIntVector, FLinearColor> ComponentBaseColors;
 		TWeakObjectPtr<AActor> Actor;
 		TWeakObjectPtr<ULevel> OwnerLevel;
 		double CellSize = 0.0;

@@ -12,8 +12,10 @@ class IDetailChildrenBuilder;
 class IPropertyHandle;
 class IPropertyUtilities;
 class UClass;
+class UComposableCameraCameraNodeBase;
 class UComposableCameraModifierBase;
 class UComposableCameraNodeModifierDataAsset;
+enum class EComposableCameraModifierApplyMode : uint8;
 
 /**
  * Details customization for the Modifier data asset.
@@ -26,6 +28,8 @@ class COMPOSABLECAMERASYSTEMEDITOR_API FComposableCameraModifierDetails final
 	: public IDetailCustomization
 {
 public:
+	virtual ~FComposableCameraModifierDetails() override;
+
 	static TSharedRef<IDetailCustomization> MakeInstance();
 
 	static void Register(FPropertyEditorModule& PropertyEditorModule);
@@ -79,6 +83,19 @@ private:
 		const UClass* SelectedClass);
 	static void RefreshDetails(TWeakPtr<IPropertyUtilities> WeakPropertyUtilities);
 
+	void HandlePostUndoRedo();
+
+	struct FModifierElementSnapshot
+	{
+		TWeakObjectPtr<UComposableCameraModifierBase> WeakModifier;
+		bool bUseCustomModifierClass = false;
+		TWeakObjectPtr<UComposableCameraCameraNodeBase> WeakNodeTemplate;
+		TWeakObjectPtr<UComposableCameraModifierBase> WeakCustomModifier;
+	};
+
 	TWeakPtr<IPropertyUtilities> WeakPropertyUtilities;
 	TWeakObjectPtr<UComposableCameraNodeModifierDataAsset> ModifierAsset;
+	EComposableCameraModifierApplyMode SnapshotApplyMode = static_cast<EComposableCameraModifierApplyMode>(0);
+	TArray<FModifierElementSnapshot> SnapshotElements;
+	FDelegateHandle PostUndoRedoHandle;
 };

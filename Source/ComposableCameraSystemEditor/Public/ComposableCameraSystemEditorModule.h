@@ -12,11 +12,14 @@ class ISequencer;
 class UMovieSceneSequence;
 class UComposableCameraTypeAsset;
 class UComposableCameraTypeAssetEditor;
+class UComposableCameraTransitionTableDataAsset;
+class UComposableCameraTransitionTableEditor;
 class FComposableCameraNodeGraphPinFactory;
 class FComposableCameraGraphNodeFactory;
 class FComposableCameraTraceModule;
 class FComposableCameraRewindDebuggerExtension;
 class FComposableCameraRewindDebuggerTrackCreator;
+class FComposableCameraUserDefinedStructChangeListener;
 
 class FComposableCameraSystemEditorModule: public IModuleInterface
 {
@@ -25,6 +28,7 @@ public:
  virtual void StartupModule() override;
  virtual void ShutdownModule() override;
  UComposableCameraTypeAssetEditor* CreateComposableCameraTypeAssetEditor(const EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& InitToolkitHost, UComposableCameraTypeAsset* TypeAsset);
+ UComposableCameraTransitionTableEditor* CreateComposableCameraTransitionTableEditor(const EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& InitToolkitHost, UComposableCameraTransitionTableDataAsset* TransitionTable);
 
  /** Find any currently-open Sequencer instance whose root sequence matches
  * `Sequence`. Returns nullptr when no open Sequencer is editing that
@@ -66,6 +70,8 @@ private:
  TUniquePtr<FComposableCameraTraceModule> TraceModule;
  TSharedPtr<FComposableCameraRewindDebuggerExtension> RewindDebuggerExtension;
  TSharedPtr<FComposableCameraRewindDebuggerTrackCreator> RewindDebuggerTrackCreator;
+ TUniquePtr<FComposableCameraUserDefinedStructChangeListener> UserDefinedStructChangeListener;
+ FDelegateHandle UserDefinedStructReinstancedHandle;
 
  /** Registers two Sequencer track editors with ISequencerModule:
  *

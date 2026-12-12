@@ -4,6 +4,7 @@
 
 #include "BlueprintActionDatabaseRegistrar.h"
 #include "BlueprintNodeSpawner.h"
+#include "ComposableCameraK2ParameterPins.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraModifierDataAsset.h"
 #include "EdGraph/EdGraph.h"
@@ -19,10 +20,18 @@
 const FName UK2Node_AddCameraModifier::PN_PlayerCameraManager(TEXT("PlayerCameraManager"));
 const FName UK2Node_AddCameraModifier::PN_ModifierAsset(TEXT("ModifierAsset"));
 
+void UK2Node_AddCameraModifier::PostPasteNode()
+{
+	Super::PostPasteNode();
+	ComposableCameraK2ParameterPins::SyncWorldContextPinAfterPaste(this);
+}
+
 void UK2Node_AddCameraModifier::AllocateDefaultPins()
 {
 	CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Exec, UEdGraphSchema_K2::PN_Execute);
 	CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, UEdGraphSchema_K2::PN_Then);
+
+	ComposableCameraK2ParameterPins::CreateWorldContextPinIfNeeded(this);
 
 	FEdGraphPinType ObjectType;
 	ObjectType.PinCategory = UEdGraphSchema_K2::PC_Object;
@@ -112,8 +121,10 @@ void UK2Node_AddCameraModifier::ExpandNode(FKismetCompilerContext& CompilerConte
 		GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, AddModifier)));
 	AddNode->AllocateDefaultPins();
 
-	// WorldContextObject is resolved by the function call's WorldContext metadata.
+	// WorldContextObject is forwarded when explicitly exposed (e.g. static function library / UObject BP)
+	// or auto-resolved by the function call's WorldContext metadata otherwise.
 	// Moving the data pins also preserves literal asset defaults and variable links.
+	ComposableCameraK2ParameterPins::ForwardWorldContextPin(CompilerContext, this, AddNode);
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_PlayerCameraManager),
 		*AddNode->FindPinChecked(PN_PlayerCameraManager));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ModifierAsset),

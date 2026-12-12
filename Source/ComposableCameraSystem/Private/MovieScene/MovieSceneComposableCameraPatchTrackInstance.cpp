@@ -197,9 +197,11 @@ void UMovieSceneComposableCameraPatchTrackInstance::OnAnimate()
 			Section->PatchAsset->DefaultEaseType, TickRate);
 
 		// Sample channel-driven parameters into persistent scratch block (channels override bag defaults).
-		Section->BuildParameterBlock(CurrentTime, ScratchParameters);
+		Section->BuildParameterAndVariableBlocks(CurrentTime, ScratchParameters, ScratchVariables);
 
-		LSComp->SetSequencerPatchOverlay(Section, ScratchParameters, Alpha);
+		LSComp->SetSequencerPatchOverlay(Section, ScratchParameters, ScratchVariables, Alpha);
+		ScratchParameters.Reset();
+		ScratchVariables.Reset();
 
 		UE_LOG(LogComposableCameraSystem, Verbose,
 			TEXT("  input '%s' ->LSComp '%s', tick=%.3f, range=[%d..%d), enter=%.3fs, exit=%.3fs, alpha=%.3f"),
@@ -215,15 +217,31 @@ void UMovieSceneComposableCameraPatchTrackInstance::OnAnimate()
 
 void UMovieSceneComposableCameraPatchTrackInstance::OnInputRemoved(const FMovieSceneTrackInstanceInput& InInput)
 {
+	ScratchParameters.Reset();
 	UMovieSceneComposableCameraPatchSection* Section = Cast<UMovieSceneComposableCameraPatchSection>(InInput.Section);
 	const FOverlayInputKey InputKey{ Section, InInput.InstanceHandle };
 	TWeakObjectPtr<UComposableCameraLevelSequenceComponent> PrevTargetWeak;
 	ActiveOverlayTargets.RemoveAndCopyValue(InputKey, PrevTargetWeak);
+	UComposableCameraLevelSequenceComponent* PrevComp = PrevTargetWeak.Get();
 	if (!Section)
 	{
+		if (IsValid(PrevComp))
+		{
+			PrevComp->RemoveStaleSequencerPatchOverlays();
+		}
+		for (auto It = ActiveOverlayTargets.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().Section.IsValid())
+			{
+				if (UComposableCameraLevelSequenceComponent* Comp = It.Value().Get(); IsValid(Comp))
+				{
+					Comp->RemoveSequencerPatchOverlay(It.Key().Section);
+				}
+				It.RemoveCurrent();
+			}
+		}
 		return;
 	}
-	UComposableCameraLevelSequenceComponent* PrevComp = PrevTargetWeak.Get();
 	if (IsValid(PrevComp))
 	{
 		PrevComp->RemoveSequencerPatchOverlay(Section);
@@ -241,11 +259,11 @@ void UMovieSceneComposableCameraPatchTrackInstance::OnDestroyed()
 {
 	for (const TPair<FOverlayInputKey, TWeakObjectPtr<UComposableCameraLevelSequenceComponent>>& Pair : ActiveOverlayTargets)
 	{
-		UMovieSceneComposableCameraPatchSection* TrackedSection = Pair.Key.Section.Get();
 		UComposableCameraLevelSequenceComponent* TrackedComp = Pair.Value.Get();
-		if (TrackedSection && IsValid(TrackedComp))
+		if (IsValid(TrackedComp))
 		{
-			TrackedComp->RemoveSequencerPatchOverlay(TrackedSection);
+			TrackedComp->RemoveSequencerPatchOverlay(Pair.Key.Section);
+			TrackedComp->RemoveStaleSequencerPatchOverlays();
 		}
 	}
 	UMovieSceneEntitySystemLinker* Linker = GetLinker();
@@ -262,4 +280,5 @@ void UMovieSceneComposableCameraPatchTrackInstance::OnDestroyed()
 		}
 	}
 	ActiveOverlayTargets.Reset();
+	ScratchParameters.Reset();
 }

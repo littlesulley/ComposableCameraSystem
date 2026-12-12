@@ -5,6 +5,7 @@
 #include "Actions/ComposableCameraActionBase.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
+#include "DataAssets/ComposableCameraAutoDirectorDataAsset.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
 #include "DataAssets/ComposableCameraModifierDataAsset.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
@@ -17,6 +18,7 @@
 #include "Modifiers/ComposableCameraModifierBase.h"
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
+#include "Nodes/ComposableCameraSubGraphNode.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "UObject/UnrealType.h"
 
@@ -286,6 +288,22 @@ namespace ComposableCameraAssetValidation
 				for (const auto& Issue : ShotContext.GetIssues())
 					Add(Issue.Severity == EMessageSeverity::Error ? 2 : 1, Index, false, TEXT("Shot"), Issue.Message);
 			}
+			else if (const auto* SubGraph = Cast<UComposableCameraSubGraphNode>(Asset.NodeTemplates[Index]))
+			{
+				if (!SubGraph->SubGraphAsset)
+				{
+					Add(1, Index, false, TEXT("SubGraphAsset"),
+						LOCTEXT("SubGraphUnassigned", "Sub-Graph node has no SubGraphAsset assigned and will act as a pass-through."));
+				}
+				else
+				{
+					FText CycleError;
+					if (!UComposableCameraSubGraphNode::ValidateSubGraphHierarchy(&Asset, SubGraph->SubGraphAsset.Get(), CycleError))
+					{
+						Add(2, Index, false, TEXT("SubGraphAsset"), CycleError);
+					}
+				}
+			}
 		}
 	}
 }
@@ -399,6 +417,83 @@ EDataValidationResult UComposableCameraNodeModifierDataAsset::IsDataValid(FDataV
 			Require(UComposableCameraModifierBase::IsNodePropertyOverridable(Modifier->NodeTemplate->GetClass()->FindPropertyByName(Name)),
 				Context, Path + TEXT(".") + Name.ToString(), LOCTEXT("ModifierProperty", "Selected override property no longer exists or cannot be overridden."));
 	}
+	return Finish(Parent, Context, InitialErrors);
+}
+
+EDataValidationResult UComposableCameraAutoDirectorDataAsset::IsDataValid(FDataValidationContext& Context) const
+{
+	using namespace ComposableCameraAssetValidation;
+	const EDataValidationResult Parent = Super::IsDataValid(Context);
+	const uint32 InitialErrors = Context.GetNumErrors();
+
+	if (Rules.IsEmpty())
+	{
+		Context.AddWarning(LOCTEXT("AutoDirectorEmptyRules", "Auto-Director Data Asset has no rules configured."));
+	}
+
+	TSet<FName> SeenRuleNames;
+	for (int32 Index = 0; Index < Rules.Num(); ++Index)
+	{
+		const FComposableCameraAutoDirectorRule& Rule = Rules[Index];
+		const FString Path = FString::Printf(TEXT("Rules[%d]"), Index);
+
+		Require(FMath::IsFinite(Rule.ActivationDelay) && Rule.ActivationDelay >= 0.0f,
+			Context, Path + TEXT(".ActivationDelay"),
+			LOCTEXT("AutoDirectorDelay", "ActivationDelay must be finite and non-negative."));
+		Require(FMath::IsFinite(Rule.MinActiveDuration) && Rule.MinActiveDuration >= 0.0f,
+			Context, Path + TEXT(".MinActiveDuration"),
+			LOCTEXT("AutoDirectorMinDuration", "MinActiveDuration must be finite and non-negative."));
+
+		if (!Rule.RuleName.IsNone())
+		{
+			if (SeenRuleNames.Contains(Rule.RuleName))
+			{
+				Context.AddWarning(FText::Format(
+					LOCTEXT("AutoDirectorDuplicateRuleName", "{0}: Duplicate RuleName '{1}'. Unique rule names are recommended for debugging."),
+					FText::FromString(Path), FText::FromName(Rule.RuleName)));
+			}
+			SeenRuleNames.Add(Rule.RuleName);
+		}
+
+		if (!Rule.bEnabled)
+		{
+			continue;
+		}
+
+		if (Rule.CameraSource == EComposableCameraAutoDirectorCameraSource::CameraTypeAsset)
+		{
+			ValidateSoftAsset(
+				Rule.CameraType.ToSoftObjectPath(),
+				UComposableCameraTypeAsset::StaticClass(),
+				Context,
+				Path + TEXT(".CameraType"));
+		}
+		else
+		{
+			Require(!Rule.DataTableRow.IsNull(),
+				Context,
+				Path + TEXT(".DataTableRow"),
+				LOCTEXT("AutoDirectorRowUnset", "Select a DataTable and RowName for enabled DataTableRow rules."));
+			if (!Rule.DataTableRow.IsNull())
+			{
+				static const FString LookupContext(TEXT("UComposableCameraAutoDirectorDataAsset::IsDataValid"));
+				const FComposableCameraParameterTableRow* Row = Rule.DataTableRow.GetRow<FComposableCameraParameterTableRow>(LookupContext);
+				Require(Row != nullptr,
+					Context,
+					Path + TEXT(".DataTableRow"),
+					LOCTEXT("AutoDirectorRowMissing", "Referenced DataTable row could not be resolved as FComposableCameraParameterTableRow."));
+				if (Row)
+				{
+					ValidateSoftAsset(
+						Row->CameraType.ToSoftObjectPath(),
+						UComposableCameraTypeAsset::StaticClass(),
+						Context,
+						Path + TEXT(".DataTableRow.CameraType"));
+				}
+			}
+		}
+	}
+
 	return Finish(Parent, Context, InitialErrors);
 }
 

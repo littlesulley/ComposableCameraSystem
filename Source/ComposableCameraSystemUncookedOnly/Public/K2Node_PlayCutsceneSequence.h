@@ -29,6 +29,7 @@ class COMPOSABLECAMERASYSTEMUNCOOKEDONLY_API UK2Node_PlayCutsceneSequence: publi
 
 public:
 	// UEdGraphNode Interface 
+	virtual void PostPasteNode() override;
 	virtual void AllocateDefaultPins() override;
 	virtual FText GetTooltipText() const override;
 	virtual FText GetNodeTitle(ENodeTitleType::Type TitleType) const override;
@@ -41,6 +42,7 @@ public:
 	virtual FText GetMenuCategory() const override;
 	virtual void ExpandNode(class FKismetCompilerContext& CompilerContext, UEdGraph* SourceGraph) override;
 	virtual bool IsNodePure() const override { return false; }
+	virtual bool IsLatentForMacros() const override { return true; }
 
 	// Well-Known Pin Names 
 	static const FName PN_LevelSequence;

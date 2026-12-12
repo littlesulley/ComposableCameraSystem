@@ -30,6 +30,7 @@ UComposableCameraInstanceData* ResolveLabelInstance(const TSharedPtr<IPropertyHa
 	TWeakObjectPtr<UObject> Host)
 {
 	if (Host.IsValid()) return Cast<UComposableCameraInstanceData>(Host.Get());
+	if (!Item.IsValid() || !Item->IsValidHandle()) return nullptr;
 	TArray<UObject*> Outers;
 	Item->GetOuterObjects(Outers);
 	return Outers.Num() == 1 ? Cast<UComposableCameraInstanceData>(Outers[0]) : nullptr;
@@ -60,10 +61,10 @@ TSharedPtr<IPropertyHandleArray> FShotTargetIndexCombo::ResolveTargetsArrayUpwar
 	// (depth 2), Shot.Placement.PlacementAnchor.WeightedTargets[i].TargetIndex
 	// (depth 3 across an array element).
 	TSharedPtr<IPropertyHandle> Cur = Start;
-	while (Cur.IsValid())
+	while (Cur.IsValid() && Cur->IsValidHandle())
 	{
 		TSharedPtr<IPropertyHandle> Maybe = Cur->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraShot, Targets));
-		if (Maybe.IsValid())
+		if (Maybe.IsValid() && Maybe->IsValidHandle())
 		{
 			TSharedPtr<IPropertyHandleArray> AsArr = Maybe->AsArray();
 			if (AsArr.IsValid())
@@ -85,21 +86,20 @@ FText FShotTargetIndexCombo::FormatTargetEntryLabel(const TSharedPtr<IPropertyHa
 			FText::AsNumber(Idx));
 	}
 	uint32 Num = 0;
-	TargetsArray->GetNumElements(Num);
-	if (Idx < 0 || static_cast<uint32>(Idx) >= Num)
+	if (TargetsArray->GetNumElements(Num) != FPropertyAccess::Success || Idx < 0 || static_cast<uint32>(Idx) >= Num)
 	{
 		return FText::Format(LOCTEXT("EntryInvalid", "{0} - (invalid)"),
 			FText::AsNumber(Idx));
 	}
 
 	TSharedPtr<IPropertyHandle> ItemHandle = TargetsArray->GetElement(Idx);
-	if (!ItemHandle.IsValid())
+	if (!ItemHandle.IsValid() || !ItemHandle->IsValidHandle())
 	{
 		return FText::Format(LOCTEXT("EntryNullSlot", "{0} - (null slot)"),
 			FText::AsNumber(Idx));
 	}
 	TSharedPtr<IPropertyHandle> InfoHandle = ItemHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraShotTarget, Target));
-	TSharedPtr<IPropertyHandle> ActorHandle = InfoHandle.IsValid()
+	TSharedPtr<IPropertyHandle> ActorHandle = (InfoHandle.IsValid() && InfoHandle->IsValidHandle())
 		? InfoHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraTargetInfo, Actor))
 		: nullptr;
 
@@ -127,7 +127,7 @@ FText FShotTargetIndexCombo::FormatTargetEntryLabel(const TSharedPtr<IPropertyHa
 		}
 	}
 	FString ActorLabel;
-	if (!bHasBinding && ActorHandle.IsValid())
+	if (!bHasBinding && ActorHandle.IsValid() && ActorHandle->IsValidHandle())
 	{
 		void* RawPtr = nullptr;
 		if (ActorHandle->GetValueData(RawPtr) == FPropertyAccess::Success && RawPtr)
@@ -159,13 +159,13 @@ FText FShotTargetIndexCombo::FormatTargetEntryLabel(const TSharedPtr<IPropertyHa
 			}
 		}
 	}
-	if (!bHasBinding && ActorLabel.IsEmpty() && InfoHandle.IsValid())
+	if (!bHasBinding && ActorLabel.IsEmpty() && InfoHandle.IsValid() && InfoHandle->IsValidHandle())
 	{
 #if WITH_EDITORONLY_DATA
 		// Preview-only subjects also need a useful name before any actor is bound.
 		const auto MeshHandle = InfoHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraTargetInfo, EditorPreviewMesh));
 		void* RawMesh = nullptr;
-		if (MeshHandle && MeshHandle->GetValueData(RawMesh) == FPropertyAccess::Success && RawMesh)
+		if (MeshHandle.IsValid() && MeshHandle->IsValidHandle() && MeshHandle->GetValueData(RawMesh) == FPropertyAccess::Success && RawMesh)
 		{
 			const auto& Mesh = *static_cast<const TSoftObjectPtr<USkeletalMesh>*>(RawMesh);
 			ActorLabel = Mesh.IsValid() ? Mesh.Get()->GetName() : Mesh.ToSoftObjectPath().GetAssetName();
@@ -181,7 +181,7 @@ FText FShotTargetIndexCombo::FormatTargetEntryLabel(const TSharedPtr<IPropertyHa
 FText FShotTargetIndexCombo::GetCurrentSelectionText(const TSharedPtr<IPropertyHandle>& IndexHandle,
 	const TSharedPtr<IPropertyHandleArray>& TargetsArray, TWeakObjectPtr<UObject> Host)
 {
-	if (!IndexHandle.IsValid())
+	if (!IndexHandle.IsValid() || !IndexHandle->IsValidHandle())
 	{
 		return LOCTEXT("NoHandle", "(no handle)");
 	}
@@ -206,8 +206,7 @@ void FShotTargetIndexCombo::BuildIndexMenu(FMenuBuilder& MenuBuilder,
 		return;
 	}
 	uint32 Num = 0;
-	TargetsArray->GetNumElements(Num);
-	if (Num == 0)
+	if (TargetsArray->GetNumElements(Num) != FPropertyAccess::Success || Num == 0)
 	{
 		MenuBuilder.AddMenuEntry(LOCTEXT("MenuEmpty", "(no targets authored - add a Target to the Shot first)"),
 			FText::GetEmpty(),
@@ -224,7 +223,7 @@ void FShotTargetIndexCombo::BuildIndexMenu(FMenuBuilder& MenuBuilder,
 			FSlateIcon(),
 			FUIAction(FExecuteAction::CreateLambda([WeakIndexHandle, IdxToSet]()
 				{
-					if (TSharedPtr<IPropertyHandle> Pin = WeakIndexHandle.Pin())
+					if (TSharedPtr<IPropertyHandle> Pin = WeakIndexHandle.Pin(); Pin.IsValid() && Pin->IsValidHandle())
 					{
 						Pin->SetValue(IdxToSet);
 					}
@@ -253,8 +252,13 @@ TSharedRef<SWidget> FShotTargetIndexCombo::Build(const TSharedRef<IPropertyHandl
 	return SNew(SComboButton)
 		.OnGetMenuContent_Lambda([StrongIndex, Host]() -> TSharedRef<SWidget>
 		{
-			TSharedPtr<IPropertyHandleArray> Arr = ResolveTargetsArrayUpwards(StrongIndex);
 			FMenuBuilder MenuBuilder(/*bShouldCloseWindowAfterMenuSelection=*/true, nullptr);
+			if (!StrongIndex.IsValid() || !StrongIndex->IsValidHandle())
+			{
+				BuildIndexMenu(MenuBuilder, StrongIndex, nullptr, Host);
+				return MenuBuilder.MakeWidget();
+			}
+			TSharedPtr<IPropertyHandleArray> Arr = ResolveTargetsArrayUpwards(StrongIndex);
 			BuildIndexMenu(MenuBuilder, StrongIndex, Arr, Host);
 			return MenuBuilder.MakeWidget();
 		})
@@ -262,6 +266,10 @@ TSharedRef<SWidget> FShotTargetIndexCombo::Build(const TSharedRef<IPropertyHandl
 		[SNew(STextBlock)
 			.Text_Lambda([StrongIndex, Host]() -> FText
 			{
+				if (!StrongIndex.IsValid() || !StrongIndex->IsValidHandle())
+				{
+					return LOCTEXT("NoHandle", "(no handle)");
+				}
 				return GetCurrentSelectionText(StrongIndex, ResolveTargetsArrayUpwards(StrongIndex), Host);
 			})];
 }

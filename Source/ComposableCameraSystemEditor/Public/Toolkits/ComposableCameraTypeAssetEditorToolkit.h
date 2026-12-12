@@ -4,6 +4,8 @@
 
 #include "CoreMinimal.h"
 #include "EditorUndoClient.h"
+#include "Framework/Commands/Commands.h"
+#include "Misc/NotifyHook.h"
 #include "Tools/BaseAssetToolkit.h"
 #include "GraphEditor.h"
 #include "Containers/Ticker.h"
@@ -15,8 +17,21 @@ class UComposableCameraNodeGraphNode;
 class UAssetEditor;
 class UComposableCameraInstance;
 class AActor;
+class SComposableCameraFindInGraph;
 class SComposableCameraRuntimeDebugPanel;
 class SComposableCameraRuntimePreviewer;
+
+/** Custom keyboard commands for the Camera Type Asset Graph Editor (`D` = Toggle Mute). */
+class COMPOSABLECAMERASYSTEMEDITOR_API FComposableCameraTypeAssetEditorCommands
+	: public TCommands<FComposableCameraTypeAssetEditorCommands>
+{
+public:
+	FComposableCameraTypeAssetEditorCommands();
+	virtual void RegisterCommands() override;
+
+	TSharedPtr<FUICommandInfo> ToggleMuteNodes;
+	TSharedPtr<FUICommandInfo> FindInGraph;
+};
 struct FComposableCameraDebugSnapshot;
 enum class ERuntimePreviewerStatus : uint8;
 
@@ -54,12 +69,21 @@ enum class ERuntimePreviewerStatus : uint8;
 class FComposableCameraTypeAssetEditorToolkit
 	: public FBaseAssetToolkit
 	, public FEditorUndoClient
+	, public FNotifyHook
 {
 public:
 	FComposableCameraTypeAssetEditorToolkit(UAssetEditor* InAssetEditor);
 	~FComposableCameraTypeAssetEditorToolkit();
 
 	void SetTypeAsset(UComposableCameraTypeAsset* InTypeAsset);
+
+#if WITH_DEV_AUTOMATION_TESTS
+	void SetNodeGraphForTesting(UComposableCameraNodeGraph* InNodeGraph) { NodeGraph = InNodeGraph; }
+	void TriggerPostUndoForTesting(bool bSuccess = true) { PostUndo(bSuccess); }
+	void SetDetailsObjectForTesting(UObject* InObject);
+	UObject* GetCurrentDetailsObjectForTesting() const { return CurrentDetailsObject.Get(); }
+	TSharedPtr<IDetailsView> GetNodeDetailsViewForTesting() const { return NodeDetailsView; }
+#endif
 
 protected:
 	// FBaseAssetToolkit Interface 
@@ -90,8 +114,15 @@ protected:
 	virtual void SaveAssetAs_Execute() override;
 
 	// FEditorUndoClient Interface
+	virtual bool MatchesContext(
+		const FTransactionContext& InContext,
+		const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjectContexts) const override;
 	virtual void PostUndo(bool bSuccess) override;
 	virtual void PostRedo(bool bSuccess) override;
+
+	// FNotifyHook Interface
+	using FNotifyHook::NotifyPostChange;
+	virtual void NotifyPostChange(const FPropertyChangedEvent& PropertyChangedEvent, FProperty* PropertyThatChanged) override;
 
 private:
 	// Graph Management 
@@ -110,14 +141,24 @@ private:
 	bool ApplyPendingSelectionToDetails(float DeltaTime);
 
 	/** Callback when variable/parameter properties on the type asset change in the main details view.
-	 * Used to refresh variable graph nodes when InternalVariables is edited. */
+	 * Fallback when a Details edit did not already reconcile inside NotifyPostChange. */
 	void OnTypeAssetPropertyChanged(const FPropertyChangedEvent& PropertyChangedEvent);
+
+	/** Reconcile SubGraphAsset / InternalVariables / ExposedVariables / ExposedParameters edits
+	 * against graph nodes without opening a second undo transaction. */
+	bool ReconcileDetailsPropertyChange(
+		const FPropertyChangedEvent& PropertyChangedEvent,
+		FProperty* PropertyThatChanged,
+		bool bDeferDetailsRefresh);
 
 	/** Callback when a node is double-clicked. */
 	void OnGraphNodeDoubleClicked(UEdGraphNode* Node);
 
 	/** Callback when graph changes structurally. */
 	void OnGraphChanged(const FEdGraphEditAction& Action);
+
+	/** Prune orphaned/invalid graph nodes from GraphEditorWidget selection, PendingSelection, and NodeDetailsView. */
+	void ReconcileSelectionAndDetails();
 
 	/** Create the command list bound to the graph editor (Delete, Cut, Copy, Paste, Duplicate, SelectAll). */
 	void CreateGraphEditorCommands();
@@ -158,6 +199,13 @@ private:
 	/** Create a comment box around selected nodes (bound to 'C' hotkey). */
 	void OnCreateComment();
 
+	/** Toggle bIsMuted on all selected camera/compute graph nodes (bound to 'D' hotkey). */
+	void ToggleMuteSelectedNodes();
+	bool CanToggleMuteSelectedNodes() const;
+
+	/** Summon the Find Results tab and focus the search input (bound to 'Ctrl+F'). */
+	void SummonFindInGraph();
+
 	/** Commit inline text edits on graph nodes (e.g. UEdGraphNode_Comment title edits). */
 	void OnNodeTitleCommitted(const FText& NewText, ETextCommit::Type CommitInfo, UEdGraphNode* NodeBeingChanged);
 
@@ -166,6 +214,7 @@ private:
 	TSharedRef<SDockTab> SpawnTab_GraphEditor(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnTab_Details(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnTab_BuildMessages(const FSpawnTabArgs& Args);
+	TSharedRef<SDockTab> SpawnTab_FindInGraph(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnTab_RuntimeDebug(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnTab_RuntimePreviewer(const FSpawnTabArgs& Args);
 
@@ -207,6 +256,15 @@ private:
 	 * `NodeDetailsView->OnFinishedChangingProperties().Remove(handle)`
 	 * to break the binding before `this` goes away. */
 	FDelegateHandle NodeDetailsPropertyChangedHandle;
+
+	/** Weak NotifyHook forwarder handed to NodeDetailsView (never raw `this`). Kept alive by a
+	 *  lambda bound on NodeDetailsView so late Slate commits after toolkit destruction are no-ops. */
+	TSharedPtr<FNotifyHook> DetailsNotifyHook;
+
+	/** Deduplication state so OnTypeAssetPropertyChanged skips work already performed inside NotifyPostChange. */
+	FName LastNotifyHookReconciledMember = NAME_None;
+	uint64 LastNotifyHookReconciledFrame = MAX_uint64;
+	bool bPendingDetailsRefreshAfterNotifyHook = false;
 
 	/** Delegate handle for graph change notification cleanup. */
 	FDelegateHandle GraphChangedDelegateHandle;
@@ -307,6 +365,9 @@ private:
 	/** Runtime Debug dock content. Default layout opens it in the left stack. */
 	TSharedPtr<SComposableCameraRuntimeDebugPanel> RuntimeDebugWidget;
 
+	/** Find in Graph (`Ctrl+F`) dock content. */
+	TSharedPtr<SComposableCameraFindInGraph> FindInGraphWidget;
+
 	/** Whether we're actively in a PIE/SIE session. */
 	bool bIsPIEActive = false;
 
@@ -329,6 +390,7 @@ private:
 	static const FName GraphEditorTabId;
 	static const FName DetailsTabId;
 	static const FName BuildMessagesTabId;
+	static const FName FindInGraphTabId;
 	static const FName RuntimeDebugTabId;
 	static const FName RuntimePreviewerTabId;
 };

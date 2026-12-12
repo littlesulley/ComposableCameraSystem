@@ -96,6 +96,8 @@ private:
 		TWeakObjectPtr<UComposableCameraPatchManager> PatchManager;
 		/** Manually GC-tracked by AddReferencedObjects; the Patch instance owns only a weak handle. */
 		TObjectPtr<UComposableCameraPatchHandle> PatchHandle = nullptr;
+		/** Latched true only when a finite Patch finishes naturally (not via Director teardown DestroyAll). */
+		bool bPatchFinishedNaturally = false;
 	};
 
 	struct FPlayerLayerState
@@ -128,6 +130,9 @@ private:
 		AComposableCameraPlayerCameraManager* CameraManager);
 
 	void RemoveStateEffects(FPlayerLayerState& State);
+	UComposableCameraPatchManager* ResolveContextScopedPatchManager(
+		const FPlayerLayerState& State,
+		const AComposableCameraPlayerCameraManager* CameraManager) const;
 	bool QueryMeshLayersWithHysteresis(
 		const FHitResult& GroundHit,
 		const FComposableCameraMeshGroundQueryParams& QueryParams,

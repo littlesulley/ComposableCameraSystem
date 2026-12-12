@@ -3,6 +3,7 @@
 
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "CineCameraComponent.h"
+#include "Editor.h"
 #include "Engine/World.h"
 #include "ISequencer.h"
 #include "LevelSequence/ComposableCameraLevelSequenceActor.h"
@@ -12,7 +13,33 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraInstanceDraftPreview"
 
-FComposableCameraInstanceDraftPreview::~FComposableCameraInstanceDraftPreview() { Release(); }
+FComposableCameraInstanceDraftPreview::FComposableCameraInstanceDraftPreview()
+{
+	WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddRaw(this, &FComposableCameraInstanceDraftPreview::OnWorldCleanup);
+	MapChangeHandle = FEditorDelegates::MapChange.AddRaw(this, &FComposableCameraInstanceDraftPreview::OnMapChange);
+}
+
+FComposableCameraInstanceDraftPreview::~FComposableCameraInstanceDraftPreview()
+{
+	FWorldDelegates::OnWorldCleanup.Remove(WorldCleanupHandle);
+	FEditorDelegates::MapChange.Remove(MapChangeHandle);
+	WorldCleanupHandle.Reset();
+	MapChangeHandle.Reset();
+	Release();
+}
+
+void FComposableCameraInstanceDraftPreview::OnWorldCleanup(UWorld* World, bool /*bSessionEnded*/, bool /*bCleanupResources*/)
+{
+	if (PreviewActor && (!IsValid(PreviewActor) || PreviewActor->GetWorld() == World))
+	{
+		Release();
+	}
+}
+
+void FComposableCameraInstanceDraftPreview::OnMapChange(uint32 /*MapChangeFlags*/)
+{
+	Release();
+}
 
 void FComposableCameraInstanceDraftPreview::Release()
 {

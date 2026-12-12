@@ -457,6 +457,7 @@ namespace
 
 TSharedRef<SWidget> SShotEditorRoot::BuildHeaderArea()
 {
+	const TWeakPtr<SShotEditorRoot> WeakSelf = SharedThis(this);
 	return SNew(SVerticalBox)
 		+ SVerticalBox::Slot()
 		.AutoHeight()
@@ -464,38 +465,59 @@ TSharedRef<SWidget> SShotEditorRoot::BuildHeaderArea()
 
 		+ SVerticalBox::Slot().AutoHeight().Padding(8.f, 4.f)
 		[SNew(SHorizontalBox)
-			.Visibility_Lambda([this]() { return AuthoringSession->GetHost() ? EVisibility::Visible : EVisibility::Collapsed; })
+			.Visibility_Lambda([WeakSelf]()
+			{
+				const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+				return Self.IsValid() && Self->AuthoringSession && Self->AuthoringSession->GetHost() ? EVisibility::Visible : EVisibility::Collapsed;
+			})
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 			[SNew(SBorder).BorderImage(FAppStyle::GetBrush("WhiteBrush")).BorderBackgroundColor(FStyleColors::Secondary).Padding(8.f, 3.f)
 				[SNew(STextBlock).Tag(FName(TEXT("ShotEditor.SourceState"))).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9))
-					.Text_Lambda([this]()
+					.Text_Lambda([WeakSelf]()
 					{
-						const auto* Host = AuthoringSession->GetHost();
-						if (AuthoringSession->IsSequenceDraft()) return LOCTEXT("StateDraft", "Draft");
-						if (AuthoringSession->GetInstanceTrack()) return LOCTEXT("StateInSequence", "In Sequence");
+						const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+						if (!Self.IsValid() || !Self->AuthoringSession) return FText::GetEmpty();
+						const auto* Host = Self->AuthoringSession->GetHost();
+						if (Self->AuthoringSession->IsSequenceDraft()) return LOCTEXT("StateDraft", "Draft");
+						if (Self->AuthoringSession->GetInstanceTrack()) return LOCTEXT("StateInSequence", "In Sequence");
 						if (Host && Host->HasAnyFlags(RF_Transient)) return LOCTEXT("StateDraft", "Draft");
 						return LOCTEXT("StateAsset", "Asset");
 					})]]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f)
 			[SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Regular", 9))
 				.Text(LOCTEXT("EditingUnavailable", "Editing unavailable"))
-				.Visibility_Lambda([this]() { return AuthoringSession->CanEdit() ? EVisibility::Collapsed : EVisibility::Visible; })]
+				.Visibility_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+					return Self.IsValid() && Self->AuthoringSession && Self->AuthoringSession->CanEdit() ? EVisibility::Collapsed : EVisibility::Visible;
+				})]
 			+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
 			[SNew(SButton).ButtonStyle(FAppStyle::Get(), "SimpleButton").HAlign(HAlign_Left)
-				.Visibility_Lambda([this]() { return AuthoringSession->IsGenericInstance() ? EVisibility::Visible : EVisibility::Collapsed; })
-				.IsEnabled_Lambda([this]() { const auto* Values = AuthoringSession->GetInstanceValues(); return GEditor && Values && IsValid(Values->Camera.TypeAsset); })
-				.ToolTipText(LOCTEXT("OpenSourceTypeTip", "Open the source Camera Type asset."))
-				.OnClicked_Lambda([this]()
+				.Visibility_Lambda([WeakSelf]()
 				{
-					const auto* Values = AuthoringSession->GetInstanceValues();
+					const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+					return Self.IsValid() && Self->AuthoringSession && Self->AuthoringSession->IsGenericInstance() ? EVisibility::Visible : EVisibility::Collapsed;
+				})
+				.IsEnabled_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+					const auto* Values = Self.IsValid() && Self->AuthoringSession ? Self->AuthoringSession->GetInstanceValues() : nullptr;
+					return GEditor && Values && IsValid(Values->Camera.TypeAsset);
+				})
+				.ToolTipText(LOCTEXT("OpenSourceTypeTip", "Open the source Camera Type asset."))
+				.OnClicked_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+					const auto* Values = Self.IsValid() && Self->AuthoringSession ? Self->AuthoringSession->GetInstanceValues() : nullptr;
 					if (GEditor && Values && IsValid(Values->Camera.TypeAsset))
 						GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(Values->Camera.TypeAsset.Get());
 					return FReply::Handled();
 				})
 				[SNew(STextBlock).OverflowPolicy(ETextOverflowPolicy::Ellipsis).Font(FCoreStyle::GetDefaultFontStyle("Regular", 9))
-					.Text_Lambda([this]()
+					.Text_Lambda([WeakSelf]()
 					{
-						const auto* Values = AuthoringSession->GetInstanceValues();
+						const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+						const auto* Values = Self.IsValid() && Self->AuthoringSession ? Self->AuthoringSession->GetInstanceValues() : nullptr;
 						return FText::Format(LOCTEXT("SourceCameraType", "Source: {0}"), Values && Values->Camera.TypeAsset
 							? FText::FromString(Values->Camera.TypeAsset->GetName()) : LOCTEXT("MissingCameraType", "Missing Camera Type"));
 					})]]]
@@ -508,6 +530,7 @@ TSharedRef<SWidget> SShotEditorRoot::BuildHeaderArea()
 
 TSharedRef<SWidget> SShotEditorRoot::BuildTopBar()
 {
+	const TWeakPtr<SShotEditorRoot> WeakSelf = SharedThis(this);
 	return SNew(SBorder)
 		.BorderImage(ComposableCameraSystem::ShotEditorStyle::NavigationBrush())
 		.BorderBackgroundColor(FLinearColor::White)
@@ -525,7 +548,11 @@ TSharedRef<SWidget> SShotEditorRoot::BuildTopBar()
 			[SAssignNew(HostNameLabel, STextBlock)
 				.Text(BuildHostContextChain())
 				.OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-				.ToolTipText_Lambda([this]() { return BuildHostContextChain(); })
+				.ToolTipText_Lambda([WeakSelf]()
+				{
+					const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+					return Self.IsValid() ? Self->BuildHostContextChain() : FText::GetEmpty();
+				})
 				.ColorAndOpacity(FLinearColor(0.9f, 0.9f, 0.95f, 1.f))]
 
 			// "Shots" - dropdown of all Shot sections in the active host's
@@ -563,29 +590,45 @@ TSharedRef<SWidget> SShotEditorRoot::BuildTopBar()
 			.AutoWidth()
 			.VAlign(VAlign_Center)
 			[SNew(SSegmentedControl<EShotEditorMode>).Tag(FName(TEXT("ShotEditor.ModeSelector"))).Style(ComposableCameraSystem::ShotEditorStyle::ModeStyle())
-				.Value_Lambda([this]() -> EShotEditorMode
+				.Value_Lambda([WeakSelf]() -> EShotEditorMode
 				{
-					return Viewport.IsValid()
-						? Viewport->GetMode()
+					const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+					return Self.IsValid() && Self->Viewport.IsValid()
+						? Self->Viewport->GetMode()
 						: EShotEditorMode::Drag;
 				})
-				.OnValueChanged_Lambda([this](EShotEditorMode NewMode)
+				.OnValueChanged_Lambda([WeakSelf](EShotEditorMode NewMode)
 				{
-					TrySetMode(NewMode);
+					if (const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin())
+					{
+						Self->TrySetMode(NewMode);
+					}
 				})
 				+ SSegmentedControl<EShotEditorMode>::Slot(EShotEditorMode::Drag)
-					.Text_Lambda([this]() { return AuthoringSession->IsGenericInstance() ? LOCTEXT("ModeCamera", "Camera") : LOCTEXT("ModeDrag", "Compose"); })
-					.ToolTip_Lambda([this]() { return AuthoringSession->IsGenericInstance() ? LOCTEXT("ModeCameraTip", "View this camera's evaluated output. Edit its exposed inputs in Parameters and Subjects.") : LOCTEXT("ModeDragTip",
+					.Text_Lambda([WeakSelf]()
+					{
+						const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+						return Self.IsValid() && Self->AuthoringSession && Self->AuthoringSession->IsGenericInstance() ? LOCTEXT("ModeCamera", "Camera") : LOCTEXT("ModeDrag", "Compose");
+					})
+					.ToolTip_Lambda([WeakSelf]()
+					{
+						const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+						return Self.IsValid() && Self->AuthoringSession && Self->AuthoringSession->IsGenericInstance() ? LOCTEXT("ModeCameraTip", "View this camera's evaluated output. Edit its exposed inputs in Parameters and Subjects.") : LOCTEXT("ModeDragTip",
 						"Compose: the Shot drives the camera. Drag visible guides "
 						"to edit composition; wheel adjusts follow distance, Alt+RMB "
-						"adjusts roll. Select Follow, Aim or Subjects to show their guides."); })
+						"adjusts roll. Select Follow, Aim or Subjects to show their guides.");
+					})
 				+ SSegmentedControl<EShotEditorMode>::Slot(EShotEditorMode::Free)
 					.Text(LOCTEXT("ModeFree", "Inspect"))
-					.ToolTip_Lambda([this]() { return AuthoringSession->IsGenericInstance() ? LOCTEXT("GenericInspectTip", "Freely inspect the level. Returning to Camera restores its evaluated view without changing inputs.") : LOCTEXT("ModeFreeTip",
+					.ToolTip_Lambda([WeakSelf]()
+					{
+						const TSharedPtr<SShotEditorRoot> Self = WeakSelf.Pin();
+						return Self.IsValid() && Self->AuthoringSession && Self->AuthoringSession->IsGenericInstance() ? LOCTEXT("GenericInspectTip", "Freely inspect the level. Returning to Camera restores its evaluated view without changing inputs.") : LOCTEXT("ModeFreeTip",
 						"Inspect: freely orbit, pan and dolly the preview camera. "
 						"Guides are read-only; lens and focus still preview live. "
 						"Alt+RMB adjusts roll on editable Shots. Returning to Compose "
-						"shows Save / Discard / Stay for the current framing."); })]];
+						"shows Save / Discard / Stay for the current framing.");
+					})]];
 }
 
 TSharedRef<SWidget> SShotEditorRoot::BuildStatusBar()

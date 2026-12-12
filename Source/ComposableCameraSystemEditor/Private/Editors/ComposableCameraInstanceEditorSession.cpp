@@ -173,7 +173,7 @@ void FComposableCameraInstanceEditorSession::Bind(UMovieSceneComposableCameraIns
 	Track = InTrack; Sequencer = InSequencer;
 	Values = NewObject<UComposableCameraInstanceData>(GetTransientPackage(), NAME_None, RF_Transient | RF_Transactional);
 	Baseline = NewObject<UComposableCameraInstanceData>(GetTransientPackage(), NAME_None, RF_Transient);
-	Signature.Invalidate();
+	InvalidateCachedFields();
 	Refresh();
 }
 void FComposableCameraInstanceEditorSession::UpdateSequencer(TSharedPtr<ISequencer> InSequencer)
@@ -196,8 +196,48 @@ bool FComposableCameraInstanceEditorSession::CanEdit() const
 	const auto* Active = UMovieSceneComposableCameraInstanceTrack::FindActiveSection(*Owner, Seq->GetLocalTime().Time);
 	return Active && !Active->IsLocked();
 }
+void FComposableCameraInstanceEditorSession::InvalidateCachedFields()
+{
+	CachedFields.Reset();
+	CachedBaselineFields.Reset();
+	CachedDefaults.Reset();
+	CachedTargetsData = nullptr;
+	CachedTargetsNum = 0;
+	CachedParamsData = nullptr;
+	CachedVarsData = nullptr;
+	CachedParamsBagStruct.Reset();
+	CachedVarsBagStruct.Reset();
+	CachedBaselineTargetsData = nullptr;
+	CachedBaselineTargetsNum = 0;
+	CachedBaselineParamsData = nullptr;
+	CachedBaselineVarsData = nullptr;
+	CachedBaselineParamsBagStruct.Reset();
+	CachedBaselineVarsBagStruct.Reset();
+	bCachedFieldsValid = false;
+	Signature.Invalidate();
+}
+
+void FComposableCameraInstanceEditorSession::PreChange(
+	const UUserDefinedStruct* /*Struct*/,
+	FStructureEditorUtils::EStructureEditorChangeInfo /*Info*/)
+{
+	InvalidateCachedFields();
+}
+
+void FComposableCameraInstanceEditorSession::PostChange(
+	const UUserDefinedStruct* /*Struct*/,
+	FStructureEditorUtils::EStructureEditorChangeInfo /*Info*/)
+{
+	Signature.Invalidate();
+}
+
 void FComposableCameraInstanceEditorSession::CacheFields()
 {
+	if (!Values || !Baseline || !Track.IsValid() || !Track->Instance)
+	{
+		InvalidateCachedFields();
+		return;
+	}
 	Values->GatherFields(CachedFields);
 	Baseline->GatherFields(CachedBaselineFields);
 	// Baseline is copied from Values before compiling, so field order/layout match.
@@ -210,17 +250,52 @@ void FComposableCameraInstanceEditorSession::CacheFields()
 		const auto* Source = SourceFields.FindByPredicate([&](const auto& Item) { return Item.Path == Field.Path && Item.Type == Field.Type; });
 		CachedDefaults.Add(Source ? Source->ReadNumber() : Field.ReadNumber());
 	}
+	CachedTargetsData = Values->Shot.Targets.GetData();
+	CachedTargetsNum = Values->Shot.Targets.Num();
+	CachedParamsData = Values->Camera.Parameters.GetValue().GetMemory();
+	CachedVarsData = Values->Camera.Variables.GetValue().GetMemory();
+	CachedParamsBagStruct = Values->Camera.Parameters.GetPropertyBagStruct();
+	CachedVarsBagStruct = Values->Camera.Variables.GetPropertyBagStruct();
+
+	CachedBaselineTargetsData = Baseline->Shot.Targets.GetData();
+	CachedBaselineTargetsNum = Baseline->Shot.Targets.Num();
+	CachedBaselineParamsData = Baseline->Camera.Parameters.GetValue().GetMemory();
+	CachedBaselineVarsData = Baseline->Camera.Variables.GetValue().GetMemory();
+	CachedBaselineParamsBagStruct = Baseline->Camera.Parameters.GetPropertyBagStruct();
+	CachedBaselineVarsBagStruct = Baseline->Camera.Variables.GetPropertyBagStruct();
+	bCachedFieldsValid = true;
 }
 
 FComposableCameraInstanceEditorSession::ERefreshResult FComposableCameraInstanceEditorSession::Refresh()
 {
 	const auto Seq = Sequencer.Pin();
 	auto* Owner = Track.Get();
-	if (bCommitting || !Values || !Owner || !Owner->Instance || !Owner->IsInMovieScene() || !Seq
+	if (bCommitting || !Values || !Baseline || !Owner || !Owner->Instance || !Owner->IsInMovieScene() || !Seq
 		|| Seq->GetFocusedMovieSceneSequence() != Owner->GetTypedOuter<UMovieSceneSequence>()) return ERefreshResult::None;
 	const auto* Scene = Owner->GetTypedOuter<UMovieScene>();
 	const FFrameTime Time = Seq->GetLocalTime().Time;
-	const bool bSourceChanged = Signature != Scene->GetSignature() || !Values->IsTypeInterfaceCurrent();
+	const bool bBackingChanged =
+		!bCachedFieldsValid
+		|| (CachedFields.IsEmpty() && Values->bComposition)
+		|| (CachedFields.Num() != CachedBaselineFields.Num())
+		|| (CachedFields.Num() != CachedDefaults.Num())
+		|| (Values->Shot.Targets.GetData() != CachedTargetsData)
+		|| (Values->Shot.Targets.Num() != CachedTargetsNum)
+		|| (Values->Camera.Parameters.GetValue().GetMemory() != CachedParamsData)
+		|| (Values->Camera.Variables.GetValue().GetMemory() != CachedVarsData)
+		|| CachedParamsBagStruct.IsStale()
+		|| (Values->Camera.Parameters.GetPropertyBagStruct() != CachedParamsBagStruct.Get())
+		|| CachedVarsBagStruct.IsStale()
+		|| (Values->Camera.Variables.GetPropertyBagStruct() != CachedVarsBagStruct.Get())
+		|| (Baseline->Shot.Targets.GetData() != CachedBaselineTargetsData)
+		|| (Baseline->Shot.Targets.Num() != CachedBaselineTargetsNum)
+		|| (Baseline->Camera.Parameters.GetValue().GetMemory() != CachedBaselineParamsData)
+		|| (Baseline->Camera.Variables.GetValue().GetMemory() != CachedBaselineVarsData)
+		|| CachedBaselineParamsBagStruct.IsStale()
+		|| (Baseline->Camera.Parameters.GetPropertyBagStruct() != CachedBaselineParamsBagStruct.Get())
+		|| CachedBaselineVarsBagStruct.IsStale()
+		|| (Baseline->Camera.Variables.GetPropertyBagStruct() != CachedBaselineVarsBagStruct.Get());
+	const bool bSourceChanged = Signature != Scene->GetSignature() || !Values->IsTypeInterfaceCurrent() || bBackingChanged;
 	if (!bSourceChanged && SampleTime == Time) return ERefreshResult::None;
 	if (bSourceChanged)
 	{
@@ -248,7 +323,8 @@ FComposableCameraInstanceEditorSession::ERefreshResult FComposableCameraInstance
 void FComposableCameraInstanceEditorSession::Commit(bool bStructural)
 {
 	using namespace ComposableCameraSystem::CameraInstanceAuthoring;
-	if (bCommitting || !CanEdit()) return;
+	if (bCommitting) return;
+	if (!CanEdit()) { Signature.Invalidate(); return; }
 	TGuardValue<bool> Guard(bCommitting, true);
 	auto* Owner = Track.Get();
 	const auto Seq = Sequencer.Pin();
@@ -260,7 +336,7 @@ void FComposableCameraInstanceEditorSession::Commit(bool bStructural)
 	if (!Owner->Instance->IsTypeInterfaceCurrent())
 	{
 		Owner->Modify(); Owner->Instance->Modify();
-		if (!Owner->Instance->RefreshTypeInterface()) return;
+		if (!Owner->Instance->RefreshTypeInterface()) { Signature.Invalidate(); return; }
 	}
 	Values->EnsureSubjectIdentities(); Values->RefreshSubjectSlots();
 	// Structural actions (selected actors, templates, appended subjects) share the same binding conversion.
@@ -271,7 +347,7 @@ void FComposableCameraInstanceEditorSession::Commit(bool bStructural)
 			{
 				FString Reason;
 				FMovieSceneObjectBindingID Binding;
-				if (!ComposableCameraSystem::ShotAuthoring::ResolveSubjectBinding(*Seq, Actor, true, Binding, Reason)) return;
+				if (!ComposableCameraSystem::ShotAuthoring::ResolveSubjectBinding(*Seq, Actor, true, Binding, Reason)) { Signature.Invalidate(); return; }
 				const FName Path(*(TEXT("Shot.Targets.") + Target.SubjectId.ToString(EGuidFormats::Digits) + TEXT(".Target.Actor")));
 				for (auto& Slot : Values->Subjects) if (Slot.Input == Path) Slot.Binding = Binding;
 				Target.Target.Actor.Reset();

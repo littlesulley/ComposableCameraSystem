@@ -5,6 +5,7 @@
 #include "DataAssets/ComposableCameraMeshProfile.h"
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
+#include "Editor.h"
 #include "IDetailGroup.h"
 #include "IPropertyUtilities.h"
 #include "DetailWidgetRow.h"
@@ -17,6 +18,15 @@
 #include <initializer_list>
 
 #define LOCTEXT_NAMESPACE "ComposableCameraMeshProfileCustomization"
+
+FComposableCameraMeshProfileCustomization::~FComposableCameraMeshProfileCustomization()
+{
+	if (PostUndoRedoHandle.IsValid())
+	{
+		FEditorDelegates::PostUndoRedo.Remove(PostUndoRedoHandle);
+		PostUndoRedoHandle.Reset();
+	}
+}
 
 TSharedRef<IDetailCustomization> FComposableCameraMeshProfileCustomization::MakeInstance()
 {
@@ -77,6 +87,12 @@ void FComposableCameraMeshProfileCustomization::CustomizeDetails(
 	const TSharedRef<IPropertyHandle> TypeHandle = DetailBuilder.GetProperty(GET_MEMBER_NAME_CHECKED(UComposableCameraMeshProfile, Type));
 	ProfileCategory.AddProperty(TypeHandle);
 	const TWeakPtr<IPropertyUtilities> WeakUtilities = DetailBuilder.GetPropertyUtilities();
+	WeakPropertyUtilities = WeakUtilities;
+	if (!PostUndoRedoHandle.IsValid())
+	{
+		PostUndoRedoHandle = FEditorDelegates::PostUndoRedo.AddSP(
+			this, &FComposableCameraMeshProfileCustomization::HandlePostUndoRedo);
+	}
 	TypeHandle->SetOnPropertyValueChanged(FSimpleDelegate::CreateLambda([WeakUtilities]()
 	{
 		if (TSharedPtr<IPropertyUtilities> Utilities = WeakUtilities.Pin())
@@ -87,6 +103,18 @@ void FComposableCameraMeshProfileCustomization::CustomizeDetails(
 
 	TArray<TWeakObjectPtr<UObject>> Objects;
 	DetailBuilder.GetObjectsBeingCustomized(Objects);
+	SnapshotProfiles.Reset();
+	SnapshotProfiles.Reserve(Objects.Num());
+	for (const TWeakObjectPtr<UObject>& Object : Objects)
+	{
+		if (UComposableCameraMeshProfile* Profile = Cast<UComposableCameraMeshProfile>(Object.Get()))
+		{
+			FProfileSnapshot& Snap = SnapshotProfiles.AddDefaulted_GetRef();
+			Snap.WeakProfile = Profile;
+			Snap.Type = Profile->Type;
+			Snap.bNeedsTypeSelection = Profile->NeedsTypeSelection();
+		}
+	}
 	for (const TWeakObjectPtr<UObject>& Object : Objects)
 	{
 		if (const UComposableCameraMeshProfile* Profile = Cast<UComposableCameraMeshProfile>(Object.Get()); Profile && Profile->NeedsTypeSelection())
@@ -184,6 +212,37 @@ void FComposableCameraMeshProfileCustomization::CustomizeDetails(
 		break;
 	}
 	default: break;
+	}
+}
+
+void FComposableCameraMeshProfileCustomization::HandlePostUndoRedo()
+{
+	bool bChanged = false;
+	for (const FProfileSnapshot& Snap : SnapshotProfiles)
+	{
+		const UComposableCameraMeshProfile* Profile = Snap.WeakProfile.Get();
+		if (!Profile)
+		{
+			if (Snap.WeakProfile.IsStale())
+			{
+				bChanged = true;
+				break;
+			}
+			continue;
+		}
+		if (Profile->Type != Snap.Type || Profile->NeedsTypeSelection() != Snap.bNeedsTypeSelection)
+		{
+			bChanged = true;
+			break;
+		}
+	}
+
+	if (bChanged)
+	{
+		if (const TSharedPtr<IPropertyUtilities> PinnedUtils = WeakPropertyUtilities.Pin())
+		{
+			PinnedUtils->RequestForceRefresh();
+		}
 	}
 }
 

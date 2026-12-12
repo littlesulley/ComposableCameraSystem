@@ -10,7 +10,7 @@
 #include "Modifiers/ComposableCameraModifierBase.h"
 #include "Modifiers/ComposableCameraModifierTransition.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
-#include "UObject/FieldPath.h"
+#include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectGlobals.h"
 
@@ -59,6 +59,98 @@ namespace
 		}
 		return EComposableCameraModifierValueKind::GenericProperty;
 	}
+
+	const UComposableCameraCameraNodeBase* ResolveRefNode(const FComposableCameraModifierNodeState& NodeState)
+	{
+		return NodeState.Node
+			? static_cast<const UComposableCameraCameraNodeBase*>(NodeState.Node.Get())
+			: NodeState.TemplateNode.Get();
+	}
+
+	bool IsSnapshotCompatibleWithProperty(
+		const FComposableCameraModifierPropertyValue& Snapshot,
+		const FProperty* Property,
+		EComposableCameraModifierValueKind Kind)
+	{
+		if (!Snapshot.bValid || !Property)
+		{
+			return false;
+		}
+		switch (Kind)
+		{
+		case EComposableCameraModifierValueKind::Float:
+		case EComposableCameraModifierValueKind::Double:
+		case EComposableCameraModifierValueKind::Vector2D:
+		case EComposableCameraModifierValueKind::Vector3D:
+		case EComposableCameraModifierValueKind::Vector4:
+		case EComposableCameraModifierValueKind::Rotator:
+		case EComposableCameraModifierValueKind::Transform:
+		case EComposableCameraModifierValueKind::LinearColor:
+		case EComposableCameraModifierValueKind::PodBytes:
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(Property))
+			{
+				if (!StructProp->Struct || !IsBytewiseSafeStruct(StructProp->Struct))
+				{
+					return false;
+				}
+			}
+			return Property->GetSize() > 0 && Snapshot.PodBytes.Num() == Property->GetSize();
+		case EComposableCameraModifierValueKind::Bool:
+			return Snapshot.PodBytes.Num() == 1;
+		case EComposableCameraModifierValueKind::Object:
+		case EComposableCameraModifierValueKind::InstancedObject:
+			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property))
+			{
+				if (Snapshot.ObjectValue && ObjProp->PropertyClass && !Snapshot.ObjectValue->IsA(ObjProp->PropertyClass))
+				{
+					return false;
+				}
+				return true;
+			}
+			return false;
+		case EComposableCameraModifierValueKind::NonPodStruct:
+			if (const FStructProperty* StructProp = CastField<FStructProperty>(Property))
+			{
+				return StructProp->Struct != nullptr
+					&& Snapshot.StructValue.IsValid()
+					&& Snapshot.StructValue.GetScriptStruct() == StructProp->Struct;
+			}
+			return false;
+		case EComposableCameraModifierValueKind::GenericProperty:
+			return false;
+		default:
+			return false;
+		}
+	}
+
+#if WITH_EDITOR
+	bool DoesPropertyReferenceStruct(const FProperty* Prop, const UScriptStruct* Target)
+	{
+		if (!Prop || !Target)
+		{
+			return false;
+		}
+		if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
+		{
+			TSet<const UScriptStruct*> Visited;
+			return FComposableCameraRuntimeDataBlock::DoesStructReferenceStruct(StructProp->Struct.Get(), Target, Visited);
+		}
+		if (const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
+		{
+			return DoesPropertyReferenceStruct(ArrayProp->Inner, Target);
+		}
+		if (const FSetProperty* SetProp = CastField<FSetProperty>(Prop))
+		{
+			return DoesPropertyReferenceStruct(SetProp->ElementProp, Target);
+		}
+		if (const FMapProperty* MapProp = CastField<FMapProperty>(Prop))
+		{
+			return DoesPropertyReferenceStruct(MapProp->KeyProp, Target)
+				|| DoesPropertyReferenceStruct(MapProp->ValueProp, Target);
+		}
+		return false;
+	}
+#endif
 
 	template<typename T>
 	FORCEINLINE const T& ReadPodAtOffset(const UObject* Container, int32 FieldOffset)
@@ -110,6 +202,10 @@ namespace
 		case EComposableCameraModifierValueKind::PodBytes:
 		{
 			const int32 ByteSize = Property->GetSize();
+			if (ByteSize <= 0 || FieldOffset + ByteSize > SourceContainer->GetClass()->GetPropertiesSize())
+			{
+				return;
+			}
 			OutValue.PodBytes.SetNumUninitialized(ByteSize);
 			FMemory::Memcpy(
 				OutValue.PodBytes.GetData(),
@@ -158,36 +254,23 @@ namespace
 		}
 		case EComposableCameraModifierValueKind::GenericProperty:
 		{
-			TArray<const FStructProperty*> EncounteredStructProps;
-			if (Property->ContainsObjectReference(EncounteredStructProps) && InstancedOuter)
+			// Route ALL GenericProperty snapshots (containers, FString, FText, interfaces, soft refs)
+			// through a blank transient Shell UObject of SourceContainer->GetClass() held in
+			// UPROPERTY(Transient) ObjectValue (NOT DuplicateObject, so sibling instanced subobjects
+			// are never cloned). FBlueprintCompileReinstancer destroys/migrates the Shell using the
+			// old class layout before UClass::PurgeClass frees the old FProperty chain, and standard
+			// GC manages lifetime and nested UObject references without raw heap allocations.
+			const UClass* OwnerClass = Property->GetOwnerClass();
+			if (!OwnerClass
+				|| !SourceContainer->IsA(OwnerClass)
+				|| SourceContainer->GetClass()->HasAnyClassFlags(CLASS_Abstract))
 			{
-				// Rare container/interface property holding UObject references (e.g. TArray<TObjectPtr<...>>):
-				// allocate a blank transient shell (NOT DuplicateObject, so sibling instanced subobjects are never cloned)
-				// and copy only this single property so standard UObject GC tracks all nested references.
-				UObject* Shell = NewObject<UObject>(InstancedOuter, SourceContainer->GetClass(), NAME_None, RF_Transient);
-				Property->CopyCompleteValue_InContainer(Shell, SourceContainer);
-				OutValue.ObjectValue = Shell;
-				OutValue.bValid = true;
 				return;
 			}
-
-			void* RawMem = FMemory::Malloc(Property->GetSize(), Property->GetMinAlignment());
-			Property->InitializeValue(RawMem);
-			Property->CopyCompleteValue(RawMem, Property->ContainerPtrToValuePtr<void>(SourceContainer));
-			TFieldPath<const FProperty> SafeProperty(Property);
-			OutValue.DynamicPropertyStorage = TSharedPtr<void>(
-				RawMem,
-				[SafeProperty](void* Ptr)
-				{
-					if (Ptr)
-					{
-						if (const FProperty* Resolved = SafeProperty.Get())
-						{
-							Resolved->DestroyValue(Ptr);
-						}
-						FMemory::Free(Ptr);
-					}
-				});
+			UObject* ShellOuter = InstancedOuter ? InstancedOuter : static_cast<UObject*>(GetTransientPackage());
+			UObject* Shell = NewObject<UObject>(ShellOuter, SourceContainer->GetClass(), NAME_None, RF_Transient);
+			Property->CopyCompleteValue_InContainer(Shell, SourceContainer);
+			OutValue.ObjectValue = Shell;
 			OutValue.bValid = true;
 			return;
 		}
@@ -219,7 +302,9 @@ namespace
 		case EComposableCameraModifierValueKind::PodBytes:
 		{
 			const int32 ByteSize = Property->GetSize();
-			if (Snapshot.PodBytes.Num() == ByteSize)
+			if (ByteSize > 0
+				&& Snapshot.PodBytes.Num() == ByteSize
+				&& FieldOffset + ByteSize <= Destination->GetClass()->GetPropertiesSize())
 			{
 				FMemory::Memcpy(
 					reinterpret_cast<uint8*>(Destination) + FieldOffset,
@@ -265,15 +350,14 @@ namespace
 		}
 		case EComposableCameraModifierValueKind::GenericProperty:
 		{
-			if (Snapshot.ObjectValue && Snapshot.ObjectValue->GetClass() == Destination->GetClass())
+			const UClass* OwnerClass = Property->GetOwnerClass();
+			if (Snapshot.ObjectValue
+				&& OwnerClass
+				&& Snapshot.ObjectValue->IsA(OwnerClass)
+				&& Destination->IsA(OwnerClass)
+				&& Snapshot.ObjectValue->GetClass() == Destination->GetClass())
 			{
 				Property->CopyCompleteValue_InContainer(Destination, Snapshot.ObjectValue.Get());
-			}
-			else if (Snapshot.DynamicPropertyStorage.IsValid())
-			{
-				Property->CopyCompleteValue(
-					Property->ContainerPtrToValuePtr<void>(Destination),
-					Snapshot.DynamicPropertyStorage.Get());
 			}
 			return;
 		}
@@ -303,15 +387,24 @@ namespace
 			return;
 		}
 
+		if (Destination->GetClass() != SourceTemplate->GetClass())
+		{
+			return;
+		}
+
 		if (Kind != EComposableCameraModifierValueKind::Bool
 			&& Kind != EComposableCameraModifierValueKind::Object
 			&& Kind != EComposableCameraModifierValueKind::NonPodStruct
 			&& Kind != EComposableCameraModifierValueKind::GenericProperty)
 		{
-			FMemory::Memcpy(
-				reinterpret_cast<uint8*>(Destination) + FieldOffset,
-				reinterpret_cast<const uint8*>(SourceTemplate) + FieldOffset,
-				Property->GetSize());
+			const int32 ByteSize = Property->GetSize();
+			if (ByteSize > 0 && FieldOffset + ByteSize <= Destination->GetClass()->GetPropertiesSize())
+			{
+				FMemory::Memcpy(
+					reinterpret_cast<uint8*>(Destination) + FieldOffset,
+					reinterpret_cast<const uint8*>(SourceTemplate) + FieldOffset,
+					ByteSize);
+			}
 			return;
 		}
 
@@ -330,14 +423,23 @@ namespace
 
 		if (NodeState.Node)
 		{
-			WritePodAtOffset<T>(NodeState.Node.Get(), PropertyState.FieldOffset, Value);
+			if (PropertyState.FieldOffset >= 0
+				&& PropertyState.FieldOffset + static_cast<int32>(sizeof(T)) <= NodeState.Node->GetClass()->GetPropertiesSize())
+			{
+				WritePodAtOffset<T>(NodeState.Node.Get(), PropertyState.FieldOffset, Value);
+			}
 		}
 		else if (NodeState.OwningEvaluator
 			&& NodeState.OwningEvaluator->OwnedRuntimeDataBlock
 			&& PropertyState.ModifierDataSlotOffset >= 0)
 		{
 			FComposableCameraRuntimeDataBlock& DB = *NodeState.OwningEvaluator->OwnedRuntimeDataBlock;
-			if (PropertyState.ModifierDataSlotOffset + static_cast<int32>(sizeof(T)) <= DB.Storage.Num())
+			const auto* Shape = DB.SlotShapes.Find(PropertyState.ModifierDataSlotOffset);
+			if (Shape
+				&& !DB.IsStructSlotOffset(PropertyState.ModifierDataSlotOffset)
+				&& Shape->Size == static_cast<int32>(sizeof(T))
+				&& (!PropertyState.Property || PropertyState.Property->GetSize() == static_cast<int32>(sizeof(T)))
+				&& PropertyState.ModifierDataSlotOffset + static_cast<int32>(sizeof(T)) <= DB.Storage.Num())
 			{
 				FMemory::Memcpy(DB.Storage.GetData() + PropertyState.ModifierDataSlotOffset, &Value, sizeof(T));
 			}
@@ -380,13 +482,28 @@ namespace
 		switch (PropertyState.InputPin.PinType)
 		{
 		case EComposableCameraPinType::Bool:
-			if (Snapshot.PodBytes.Num() == 1 && SlotOff + 1 <= DB.Storage.Num())
+		{
+			const auto* Shape = DB.SlotShapes.Find(SlotOff);
+			if (Shape
+				&& !DB.IsStructSlotOffset(SlotOff)
+				&& Shape->PinType == EComposableCameraPinType::Bool
+				&& Shape->Size == 1
+				&& Snapshot.PodBytes.Num() == 1
+				&& SlotOff + 1 <= DB.Storage.Num())
 			{
 				DB.Storage.GetData()[SlotOff] = Snapshot.PodBytes[0];
 			}
 			break;
+		}
 		case EComposableCameraPinType::Enum:
-			if (SlotOff + static_cast<int32>(sizeof(int64)) <= DB.Storage.Num() && Snapshot.PodBytes.Num() > 0)
+		{
+			const auto* Shape = DB.SlotShapes.Find(SlotOff);
+			if (Shape
+				&& !DB.IsStructSlotOffset(SlotOff)
+				&& Shape->PinType == EComposableCameraPinType::Enum
+				&& Shape->Size == static_cast<int32>(sizeof(int64))
+				&& SlotOff + static_cast<int32>(sizeof(int64)) <= DB.Storage.Num()
+				&& Snapshot.PodBytes.Num() > 0)
 			{
 				int64 CanonicalEnum = 0;
 				if (Snapshot.PodBytes.Num() == 1)      { uint8 V = 0; FMemory::Memcpy(&V, Snapshot.PodBytes.GetData(), 1); CanonicalEnum = V; }
@@ -396,6 +513,7 @@ namespace
 				FMemory::Memcpy(DB.Storage.GetData() + SlotOff, &CanonicalEnum, sizeof(int64));
 			}
 			break;
+		}
 		case EComposableCameraPinType::Actor:
 			DB.WriteValue<AActor*>(SlotOff, Cast<AActor>(Snapshot.ObjectValue.Get()));
 			break;
@@ -413,17 +531,40 @@ namespace
 					}
 				}
 			}
-			else if (Snapshot.PodBytes.Num() > 0 && SlotOff + Snapshot.PodBytes.Num() <= DB.Storage.Num())
+			else if (PropertyState.InputPin.StructType
+				&& IsBytewiseSafeStruct(PropertyState.InputPin.StructType)
+				&& Snapshot.PodBytes.Num() > 0
+				&& Snapshot.PodBytes.Num() == PropertyState.InputPin.StructType->GetStructureSize())
 			{
-				FMemory::Memcpy(DB.Storage.GetData() + SlotOff, Snapshot.PodBytes.GetData(), Snapshot.PodBytes.Num());
+				const auto* Shape = DB.SlotShapes.Find(SlotOff);
+				if (Shape
+					&& Shape->PinType == EComposableCameraPinType::Struct
+					&& Shape->StructType == PropertyState.InputPin.StructType
+					&& Shape->Size == Snapshot.PodBytes.Num()
+					&& PropertyState.Property->GetSize() == Snapshot.PodBytes.Num()
+					&& SlotOff >= 0
+					&& SlotOff + Snapshot.PodBytes.Num() <= DB.Storage.Num())
+				{
+					FMemory::Memcpy(DB.Storage.GetData() + SlotOff, Snapshot.PodBytes.GetData(), Snapshot.PodBytes.Num());
+				}
 			}
 			break;
 		default:
-			if (Snapshot.PodBytes.Num() > 0 && SlotOff + Snapshot.PodBytes.Num() <= DB.Storage.Num())
+		{
+			const auto* Shape = DB.SlotShapes.Find(SlotOff);
+			if (Shape
+				&& !DB.IsStructSlotOffset(SlotOff)
+				&& Shape->PinType == PropertyState.InputPin.PinType
+				&& Shape->Size == Snapshot.PodBytes.Num()
+				&& PropertyState.Property->GetSize() == Snapshot.PodBytes.Num()
+				&& Snapshot.PodBytes.Num() > 0
+				&& SlotOff >= 0
+				&& SlotOff + Snapshot.PodBytes.Num() <= DB.Storage.Num())
 			{
 				FMemory::Memcpy(DB.Storage.GetData() + SlotOff, Snapshot.PodBytes.GetData(), Snapshot.PodBytes.Num());
 			}
 			break;
+		}
 		}
 	}
 
@@ -455,13 +596,38 @@ namespace
 			}
 			else if (NodeState.OwningEvaluator && NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
 			{
-				if constexpr (!std::is_same_v<T, FLinearColor>)
+				if constexpr (std::is_same_v<T, FLinearColor>)
 				{
-					if (NodeState.OwningEvaluator->OwnedRuntimeDataBlock->TryResolveInputPin<T>(
-						NodeState.RuntimeNodeIndex, PropertyState.InputPin.PinName, Value))
+					const FComposableCameraRuntimeDataBlock& DB = *NodeState.OwningEvaluator->OwnedRuntimeDataBlock;
+					int32 LowerOffset = INDEX_NONE;
+					if (DB.ResolveInputPinOffset(NodeState.RuntimeNodeIndex, PropertyState.InputPin.PinName, LowerOffset)
+						&& LowerOffset >= 0)
 					{
-						return Value;
+						if (DB.IsStructSlotOffset(LowerOffset))
+						{
+							if (const FInstancedStruct* Slot = DB.TryGetStructSlot(LowerOffset, TBaseStructure<FLinearColor>::Get()))
+							{
+								FLinearColor ColorValue;
+								FMemory::Memcpy(&ColorValue, Slot->GetMemory(), sizeof(FLinearColor));
+								return ColorValue;
+							}
+						}
+						else if (const FComposableCameraRuntimeDataBlock::FSlotShape* Shape = DB.SlotShapes.Find(LowerOffset);
+							Shape && Shape->PinType == EComposableCameraPinType::Struct
+							&& Shape->StructType == TBaseStructure<FLinearColor>::Get()
+							&& Shape->Size == static_cast<int32>(sizeof(FLinearColor))
+							&& LowerOffset + static_cast<int32>(sizeof(FLinearColor)) <= DB.Storage.Num())
+						{
+							FLinearColor ColorValue;
+							FMemory::Memcpy(&ColorValue, DB.Storage.GetData() + LowerOffset, sizeof(FLinearColor));
+							return ColorValue;
+						}
 					}
+				}
+				else if (NodeState.OwningEvaluator->OwnedRuntimeDataBlock->TryResolveInputPin<T>(
+					NodeState.RuntimeNodeIndex, PropertyState.InputPin.PinName, Value))
+				{
+					return Value;
 				}
 			}
 		}
@@ -492,7 +658,9 @@ namespace
 		{
 			return ReadLowerOrBaseline<T>(NodeState, PropertyState);
 		}
-		return PropertyState.TargetTemplate
+		return (PropertyState.TargetTemplate
+			&& PropertyState.FieldOffset >= 0
+			&& PropertyState.FieldOffset + static_cast<int32>(sizeof(T)) <= PropertyState.TargetTemplate->GetClass()->GetPropertiesSize())
 			? ReadPodAtOffset<T>(PropertyState.TargetTemplate.Get(), PropertyState.FieldOffset)
 			: T{};
 	}
@@ -618,6 +786,9 @@ namespace
 					if (Src && Dst && Src->GetScriptStruct() == Dst->GetScriptStruct())
 					{
 						Dst->GetScriptStruct()->CopyScriptStruct(Dst->GetMutableMemory(), Src->GetMemory());
+						PropertyState.CurrentValue.Reset();
+						PropertyState.CurrentValue.StructValue = *Src;
+						PropertyState.CurrentValue.bValid = true;
 						return;
 					}
 				}
@@ -625,23 +796,48 @@ namespace
 				{
 					if (PropertyState.InputPin.PinType == EComposableCameraPinType::Actor)
 					{
-						DB.WriteValue<AActor*>(PropertyState.ModifierDataSlotOffset, DB.ReadValue<AActor*>(LowerOffset));
+						AActor* ActorVal = DB.ReadValue<AActor*>(LowerOffset);
+						DB.WriteValue<AActor*>(PropertyState.ModifierDataSlotOffset, ActorVal);
+						PropertyState.CurrentValue.Reset();
+						PropertyState.CurrentValue.ObjectValue = ActorVal;
+						PropertyState.CurrentValue.bValid = true;
 						return;
 					}
 					if (PropertyState.InputPin.PinType == EComposableCameraPinType::Object)
 					{
-						DB.WriteValue<UObject*>(PropertyState.ModifierDataSlotOffset, DB.ReadValue<UObject*>(LowerOffset));
+						UObject* ObjVal = DB.ReadValue<UObject*>(LowerOffset);
+						DB.WriteValue<UObject*>(PropertyState.ModifierDataSlotOffset, ObjVal);
+						PropertyState.CurrentValue.Reset();
+						PropertyState.CurrentValue.ObjectValue = ObjVal;
+						PropertyState.CurrentValue.bValid = true;
 						return;
 					}
-					const int32 Size = GetPinTypeSize(PropertyState.InputPin.PinType, PropertyState.InputPin.StructType);
-					if (Size > 0
-						&& LowerOffset + Size <= DB.Storage.Num()
-						&& PropertyState.ModifierDataSlotOffset + Size <= DB.Storage.Num())
+					const bool bPodAllowed = PropertyState.InputPin.PinType != EComposableCameraPinType::Struct
+						|| (PropertyState.InputPin.StructType && IsBytewiseSafeStruct(PropertyState.InputPin.StructType));
+					const int32 Size = bPodAllowed
+						? GetPinTypeSize(PropertyState.InputPin.PinType, PropertyState.InputPin.StructType)
+						: 0;
+					const auto* SrcShape = DB.SlotShapes.Find(LowerOffset);
+					const auto* DstShape = DB.SlotShapes.Find(PropertyState.ModifierDataSlotOffset);
+					if (bPodAllowed && Size > 0
+						&& SrcShape && DstShape
+						&& SrcShape->PinType == PropertyState.InputPin.PinType
+						&& DstShape->PinType == PropertyState.InputPin.PinType
+						&& SrcShape->Size == Size && DstShape->Size == Size
+						&& (PropertyState.InputPin.PinType != EComposableCameraPinType::Struct
+							|| (SrcShape->StructType == PropertyState.InputPin.StructType
+								&& DstShape->StructType == PropertyState.InputPin.StructType))
+						&& LowerOffset >= 0 && LowerOffset + Size <= DB.Storage.Num()
+						&& PropertyState.ModifierDataSlotOffset >= 0 && PropertyState.ModifierDataSlotOffset + Size <= DB.Storage.Num())
 					{
 						FMemory::Memcpy(
 							DB.Storage.GetData() + PropertyState.ModifierDataSlotOffset,
 							DB.Storage.GetData() + LowerOffset,
 							Size);
+						PropertyState.CurrentValue.Reset();
+						PropertyState.CurrentValue.PodBytes.SetNumUninitialized(Size);
+						FMemory::Memcpy(PropertyState.CurrentValue.PodBytes.GetData(), DB.Storage.GetData() + LowerOffset, Size);
+						PropertyState.CurrentValue.bValid = true;
 						return;
 					}
 				}
@@ -875,6 +1071,8 @@ void UComposableCameraModifierRuntimeState::ReconcileModifiersInternal(
 			NewState.Node = MutableNode;
 			NewState.TemplateNode = TemplateNode;
 			NewState.OwningEvaluator = &Evaluator;
+			NewState.CachedClassLayoutHash =
+				UComposableCameraCameraNodeBase::ComputeClassChainLayoutHash(TemplateNode->GetClass());
 			NodeState = &NewState;
 		}
 		else
@@ -932,6 +1130,321 @@ UComposableCameraModifierRuntimeState::FindNodeStateByIndex(
 	return nullptr;
 }
 
+void UComposableCameraModifierRuntimeState::RevalidateNodePropertyBindings(
+	FComposableCameraModifierNodeState& NodeState,
+	const UComposableCameraCameraNodeBase* RefNode)
+{
+#if !WITH_EDITORONLY_DATA
+	(void)NodeState;
+	(void)RefNode;
+	return;
+#else
+	// Invariant: NEVER remove elements from NodeState.Properties here — callers may hold
+	// live references to PropertyState entries (e.g. ReleaseProperty or range-for loops).
+	if (!RefNode)
+	{
+		for (FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
+		{
+			PropertyState.Property = nullptr;
+			PropertyState.FieldOffset = INDEX_NONE;
+			PropertyState.BaselineValue.Reset();
+			PropertyState.SourceValue.Reset();
+			PropertyState.CurrentValue.Reset();
+			PropertyState.bPendingRemoval = true;
+		}
+		NodeState.CachedClassLayoutHash = 0;
+		return;
+	}
+
+	const UClass* NodeClass = RefNode->GetClass();
+	const uint64 CurrentHash = UComposableCameraCameraNodeBase::ComputeClassChainLayoutHash(NodeClass);
+	if (NodeState.CachedClassLayoutHash == CurrentHash)
+	{
+		return;
+	}
+
+	if (NodeState.Node)
+	{
+		NodeState.Node->RevalidateInPlaceModifierOverrides();
+	}
+
+	bool bNeedNativeBindPins = false;
+	const UComposableCameraCameraNodeBase* BaselineSource = NodeState.TemplateNode
+		? NodeState.TemplateNode.Get()
+		: RefNode;
+
+	for (FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
+	{
+		auto MarkPropertyInvalid = [&]()
+		{
+			if (!NodeState.Node && NodeState.OwningEvaluator)
+			{
+				if (PropertyState.bHasInputPin
+					&& !PropertyState.InputPin.PinName.IsNone()
+					&& NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
+				{
+					NodeState.OwningEvaluator->OwnedRuntimeDataBlock->ReleaseOverrideSlot(
+						NodeState.OwningEvaluator->OwnedRuntimeDataBlock->ModifierOverrideOffsets,
+						FComposableCameraPinKey{ NodeState.RuntimeNodeIndex, PropertyState.InputPin.PinName });
+				}
+				if (PropertyState.ValueKind == EComposableCameraModifierValueKind::InstancedObject)
+				{
+					if (FComposableCameraNodeEvaluator* NodeEval =
+						NodeState.OwningEvaluator->GetCameraNodeEvaluator(NodeState.RuntimeNodeIndex))
+					{
+						NodeEval->ClearInstancedSubobjectOverride(PropertyState.PropertyName);
+					}
+				}
+				bNeedNativeBindPins = true;
+			}
+			PropertyState.ModifierDataSlotOffset = INDEX_NONE;
+			PropertyState.Property = nullptr;
+			PropertyState.FieldOffset = INDEX_NONE;
+			PropertyState.BaselineValue.Reset();
+			PropertyState.SourceValue.Reset();
+			PropertyState.CurrentValue.Reset();
+			PropertyState.bTargetApplied = false;
+			PropertyState.bDiscreteSourceApplied = false;
+			PropertyState.bPendingRemoval = true;
+		};
+
+		FProperty* FreshProp = !PropertyState.PropertyName.IsNone()
+			? FindFProperty<FProperty>(NodeClass, PropertyState.PropertyName)
+			: nullptr;
+		if (!FreshProp || !UComposableCameraModifierBase::IsNodePropertyOverridable(FreshProp))
+		{
+			MarkPropertyInvalid();
+			continue;
+		}
+		if (PropertyState.TargetTemplate && PropertyState.TargetTemplate->GetClass() != NodeClass)
+		{
+			MarkPropertyInvalid();
+			continue;
+		}
+
+		FComposableCameraNodePinDeclaration FreshInputPin;
+		const bool bFreshHasInputPin = RefNode->FindInputPinForModifierProperty(FreshProp, FreshInputPin);
+		const bool bIsInstancedSubobject =
+			FreshProp->HasAnyPropertyFlags(CPF_InstancedReference) && FreshProp->IsA<FObjectPropertyBase>();
+		const bool bNativeEvaluatorSupportsNonPin = !NodeState.Node && bIsInstancedSubobject;
+		if ((!bFreshHasInputPin && !RefNode->SupportsInPlaceModifierProperty(PropertyState.PropertyName) && !bNativeEvaluatorSupportsNonPin)
+			|| (bFreshHasInputPin && FreshInputPin.PinType == EComposableCameraPinType::Delegate))
+		{
+			MarkPropertyInvalid();
+			continue;
+		}
+
+		const EComposableCameraModifierValueKind NewKind = ClassifyModifierProperty(FreshProp);
+		const int32 NewOffset = FreshProp->GetOffset_ForInternal();
+		const bool bHadInputPin = PropertyState.bHasInputPin;
+		const FName OldPinName = PropertyState.InputPin.PinName;
+		const bool bShapeChanged =
+			(NewKind != PropertyState.ValueKind)
+			|| (bFreshHasInputPin != PropertyState.bHasInputPin)
+			|| (bFreshHasInputPin
+				&& (FreshInputPin.PinType != PropertyState.InputPin.PinType
+					|| FreshInputPin.StructType != PropertyState.InputPin.StructType));
+
+		PropertyState.Property = FreshProp;
+		PropertyState.FieldOffset = NewOffset;
+		PropertyState.ValueKind = NewKind;
+		PropertyState.bHasInputPin = bFreshHasInputPin;
+		PropertyState.InputPin = FreshInputPin;
+		PropertyState.bContinuous = UComposableCameraModifierBase::IsNodePropertyContinuouslyBlendable(FreshProp);
+
+		if (bShapeChanged || !IsSnapshotCompatibleWithProperty(PropertyState.BaselineValue, FreshProp, NewKind))
+		{
+			CapturePropertySnapshot(
+				FreshProp,
+				NewOffset,
+				NewKind,
+				BaselineSource,
+				static_cast<UObject*>(this),
+				PropertyState.BaselineValue);
+		}
+		if (bShapeChanged
+			|| (PropertyState.SourceValue.bValid && !IsSnapshotCompatibleWithProperty(PropertyState.SourceValue, FreshProp, NewKind)))
+		{
+			PropertyState.SourceValue.Reset();
+		}
+		if (bShapeChanged
+			|| !PropertyState.CurrentValue.bValid
+			|| !IsSnapshotCompatibleWithProperty(PropertyState.CurrentValue, FreshProp, NewKind))
+		{
+			PropertyState.CurrentValue.Reset();
+			PropertyState.bTargetApplied = false;
+			PropertyState.bDiscreteSourceApplied = false;
+		}
+
+		if (NodeState.Node)
+		{
+			NodeState.Node->RegisterInPlaceModifierOverride(
+				FreshProp,
+				bFreshHasInputPin ? FreshInputPin.PinName : NAME_None);
+		}
+		else if (NodeState.OwningEvaluator && NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
+		{
+			FComposableCameraRuntimeDataBlock& DB = *NodeState.OwningEvaluator->OwnedRuntimeDataBlock;
+			if (bHadInputPin && (!bFreshHasInputPin || OldPinName != FreshInputPin.PinName) && !OldPinName.IsNone())
+			{
+				DB.ReleaseOverrideSlot(
+					DB.ModifierOverrideOffsets,
+					FComposableCameraPinKey{ NodeState.RuntimeNodeIndex, OldPinName });
+				PropertyState.ModifierDataSlotOffset = INDEX_NONE;
+				bNeedNativeBindPins = true;
+			}
+			if (bFreshHasInputPin && !PropertyState.bPendingRemoval)
+			{
+				const int32 OldSlotOff = PropertyState.ModifierDataSlotOffset;
+				PropertyState.ModifierDataSlotOffset = DB.GetOrAllocateOverrideSlot(
+					DB.ModifierOverrideOffsets,
+					FComposableCameraPinKey{ NodeState.RuntimeNodeIndex, FreshInputPin.PinName },
+					FreshInputPin.PinType,
+					FreshInputPin.StructType);
+				if (PropertyState.ModifierDataSlotOffset != OldSlotOff || bShapeChanged)
+				{
+					bNeedNativeBindPins = true;
+					PropertyState.bTargetApplied = false;
+					PropertyState.bDiscreteSourceApplied = false;
+				}
+			}
+		}
+	}
+
+	NodeState.CachedClassLayoutHash = CurrentHash;
+
+	if (bNeedNativeBindPins && !NodeState.Node && NodeState.OwningEvaluator)
+	{
+		if (FComposableCameraNodeEvaluator* NodeEval =
+			NodeState.OwningEvaluator->GetCameraNodeEvaluator(NodeState.RuntimeNodeIndex))
+		{
+			NodeEval->BindPins();
+		}
+	}
+#endif
+}
+
+#if WITH_EDITOR
+bool UComposableCameraModifierRuntimeState::HasPropertyReferencingStruct(const UScriptStruct* TargetStruct) const
+{
+	const bool bWildcard = (TargetStruct == nullptr);
+	for (const FComposableCameraModifierNodeState& NodeState : NodeStates)
+	{
+		const UComposableCameraCameraNodeBase* RefNode = ResolveRefNode(NodeState);
+		const UClass* NodeClass = RefNode ? RefNode->GetClass() : nullptr;
+		const uint64 CurrentHash = UComposableCameraCameraNodeBase::ComputeClassChainLayoutHash(NodeClass);
+		const bool bLayoutChanged = (!NodeClass || NodeState.CachedClassLayoutHash != CurrentHash);
+		if (bWildcard && !NodeState.Properties.IsEmpty())
+		{
+			return true;
+		}
+		if (bLayoutChanged && !NodeState.Properties.IsEmpty())
+		{
+			return true;
+		}
+
+		TSet<const UScriptStruct*> Visited;
+		for (const FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
+		{
+			if (DoesPropertyReferenceStruct(PropertyState.Property, TargetStruct))
+			{
+				return true;
+			}
+			if (PropertyState.bHasInputPin
+				&& PropertyState.InputPin.PinType == EComposableCameraPinType::Struct
+				&& PropertyState.InputPin.StructType)
+			{
+				Visited.Reset();
+				if (FComposableCameraRuntimeDataBlock::DoesStructReferenceStruct(
+					PropertyState.InputPin.StructType.Get(), TargetStruct, Visited))
+				{
+					return true;
+				}
+			}
+			if (FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(PropertyState.BaselineValue.StructValue, TargetStruct)
+				|| FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(PropertyState.SourceValue.StructValue, TargetStruct)
+				|| FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(PropertyState.CurrentValue.StructValue, TargetStruct))
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void UComposableCameraModifierRuntimeState::HandleUserDefinedStructPreChange(const UScriptStruct* ChangedStruct)
+{
+	const bool bWildcard = (ChangedStruct == nullptr);
+	TSet<const UScriptStruct*> Visited;
+
+	for (FComposableCameraModifierNodeState& NodeState : NodeStates)
+	{
+		const UComposableCameraCameraNodeBase* RefNode = ResolveRefNode(NodeState);
+		const UClass* NodeClass = RefNode ? RefNode->GetClass() : nullptr;
+		const uint64 CurrentHash = UComposableCameraCameraNodeBase::ComputeClassChainLayoutHash(NodeClass);
+		const bool bLayoutChanged = (!NodeClass || NodeState.CachedClassLayoutHash != CurrentHash);
+
+		bool bNodeAffected = bWildcard || bLayoutChanged;
+		for (FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
+		{
+			bool bMatches = bWildcard || bLayoutChanged;
+			if (!bMatches)
+			{
+				const FProperty* Prop = PropertyState.Property;
+				if (DoesPropertyReferenceStruct(Prop, ChangedStruct))
+				{
+					bMatches = true;
+				}
+				else if (PropertyState.bHasInputPin
+					&& PropertyState.InputPin.PinType == EComposableCameraPinType::Struct
+					&& PropertyState.InputPin.StructType)
+				{
+					Visited.Reset();
+					bMatches = FComposableCameraRuntimeDataBlock::DoesStructReferenceStruct(
+						PropertyState.InputPin.StructType.Get(), ChangedStruct, Visited);
+				}
+				if (!bMatches)
+				{
+					bMatches =
+						FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(PropertyState.BaselineValue.StructValue, ChangedStruct)
+						|| FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(PropertyState.SourceValue.StructValue, ChangedStruct)
+						|| FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(PropertyState.CurrentValue.StructValue, ChangedStruct);
+				}
+			}
+
+			if (bMatches)
+			{
+				PropertyState.BaselineValue.Reset();
+				PropertyState.SourceValue.Reset();
+				PropertyState.CurrentValue.Reset();
+				PropertyState.bTargetApplied = false;
+				PropertyState.bDiscreteSourceApplied = false;
+				PropertyState.Property = nullptr;
+
+				if (!NodeState.Node
+					&& PropertyState.bHasInputPin
+					&& !PropertyState.InputPin.PinName.IsNone()
+					&& NodeState.OwningEvaluator
+					&& NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
+				{
+					FComposableCameraRuntimeDataBlock& DB = *NodeState.OwningEvaluator->OwnedRuntimeDataBlock;
+					DB.ReleaseOverrideSlot(
+						DB.ModifierOverrideOffsets,
+						FComposableCameraPinKey{ NodeState.RuntimeNodeIndex, PropertyState.InputPin.PinName });
+				}
+				PropertyState.ModifierDataSlotOffset = INDEX_NONE;
+				bNodeAffected = true;
+			}
+		}
+
+		if (bNodeAffected)
+		{
+			NodeState.CachedClassLayoutHash = 0;
+		}
+	}
+}
+#endif
+
 void UComposableCameraModifierRuntimeState::ReconcileNode(
 	FComposableCameraModifierNodeState& NodeState,
 	const ComposableCameraModifier::T_PropertyModifier* DesiredModifiers,
@@ -939,6 +1452,7 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 	bool bResolveTransitionsFromAssets,
 	bool bImmediate)
 {
+	RevalidateNodePropertyBindings(NodeState, ResolveRefNode(NodeState));
 	for (FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
 	{
 		UComposableCameraModifierBase* PreviousModifier =
@@ -1079,6 +1593,15 @@ void UComposableCameraModifierRuntimeState::ReconcileNode(
 				NodeState.Properties.RemoveAtSwap(Index, 1, EAllowShrinking::No);
 			}
 		}
+
+		if (!NodeState.Node && NodeState.OwningEvaluator)
+		{
+			if (FComposableCameraNodeEvaluator* NodeEval =
+				NodeState.OwningEvaluator->GetCameraNodeEvaluator(NodeState.RuntimeNodeIndex))
+			{
+				NodeEval->BindPins();
+			}
+		}
 	}
 }
 
@@ -1119,6 +1642,12 @@ UComposableCameraModifierRuntimeState::AddPropertyBinding(
 		return nullptr;
 	}
 
+	if (NodeState.CachedClassLayoutHash == 0)
+	{
+		NodeState.CachedClassLayoutHash =
+			UComposableCameraCameraNodeBase::ComputeClassChainLayoutHash(RefNode->GetClass());
+	}
+
 	FComposableCameraModifierPropertyState& PropertyState =
 		NodeState.Properties.AddDefaulted_GetRef();
 	PropertyState.PropertyName = PropertyName;
@@ -1135,7 +1664,7 @@ UComposableCameraModifierRuntimeState::AddPropertyBinding(
 		PropertyState.FieldOffset,
 		PropertyState.ValueKind,
 		RefNode,
-		NodeState.Node ? static_cast<UObject*>(this) : nullptr,
+		static_cast<UObject*>(this),
 		PropertyState.BaselineValue);
 
 	if (NodeState.Node)
@@ -1144,10 +1673,12 @@ UComposableCameraModifierRuntimeState::AddPropertyBinding(
 			Property,
 			bHasInputPin ? InputPin.PinName : NAME_None);
 	}
-	else if (bHasInputPin
-		&& NodeState.OwningEvaluator
-		&& NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
+	else if (bHasInputPin && NodeState.OwningEvaluator)
 	{
+		if (!NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
+		{
+			NodeState.OwningEvaluator->OwnedRuntimeDataBlock = MakeUnique<FComposableCameraRuntimeDataBlock>();
+		}
 		FComposableCameraRuntimeDataBlock& DB = *NodeState.OwningEvaluator->OwnedRuntimeDataBlock;
 		PropertyState.ModifierDataSlotOffset = DB.GetOrAllocateOverrideSlot(
 			DB.ModifierOverrideOffsets,
@@ -1227,6 +1758,7 @@ void UComposableCameraModifierRuntimeState::BeginCameraTick(float DeltaTime)
 	const float SafeDeltaTime = FMath::Max(0.f, DeltaTime);
 	for (FComposableCameraModifierNodeState& NodeState : NodeStates)
 	{
+		RevalidateNodePropertyBindings(NodeState, ResolveRefNode(NodeState));
 		for (FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
 		{
 			if (PropertyState.Phase != EComposableCameraModifierPropertyPhase::Active
@@ -1246,6 +1778,7 @@ void UComposableCameraModifierRuntimeState::ApplyForNode(
 	{
 		return;
 	}
+	RevalidateNodePropertyBindings(*NodeState, ResolveRefNode(*NodeState));
 
 	for (FComposableCameraModifierPropertyState& PropertyState : NodeState->Properties)
 	{
@@ -1271,6 +1804,7 @@ void UComposableCameraModifierRuntimeState::ApplyForNodeIndex(
 		return;
 	}
 	NodeState->OwningEvaluator = &Evaluator;
+	RevalidateNodePropertyBindings(*NodeState, ResolveRefNode(*NodeState));
 
 	for (FComposableCameraModifierPropertyState& PropertyState : NodeState->Properties)
 	{
@@ -1300,6 +1834,7 @@ void UComposableCameraModifierRuntimeState::ReapplyAfterNodeReset()
 	TGuardValue<bool> Suppress(bSuppressNotifications, true);
 	for (FComposableCameraModifierNodeState& NodeState : NodeStates)
 	{
+		RevalidateNodePropertyBindings(NodeState, ResolveRefNode(NodeState));
 		for (FComposableCameraModifierPropertyState& PropertyState : NodeState.Properties)
 		{
 			if (PropertyState.bPendingRemoval || !PropertyState.Property)
@@ -1314,10 +1849,12 @@ void UComposableCameraModifierRuntimeState::ReapplyAfterNodeReset()
 					PropertyState.Property,
 					PropertyState.bHasInputPin ? PropertyState.InputPin.PinName : NAME_None);
 			}
-			else if (PropertyState.bHasInputPin
-				&& NodeState.OwningEvaluator
-				&& NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
+			else if (PropertyState.bHasInputPin && NodeState.OwningEvaluator)
 			{
+				if (!NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
+				{
+					NodeState.OwningEvaluator->OwnedRuntimeDataBlock = MakeUnique<FComposableCameraRuntimeDataBlock>();
+				}
 				FComposableCameraRuntimeDataBlock& DB = *NodeState.OwningEvaluator->OwnedRuntimeDataBlock;
 				PropertyState.ModifierDataSlotOffset = DB.GetOrAllocateOverrideSlot(
 					DB.ModifierOverrideOffsets,
@@ -1346,13 +1883,13 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 	FComposableCameraModifierNodeState& NodeState,
 	FComposableCameraModifierPropertyState& PropertyState)
 {
-	if ((!NodeState.Node && !NodeState.TemplateNode) || !PropertyState.Property)
+	if (!NodeState.Node && !NodeState.TemplateNode)
 	{
 		PropertyState.bPendingRemoval = true;
 		return;
 	}
 
-	if (PropertyState.bPendingRemoval)
+	if (PropertyState.bPendingRemoval || !PropertyState.Property)
 	{
 		ReleaseProperty(NodeState, PropertyState);
 		return;
@@ -1448,7 +1985,7 @@ void UComposableCameraModifierRuntimeState::ApplyProperty(
 				PropertyState.FieldOffset,
 				PropertyState.ValueKind,
 				PropertyState.TargetTemplate.Get(),
-				nullptr,
+				static_cast<UObject*>(this),
 				TargetSnap);
 			WriteSnapshotToNativeEvaluatorSlot(NodeState, PropertyState, TargetSnap);
 		}
@@ -1496,10 +2033,17 @@ void UComposableCameraModifierRuntimeState::ReleaseProperty(
 	FComposableCameraModifierNodeState& NodeState,
 	FComposableCameraModifierPropertyState& PropertyState)
 {
+	RevalidateNodePropertyBindings(NodeState, ResolveRefNode(NodeState));
 	if (NodeState.Node)
 	{
-		ApplyLowerOrBaseline(NodeState, PropertyState);
-		NodeState.Node->UnregisterInPlaceModifierOverride(PropertyState.FieldOffset);
+		if (PropertyState.Property)
+		{
+			ApplyLowerOrBaseline(NodeState, PropertyState);
+		}
+		if (PropertyState.FieldOffset >= 0)
+		{
+			NodeState.Node->UnregisterInPlaceModifierOverride(PropertyState.FieldOffset);
+		}
 		if (!bSuppressNotifications)
 		{
 			NodeState.Node->NotifyModifierPropertyChanged(PropertyState.PropertyName);
@@ -1509,7 +2053,8 @@ void UComposableCameraModifierRuntimeState::ReleaseProperty(
 	{
 		if (PropertyState.bHasInputPin && NodeState.OwningEvaluator->OwnedRuntimeDataBlock)
 		{
-			NodeState.OwningEvaluator->OwnedRuntimeDataBlock->ModifierOverrideOffsets.Remove(
+			NodeState.OwningEvaluator->OwnedRuntimeDataBlock->ReleaseOverrideSlot(
+				NodeState.OwningEvaluator->OwnedRuntimeDataBlock->ModifierOverrideOffsets,
 				FComposableCameraPinKey{ NodeState.RuntimeNodeIndex, PropertyState.InputPin.PinName });
 		}
 		if (FComposableCameraNodeEvaluator* NodeEval =
@@ -1517,7 +2062,7 @@ void UComposableCameraModifierRuntimeState::ReleaseProperty(
 		{
 			if (PropertyState.ValueKind == EComposableCameraModifierValueKind::InstancedObject)
 			{
-				NodeEval->SetInstancedSubobjectOverride(PropertyState.PropertyName, nullptr);
+				NodeEval->ClearInstancedSubobjectOverride(PropertyState.PropertyName);
 			}
 			NodeEval->BindPins();
 			if (!bSuppressNotifications)
@@ -1582,9 +2127,9 @@ void UComposableCameraModifierRuntimeState::BuildDebugSnapshot(
 #if !UE_BUILD_SHIPPING
 	for (const FComposableCameraModifierNodeState& NodeState : NodeStates)
 	{
-		const UComposableCameraCameraNodeBase* RefNode = NodeState.Node
-			? static_cast<const UComposableCameraCameraNodeBase*>(NodeState.Node.Get())
-			: NodeState.TemplateNode.Get();
+		const UComposableCameraCameraNodeBase* RefNode = ResolveRefNode(NodeState);
+		const_cast<UComposableCameraModifierRuntimeState*>(this)->RevalidateNodePropertyBindings(
+			const_cast<FComposableCameraModifierNodeState&>(NodeState), RefNode);
 		if (!RefNode)
 		{
 			continue;
@@ -1641,7 +2186,34 @@ void UComposableCameraModifierRuntimeState::BuildDebugSnapshot(
 				{
 					Item.CurrentValue = GetNameSafe(DB.ReadValue<UObject*>(Off));
 				}
-				else if (Off + Property->GetSize() <= DB.Storage.Num())
+				else if (PropertyState.InputPin.PinType == EComposableCameraPinType::Bool)
+				{
+					// Bool slots are canonical 1-byte values; FBoolProperty bitfield export would
+					// apply ByteOffset/FieldMask (and ElementSize) to the slot and read the wrong bit
+					// or adjacent pin memory.
+					if (Off >= 0 && Off + static_cast<int32>(sizeof(bool)) <= DB.Storage.Num())
+					{
+						Item.CurrentValue = DB.ReadValue<bool>(Off) ? TEXT("True") : TEXT("False");
+					}
+				}
+				else if (PropertyState.InputPin.PinType == EComposableCameraPinType::Enum)
+				{
+					// Enum slots are stored as canonical int64, independent of the backing property width.
+					if (Off >= 0 && Off + static_cast<int32>(sizeof(int64)) <= DB.Storage.Num())
+					{
+						const int64 RawEnumValue = DB.ReadValue<int64>(Off);
+						const UEnum* EnumType = PropertyState.InputPin.EnumType.Get();
+						Item.CurrentValue = EnumType
+							? EnumType->GetNameStringByValue(RawEnumValue)
+							: LexToString(RawEnumValue);
+					}
+				}
+				else if (Off >= 0
+					&& Off + Property->GetSize() <= DB.Storage.Num()
+					&& (PropertyState.InputPin.PinType != EComposableCameraPinType::Struct
+						|| (PropertyState.InputPin.StructType
+							&& IsBytewiseSafeStruct(PropertyState.InputPin.StructType)
+							&& Property->GetSize() == PropertyState.InputPin.StructType->GetStructureSize())))
 				{
 					Property->ExportTextItem_Direct(
 						Item.CurrentValue,

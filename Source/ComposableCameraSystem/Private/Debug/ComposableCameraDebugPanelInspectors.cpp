@@ -67,7 +67,7 @@ namespace ComposableCameraDebugPanelPrivate
 
 		bool DoesModifierTargetExistOnCamera(const UComposableCameraInstance* Camera, const UClass* TargetClass)
 		{
-			if (!Camera || !TargetClass || !TargetClass->IsChildOf(UComposableCameraCameraNodeBase::StaticClass()))
+			if (!IsValid(Camera) || !TargetClass || !TargetClass->IsChildOf(UComposableCameraCameraNodeBase::StaticClass()))
 			{
 				return false;
 			}
@@ -259,7 +259,8 @@ namespace ComposableCameraDebugPanelPrivate
 		}
 
 		const UComposableCameraInstance* Camera = PCM->GetRunningCamera();
-		Out.CameraTags = !Camera
+		const bool bHasValidCamera = IsValid(Camera);
+		Out.CameraTags = !bHasValidCamera
 			? FString(TEXT("(no camera)"))
 			: (Camera->GetCameraTags().IsEmpty()
 				? FString(TEXT("(none)"))
@@ -268,7 +269,7 @@ namespace ComposableCameraDebugPanelPrivate
 		// Gather live In-Place property bindings first so we know which (NodeClassPath, PropertyName)
 		// slots already have live interpolated runtime snapshots.
 		TArray<FComposableCameraModifierPropertyDebugSnapshot> LiveProperties;
-		if (Camera)
+		if (bHasValidCamera)
 		{
 			Camera->BuildModifierDebugSnapshot(LiveProperties);
 		}
@@ -707,7 +708,7 @@ namespace ComposableCameraDebugPanelPrivate
 			TArray<FSortedActionItem, TInlineAllocator<8>> Sorted;
 			for (const UComposableCameraActionBase* Action : PCM->CameraActions)
 			{
-				if (!Action)
+				if (!IsValid(Action))
 				{
 					continue;
 				}

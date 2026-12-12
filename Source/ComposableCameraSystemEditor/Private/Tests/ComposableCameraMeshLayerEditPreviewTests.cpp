@@ -6,6 +6,7 @@
 #include "Tests/ComposableCameraMeshLayerTestHarness.h"
 #include "MeshCamera/ComposableCameraMeshLayerDocumentBuild.h"
 #include "MeshCamera/ComposableCameraMeshLayerAuthoringIndex.h"
+#include "MeshCamera/ComposableCameraMeshLayerShapes.h"
 #include "MeshCamera/ComposableCameraMeshLayerStrokeCoverage.h"
 #include "MeshCamera/ComposableCameraMeshLayerToolSettings.h"
 #include "MeshCamera/ComposableCameraMeshSurfaceTypes.h"

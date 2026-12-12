@@ -75,10 +75,10 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraMeshSurfaceRuntimeData
 	bool HasSpatialIndex() const;
 
 	/**
-	 * Finds every enabled Layer on the first surface along a local-space ray.
+	 * Finds every enabled Layer on the first surface along a local-space ray (or closest to PreferredRayDistance when >= 0).
 	 * Results follow Layer array order (top row first).
 	 * Optional OutTriangleTests counts exact predicates for pruning diagnostics.
-	 * Optional OutLayerRayDistances reports each Layer's own nearest hit, aligned with OutLayerIndices.
+	 * Optional OutLayerRayDistances reports each Layer's own chosen hit, aligned with OutLayerIndices.
 	 */
 	bool QueryLocalRayLayers(
 		const FVector& LocalOrigin,
@@ -90,7 +90,8 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraMeshSurfaceRuntimeData
 		FVector& OutLocalSurfacePosition,
 		double& OutRayDistance,
 		int32* OutTriangleTests = nullptr,
-		TArray<double, TInlineAllocator<16>>* OutLayerRayDistances = nullptr) const;
+		TArray<double, TInlineAllocator<16>>* OutLayerRayDistances = nullptr,
+		double PreferredRayDistance = -1.0) const;
 
 private:
 	struct FSpatialNode

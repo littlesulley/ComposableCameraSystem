@@ -27,6 +27,7 @@ namespace UE::ComposableCamera::MeshEditor
 		// Main-thread registry keeps cancelled workers alive until their plugin code has returned.
 		TArray<TSharedPtr<FPreviewGeometryBuild::FState, ESPMode::ThreadSafe>> PreviewBuilds;
 		TUniquePtr<FQueuedThreadPool> PreviewBuildPool;
+		std::atomic<bool> GPreviewBuildShutDown{ false };
 
 		struct FResolvedGeometryCache
 		{
@@ -85,10 +86,17 @@ namespace UE::ComposableCamera::MeshEditor
 		}
 	}
 
+	void StartupPreviewGeometryBuilds()
+	{
+		check(IsInGameThread());
+		GPreviewBuildShutDown.store(false, std::memory_order_release);
+		InitializePreviewGeometryBuilds();
+	}
+
 	void InitializePreviewGeometryBuilds()
 	{
 		check(IsInGameThread());
-		if (PreviewBuildPool) { return; }
+		if (GPreviewBuildShutDown.load(std::memory_order_acquire) || PreviewBuildPool) { return; }
 		PreviewBuildPool.Reset(FQueuedThreadPool::Allocate());
 		// Created during module registration, not Show activation. One low-priority worker
 		// avoids saturating the editor's shared pool when many documents/worlds appear.
@@ -114,6 +122,7 @@ namespace UE::ComposableCamera::MeshEditor
 	{
 		check(IsInGameThread());
 		Reset();
+		if (GPreviewBuildShutDown.load(std::memory_order_acquire)) { return; }
 		PumpPreviewGeometryBuilds();
 		InitializePreviewGeometryBuilds();
 		if (!PreviewBuildPool) { return; }
@@ -332,6 +341,7 @@ namespace UE::ComposableCamera::MeshEditor
 	void ShutdownPreviewGeometryBuilds()
 	{
 		check(IsInGameThread());
+		GPreviewBuildShutDown.store(true, std::memory_order_release);
 		for (const auto& Job : PreviewBuilds) { Job->Cancelled.store(true, std::memory_order_relaxed); }
 		for (const auto& Job : PreviewBuilds) { if (Job->Future.IsValid()) { Job->Future.Wait(); } }
 		// A ready future precedes AsyncPool's callable destruction. Join the owned pool

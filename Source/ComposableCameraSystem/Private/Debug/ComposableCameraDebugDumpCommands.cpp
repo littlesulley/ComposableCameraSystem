@@ -55,10 +55,11 @@ namespace
 	{
 		auto TryWorld = [](UWorld* W) ->AComposableCameraPlayerCameraManager*
 		{
-			if (!W) { return nullptr; }
+			if (!W || W->bIsTearingDown) { return nullptr; }
 			APlayerController* PC = W->GetFirstPlayerController();
-			if (!PC) { return nullptr; }
-			return Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
+			if (!IsValid(PC)) { return nullptr; }
+			AComposableCameraPlayerCameraManager* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
+			return IsValid(PCM) ? PCM : nullptr;
 		};
 
 		if (auto* PCM = TryWorld(World))
@@ -181,6 +182,10 @@ namespace
 
 		B.Appendf(TEXT("Context Stack (depth: %d, pending destroy: %d)\n"),
 			Snap.LiveStackDepth, Snap.PendingDestroyCount);
+		if (!Snap.AutoDirectorSummary.IsEmpty())
+		{
+			B.Appendf(TEXT("Auto-Director: %s\n"), *Snap.AutoDirectorSummary);
+		}
 
 		// Walk live contexts first (top->base; BuildDebugSnapshot emits
 		// them in that order), then pending-destroy entries. LiveIdx
@@ -254,6 +259,11 @@ namespace
 
 	static void AppendCameraDump(FStringBuilderBase& B, UComposableCameraInstance* CameraInstance)
 	{
+		if (!IsValid(CameraInstance))
+		{
+			B.Append(TEXT("Camera: (invalid)\n"));
+			return;
+		}
 		const FComposableCameraEvaluator* Camera = &CameraInstance->GetEvaluator();
 		B.Appendf(TEXT("Camera: %s\n"), *CameraInstance->GetName());
 		B.Appendf(TEXT("  Class: %s\n"), *CameraInstance->GetClass()->GetName());
@@ -583,7 +593,7 @@ namespace
 			B.AppendChar(TEXT('\n'));
 		}
 
-		if (UComposableCameraInstance* RunningCam = PCM->GetRunningCamera())
+		if (UComposableCameraInstance* RunningCam = PCM->GetRunningCamera(); IsValid(RunningCam))
 		{
 			B.Append(TEXT("--- Active Running Camera ---\n"));
 			AppendCameraDump(B, RunningCam);
@@ -654,7 +664,7 @@ namespace
 			}
 		}
 
-		if (!Camera)
+		if (!IsValid(Camera))
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("CCS.Dump.Camera: no matching camera (%s)"),

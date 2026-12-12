@@ -23,7 +23,8 @@ void SComposableCameraVariableGraphNode::UpdateGraphNode()
 
 bool SComposableCameraVariableGraphNode::IsDebugActive() const
 {
-	return VariableGraphNode && VariableGraphNode->DebugState.bIsActive;
+	UComposableCameraVariableGraphNode* VarNode = VariableGraphNode.Get();
+	return IsValid(VarNode) && VarNode->DebugState.bIsActive;
 }
 
 int32 SComposableCameraVariableGraphNode::OnPaint(const FPaintArgs& Args,
@@ -34,6 +35,12 @@ int32 SComposableCameraVariableGraphNode::OnPaint(const FPaintArgs& Args,
 	const FWidgetStyle& InWidgetStyle,
 	bool bParentEnabled) const
 {
+	UComposableCameraVariableGraphNode* VarNode = VariableGraphNode.Get();
+	if (!IsValid(VarNode))
+	{
+		return LayerId;
+	}
+
 	LayerId = SGraphNode::OnPaint(Args, AllottedGeometry, MyCullingRect,
 		OutDrawElements, LayerId, InWidgetStyle, bParentEnabled);
 
@@ -50,7 +57,8 @@ void SComposableCameraVariableGraphNode::PaintDebugFooter(const FGeometry& Allot
 	FSlateWindowElementList& OutDrawElements,
 	int32 LayerId) const
 {
-	if (!VariableGraphNode || VariableGraphNode->DebugState.DisplayValue.IsEmpty())
+	UComposableCameraVariableGraphNode* VarNode = VariableGraphNode.Get();
+	if (!IsValid(VarNode) || VarNode->DebugState.DisplayValue.IsEmpty())
 	{
 		return;
 	}
@@ -62,8 +70,8 @@ void SComposableCameraVariableGraphNode::PaintDebugFooter(const FGeometry& Allot
 
 	// Single line: "VariableName: Value"
 	const FString DisplayText = FString::Printf(TEXT("%s: %s"),
-		*VariableGraphNode->VariableName.ToString(),
-		*VariableGraphNode->DebugState.DisplayValue);
+		*VarNode->VariableName.ToString(),
+		*VarNode->DebugState.DisplayValue);
 
 	// Measure text width for adaptive box sizing. Measure at the actual
 	// render scale (which includes graph zoom) so font hinting / kerning at

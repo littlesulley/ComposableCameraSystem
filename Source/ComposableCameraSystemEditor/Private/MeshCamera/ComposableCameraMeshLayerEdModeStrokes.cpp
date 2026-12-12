@@ -4,6 +4,7 @@
 
 #include "ComposableCameraSystemEditorModule.h"
 #include "Editor.h"
+#include "Editor/TransBuffer.h"
 #include "EditorModeManager.h"
 #include "EditorViewportClient.h"
 #include "Engine/Level.h"
@@ -106,7 +107,7 @@ namespace
 
 void FComposableCameraMeshLayerEdMode::QueuePaintAtHover(FEditorViewportClient* ViewportClient)
 {
-	if (!bPainting || (bStrokeReleased && DeferredStrokes.IsEmpty()) || !bHasHoverHit || !Settings || !Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex)) { return; }
+	if (!CanMutateWorkingDocument() || !bPainting || (bStrokeReleased && DeferredStrokes.IsEmpty()) || !bHasHoverHit || !Settings || !Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex)) { return; }
 	FDeferredStroke* Deferred = DeferredStrokes.IsEmpty() ? nullptr : &DeferredStrokes.Last();
 	if (Deferred && Deferred->bReleased) { return; }
 	const double Spacing = Settings->BrushRadius * 0.35;
@@ -131,7 +132,8 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 	using namespace UE::ComposableCamera::MeshEditor;
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_StrokeTick);
 	if (!Settings || MaxOperations <= 0 || GIsTransacting) { return; }
-	if (!TargetLevel.IsValid() || !TargetLevel->GetWorld() || TargetLevel->GetWorld()->IsBeingCleanedUp())
+	const bool bTargetReady = bUpdatePreview ? HasActiveTargetLevel() : CanFlushTargetLevel();
+	if (!bTargetReady || !TargetLevel->GetWorld() || TargetLevel->GetWorld()->IsBeingCleanedUp())
 	{
 		FinishStroke(true); return;
 	}
@@ -207,7 +209,7 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_BrushProjection);
 			UWorld* World = GetSafeWorld();
-			if (!World || World->IsBeingCleanedUp() || !TargetLevel.IsValid() || TargetLevel->GetWorld() != World)
+			if (!World || World->IsBeingCleanedUp() || !(bUpdatePreview ? HasActiveTargetLevel() : CanFlushTargetLevel()) || TargetLevel->GetWorld() != World)
 			{
 				FinishStroke(true); return;
 			}
@@ -259,6 +261,7 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 			Task.DirtyBounds = Task.Erase.GetChangedBounds();
 		}
 		Settings->TouchDocument(); bDirty = Settings->DocumentRevision != SavedRevision;
+		if (AuthoringIndex->IsCurrent(Settings->WorkingData)) { AuthoringIndex->SetRevision(Settings->DocumentRevision); }
 		const bool bOpening = DocumentBuild->IsResident();
 		if (!bOpening) { CancelDocumentBuild(); }
 		if (bUpdatePreview)
@@ -268,6 +271,15 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 				Task.FirstAddedTriangle, bOpening ? OpeningCellSize : Current.CellSize,
 				!bOpening && (bVisualizationDirty || !Current.LocalBounds.bIsValid));
 			if (bOpening) { QueueOpeningRegion(Task.DirtyBounds); }
+		}
+		else
+		{
+			CancelDocumentBuild();
+			StrokeCoverage->Cancel();
+			bVisualizationDirty = true;
+			bEditPreviewDirty = true;
+			PreviewRevision.Invalidate();
+			RetireEditingCheckpoint();
 		}
 		StrokeTask.Reset();
 	}
@@ -295,7 +307,7 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 	if (bStrokeReleased) { FinishStroke(false, true); }
 	if (!bUpdatePreview) { return; }
 	if (StrokeCoverage->HasPending() || EditPreview->HasQueuedUpdates()) { return; }
-	bEditPreviewDirty = !EditPreview->IsReadyFor(TargetLevel.Get());
+	bEditPreviewDirty = bEditPreviewDirty || !EditPreview->IsReadyFor(TargetLevel.Get());
 	if (!bVisualizationDirty && !bPainting && !bEditPreviewDirty && !DocumentBuild->HasPending())
 	{
 		bHistoricalPreview = false;
@@ -306,6 +318,7 @@ void FComposableCameraMeshLayerEdMode::AdvancePainting(int32 MaxOperations, doub
 
 void FComposableCameraMeshLayerEdMode::AdvanceStrokeCoverage(bool bFlush)
 {
+	if (!Settings || !HasActiveTargetLevel()) { return; }
 	if (DocumentBuild->IsResident()) { return; } // Pending FIFO deltas will consume its exact base, never reclip the whole source.
 	FBox2D DirtyBounds(ForceInit); bool bFull = false;
 	for (;;)
@@ -314,7 +327,15 @@ void FComposableCameraMeshLayerEdMode::AdvanceStrokeCoverage(bool bFlush)
 		bool bPreparedFull = false;
 		while (StrokeCoverage->TakePrepared(Prepared, bPreparedFull))
 		{
-			bEditPreviewDirty = !EditPreview->QueuePreparedRegion(*TargetLevel.Get(), MoveTemp(Prepared), bPreparedFull);
+			const bool bQueued = EditPreview->QueuePreparedRegion(*TargetLevel.Get(), MoveTemp(Prepared), bPreparedFull);
+			if (bPreparedFull)
+			{
+				bEditPreviewDirty = !bQueued;
+			}
+			else if (!bQueued)
+			{
+				bEditPreviewDirty = true;
+			}
 		}
 		// Every queued input owns a snapshot of a completed mutation. It can resolve
 		// while the next Erase is partial; never inspect or snapshot that live source here.
@@ -337,7 +358,7 @@ void FComposableCameraMeshLayerEdMode::AdvanceStrokeCoverage(bool bFlush)
 
 bool FComposableCameraMeshLayerEdMode::PaintAtHover(FEditorViewportClient* ViewportClient)
 {
-	if (!bHasHoverHit || !Settings || !Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex))
+	if (!CanMutateWorkingDocument() || !bHasHoverHit || !Settings || !Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex))
 	{
 		return false;
 	}
@@ -368,6 +389,7 @@ bool FComposableCameraMeshLayerEdMode::PaintAtHover(FEditorViewportClient* Viewp
 	{
 		Settings->TouchDocument();
 		bDirty = Settings->DocumentRevision != SavedRevision;
+		if (AuthoringIndex->IsCurrent(Settings->WorkingData)) { AuthoringIndex->SetRevision(Settings->DocumentRevision); }
 		if (bVisualizationDirty)
 		{
 			RetireEditingCheckpoint();
@@ -393,6 +415,7 @@ bool FComposableCameraMeshLayerEdMode::PaintAtHover(FEditorViewportClient* Viewp
 				UE::ComposableCamera::MeshEditor::AppendAuthoringVisualization(Settings->WorkingData, Settings->Layers, FirstAddedTriangle,
 					DirtyBounds, Visualization, nullptr, AuthoringIndex.Get());
 			}
+			SyncCachedCoverageLayers();
 			UpdateCachedPreview(bEditPreviewDirty ? nullptr : &DirtyBounds);
 		}
 		// Brush/erase does not move controls; retain their cached outlines.
@@ -526,7 +549,7 @@ bool FComposableCameraMeshLayerEdMode::SubtractFreehandBrushOverlap(
 			continue;
 		}
 
-		if (bPainting && !bRemovedAny && Triangle < StrokeStartIndices / 3)
+		if (bPainting && !bStrokeSourceSnapshot && Triangle < StrokeStartIndices / 3)
 		{
 			CaptureStrokeSourceBeforeErase();
 		}
@@ -562,7 +585,8 @@ bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 	const FHitResult& CenterHit,
 	const FGuid& LayerId,
 	FBox2D* OutDirtyBounds,
-	bool* bOutSubtractedOverlap)
+	bool* bOutSubtractedOverlap,
+	bool bDedupFreehandOverlap)
 {
 	if (bOutSubtractedOverlap)
 	{
@@ -642,7 +666,7 @@ bool FComposableCameraMeshLayerEdMode::AddProjectedBrushStamp(
 		AuthoringIndex->Build(Settings->WorkingData);
 	}
 	bool bSubtracted = false;
-	if (Result == EShapeBuildResult::Success)
+	if (bDedupFreehandOverlap && Result == EShapeBuildResult::Success)
 	{
 		bSubtracted = SubtractFreehandBrushOverlap(
 			CenterHit.ImpactPoint,
@@ -692,12 +716,48 @@ bool FComposableCameraMeshLayerEdMode::EraseBrushStamp(const FHitResult& CenterH
 	Stamp.Depth = Settings->ProjectionDistance;
 	return UE::ComposableCamera::MeshEditor::EraseShapeGeometry(Settings->WorkingData, LayerId, Stamp, true, nullptr, OutDirtyBounds, AuthoringIndex.Get());
 }
-void FComposableCameraMeshLayerEdMode::RemoveOrphanedTriangles()
+void FComposableCameraMeshLayerEdMode::RemoveOrphanedTriangles(bool bCompactUnusedVertices)
 {
 	if (!Settings || !Settings->WorkingData.IsConsistent())
 	{
 		return;
 	}
+
+	TSet<FGuid> ValidLayerIds;
+	for (const FComposableCameraMeshLayerDefinition& Layer : Settings->Layers)
+	{
+		ValidLayerIds.Add(Layer.LayerId);
+	}
+
+	if (!bCompactUnusedVertices)
+	{
+		bool bHasOrphaned = false;
+		for (const auto& Shape : Settings->WorkingData.Shapes)
+		{
+			if (!ValidLayerIds.Contains(Shape.LayerId)) { bHasOrphaned = true; break; }
+		}
+		if (!bHasOrphaned)
+		{
+			const int32 TriangleCount = Settings->WorkingData.Indices.Num() / 3;
+			for (int32 TriangleIndex = 0; TriangleIndex < TriangleCount; ++TriangleIndex)
+			{
+				const int32 Offset = TriangleIndex * 3;
+				if (!ValidLayerIds.Contains(Settings->WorkingData.TriangleLayerIds[TriangleIndex])
+					|| !Settings->WorkingData.Vertices.IsValidIndex(Settings->WorkingData.Indices[Offset])
+					|| !Settings->WorkingData.Vertices.IsValidIndex(Settings->WorkingData.Indices[Offset + 1])
+					|| !Settings->WorkingData.Vertices.IsValidIndex(Settings->WorkingData.Indices[Offset + 2]))
+				{
+					bHasOrphaned = true;
+					break;
+				}
+			}
+		}
+		if (!bHasOrphaned)
+		{
+			return;
+		}
+	}
+
 	if (DocumentBuild->HasPending())
 	{
 		// Save compaction rewrites index counts without changing DocumentRevision.
@@ -705,12 +765,6 @@ void FComposableCameraMeshLayerEdMode::RemoveOrphanedTriangles()
 		CancelDocumentBuild();
 		if (!bHistoricalPreview) { EditPreview->CancelUpdate(); }
 		bVisualizationDirty = true; bEditPreviewDirty = !bHistoricalPreview;
-	}
-
-	TSet<FGuid> ValidLayerIds;
-	for (const FComposableCameraMeshLayerDefinition& Layer : Settings->Layers)
-	{
-		ValidLayerIds.Add(Layer.LayerId);
 	}
 
 	FComposableCameraMeshSurfaceAuthoringData CleanData;
@@ -770,6 +824,7 @@ void FComposableCameraMeshLayerEdMode::RemoveOrphanedTriangles()
 
 void FComposableCameraMeshLayerEdMode::BeginStroke()
 {
+	if (!CanMutateWorkingDocument()) { return; }
 	if (bPainting && bStrokeReleased) { DeferredStrokes.AddDefaulted(); return; }
 	if (!Settings || bPainting || IsCreatingShapes()) { return; }
 	RememberPreview();
@@ -797,8 +852,10 @@ void FComposableCameraMeshLayerEdMode::BeginStroke()
 void FComposableCameraMeshLayerEdMode::StartDeferredStroke()
 {
 	if (bPainting || DeferredStrokes.IsEmpty()) { return; }
+	if (!CanMutateWorkingDocument()) { DeferredStrokes.Reset(); return; }
 	auto Next = MoveTemp(DeferredStrokes[0]); DeferredStrokes.RemoveAt(0, 1, EAllowShrinking::No);
 	BeginStroke();
+	if (!bPainting) { return; }
 	QueuedStamps = MoveTemp(Next.Stamps); bStrokeReleased = Next.bReleased;
 	LastPaintWorldPosition = Next.LastPosition; bHasLastPaintPosition = Next.bHasLastPosition;
 }
@@ -846,7 +903,13 @@ void FComposableCameraMeshLayerEdMode::FinishStroke(bool bRevert, bool bKeepPrev
 			Settings->DocumentRevision = StrokeStartRevision;
 			RefreshDocumentState();
 		}
-		if (!Settings || bRevert || Settings->DocumentRevision == StrokeStartRevision) { StrokeTransaction->Cancel(); }
+		const UTransBuffer* TransBuffer = GEditor ? Cast<UTransBuffer>(GEditor->Trans) : nullptr;
+		const bool bHasOuterTransaction = TransBuffer && TransBuffer->ActiveCount > 1;
+		if ((!Settings || bRevert || Settings->DocumentRevision == StrokeStartRevision)
+			&& !bInLevelRemovalCallback && !bHasOuterTransaction)
+		{
+			StrokeTransaction->Cancel();
+		}
 		StrokeTransaction.Reset();
 		if (!StrokeStartData.Vertices.IsEmpty() || !StrokeStartData.Shapes.IsEmpty())
 		{

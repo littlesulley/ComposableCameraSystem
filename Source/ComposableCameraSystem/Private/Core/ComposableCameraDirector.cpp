@@ -12,6 +12,7 @@
 #include "Patches/ComposableCameraPatchManager.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "Transitions/ComposableCameraTransitionEvaluator.h"
+#include "UObject/StrongObjectPtr.h"
 
 namespace
 {
@@ -249,6 +250,11 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraWithTrans
 	{
 		return nullptr;
 	}
+	// Outer == Director does not root NewCamera (GC traces child->outer only). Pin it and any
+	// cloned legacy transition UObject across Blueprint callbacks until installed in the tree.
+	const TStrongObjectPtr<UComposableCameraInstance> NewCameraPin(NewCamera);
+	const TStrongObjectPtr<UComposableCameraTransitionBase> LegacyTransitionPin(
+		TransitionEvaluator ? TransitionEvaluator->GetLegacyUObjectTransition() : nullptr);
 
 	PopulateAndFinishCameraInstance(
 		NewCamera,
@@ -327,6 +333,9 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraWithRefer
 	{
 		return nullptr;
 	}
+	const TStrongObjectPtr<UComposableCameraInstance> NewCameraPin(NewCamera);
+	const TStrongObjectPtr<UComposableCameraTransitionBase> LegacyTransitionPin(
+		TransitionEvaluator ? TransitionEvaluator->GetLegacyUObjectTransition() : nullptr);
 
 	PopulateAndFinishCameraInstance(
 		NewCamera,
@@ -380,6 +389,7 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraFromTypeA
 	{
 		return nullptr;
 	}
+	const TStrongObjectPtr<UComposableCameraInstance> NewCameraPin(NewCamera);
 
 	PopulateAndFinishTypeAssetCameraInstance(
 		NewCamera,
@@ -439,6 +449,7 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraFromTypeA
 	{
 		return nullptr;
 	}
+	const TStrongObjectPtr<UComposableCameraInstance> NewCameraPin(NewCamera);
 
 	PopulateAndFinishTypeAssetCameraInstance(
 		NewCamera,
@@ -492,6 +503,7 @@ UComposableCameraInstance* UComposableCameraDirector::ReactivateCurrentCamera(
 	UWorld* World = PlayerCameraManager->GetWorld();
 	UComposableCameraTypeAsset* SourceTypeAsset = RunningCamera->GetSourceTypeAsset();
 	UComposableCameraInstance* NewCamera = nullptr;
+	TStrongObjectPtr<UComposableCameraInstance> NewCameraPin;
 
 	if (SourceTypeAsset)
 	{
@@ -501,6 +513,7 @@ UComposableCameraInstance* UComposableCameraDirector::ReactivateCurrentCamera(
 		{
 			return nullptr;
 		}
+		NewCameraPin.Reset(NewCamera);
 		PopulateAndFinishTypeAssetCameraInstance(
 			NewCamera,
 			PlayerCameraManager,
@@ -522,6 +535,7 @@ UComposableCameraInstance* UComposableCameraDirector::ReactivateCurrentCamera(
 		{
 			return nullptr;
 		}
+		NewCameraPin.Reset(NewCamera);
 		PopulateAndFinishCameraInstance(
 			NewCamera,
 			PlayerCameraManager,
@@ -645,11 +659,13 @@ void UComposableCameraDirector::EvaluateInto(float DeltaTime, FComposableCameraP
 	{
 		PreviousEvaluatedPose = LastEvaluatedPose;
 	}
+	const uint64 PatchApplySeqBeforeTree = PatchManager ? PatchManager->GetApplyCounter() : 0;
 	EvaluationTree->EvaluateInto(DeltaTime, LastEvaluatedPose);
 
 	if (PatchManager)
 	{
-		LastEvaluatedPose = PatchManager->Apply(DeltaTime, LastEvaluatedPose);
+		const bool bAlreadyAppliedDuringTreeEval = (PatchManager->GetApplyCounter() != PatchApplySeqBeforeTree);
+		LastEvaluatedPose = PatchManager->Apply(DeltaTime, LastEvaluatedPose, bAlreadyAppliedDuringTreeEval);
 	}
 
 	if (ValidPoseHistoryCount == 0)

@@ -8,9 +8,11 @@
 #include "Components/StaticMeshComponent.h"
 #include "ComposableCameraSystemEditorModule.h"
 #include "CollisionQueryParams.h"
+#include "CoreGlobals.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Engine/Engine.h"
 #include "Engine/HitResult.h"
+#include "Engine/Level.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
@@ -274,8 +276,11 @@ namespace UE::ComposableCamera::MeshEditor
 		AActor* PreviewActor, TConstArrayView<FResolvedSurfaceLayerMesh> Meshes)
 	{
 		const UWorld* World = Storage.GetWorld();
+		const ULevel* StorageLevel = Storage.GetLevel();
 		if (!World || World->WorldType != EWorldType::PIE || World->IsBeingCleanedUp()
-			|| World->GetNetMode() == NM_DedicatedServer || Meshes.IsEmpty()) { return nullptr; }
+			|| World->GetNetMode() == NM_DedicatedServer || Meshes.IsEmpty()
+			|| !StorageLevel || !StorageLevel->bIsVisible || StorageLevel->bIsBeingRemoved
+			|| StorageLevel->bIsDisassociatingLevel) { return nullptr; }
 		TArray<FNativePreviewLayerMesh> NativeMeshes;
 		BuildNativePreviewMeshes(Meshes, NativeMeshes);
 		return AppendNativePreviewMeshes(Storage, PreviewActor, NativeMeshes);
@@ -351,10 +356,13 @@ namespace UE::ComposableCamera::MeshEditor
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshLayers_PIEPreviewCreate);
 		UWorld* World = Storage.GetWorld();
+		const ULevel* StorageLevel = Storage.GetLevel();
 		const EWorldType::Type RequiredWorld = bEditorPreview ? EWorldType::Editor : EWorldType::PIE;
 		if (!World || World->WorldType != RequiredWorld || World->IsBeingCleanedUp()
 			|| World->GetNetMode() == NM_DedicatedServer || Meshes.IsEmpty()
-			|| !GEngine) return nullptr;
+			|| !GEngine
+			|| !StorageLevel || !StorageLevel->bIsVisible || StorageLevel->bIsBeingRemoved
+			|| StorageLevel->bIsDisassociatingLevel) return nullptr;
 
 		// Depth-tested and two-sided: characters must occlude floor overlays.
 		UMaterial* PreviewMaterial = bEditorPreview ? GEngine->GeomMaterial.Get() : GEngine->DebugMeshMaterial.Get();
@@ -370,7 +378,10 @@ namespace UE::ComposableCamera::MeshEditor
 			Parameters.bHideFromSceneOutliner = true;
 			Parameters.bTemporaryEditorActor = bEditorPreview;
 			Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-			Actor = World->SpawnActor<AActor>(Parameters);
+			{
+				TGuardValue<ITransaction*> SuspendUndo(GUndo, nullptr);
+				Actor = World->SpawnActor<AActor>(Parameters);
+			}
 			if (!Actor) return nullptr;
 			// Game View also hides editor-only/Hidden In Game actors. Exclude the editor
 			// preview from PIE duplication instead of hiding it in the editor's G view.
@@ -436,7 +447,21 @@ namespace UE::ComposableCamera::MeshEditor
 			// actor alive through a global strong pointer after its Scene is gone.
 			if (UWorld* World = PreviewActor->GetWorld(); World && !World->IsBeingCleanedUp())
 			{
+				TGuardValue<ITransaction*> SuspendUndo(GUndo, nullptr);
 				PreviewActor->Destroy();
+			}
+			else if (!World)
+			{
+				// Fallback when a streaming sublevel was already disassociated from OwningWorld
+				// (Level->OwningWorld == nullptr) so Destroy() would no-op and leak PreviewActor in Level->Actors.
+				if (ULevel* Level = PreviewActor->GetLevel())
+				{
+					TGuardValue<ITransaction*> SuspendUndo(GUndo, nullptr);
+					PreviewActor->UnregisterAllComponents();
+					Level->Actors.Remove(PreviewActor);
+					Level->ActorsForGC.Remove(PreviewActor);
+					PreviewActor->MarkAsGarbage();
+				}
 			}
 		}
 	}

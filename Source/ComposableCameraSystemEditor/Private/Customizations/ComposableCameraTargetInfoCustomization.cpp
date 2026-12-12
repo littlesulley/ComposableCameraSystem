@@ -181,6 +181,8 @@ void FComposableCameraTargetInfoCustomization::CustomizeChildren(TSharedRef<IPro
 	IDetailChildrenBuilder& StructBuilder,
 	IPropertyTypeCustomizationUtils& /*StructCustomizationUtils*/)
 {
+	StructHandle = StructPropertyHandle;
+
 	uint32 NumChildren = 0;
 	StructPropertyHandle->GetNumChildren(NumChildren);
 
@@ -365,7 +367,7 @@ void FComposableCameraTargetInfoCustomization::RefreshBoneOptions()
 
 int32 FComposableCameraTargetInfoCustomization::ResolveTargetIndex() const
 {
-	if (!StructHandle.IsValid())
+	if (!StructHandle.IsValid() || !StructHandle->IsValidHandle())
 	{
 		return INDEX_NONE;
 	}
@@ -375,7 +377,9 @@ int32 FComposableCameraTargetInfoCustomization::ResolveTargetIndex() const
 	// in `FComposableCameraShot::Targets`, so its property handle has a
 	// valid `GetIndexInArray()`. Walking just one parent reaches that.
 	const TSharedPtr<IPropertyHandle> ShotTargetHandle = StructHandle->GetParentHandle();
-	return ShotTargetHandle.IsValid() ? ShotTargetHandle->GetIndexInArray() : INDEX_NONE;
+	return (ShotTargetHandle.IsValid() && ShotTargetHandle->IsValidHandle())
+		? ShotTargetHandle->GetIndexInArray()
+		: INDEX_NONE;
 }
 
 AActor* FComposableCameraTargetInfoCustomization::ResolveLSOverrideActor() const
@@ -396,6 +400,11 @@ AActor* FComposableCameraTargetInfoCustomization::ResolveLSOverrideContext(FText
 		return nullptr;
 	}
 
+	if (!StructHandle.IsValid() || !StructHandle->IsValidHandle())
+	{
+		return nullptr;
+	}
+
 	// Two paths to find the host Section:
 	// (1) Sequencer Section Details - `IPropertyHandle::GetOuterObjects`
 	// returns the Section directly (the Section UObject owns the
@@ -403,24 +412,23 @@ AActor* FComposableCameraTargetInfoCustomization::ResolveLSOverrideContext(FText
 	// (2) Shot Editor `IStructureDetailsView` - the view wraps the Shot
 	// in a raw `FStructOnScope(StaticStruct, uint8*)` which carries
 	// no host UObject, so GetOuterObjects returns empty. Fall back
-	// to the editor's static "currently live host" lookup.
+	// to the editor's static "currently live host" lookup ONLY when
+	// OuterObjects is empty so standalone UComposableCameraShotAsset or
+	// UComposableCameraCompositionFramingNode Details views never inherit
+	// an unrelated Level Sequence override from an open Shot Editor.
 	UComposableCameraInstanceData* Instance = nullptr;
-
-	if (StructHandle.IsValid())
+	TArray<UObject*> OuterObjects;
+	StructHandle->GetOuterObjects(OuterObjects);
+	for (UObject* Outer : OuterObjects)
 	{
-		TArray<UObject*> OuterObjects;
-		StructHandle->GetOuterObjects(OuterObjects);
-		for (UObject* Outer : OuterObjects)
+		if (UComposableCameraInstanceData* Found = Cast<UComposableCameraInstanceData>(Outer))
 		{
-			if (UComposableCameraInstanceData* Found = Cast<UComposableCameraInstanceData>(Outer))
-			{
-				Instance = Found;
-				break;
-			}
+			Instance = Found;
+			break;
 		}
 	}
 
-	if (!Instance)
+	if (!Instance && OuterObjects.IsEmpty())
 	{
 		Instance = Cast<UComposableCameraInstanceData>(FComposableCameraShotEditor::GetCurrentLiveHost());
 	}
@@ -493,7 +501,10 @@ AActor* FComposableCameraTargetInfoCustomization::ResolveLSOverrideContext(FText
 USkeletalMesh* FComposableCameraTargetInfoCustomization::ResolveSkeletalMesh() const
 {
 	FName ComponentName;
-	if (ComponentNameHandle) ComponentNameHandle->GetValue(ComponentName);
+	if (ComponentNameHandle.IsValid() && ComponentNameHandle->IsValidHandle())
+	{
+		ComponentNameHandle->GetValue(ComponentName);
+	}
 	// LS Section override path takes priority: when the section's right-click
 	// "Bind Target Actors" menu has bound this Target index to
 	// a Sequencer binding, the *bound* actor is what runtime + preview both

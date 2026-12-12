@@ -483,7 +483,7 @@ struct FComposableCameraPinKey
  */
 inline bool IsBytewiseSafeStruct(const UScriptStruct* Struct)
 {
-	if (!Struct)
+	if (!Struct || !Struct->IsNative())
 	{
 		return false;
 	}

@@ -75,6 +75,9 @@ public:
 	static const FName PN_ExecIn;
 	static const FName PN_ExecOut;
 
+	// UEdGraphNode Interface
+	virtual bool CanCreateUnderSpecifiedSchema(const UEdGraphSchema* Schema) const override;
+
 	// Display Name Resolution 
 	//
 	// Camera node classes show up in two places that need a human-readable

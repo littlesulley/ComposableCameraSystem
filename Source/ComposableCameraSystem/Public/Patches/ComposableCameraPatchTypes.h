@@ -70,6 +70,25 @@ enum class EComposableCameraPatchPhase : uint8
 	Expired
 };
 
+/**
+ * Concurrency policy when adding a Patch whose asset already has a live instance on the same PatchManager.
+ */
+UENUM(BlueprintType)
+enum class EComposableCameraPatchSingleInstancePolicy : uint8
+{
+	/** Multiple instances of the same Patch asset run and blend concurrently (default). */
+	AllowMultiple,
+
+	/** Reuses the existing live instance, restarting its envelope and resetting node evaluators (zero new allocations). */
+	RestartExisting,
+
+	/** Ignores the new request if an instance of the same Patch asset is currently Entering or Active. */
+	IgnoreIfActive,
+
+	/** Resets active duration elapsed time, promotes Scale to Max(ExistingScale, NewScale), and resumes Entering if mid-Exiting. */
+	RefreshAndMaxScale
+};
+
 
 /**
  * Caller-provided activation parameters for AddPatch.
@@ -168,4 +187,25 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraPatchActivateParams
 	 *  DefaultLayerIndex wins. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Patch", meta = (EditCondition = "bOverrideLayerIndex"))
 	int32 LayerIndex = 0;
+
+	/** Intensity / weight multiplier (>= 0). Values in [0..1] scale envelope blend weight linearly;
+	 *  values > 1.0 keep envelope blend at 1.0 while amplifying procedural Noise/Kick node amplitudes. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Patch", meta = (ClampMin = "0.0"))
+	float Scale = 1.0f;
+
+	/** When true, SingleInstancePolicy overrides the asset's DefaultSingleInstancePolicy. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Patch", meta = (InlineEditConditionToggle))
+	bool bOverrideSingleInstancePolicy = false;
+
+	/** Concurrency handling when an instance of the same PatchAsset is already active on the target PatchManager. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Patch", meta = (EditCondition = "bOverrideSingleInstancePolicy"))
+	EComposableCameraPatchSingleInstancePolicy SingleInstancePolicy = EComposableCameraPatchSingleInstancePolicy::AllowMultiple;
+
+	/** When true, UserPlaySpaceRotation overrides Noise/Kick node play-space with an explicit world orientation (e.g. Epicenter -> Camera). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Patch", meta = (InlineEditConditionToggle))
+	bool bOverridePlaySpace = false;
+
+	/** World-space reference orientation applied to Noise/Kick nodes inside this Patch when bOverridePlaySpace is true. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Patch", meta = (EditCondition = "bOverridePlaySpace"))
+	FRotator UserPlaySpaceRotation = FRotator::ZeroRotator;
 };

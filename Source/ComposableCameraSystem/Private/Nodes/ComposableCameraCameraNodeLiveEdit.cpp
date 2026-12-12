@@ -14,15 +14,17 @@
 #if WITH_EDITOR
 namespace
 {
+	template<typename FStepType>
 	static bool ResolveLiveEditSubobjectLeafProperty(
 		const UStruct* RootStruct,
 		const void* RootContainer,
 		const FString& DotPath,
 		FProperty*& OutLeafProperty,
-		const FObjectPropertyBase*& OutDirectOrNestedInstancedParent)
+		TArray<FStepType>& OutPathSteps,
+		TArray<TWeakObjectPtr<const UStruct>, TInlineAllocator<4>>* OutTrackedStructs = nullptr)
 	{
 		OutLeafProperty = nullptr;
-		OutDirectOrNestedInstancedParent = nullptr;
+		OutPathSteps.Reset();
 		if (!RootStruct || !RootContainer || DotPath.IsEmpty())
 		{
 			return false;
@@ -42,6 +44,7 @@ namespace
 			FProperty* Prop = FindFProperty<FProperty>(CurrStruct, FName(*Segments[i]));
 			if (!Prop)
 			{
+				OutPathSteps.Reset();
 				return false;
 			}
 			if (i == Segments.Num() - 1)
@@ -51,6 +54,16 @@ namespace
 			}
 			if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
 			{
+				if (!StructProp->Struct)
+				{
+					OutPathSteps.Reset();
+					return false;
+				}
+				if (OutTrackedStructs)
+				{
+					OutTrackedStructs->AddUnique(StructProp->Struct.Get());
+				}
+				OutPathSteps.Add(FStepType{ StructProp, /*bIsInstancedObject=*/false });
 				CurrContainer = StructProp->ContainerPtrToValuePtr<void>(CurrContainer);
 				CurrStruct = StructProp->Struct;
 				continue;
@@ -59,20 +72,28 @@ namespace
 			{
 				if (!ObjProp->HasAnyPropertyFlags(CPF_InstancedReference))
 				{
+					OutPathSteps.Reset();
 					return false;
 				}
 				UObject* SubObj = ObjProp->GetObjectPropertyValue_InContainer(CurrContainer);
 				if (!SubObj)
 				{
+					OutPathSteps.Reset();
 					return false;
 				}
-				OutDirectOrNestedInstancedParent = ObjProp;
+				if (OutTrackedStructs)
+				{
+					OutTrackedStructs->AddUnique(SubObj->GetClass());
+				}
+				OutPathSteps.Add(FStepType{ ObjProp, /*bIsInstancedObject=*/true });
 				CurrContainer = SubObj;
 				CurrStruct = SubObj->GetClass();
 				continue;
 			}
+			OutPathSteps.Reset();
 			return false;
 		}
+		OutPathSteps.Reset();
 		return false;
 	}
 }
@@ -109,27 +130,58 @@ void UComposableCameraCameraNodeBase::CopyLiveEditProperty(FProperty* Property, 
 	FArchiveReplaceObjectRef<UObject> Replace(Destination, Replacements,
 		EArchiveReplaceObjectFlags::IgnoreOuterRef | EArchiveReplaceObjectFlags::IgnoreArchetypeRef);
 	// The first pass replaces root pointers. A second pass walks the fresh owned
-	// objects too, fixing references to siblings copied later in this operation.
-	FArchiveReplaceObjectRef<UObject> ReplaceChildren(Destination, Replacements,
-		EArchiveReplaceObjectFlags::IgnoreOuterRef | EArchiveReplaceObjectFlags::IgnoreArchetypeRef);
+	// child objects too, fixing references to siblings copied later in this operation.
+	for (const TPair<UObject*, UObject*>& Pair : Replacements)
+	{
+		if (Pair.Key == Source || !Pair.Value || Pair.Value == Destination)
+		{
+			continue;
+		}
+		FArchiveReplaceObjectRef<UObject> ReplaceChild(Pair.Value, Replacements,
+			EArchiveReplaceObjectFlags::IgnoreOuterRef | EArchiveReplaceObjectFlags::IgnoreArchetypeRef);
+	}
 }
 
-void UComposableCameraCameraNodeBase::SetLiveEditProperty(FProperty* Property, UComposableCameraCameraNodeBase* Values)
+uint64 UComposableCameraCameraNodeBase::ComputeLiveEditLayoutHash() const
 {
-	if (!Property || !Values || Values->GetClass() != GetClass() || bLiveEditValuesApplied) return;
-	if (!LiveEditValues)
+	uint64 Hash = ComputeClassChainLayoutHash(GetClass());
+	if (Hash == 0)
 	{
-		LiveEditValues = NewObject<UComposableCameraCameraNodeBase>(this, GetClass(), NAME_None, RF_Transient);
+		return 0;
 	}
-	CopyLiveEditProperty(Property, Values, LiveEditValues.Get());
-	if (!HasLiveEditProperty(Property->GetFName()))
+	if (const UComposableCameraCameraNodeBase* Trial = LiveEditValues.Get())
 	{
-		LiveEditProperties.Add({ Property->GetFName(), Property, Property->GetOffset_ForInternal() });
+		const uint64 TrialHash = ComputeClassChainLayoutHash(Trial->GetClass());
+		Hash ^= TrialHash + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
 	}
+	for (const TWeakObjectPtr<const UStruct>& Tracked : LiveEditTrackedStructs)
+	{
+		const UStruct* Struct = Tracked.Get();
+		if (!Struct)
+		{
+			return 0;
+		}
+		const uint64 StructHash = ComputeStructChainLayoutHash(Struct);
+		Hash ^= StructHash + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
+	}
+	return Hash != 0 ? Hash : 1ULL;
+}
+
+void UComposableCameraCameraNodeBase::RebuildLiveEditSubobjectPinCaches()
+{
 	LiveEditPinProperties = LiveEditProperties;
-	LiveEditSubobjectPins.Reset();
+	LiveEditSubobjectPinPaths.Reset();
+	LiveEditTrackedStructs.Reset();
+
+	const UComposableCameraCameraNodeBase* PinSource = bLiveEditValuesApplied ? this : LiveEditValues.Get();
+	if (!PinSource || LiveEditProperties.IsEmpty())
+	{
+		LiveEditLayoutHash = LiveEditProperties.IsEmpty() ? 0 : ComputeLiveEditLayoutHash();
+		return;
+	}
+
 	TArray<FComposableCameraNodePinDeclaration> Pins;
-	LiveEditValues->GatherAllPinDeclarations(Pins);
+	PinSource->GatherAllPinDeclarations(Pins);
 	for (const FComposableCameraModifierPinOverrideBinding& Root : LiveEditProperties)
 	{
 		if (!Root.Property || !Root.Property->HasAnyPropertyFlags(CPF_InstancedReference | CPF_ContainsInstancedReference))
@@ -145,14 +197,103 @@ void UComposableCameraCameraNodeBase::SetLiveEditProperty(FProperty* Property, U
 				continue;
 			}
 			FProperty* LeafProp = nullptr;
-			const FObjectPropertyBase* InstancedParent = nullptr;
-			if (ResolveLiveEditSubobjectLeafProperty(LiveEditValues->GetClass(), LiveEditValues.Get(), PinStr, LeafProp, InstancedParent) && LeafProp)
+			TArray<FLiveEditPropertyPathStep> PathSteps;
+			if (ResolveLiveEditSubobjectLeafProperty(
+				PinSource->GetClass(), PinSource, PinStr, LeafProp, PathSteps, &LiveEditTrackedStructs) && LeafProp)
 			{
-				LiveEditPinProperties.Add({ Pin.PinName, LeafProp, LeafProp->GetOffset_ForInternal() });
-				LiveEditSubobjectPins.Add(Pin.PinName, InstancedParent);
+				LiveEditPinProperties.Add({ Pin.PinName, LeafProp, LeafProp->GetOffset_ForInternal(), LeafProp->GetFName() });
+				LiveEditSubobjectPinPaths.Add(Pin.PinName, MoveTemp(PathSteps));
 			}
 		}
 	}
+	LiveEditLayoutHash = ComputeLiveEditLayoutHash();
+}
+
+void UComposableCameraCameraNodeBase::RevalidateLiveEditPropertyCaches()
+{
+	const uint64 CurrentHash = ComputeLiveEditLayoutHash();
+	if (LiveEditLayoutHash != 0 && LiveEditLayoutHash == CurrentHash)
+	{
+		return;
+	}
+
+	const UClass* NodeClass = GetClass();
+	if (!NodeClass || !IsValid(LiveEditValues) || LiveEditValues->GetClass() != NodeClass)
+	{
+		LiveEditProperties.Reset();
+		LiveEditPinProperties.Reset();
+		LiveEditSubobjectPinPaths.Reset();
+		LiveEditTrackedStructs.Reset();
+		LiveEditValues = nullptr;
+		bLiveEditValuesApplied = false;
+		LiveEditLayoutHash = 0;
+		return;
+	}
+
+	for (int32 Index = LiveEditProperties.Num() - 1; Index >= 0; --Index)
+	{
+		FComposableCameraModifierPinOverrideBinding& Entry = LiveEditProperties[Index];
+		const FName LookupName = !Entry.PropertyName.IsNone() ? Entry.PropertyName : Entry.PinName;
+		const FProperty* FreshProp = !LookupName.IsNone()
+			? NodeClass->FindPropertyByName(LookupName)
+			: nullptr;
+		if (FreshProp)
+		{
+			Entry.Property = FreshProp;
+			Entry.FieldOffset = FreshProp->GetOffset_ForInternal();
+			Entry.PropertyName = FreshProp->GetFName();
+		}
+		else
+		{
+			LiveEditProperties.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+		}
+	}
+
+	if (LiveEditProperties.IsEmpty())
+	{
+		LiveEditPinProperties.Reset();
+		LiveEditSubobjectPinPaths.Reset();
+		LiveEditTrackedStructs.Reset();
+		LiveEditValues = nullptr;
+		bLiveEditValuesApplied = false;
+		LiveEditLayoutHash = 0;
+		return;
+	}
+
+	RebuildLiveEditSubobjectPinCaches();
+}
+
+void UComposableCameraCameraNodeBase::SetLiveEditProperty(FProperty* Property, UComposableCameraCameraNodeBase* Values)
+{
+	if (!Property || !Values || Values->GetClass() != GetClass() || bLiveEditValuesApplied) return;
+	if (!LiveEditProperties.IsEmpty() && ComputeLiveEditLayoutHash() != LiveEditLayoutHash)
+	{
+		RevalidateLiveEditPropertyCaches();
+	}
+	if (!LiveEditValues)
+	{
+		LiveEditValues = NewObject<UComposableCameraCameraNodeBase>(this, GetClass(), NAME_None, RF_Transient);
+	}
+	CopyLiveEditProperty(Property, Values, LiveEditValues.Get());
+	const FName PropName = Property->GetFName();
+	const int32 Offset = Property->GetOffset_ForInternal();
+	bool bUpdated = false;
+	for (FComposableCameraModifierPinOverrideBinding& Existing : LiveEditProperties)
+	{
+		if (Existing.PinName == PropName)
+		{
+			Existing.Property = Property;
+			Existing.FieldOffset = Offset;
+			Existing.PropertyName = PropName;
+			bUpdated = true;
+			break;
+		}
+	}
+	if (!bUpdated)
+	{
+		LiveEditProperties.Add({ PropName, Property, Offset, PropName });
+	}
+	RebuildLiveEditSubobjectPinCaches();
 }
 
 void UComposableCameraCameraNodeBase::RemoveLiveEditProperty(FName Name)
@@ -160,19 +301,25 @@ void UComposableCameraCameraNodeBase::RemoveLiveEditProperty(FName Name)
 	if (!bLiveEditValuesApplied)
 	{
 		LiveEditProperties.RemoveAll([Name](const FComposableCameraModifierPinOverrideBinding& Binding) { return Binding.PinName == Name; });
-		const FString RootPrefix = Name.ToString() + TEXT(".");
-		LiveEditPinProperties.RemoveAll([Name, &RootPrefix](const FComposableCameraModifierPinOverrideBinding& Binding)
+		if (LiveEditProperties.IsEmpty())
 		{
-			return Binding.PinName == Name || Binding.PinName.ToString().StartsWith(RootPrefix);
-		});
-		for (auto It = LiveEditSubobjectPins.CreateIterator(); It; ++It)
+			LiveEditPinProperties.Reset();
+			LiveEditSubobjectPinPaths.Reset();
+			LiveEditTrackedStructs.Reset();
+			LiveEditValues = nullptr;
+			LiveEditLayoutHash = 0;
+		}
+		else
 		{
-			if (It.Key() == Name || It.Key().ToString().StartsWith(RootPrefix))
+			if (ComputeLiveEditLayoutHash() != LiveEditLayoutHash)
 			{
-				It.RemoveCurrent();
+				RevalidateLiveEditPropertyCaches();
+			}
+			else
+			{
+				RebuildLiveEditSubobjectPinCaches();
 			}
 		}
-		if (LiveEditProperties.IsEmpty()) LiveEditValues = nullptr;
 	}
 }
 
@@ -184,8 +331,14 @@ bool UComposableCameraCameraNodeBase::HasLiveEditProperty(FName Name) const
 void UComposableCameraCameraNodeBase::SwapLiveEditValues()
 {
 	if (!LiveEditValues || LiveEditProperties.IsEmpty()) return;
+	if (ComputeLiveEditLayoutHash() != LiveEditLayoutHash)
+	{
+		RevalidateLiveEditPropertyCaches();
+		if (!LiveEditValues || LiveEditProperties.IsEmpty()) return;
+	}
 	for (const FComposableCameraModifierPinOverrideBinding& Binding : LiveEditProperties)
 	{
+		if (!Binding.Property) continue;
 		void* Runtime = Binding.Property->ContainerPtrToValuePtr<void>(this);
 		void* Trial = Binding.Property->ContainerPtrToValuePtr<void>(LiveEditValues.Get());
 		if (const FBoolProperty* Bool = CastField<FBoolProperty>(Binding.Property))

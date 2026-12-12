@@ -75,6 +75,44 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraTransitionTableEntry
 	UComposableCameraTransitionBase* ResolveEntryTransition() const;
 };
 
+/** How a (Source, Target) camera pair resolved across the TransitionTable + asset fallback chain. */
+UENUM(BlueprintType)
+enum class EComposableCameraTransitionResolutionSource : uint8
+{
+	/** Matched an explicit rule in UComposableCameraTransitionTableDataAsset::Entries. */
+	ExplicitTableEntry,
+	/** No table rule matched; fell back to Source->ExitTransition. */
+	SourceExitFallback,
+	/** No table rule or Source->ExitTransition; fell back to Target->EnterTransition. */
+	TargetEnterFallback,
+	/** No transition matched anywhere; executes an immediate 0s hard cut. */
+	HardCut
+};
+
+/**
+ * Detailed evaluation & conflict diagnostic result for a single (Source, Target) camera pair.
+ * Shared identically between runtime FindTransition() and the Editor's 2D Transition Matrix view.
+ */
+struct COMPOSABLECAMERASYSTEM_API FComposableCameraTransitionPairEvaluation
+{
+	UComposableCameraTransitionBase* ResolvedTransition = nullptr;
+	EComposableCameraTransitionResolutionSource ResolutionSource = EComposableCameraTransitionResolutionSource::HardCut;
+	int32 WinningEntryIndex = INDEX_NONE;
+	int32 WinningScore = 0;
+	bool bMatchedViaReverseDirection = false;
+
+	/** Subsequent entries in declaration order that scored identically to WinningScore (silently shadowed!). */
+	TArray<int32, TInlineAllocator<2>> ShadowedEqualScoreEntryIndices;
+
+	/** Matching entries skipped because both inline Transition and TransitionPreset were unset. */
+	TArray<int32, TInlineAllocator<2>> SkippedEmptyTransitionEntryIndices;
+
+	bool HasConflictWarning() const
+	{
+		return !ShadowedEqualScoreEntryIndices.IsEmpty() || !SkippedEmptyTransitionEntryIndices.IsEmpty();
+	}
+};
+
 /**
  * Data asset holding a transition routing table.
  *
@@ -126,6 +164,21 @@ public:
 	 * @return The matched transition, or nullptr if no entry matches.
 	 */
 	UComposableCameraTransitionBase* FindTransition(
+		const UComposableCameraTypeAsset* Source,
+		const UComposableCameraTypeAsset* Target) const;
+
+	/** Compute the 2..8 specificity score (0 = non-match) of a single table entry for (Source -> Target). */
+	static int32 ScoreEntryForPair(
+		const FComposableCameraTransitionTableEntry& Entry,
+		const UComposableCameraTypeAsset* Source,
+		const UComposableCameraTypeAsset* Target,
+		bool* OutMatchedReverse = nullptr);
+
+	/**
+	 * Evaluate a (Source, Target) pair across all table entries plus Source.ExitTransition / Target.EnterTransition
+	 * fallbacks, capturing equal-score shadowing conflicts and empty-transition warnings.
+	 */
+	FComposableCameraTransitionPairEvaluation EvaluatePairDetailed(
 		const UComposableCameraTypeAsset* Source,
 		const UComposableCameraTypeAsset* Target) const;
 

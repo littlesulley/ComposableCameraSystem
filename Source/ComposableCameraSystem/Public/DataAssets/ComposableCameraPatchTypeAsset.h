@@ -69,6 +69,10 @@ public:
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Patch|Composition")
 	int32 DefaultLayerIndex = 0;
 
+	/** Default concurrency policy when multiple activations of this Patch asset overlap on the same PatchManager. */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Patch|Composition")
+	EComposableCameraPatchSingleInstancePolicy DefaultSingleInstancePolicy = EComposableCameraPatchSingleInstancePolicy::AllowMultiple;
+
 	/** Default expiration channels. Bitmask of EComposableCameraPatchExpirationType.
 	 *  Per-AddPatch override always wins when non-zero (no sentinel. Bitmask of 0 from
 	 *  the caller is treated as "use asset default"). */

@@ -8,18 +8,47 @@
 #include "EdGraphSchema_K2.h"
 #include "Engine/DataTable.h"
 #include "K2Node_CallFunction.h"
+#include "Kismet2/BlueprintEditorUtils.h"
 #include "KismetCompiler.h"
+#include "UObject/GarbageCollection.h"
+#include "UObject/UObjectGlobals.h"
 #if WITH_EDITOR
 #include "Editor.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #endif
 
+#include "ComposableCameraK2ParameterPins.h"
 #include "Core/ComposableCameraInstance.h"
 #include "DataAssets/ComposableCameraParameterTableRow.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Utils/ComposableCameraBlueprintLibrary.h"
 
 #define LOCTEXT_NAMESPACE "K2Node_ActivateComposableCameraFromDataTable"
+
+namespace
+{
+	UComposableCameraTypeAsset* ResolveRowCameraTypeSafe(const TSoftObjectPtr<UComposableCameraTypeAsset>& SoftCameraType)
+	{
+		if (SoftCameraType.IsNull() || !IsInGameThread() || IsGarbageCollecting() || UE::IsSavingPackage(nullptr))
+		{
+			return nullptr;
+		}
+		if (UComposableCameraTypeAsset* AlreadyLoaded = SoftCameraType.Get())
+		{
+			return AlreadyLoaded;
+		}
+		if (UComposableCameraTypeAsset* ResolvedInMemory =
+			Cast<UComposableCameraTypeAsset>(SoftCameraType.ToSoftObjectPath().ResolveObject()))
+		{
+			return ResolvedInMemory;
+		}
+		if (ComposableCameraK2ParameterPins::CanSynchronouslyLoadAsset())
+		{
+			return SoftCameraType.LoadSynchronous();
+		}
+		return nullptr;
+	}
+}
 
 const FName UK2Node_ActivateComposableCameraFromDataTable::DataTablePinName(TEXT("DataTable"));
 const FName UK2Node_ActivateComposableCameraFromDataTable::RowNamePinName(TEXT("RowName"));
@@ -41,6 +70,12 @@ void UK2Node_ActivateComposableCameraFromDataTable::BeginDestroy()
 void UK2Node_ActivateComposableCameraFromDataTable::PostReconstructNode()
 {
 	Super::PostReconstructNode();
+	RefreshWatchedDataTableSubscription();
+}
+
+void UK2Node_ActivateComposableCameraFromDataTable::PostPasteNode()
+{
+	Super::PostPasteNode();
 	RefreshWatchedDataTableSubscription();
 }
 
@@ -71,6 +106,8 @@ void UK2Node_ActivateComposableCameraFromDataTable::AllocateDefaultPins()
 {
 	CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Exec, UEdGraphSchema_K2::PN_Execute);
 	CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Exec, UEdGraphSchema_K2::PN_Then);
+
+	ComposableCameraK2ParameterPins::CreateWorldContextPinIfNeeded(this);
 
 	UEdGraphPin* PlayerIndexPin = CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Int, PN_PlayerIndex);
 	PlayerIndexPin->DefaultValue = TEXT("0");
@@ -144,7 +181,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::PinDefaultValueChanged(UEdGr
 {
 	Super::PinDefaultValueChanged(Pin);
 
-	if (!Pin || bIsReconstructing)
+	if (!Pin || bIsReconstructing || bSuppressPinDefaultValueChanged)
 	{
 		return;
 	}
@@ -152,7 +189,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::PinDefaultValueChanged(UEdGr
 	if (Pin->PinName == DataTablePinName)
 	{
 		RefreshWatchedDataTableSubscription();
-		ClearRowNameIfInvalidForCurrentDataTable();
+		ClearRowNameIfInvalidForCurrentDataTable(/*bMarkBlueprintModified=*/true);
 		OnDataTablePinChangedDelegate.Broadcast();
 		ResolveCameraTypeFromDataTable();
 	}
@@ -174,7 +211,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::PinConnectionListChanged(UEd
 	if (Pin->PinName == DataTablePinName)
 	{
 		RefreshWatchedDataTableSubscription();
-		ClearRowNameIfInvalidForCurrentDataTable();
+		ClearRowNameIfInvalidForCurrentDataTable(/*bMarkBlueprintModified=*/true);
 		OnDataTablePinChangedDelegate.Broadcast();
 		ResolveCameraTypeFromDataTable();
 	}
@@ -205,7 +242,7 @@ UComposableCameraTypeAsset* UK2Node_ActivateComposableCameraFromDataTable::FindC
 	}
 
 	const FComposableCameraParameterTableRow* Row = DataTable->FindRow<FComposableCameraParameterTableRow>(RowName, ContextString);
-	return (Row && !Row->CameraType.IsNull()) ? Row->CameraType.LoadSynchronous() : nullptr;
+	return Row ? ResolveRowCameraTypeSafe(Row->CameraType) : nullptr;
 }
 
 void UK2Node_ActivateComposableCameraFromDataTable::ResolveCameraTypeFromDataTable()
@@ -255,12 +292,14 @@ void UK2Node_ActivateComposableCameraFromDataTable::UnsubscribeFromDataTableChan
 
 void UK2Node_ActivateComposableCameraFromDataTable::HandleWatchedDataTableChanged()
 {
-	if (bIsReconstructing || !GetGraph() || !GetOuter())
+	UEdGraph* Graph = GetGraph();
+	if (bIsReconstructing || !IsValid(Graph) || !GetOuter() || !Graph->Nodes.Contains(this)
+		|| FBlueprintEditorUtils::FindBlueprintForNode(this) == nullptr)
 	{
 		return;
 	}
 
-	ClearRowNameIfInvalidForCurrentDataTable();
+	ClearRowNameIfInvalidForCurrentDataTable(/*bMarkBlueprintModified=*/false);
 	UComposableCameraTypeAsset* NewAsset = FindCameraTypeInLiteralRow(TEXT("K2Node DataTableChanged"));
 	if (NewAsset != CachedTypeAsset)
 	{
@@ -269,7 +308,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::HandleWatchedDataTableChange
 	PruneOverridesAndReconstruct(/*bMarkBlueprintModified=*/false);
 }
 
-void UK2Node_ActivateComposableCameraFromDataTable::ClearRowNameIfInvalidForCurrentDataTable()
+void UK2Node_ActivateComposableCameraFromDataTable::ClearRowNameIfInvalidForCurrentDataTable(bool bMarkBlueprintModified)
 {
 	UEdGraphPin* RowNamePin = FindPin(RowNamePinName, EGPD_Input);
 	if (!RowNamePin || RowNamePin->LinkedTo.Num() > 0)
@@ -290,13 +329,25 @@ void UK2Node_ActivateComposableCameraFromDataTable::ClearRowNameIfInvalidForCurr
 	}
 
 	const FString NoneString = FName(NAME_None).ToString();
+	TGuardValue<bool> SuppressGuard(bSuppressPinDefaultValueChanged, true);
+	const bool bShouldMarkSchemaModified = bMarkBlueprintModified && (FBlueprintEditorUtils::FindBlueprintForNode(this) != nullptr);
+	if (bMarkBlueprintModified)
+	{
+		RowNamePin->Modify();
+	}
 	if (const UEdGraphSchema* Schema = RowNamePin->GetSchema())
 	{
-		Schema->TrySetDefaultValue(*RowNamePin, NoneString);
+		Schema->TrySetDefaultValue(*RowNamePin, NoneString, bShouldMarkSchemaModified);
 	}
-	else if (UEdGraphNode* OwningNode = RowNamePin->GetOwningNodeUnchecked())
+	else
 	{
-		OwningNode->Modify();
+		if (bMarkBlueprintModified)
+		{
+			if (UEdGraphNode* OwningNode = RowNamePin->GetOwningNodeUnchecked())
+			{
+				OwningNode->Modify();
+			}
+		}
 		RowNamePin->DefaultValue = NoneString;
 	}
 }
@@ -365,7 +416,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::RecoverParameterSourceAssetF
 			RecoveredDataTable->FindRow<FComposableCameraParameterTableRow>(RecoveredRowName, TEXT("K2Node Reallocate self-heal"));
 		if (Row && !Row->CameraType.IsNull())
 		{
-			if (UComposableCameraTypeAsset* Recovered = Row->CameraType.LoadSynchronous())
+			if (UComposableCameraTypeAsset* Recovered = ResolveRowCameraTypeSafe(Row->CameraType))
 			{
 				EnsureSourceAssetPreloaded(Recovered);
 				CachedTypeAsset = Recovered;
@@ -378,6 +429,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::GetFixedInputPinNames(TArray
 {
 	OutFixedInputNames.Append({
 		UEdGraphSchema_K2::PN_Execute,
+		ComposableCameraK2ParameterPins::PN_WorldContextObject,
 		PN_PlayerIndex,
 		DataTablePinName,
 		RowNamePinName
@@ -396,6 +448,7 @@ void UK2Node_ActivateComposableCameraFromDataTable::PreloadRequiredAssets()
 	}
 	if (UComposableCameraTypeAsset* ResolvedAsset = FindCameraTypeInLiteralRow(TEXT("K2Node PreloadRequiredAssets")))
 	{
+		EnsureSourceAssetPreloaded(ResolvedAsset);
 		CachedTypeAsset = ResolvedAsset;
 	}
 	Super::PreloadRequiredAssets();
@@ -434,13 +487,14 @@ void UK2Node_ActivateComposableCameraFromDataTable::ExpandNode(FKismetCompilerCo
 		GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, ActivateComposableCameraFromDataTable)));
 	ActivateNode->AllocateDefaultPins();
 
+	ComposableCameraK2ParameterPins::ForwardWorldContextPin(CompilerContext, this, ActivateNode);
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_PlayerIndex), *ActivateNode->FindPinChecked(TEXT("PlayerIndex")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(DataTablePinName), *ActivateNode->FindPinChecked(TEXT("DataTable")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(RowNamePinName), *ActivateNode->FindPinChecked(TEXT("RowName")));
 	TempBlockVarPin->MakeLinkTo(ActivateNode->FindPinChecked(TEXT("OverrideParameters")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ReturnValue), *ActivateNode->GetReturnValuePin());
 
-	FinalizeExpandedCallNode(CompilerContext, ActivateNode, FirstSetterExec, LastSetterThen);
+	FinalizeExpandedCallNode(CompilerContext, SourceGraph, ActivateNode, TempBlockVarPin, FirstSetterExec, LastSetterThen);
 }
 
 #undef LOCTEXT_NAMESPACE

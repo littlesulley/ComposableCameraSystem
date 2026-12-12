@@ -15,10 +15,23 @@
 #include "DataAssets/ComposableCameraTransitionDataAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Engine/DataTable.h"
+#include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/ScopeExit.h"
 #include "Patches/ComposableCameraPatchHandle.h"
 #include "Patches/ComposableCameraPatchInstance.h"
 #include "Patches/ComposableCameraPatchManager.h"
+#include "UObject/FieldPath.h"
+#include "UObject/FieldPathProperty.h"
+#include "UObject/Script.h"
+#include "UObject/ScriptInterface.h"
+#include "UObject/SoftObjectPtr.h"
+#include "UObject/Stack.h"
+#include "UObject/StructOnScope.h"
+#include "UObject/TextProperty.h"
+#include "UObject/UnrealType.h"
 
 UComposableCameraInstance* UComposableCameraBlueprintLibrary::ActivateComposableCameraFromTypeAsset(
 	const UObject* WorldContextObject,
@@ -64,10 +77,10 @@ UComposableCameraInstance* UComposableCameraBlueprintLibrary::ActivateComposable
 		return nullptr;
 	}
 
-	if (DataTable->GetRowStruct() != FComposableCameraParameterTableRow::StaticStruct())
+	if (!DataTable->GetRowStruct() || !DataTable->GetRowStruct()->IsChildOf(FComposableCameraParameterTableRow::StaticStruct()))
 	{
 		UE_LOG(LogComposableCameraSystem, Warning,
-			TEXT("ActivateComposableCameraFromDataTable: DataTable '%s' has row struct '%s', expected FComposableCameraParameterTableRow."),
+			TEXT("ActivateComposableCameraFromDataTable: DataTable '%s' has row struct '%s', expected FComposableCameraParameterTableRow or a derived struct."),
 			*DataTable->GetName(),
 			DataTable->GetRowStruct() ? *DataTable->GetRowStruct()->GetName() : TEXT("null"));
 		return nullptr;
@@ -355,6 +368,12 @@ uint8 UComposableCameraBlueprintLibrary::MakeLiteralByte(uint8 Value)
 // pin through the wildcard SetParameterBlockValue, sidestepping the UE 5.6
 // BP wildcard bug for pin-default struct literals (see TechDoc.md 7.2).
 
+void UComposableCameraBlueprintLibrary::ResetParameterBlock(
+	FComposableCameraParameterBlock& ParameterBlock)
+{
+	ParameterBlock.Reset();
+}
+
 void UComposableCameraBlueprintLibrary::SetParameterBlockBool(
 	FComposableCameraParameterBlock& ParameterBlock, FName ParameterName, bool Value)
 {
@@ -556,6 +575,174 @@ UComposableCameraPatchHandle* UComposableCameraBlueprintLibrary::AddCameraPatch(
 	return Manager->AddPatch(PatchAsset, Params, Parameters);
 }
 
+void UComposableCameraBlueprintLibrary::RequestCameraPatchThisFrame(
+	const UObject* WorldContextObject,
+	int32 PlayerIndex,
+	UComposableCameraPatchTypeAsset* PatchAsset,
+	FName ContextName,
+	bool bGlobalPatch,
+	FComposableCameraPatchActivateParams Params,
+	FComposableCameraParameterBlock Parameters)
+{
+	if (!PatchAsset)
+	{
+		return;
+	}
+	AComposableCameraPlayerCameraManager* PlayerCameraManager =
+		GetComposableCameraPlayerCameraManager(WorldContextObject, PlayerIndex);
+	if (!PlayerCameraManager)
+	{
+		return;
+	}
+	UComposableCameraPatchManager* Manager = bGlobalPatch
+		? PlayerCameraManager->GetGlobalPatchManager()
+		: ResolvePatchManager(PlayerCameraManager, ContextName);
+	if (!Manager)
+	{
+		return;
+	}
+	Manager->RequestPatchThisFrame(PatchAsset, Params, Parameters);
+}
+
+float UComposableCameraBlueprintLibrary::ComputeWorldCameraPatchAttenuation(
+	FVector Epicenter,
+	FVector ListenerLocation,
+	float InnerRadius,
+	float OuterRadius,
+	float Falloff)
+{
+	const float SafeInner = FMath::IsFinite(InnerRadius) ? FMath::Max(0.f, InnerRadius) : 0.f;
+	const float SafeOuter = FMath::IsFinite(OuterRadius) ? FMath::Max(0.f, OuterRadius) : 0.f;
+	const float SafeFalloff = FMath::IsFinite(Falloff) ? FMath::Max(0.f, Falloff) : 1.f;
+
+	if (SafeOuter <= 0.f)
+	{
+		return 0.f;
+	}
+
+	const double Dist = FVector::Dist(Epicenter, ListenerLocation);
+	if (Dist <= static_cast<double>(SafeInner))
+	{
+		return 1.f;
+	}
+	if (Dist >= static_cast<double>(SafeOuter) || SafeOuter <= SafeInner)
+	{
+		return 0.f;
+	}
+
+	const float Normalized = static_cast<float>((static_cast<double>(SafeOuter) - Dist) / static_cast<double>(SafeOuter - SafeInner));
+	const float Clamped = FMath::Clamp(Normalized, 0.f, 1.f);
+	return (SafeFalloff <= 0.f) ? 1.f : FMath::Pow(Clamped, SafeFalloff);
+}
+
+int32 UComposableCameraBlueprintLibrary::AddWorldCameraPatch(
+	const UObject* WorldContextObject,
+	UComposableCameraPatchTypeAsset* PatchAsset,
+	FVector Epicenter,
+	float InnerRadius,
+	float OuterRadius,
+	float Falloff,
+	bool bOrientTowardsEpicenter,
+	FComposableCameraPatchActivateParams Params,
+	FComposableCameraParameterBlock Parameters)
+{
+	return AddWorldCameraPatchWithHandles(
+		WorldContextObject,
+		PatchAsset,
+		Epicenter,
+		InnerRadius,
+		OuterRadius,
+		Falloff,
+		bOrientTowardsEpicenter,
+		Params,
+		Parameters,
+		/*OutSpawnedHandles=*/nullptr);
+}
+
+int32 UComposableCameraBlueprintLibrary::AddWorldCameraPatchWithHandles(
+	const UObject* WorldContextObject,
+	UComposableCameraPatchTypeAsset* PatchAsset,
+	const FVector& Epicenter,
+	float InnerRadius,
+	float OuterRadius,
+	float Falloff,
+	bool bOrientTowardsEpicenter,
+	const FComposableCameraPatchActivateParams& Params,
+	const FComposableCameraParameterBlock& Parameters,
+	TArray<UComposableCameraPatchHandle*>* OutSpawnedHandles)
+{
+	if (OutSpawnedHandles)
+	{
+		OutSpawnedHandles->Reset();
+	}
+	if (!WorldContextObject || !PatchAsset)
+	{
+		return 0;
+	}
+	UWorld* World = GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull) : nullptr;
+	if (!World)
+	{
+		return 0;
+	}
+
+	const float BaseScale = FMath::IsFinite(Params.Scale) ? FMath::Max(0.f, Params.Scale) : 1.f;
+	if (BaseScale <= UE_KINDA_SMALL_NUMBER)
+	{
+		return 0;
+	}
+
+	int32 AffectedCount = 0;
+	for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+	{
+		const APlayerController* PC = It->Get();
+		if (!PC || !PC->IsLocalController())
+		{
+			continue;
+		}
+		AComposableCameraPlayerCameraManager* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager);
+		if (!PCM)
+		{
+			continue;
+		}
+		UComposableCameraPatchManager* GlobalMgr = PCM->GetGlobalPatchManager();
+		if (!GlobalMgr)
+		{
+			continue;
+		}
+
+		const FVector CamLoc = PCM->GetCameraLocation();
+		const float Attenuation = ComputeWorldCameraPatchAttenuation(Epicenter, CamLoc, InnerRadius, OuterRadius, Falloff);
+		const float EffectiveScale = BaseScale * Attenuation;
+		if (EffectiveScale <= UE_KINDA_SMALL_NUMBER)
+		{
+			continue;
+		}
+
+		FComposableCameraPatchActivateParams PlayerParams = Params;
+		PlayerParams.Scale = EffectiveScale;
+		if (bOrientTowardsEpicenter)
+		{
+			const FVector FromEpicenter = CamLoc - Epicenter;
+			if (!FromEpicenter.IsNearlyZero(UE_KINDA_SMALL_NUMBER))
+			{
+				PlayerParams.bOverridePlaySpace = true;
+				PlayerParams.UserPlaySpaceRotation = FromEpicenter.Rotation();
+			}
+		}
+
+		if (UComposableCameraPatchHandle* Handle = GlobalMgr->AddPatch(PatchAsset, PlayerParams, Parameters))
+		{
+			++AffectedCount;
+			if (OutSpawnedHandles)
+			{
+				OutSpawnedHandles->Add(Handle);
+			}
+		}
+	}
+
+	return AffectedCount;
+}
+
 void UComposableCameraBlueprintLibrary::ExpireCameraPatch(
 	UComposableCameraPatchHandle* Handle, float ExitDurationOverride)
 {
@@ -625,17 +812,450 @@ float UComposableCameraBlueprintLibrary::GetPatchElapsedTime(const UComposableCa
 
 #define LOCTEXT_NAMESPACE "ComposableCameraSystemBlueprintLibrary"
 
+namespace
+{
+	/**
+	 * Safely step the wildcard Value parameter off Stack without ever passing nullptr
+	 * to Kismet VM opcodes that write unconditionally to RESULT_PARAM (literal constants,
+	 * EX_SwitchValue, cast opcodes, and container constant opcodes).
+	 *
+	 * Preserves Stack.MostRecentProperty / Stack.MostRecentPropertyAddress for addressable
+	 * property expressions (including variable branches inside EX_SwitchValue), and sets
+	 * bOutConsumedNonAddressable = true when the evaluated expression yields a non-addressable
+	 * literal/rvalue so the caller cleanly triggers LiteralException without crashing.
+	 */
+	void StepParameterBlockValueParamSafely(FFrame& Stack, bool& bOutConsumedNonAddressable, int32 Depth = 0)
+	{
+		constexpr int32 MaxSwitchRecursionDepth = 32;
+
+		bOutConsumedNonAddressable = false;
+		Stack.MostRecentProperty = nullptr;
+		Stack.MostRecentPropertyAddress = nullptr;
+		Stack.MostRecentPropertyContainer = nullptr;
+
+		auto MarkNonAddressable = [&]()
+		{
+			bOutConsumedNonAddressable = true;
+			Stack.MostRecentProperty = nullptr;
+			Stack.MostRecentPropertyAddress = nullptr;
+			Stack.MostRecentPropertyContainer = nullptr;
+		};
+
+		if (Stack.Code != nullptr)
+		{
+			switch (static_cast<EExprToken>(Stack.PeekCode()))
+			{
+			case EX_ByteConst:
+			{
+				uint8 DummyByte = 0;
+				Stack.StepCompiledIn<FByteProperty>(&DummyByte);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_IntConst:
+			case EX_IntConstByte:
+			case EX_IntZero:
+			case EX_IntOne:
+			{
+				int32 DummyInt = 0;
+				Stack.StepCompiledIn<FIntProperty>(&DummyInt);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_Int64Const:
+			{
+				int64 DummyInt64 = 0;
+				Stack.StepCompiledIn<FInt64Property>(&DummyInt64);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_UInt64Const:
+			{
+				uint64 DummyUInt64 = 0;
+				Stack.StepCompiledIn<FUInt64Property>(&DummyUInt64);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_True:
+			case EX_False:
+			{
+				bool DummyBool = false;
+				Stack.StepCompiledIn<FBoolProperty>(&DummyBool);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_ObjectConst:
+			case EX_NoObject:
+			case EX_Self:
+			{
+				UObject* DummyObj = nullptr;
+				Stack.StepCompiledIn<FObjectPropertyBase>(&DummyObj);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_NoInterface:
+			{
+				FScriptInterface DummyInterface;
+				Stack.StepCompiledIn<FInterfaceProperty>(&DummyInterface);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_NameConst:
+			{
+				FName DummyName = NAME_None;
+				Stack.StepCompiledIn<FNameProperty>(&DummyName);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_FloatConst:
+			{
+				float DummyFloat = 0.f;
+				Stack.StepCompiledIn<FFloatProperty>(&DummyFloat);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_DoubleConst:
+			{
+				double DummyDouble = 0.0;
+				Stack.StepCompiledIn<FDoubleProperty>(&DummyDouble);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_StringConst:
+			case EX_UnicodeStringConst:
+			{
+				FString DummyString;
+				Stack.StepCompiledIn<FStrProperty>(&DummyString);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_VectorConst:
+			{
+				FVector DummyVector = FVector::ZeroVector;
+				Stack.StepCompiledIn<FStructProperty>(&DummyVector);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_Vector3fConst:
+			{
+				FVector3f DummyVector3f = FVector3f::ZeroVector;
+				Stack.StepCompiledIn<FStructProperty>(&DummyVector3f);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_RotationConst:
+			{
+				FRotator DummyRotator = FRotator::ZeroRotator;
+				Stack.StepCompiledIn<FStructProperty>(&DummyRotator);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_TransformConst:
+			{
+				FTransform DummyTransform = FTransform::Identity;
+				Stack.StepCompiledIn<FStructProperty>(&DummyTransform);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_TextConst:
+			{
+				FText DummyText;
+				Stack.StepCompiledIn<FTextProperty>(&DummyText);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_SoftObjectConst:
+			{
+				FSoftObjectPtr DummySoftObject;
+				Stack.StepCompiledIn<FSoftObjectProperty>(&DummySoftObject);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_FieldPathConst:
+			{
+				FFieldPath DummyFieldPath;
+				Stack.StepCompiledIn<FFieldPathProperty>(&DummyFieldPath);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_PropertyConst:
+			{
+				FProperty* DummyProp = nullptr;
+				Stack.StepCompiledIn<FProperty>(&DummyProp);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_SkipOffsetConst:
+			{
+				int32 DummySkip = 0;
+				Stack.StepCompiledIn<FIntProperty>(&DummySkip);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_InstanceDelegate:
+			{
+				FScriptDelegate DummyDelegate;
+				Stack.StepCompiledIn<FDelegateProperty>(&DummyDelegate);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_BitFieldConst:
+			{
+				uint64 DummyBitField = 0;
+				Stack.StepCompiledIn<FBoolProperty>(&DummyBitField);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_StructConst:
+			{
+				uint8* const SavedCode = Stack.Code;
+				Stack.SkipCode(1);
+				const UScriptStruct* LiteralStruct = Cast<UScriptStruct>(Stack.ReadObject());
+				Stack.Code = SavedCode;
+				if (LiteralStruct && LiteralStruct->GetStructureSize() > 0)
+				{
+					FStructOnScope DummyStruct(LiteralStruct);
+					Stack.StepCompiledIn<FStructProperty>(DummyStruct.GetStructMemory());
+				}
+				else
+				{
+					Stack.StepCompiledIn<FStructProperty>(nullptr);
+				}
+				MarkNonAddressable();
+				return;
+			}
+			case EX_SwitchValue:
+			{
+				Stack.SkipCode(1);
+				const int32 NumCases = Stack.ReadWord();
+				const CodeSkipSizeType OffsetToEnd = Stack.ReadCodeSkipCount();
+				if (!Stack.Node
+					|| OffsetToEnd > static_cast<CodeSkipSizeType>(Stack.Node->Script.Num())
+					|| Depth >= MaxSwitchRecursionDepth)
+				{
+					if (Stack.Node && OffsetToEnd <= static_cast<CodeSkipSizeType>(Stack.Node->Script.Num()))
+					{
+						Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+					}
+					MarkNonAddressable();
+					return;
+				}
+
+				Stack.MostRecentProperty = nullptr;
+				Stack.MostRecentPropertyAddress = nullptr;
+				Stack.MostRecentPropertyContainer = nullptr;
+				Stack.Step(Stack.Object, nullptr);
+
+				const FProperty* IndexProperty = Stack.MostRecentProperty;
+				const uint8* IndexAddress = Stack.MostRecentPropertyAddress;
+				if (!IndexProperty || IndexProperty->GetSize() <= 0)
+				{
+					Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+					MarkNonAddressable();
+					return;
+				}
+
+				const int32 IndexSize = IndexProperty->GetSize();
+				const int32 IndexAlign = FMath::Max(IndexProperty->GetMinAlignment(), 1);
+				alignas(16) uint8 InlineTempIndexMem[64];
+				uint8* LocalTempIndexMem = InlineTempIndexMem;
+				bool bHeapAllocatedIndexMem = false;
+				if (IndexSize > static_cast<int32>(sizeof(InlineTempIndexMem)) || IndexAlign > 16)
+				{
+					LocalTempIndexMem = static_cast<uint8*>(FMemory::Malloc(IndexSize, IndexAlign));
+					bHeapAllocatedIndexMem = true;
+				}
+				IndexProperty->InitializeValue(LocalTempIndexMem);
+				ON_SCOPE_EXIT
+				{
+					IndexProperty->DestroyValue(LocalTempIndexMem);
+					if (bHeapAllocatedIndexMem)
+					{
+						FMemory::Free(LocalTempIndexMem);
+					}
+				};
+
+				bool bMatchedCase = false;
+				for (int32 CaseIndex = 0; CaseIndex < NumCases; ++CaseIndex)
+				{
+					Stack.Step(Stack.Object, LocalTempIndexMem);
+					const CodeSkipSizeType OffsetToNextCase = Stack.ReadCodeSkipCount();
+
+					if (IndexAddress && IndexProperty->Identical(IndexAddress, LocalTempIndexMem))
+					{
+						StepParameterBlockValueParamSafely(Stack, bOutConsumedNonAddressable, Depth + 1);
+						bMatchedCase = true;
+						break;
+					}
+
+					if (OffsetToNextCase >= static_cast<CodeSkipSizeType>(Stack.Node->Script.Num()))
+					{
+						Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+						MarkNonAddressable();
+						return;
+					}
+					Stack.Code = Stack.Node->Script.GetData() + OffsetToNextCase;
+				}
+
+				if (bMatchedCase)
+				{
+					Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+					return;
+				}
+
+				StepParameterBlockValueParamSafely(Stack, bOutConsumedNonAddressable, Depth + 1);
+				Stack.Code = Stack.Node->Script.GetData() + OffsetToEnd;
+				return;
+			}
+			case EX_ObjToInterfaceCast:
+			case EX_CrossInterfaceCast:
+			{
+				FScriptInterface DummyInterface;
+				Stack.StepCompiledIn<FInterfaceProperty>(&DummyInterface);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_MetaCast:
+			case EX_InterfaceToObjCast:
+			{
+				UObject* DummyObj = nullptr;
+				Stack.StepCompiledIn<FObjectPropertyBase>(&DummyObj);
+				MarkNonAddressable();
+				return;
+			}
+			case EX_DynamicCast:
+			{
+				uint8* const SavedCode = Stack.Code;
+				Stack.SkipCode(1);
+				const UClass* TargetClass = Cast<UClass>(Stack.ReadObject());
+				Stack.Code = SavedCode;
+				if (TargetClass && TargetClass->HasAnyClassFlags(CLASS_Interface))
+				{
+					FScriptInterface DummyInterface;
+					Stack.StepCompiledIn<FInterfaceProperty>(&DummyInterface);
+				}
+				else
+				{
+					UObject* DummyObj = nullptr;
+					Stack.StepCompiledIn<FObjectPropertyBase>(&DummyObj);
+				}
+				MarkNonAddressable();
+				return;
+			}
+			case EX_Cast:
+			{
+				const ECastToken CastToken = static_cast<ECastToken>(Stack.Code[1]);
+				switch (CastToken)
+				{
+				case CST_ObjectToInterface:
+				{
+					FScriptInterface DummyInterface;
+					Stack.StepCompiledIn<FInterfaceProperty>(&DummyInterface);
+					break;
+				}
+				case CST_FloatToDouble:
+				{
+					double DummyDouble = 0.0;
+					Stack.StepCompiledIn<FDoubleProperty>(&DummyDouble);
+					break;
+				}
+				case CST_DoubleToFloat:
+				{
+					float DummyFloat = 0.f;
+					Stack.StepCompiledIn<FFloatProperty>(&DummyFloat);
+					break;
+				}
+				case CST_ObjectToBool:
+				case CST_InterfaceToBool:
+				{
+					bool DummyBool = false;
+					Stack.StepCompiledIn<FBoolProperty>(&DummyBool);
+					break;
+				}
+				default:
+				{
+					alignas(16) uint8 DummyCastScratch[32] = {};
+					Stack.StepCompiledIn<FProperty>(DummyCastScratch);
+					break;
+				}
+				}
+				MarkNonAddressable();
+				return;
+			}
+			case EX_ArrayConst:
+			{
+				uint8* const SavedCode = Stack.Code;
+				Stack.SkipCode(1);
+				FProperty* InnerProp = CastField<FProperty>(Stack.ReadPropertyUnchecked());
+				Stack.Code = SavedCode;
+				Stack.MostRecentProperty = nullptr;
+
+				FScriptArray DummyArray;
+				Stack.StepCompiledIn<FArrayProperty>(&DummyArray);
+				if (InnerProp)
+				{
+					FScriptArrayHelper ArrayHelper = FScriptArrayHelper::CreateHelperFormInnerProperty(InnerProp, &DummyArray);
+					ArrayHelper.EmptyValues();
+				}
+				MarkNonAddressable();
+				return;
+			}
+			case EX_SetConst:
+			{
+				uint8* const SavedCode = Stack.Code;
+				Stack.SkipCode(1);
+				FProperty* ElemProp = CastField<FProperty>(Stack.ReadPropertyUnchecked());
+				Stack.Code = SavedCode;
+				Stack.MostRecentProperty = nullptr;
+
+				FScriptSet DummySet;
+				Stack.StepCompiledIn<FSetProperty>(&DummySet);
+				if (ElemProp)
+				{
+					FScriptSetHelper SetHelper = FScriptSetHelper::CreateHelperFormElementProperty(ElemProp, &DummySet);
+					SetHelper.EmptyElements();
+				}
+				MarkNonAddressable();
+				return;
+			}
+			case EX_MapConst:
+			{
+				uint8* const SavedCode = Stack.Code;
+				Stack.SkipCode(1);
+				FProperty* KeyProp = CastField<FProperty>(Stack.ReadPropertyUnchecked());
+				FProperty* ValProp = CastField<FProperty>(Stack.ReadPropertyUnchecked());
+				Stack.Code = SavedCode;
+				Stack.MostRecentProperty = nullptr;
+
+				FScriptMap DummyMap;
+				Stack.StepCompiledIn<FMapProperty>(&DummyMap);
+				if (KeyProp && ValProp)
+				{
+					FScriptMapHelper MapHelper = FScriptMapHelper::CreateHelperFormInnerProperties(KeyProp, ValProp, &DummyMap);
+					MapHelper.EmptyValues();
+				}
+				MarkNonAddressable();
+				return;
+			}
+			default:
+				break;
+			}
+		}
+
+		Stack.StepCompiledIn<FProperty>(nullptr);
+	}
+}
+
 DEFINE_FUNCTION(UComposableCameraBlueprintLibrary::execSetParameterBlockValue)
 {
 	P_GET_STRUCT_REF(FComposableCameraParameterBlock, ParameterBlock);
 	P_GET_PROPERTY(FNameProperty, ParameterName);
 
-	Stack.MostRecentPropertyAddress = nullptr;
-	Stack.MostRecentPropertyContainer = nullptr;
-	Stack.StepCompiledIn<FProperty>(nullptr);
+	bool bConsumedNonAddressable = false;
+	StepParameterBlockValueParamSafely(Stack, bConsumedNonAddressable);
 
-	const FProperty* ValueProperty = Stack.MostRecentProperty;
-	void* ValuePtr = Stack.MostRecentPropertyAddress;
+	const FProperty* ValueProperty = bConsumedNonAddressable ? nullptr : Stack.MostRecentProperty;
+	void* ValuePtr = bConsumedNonAddressable ? nullptr : Stack.MostRecentPropertyAddress;
 
 	P_FINISH;
 

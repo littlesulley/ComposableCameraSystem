@@ -115,6 +115,16 @@ void AComposableCameraPlayerCameraManager::ClearExplicitViewTargetDirector(UComp
 	}
 }
 
+void AComposableCameraPlayerCameraManager::PushSuppressImplicitViewTargetActivation()
+{
+	++ImplicitViewTargetSuppressionCount;
+}
+
+void AComposableCameraPlayerCameraManager::PopSuppressImplicitViewTargetActivation()
+{
+	ImplicitViewTargetSuppressionCount = FMath::Max(0, ImplicitViewTargetSuppressionCount - 1);
+}
+
 FName AComposableCameraPlayerCameraManager::PushTemporaryCameraContext(FName DebugNameHint)
 {
 	return ContextStack
@@ -237,6 +247,12 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 	if (bIsImplicitlyActivating)
 	{
 		Super::SetViewTarget(NewViewTarget, TransitionParams);
+		return;
+	}
+
+	if (ImplicitViewTargetSuppressionCount > 0)
+	{
+		Super::SetViewTarget(NewViewTarget, FViewTargetTransitionParams());
 		return;
 	}
 
@@ -408,7 +424,7 @@ void AComposableCameraPlayerCameraManager::SetViewTarget(AActor* NewViewTarget,
 		ProxyCamera->Rename(*UniqueName.ToString(), nullptr, REN_DontCreateRedirectors | REN_NonTransactional);
 	}
 
-	CurrentOnPreBeginplayEvent = ConstructDelegate;
+	SetCameraPreBeginplayEvent(ProxyCamera, ConstructDelegate);
 	UComposableCameraInstance* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
 	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
 
@@ -477,6 +493,34 @@ UComposableCameraInstance* AComposableCameraPlayerCameraManager::ActivateNewCame
 		ContextName);
 }
 
+void AComposableCameraPlayerCameraManager::SetCameraPreBeginplayEvent(
+	UComposableCameraInstance* Camera,
+	const FOnCameraFinishConstructed& Event)
+{
+	// Activation-time bookkeeping: weak keys must not accumulate after camera GC.
+	for (auto It = PreBeginplayEventsByCamera.CreateIterator(); It; ++It)
+	{
+		if (!It.Key().IsValid())
+		{
+			It.RemoveCurrent();
+		}
+	}
+
+	if (!IsValid(Camera))
+	{
+		return;
+	}
+
+	if (Event.IsBound())
+	{
+		PreBeginplayEventsByCamera.Add(Camera, Event);
+	}
+	else
+	{
+		PreBeginplayEventsByCamera.Remove(Camera);
+	}
+}
+
 UComposableCameraInstance* AComposableCameraPlayerCameraManager::ReactivateCurrentCamera(UComposableCameraTransitionBase* Transition)
 {
 	if (!RunningCamera)
@@ -495,9 +539,17 @@ UComposableCameraInstance* AComposableCameraPlayerCameraManager::ReactivateCurre
 		return RunningCamera;
 	}
 
-	ActiveDirector->ReactivateCurrentCamera(this, Transition, CurrentOnPreBeginplayEvent);
+	// Replay only the delegate that was bound to THIS camera's activation (never another
+	// camera's delegate left over from a popped context / implicit view-target proxy).
+	FOnCameraFinishConstructed CameraEvent;
+	if (const FOnCameraFinishConstructed* Found = PreBeginplayEventsByCamera.Find(RunningCamera))
+	{
+		CameraEvent = *Found;
+	}
+	ActiveDirector->ReactivateCurrentCamera(this, Transition, CameraEvent);
 	UComposableCameraInstance* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
 	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
+	SetCameraPreBeginplayEvent(RunningCamera, CameraEvent);
 	return RunningCamera;
 }
 
@@ -576,11 +628,12 @@ UComposableCameraInstance* AComposableCameraPlayerCameraManager::ActivateNewCame
 
 	UComposableCameraInstance* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
 	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
-	if (IsValid(NewCamera) && RunningCamera == NewCamera && GetActiveDirectorSafe() == TargetDirector)
+	if (IsValid(NewCamera))
 	{
-		CurrentOnPreBeginplayEvent = OnPreBeginplayEvent;
+		SetCameraPreBeginplayEvent(NewCamera, OnPreBeginplayEvent);
 	}
-	else if (!IsValid(NewCamera))
+	else
+
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
 			"Activating new camera of class %s failed, returning the currently running camera."),
@@ -660,11 +713,7 @@ UComposableCameraInstance* AComposableCameraPlayerCameraManager::ActivateNewCame
 
 	UComposableCameraInstance* ActiveCamera = ContextStack ? ContextStack->GetRunningCamera() : nullptr;
 	RunningCamera = IsValid(ActiveCamera) ? ActiveCamera : nullptr;
-	if (IsValid(NewCamera) && RunningCamera == NewCamera && GetActiveDirectorSafe() == TargetDirector)
-	{
-		CurrentOnPreBeginplayEvent.Clear();
-	}
-	else if (!IsValid(NewCamera))
+	if (!IsValid(NewCamera))
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT(
 			"ActivateNewCameraFromTypeAsset: Activating '%s' failed, returning the currently running camera."),
@@ -742,7 +791,6 @@ AComposableCameraPlayerCameraManager::ActivateNewCameraFromTypeAssetInTemporaryC
 		RefreshEffectiveModifierSelection();
 		if (BackgroundCamera)
 		{
-			CurrentOnPreBeginplayEvent.Clear();
 			RunningCamera = ContextStack->GetRunningCamera();
 			OutTemporaryContextName = TemporaryContextName;
 			return BackgroundCamera;
@@ -768,8 +816,7 @@ AComposableCameraPlayerCameraManager::ActivateNewCameraFromTypeAssetInTemporaryC
 
 	if (NewCamera && NewCamera != PreviousCamera)
 	{
-		CurrentOnPreBeginplayEvent.Clear();
-		RunningCamera = NewCamera;
+		RunningCamera = ContextStack->GetRunningCamera();
 		OutTemporaryContextName = TemporaryContextName;
 		return NewCamera;
 	}
@@ -905,6 +952,13 @@ void AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CCS_PCM_Super_DoUpdateCamera);
 		Super::DoUpdateCamera(DeltaTime);
+	}
+	// When the last temporary camera goes away, Super has already computed
+	// the real ViewTarget. End CCS cache ownership before restoring anything.
+	if (bHasLastDesiredView && (!ContextStack || !ContextStack->GetRunningCamera()))
+	{
+		bHasLastDesiredView = false;
+		LastDesiredView = FMinimalViewInfo{};
 	}
 	if (bHasLastDesiredView)
 	{
@@ -1059,6 +1113,10 @@ void AComposableCameraPlayerCameraManager::UpdateActions(float DeltaTime)
 			CameraActionsRemovalScratch.AddUnique(Action);
 			continue;
 		}
+		if (CameraActionsRemovalScratch.Contains(Action))
+		{
+			continue;
+		}
 
 		if (!Action->OnCanExecute(DeltaTime))
 		{
@@ -1091,7 +1149,7 @@ void AComposableCameraPlayerCameraManager::UpdateActions(float DeltaTime)
 	for (const TObjectPtr<UComposableCameraActionBase>& PendingAction : CameraActionsPendingAddScratch)
 	{
 		UComposableCameraActionBase* Action = PendingAction.Get();
-		if (!IsValid(Action))
+		if (!IsValid(Action) || CameraActionsRemovalScratch.Contains(Action))
 		{
 			continue;
 		}

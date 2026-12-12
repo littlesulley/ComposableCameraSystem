@@ -112,4 +112,16 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraTypeAssetReference
 	void BuildParameterBlock(
 		FComposableCameraParameterBlock& OutBlock,
 		FComposableCameraParameterBlock* InOutLastVariablesSnapshot = nullptr) const;
+
+	/**
+	 * Emit ExposedParameters and ExposedVariables into SEPARATE blocks. They are distinct slot
+	 * namespaces on the runtime data block and may share a name; apply OutParameters with
+	 * (bApplyExposedVariables=false) and OutVariables with (bApplyExposedParameters=false).
+	 * With a snapshot, persistent (!bResetEveryFrame) variables are emitted only when their bag
+	 * value changed; bResetEveryFrame variables are always emitted and never snapshotted.
+	 */
+	void BuildParameterAndVariableBlocks(
+		FComposableCameraParameterBlock& OutParameters,
+		FComposableCameraParameterBlock& OutVariables,
+		FComposableCameraParameterBlock* InOutLastVariablesSnapshot = nullptr) const;
 };

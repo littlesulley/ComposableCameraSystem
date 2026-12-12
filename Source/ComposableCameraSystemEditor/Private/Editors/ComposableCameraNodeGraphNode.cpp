@@ -5,6 +5,7 @@
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
+#include "Nodes/ComposableCameraSubGraphNode.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "ComposableCameraEdGraphPinTypeUtils.h"
 #include "ComposableCameraEditorStyle.h"
@@ -103,6 +104,17 @@ FText UComposableCameraNodeGraphNode::GetNodeTitle(ENodeTitleType::Type TitleTyp
 {
 	if (NodeTemplate)
 	{
+		if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(NodeTemplate))
+		{
+			if (SubGraphNode->SubGraphAsset)
+			{
+				return FText::Format(
+					LOCTEXT("SubGraphTitleWithAsset", "Sub-Graph: {0}"),
+					FText::FromString(SubGraphNode->SubGraphAsset->GetName()));
+			}
+			return LOCTEXT("SubGraphTitleUnassigned", "Sub-Graph (Unassigned)");
+		}
+
 		// Display-name resolution lives on the shared base so the title bar
 		// here and the schema's "Camera Nodes" palette stay in lockstep - 
 		// see UComposableCameraGraphNodeBase::GetCameraNodeDisplayNameForClass.
@@ -121,6 +133,10 @@ FLinearColor UComposableCameraNodeGraphNode::GetNodeTitleColor() const
 	if (NodeTemplate && NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
 	{
 		return FComposableCameraEditorColors::ComputeNodeTitle;
+	}
+	if (NodeTemplate && NodeTemplate->IsA<UComposableCameraSubGraphNode>())
+	{
+		return FLinearColor(0.32f, 0.22f, 0.65f);
 	}
 	return FComposableCameraEditorColors::CameraNodeTitle;
 }
@@ -209,11 +225,8 @@ void UComposableCameraNodeGraphNode::PostPasteNode()
 
 	if (CopyPasteNodeTemplate)
 	{
-		UObject* TargetOuter = nullptr;
-		if (UEdGraph* Graph = GetGraph())
-		{
-			TargetOuter = Graph->GetOuter();
-		}
+		UEdGraph* Graph = GetGraph();
+		UComposableCameraTypeAsset* TargetOuter = Cast<UComposableCameraTypeAsset>(Graph ? Graph->GetOuter() : nullptr);
 
 		if (TargetOuter)
 		{
@@ -231,9 +244,10 @@ void UComposableCameraNodeGraphNode::PostPasteNode()
 				TEXT("PostPasteNode: Could not resolve TypeAsset outer - "
 					 "pasted node template will be discarded."));
 			CopyPasteNodeTemplate = nullptr;
+			CopyPastePinOverrides.Reset();
 		}
-		CopyPastePinOverrides.Empty();
 	}
+	CopyPastePinOverrides.Reset();
 
 	// Pasted nodes get a fresh persistent template identity so they never collide with the source.
 	TemplateGuid = FGuid::NewGuid();
@@ -298,8 +312,10 @@ void UComposableCameraNodeGraphNode::PostEditUndo()
 		}
 	}
 
-	ReconstructPins(false);
-	Graph->NotifyGraphChanged();
+	// Do NOT call ReconstructPins or Graph->NotifyGraphChanged() here: during
+	// FTransaction::Apply(), sibling nodes may still hold UnresolvedPinReferences
+	// awaiting their own UEdGraphNode::PostEditUndo(). Full post-transaction
+	// reconciliation runs in FComposableCameraTypeAssetEditorToolkit::PostUndo/PostRedo.
 }
 
 void UComposableCameraNodeGraphNode::ReconstructPins(bool bPreservePinDefaults)
@@ -348,6 +364,7 @@ void UComposableCameraNodeGraphNode::ReconstructPins(bool bPreservePinDefaults)
 					NewPin->DefaultObject = AuthoredObject;
 					NewPin->DefaultTextValue = AuthoredText;
 				}
+				OldPin->MarkAsGarbage();
 				OldPin = nullptr; // consumed - don't match again
 				break;
 			}
@@ -361,7 +378,7 @@ void UComposableCameraNodeGraphNode::ReconstructPins(bool bPreservePinDefaults)
 	{
 		if (OldPin)
 		{
-			OldPin->BreakAllPinLinks();
+			OldPin->BreakAllPinLinks(/*bNotifyNodes=*/true);
 			OldPin->MarkAsGarbage();
 		}
 	}
@@ -450,7 +467,7 @@ void UComposableCameraNodeGraphNode::ExposePinAsParameter(FName PinName)
 			// Break any existing wire to this pin.
 			if (UEdGraphPin* Pin = FindPin(PinName, EGPD_Input))
 			{
-				Pin->BreakAllPinLinks();
+				Pin->BreakAllPinLinks(/*bNotifyNodes=*/true);
 			}
 
 			// Remove from PinConnections.

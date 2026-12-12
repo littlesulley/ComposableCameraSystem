@@ -69,8 +69,13 @@ namespace UE::ComposableCamera::MeshEditor
 			{
 				if (Alive && !Alive->load(std::memory_order_relaxed)) { break; }
 				const auto& Input = Inputs[InputIndex];
+				// An append-only partial slice only holds newly added triangles; never let a stale
+				// Input->CellSize mismatch force FAuthoringVisualizationUpdate to wipe existing coverage.
+				const double EffectiveCellSize = (Input->bAppend && Cache.LocalBounds.bIsValid && Cache.CellSize > 0.0)
+					? Cache.CellSize
+					: Input->CellSize;
 				Update.Begin(Input->Source, Input->Layers, Cache, Input->bFull ? nullptr : &Input->DirtyBounds,
-					nullptr, Input->bAppend ? 0 : INDEX_NONE, &Input->ProjectedBounds, Input->CellSize);
+					nullptr, Input->bAppend ? 0 : INDEX_NONE, &Input->ProjectedBounds, EffectiveCellSize);
 				bool bDone = false;
 				while (!bDone && (!Alive || Alive->load(std::memory_order_relaxed)))
 				{
@@ -135,6 +140,10 @@ namespace UE::ComposableCamera::MeshEditor
 	}
 	void FMeshLayerStrokeCoverage::UseCheckpoint(TSharedPtr<const FEditPreviewCheckpoint, ESPMode::ThreadSafe> Checkpoint)
 	{
+		if (!Checkpoint)
+		{
+			bInitialized = bBoundsValid = false;
+		}
 		if (BaseCheckpoint == Checkpoint) { return; } // A no-op stroke need not detach its base.
 		check(!HasPending());
 		if (BaseCheckpoint)
@@ -242,6 +251,7 @@ namespace UE::ComposableCamera::MeshEditor
 			auto Result = Work->Future.Consume(); Work.Reset();
 			LastCoverageUpdates = Result.CoverageUpdates; LastPreparedTiles = Result.PreparedTiles;
 			Visualization = MoveTemp(Result.Cache); OutDirtyBounds = Result.DirtyBounds; bOutFull = Result.bFull;
+			if (!HasPending()) { bInitialized = bBoundsValid = false; }
 			return true;
 		}
 		if (PendingIndex >= Pending.Num() || !bAllowStart) { return false; }
@@ -261,6 +271,7 @@ namespace UE::ComposableCamera::MeshEditor
 			auto Result = ResolveStrokeCoverage(MoveTemp(Visualization), MoveTemp(Inputs));
 			LastCoverageUpdates = Result.CoverageUpdates; LastPreparedTiles = Result.PreparedTiles;
 			Visualization = MoveTemp(Result.Cache); OutDirtyBounds = Result.DirtyBounds; bOutFull = Result.bFull;
+			if (!HasPending()) { bInitialized = bBoundsValid = false; }
 			return true;
 		}
 		Work = MakeUnique<FStrokeCoverageWork>();

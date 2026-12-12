@@ -117,6 +117,42 @@ namespace
 // 1. CORE-05, CORE-07, CORE-08: FrameCounter==0 sentinel, empty-source inter-context blend, SetViewTarget implicit context
 // ============================================================================
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCCSReviewViewTargetFallbackTest,
+	"ComposableCameraSystem.Review.ViewTargetFallbackAfterImplicitPop",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCCSReviewViewTargetFallbackTest::RunTest(const FString&)
+{
+	TGuardValue<TArray<FName>> ContextsGuard(
+		GetMutableDefault<UComposableCameraProjectSettings>()->ContextNames, TArray<FName>{ TEXT("Gameplay") });
+	FBatch2TestWorldScope Scope;
+	UTEST_NOT_NULL("PCM created", Scope.PCM);
+	UTEST_NULL("No authored base camera", Scope.PCM->GetRunningCamera());
+	ACameraActor* External = Scope.World->SpawnActor<ACameraActor>(FVector(900, 0, 200), FRotator::ZeroRotator);
+	AActor* Fallback = Scope.World->SpawnActor<AStaticMeshActor>(FVector(-310, 0, 80), FRotator::ZeroRotator);
+	UTEST_NOT_NULL("External camera created", External);
+	UTEST_NOT_NULL("Noncamera target created", Fallback);
+	Scope.PCM->SetViewTarget(External);
+	Scope.PCM->UpdateCamera(0.016f);
+	UTEST_TRUE("Implicit camera projected", Scope.PCM->GetCameraCacheView().Location.Equals(External->GetActorLocation(), 0.01));
+
+	Scope.PCM->SetViewTarget(Fallback);
+	UTEST_NULL("No CCS camera remains after pop", Scope.PCM->GetRunningCamera());
+	FMinimalViewInfo Expected;
+	Fallback->CalcCamera(0.016f, Expected);
+	for (int32 Frame = 0; Frame < 2; ++Frame)
+	{
+		Scope.PCM->UpdateCamera(0.016f);
+		TestTrue(TEXT("Engine ViewTarget replaces stale CCS view"),
+			Scope.PCM->GetCameraCacheView().Location.Equals(Expected.Location, 0.01));
+	}
+	Scope.PCM->SetViewTarget(External);
+	Scope.PCM->UpdateCamera(0.016f);
+	TestTrue(TEXT("CCS can reacquire after fallback"), Scope.PCM->GetCameraCacheView().Location.Equals(External->GetActorLocation(), 0.01));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FComposableCameraBatch2CoreFixesTest,
 	"ComposableCameraSystem.Batch2.Core.FrameZeroSentinelAndEmptySourceBlend",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

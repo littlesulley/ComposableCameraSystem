@@ -17,6 +17,8 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Fonts/FontMeasure.h"
 #include "IDetailsView.h"
+#include "Input/Events.h"
+#include "InputCoreTypes.h"
 #include "Modules/ModuleManager.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "PropertyEditorModule.h"
@@ -53,6 +55,7 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 	PropertyChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddRaw(this, &SComposableCameraLiveEditPanel::OnObjectPropertyChanged);
 	PIEStartedHandle = FEditorDelegates::PostPIEStarted.AddRaw(this, &SComposableCameraLiveEditPanel::OnPIEStarted);
 	PIEEndingHandle = FEditorDelegates::PrePIEEnded.AddRaw(this, &SComposableCameraLiveEditPanel::OnPIEEnding);
+	Session.OnSessionInvalidated.BindSP(this, &SComposableCameraLiveEditPanel::OnSessionInvalidated);
 	const TWeakPtr<SComposableCameraLiveEditPanel> WeakPanel = SharedThis(this);
 	auto ResolveBoundTypeAsset = [WeakPanel]() -> UComposableCameraTypeAsset*
 	{
@@ -81,10 +84,56 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center).Padding(0, 0, 12, 0)
 			[
-				SNew(SComboButton).IsEnabled_Lambda([this]() { return !Session.HasChanges(); })
+				SNew(SComboButton).IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && !Self->Session.HasChanges();
+				})
 				.ToolTipText(LOCTEXT("CameraScope", "Apply or Reset pending values before switching PIE cameras."))
 				.OnGetMenuContent(this, &SComposableCameraLiveEditPanel::BuildCameraMenu)
-				.ButtonContent()[SNew(STextBlock).Text_Lambda([this]() { return CameraLabel; })]
+				.ButtonContent()[SNew(STextBlock).Text_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() ? Self->CameraLabel : FText::GetEmpty();
+				})]
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0)
+			[
+				SNew(SBox).WidthOverride(ActionButtonWidth).HeightOverride(ActionButtonHeight)
+				[
+				SNew(SButton)
+				.Tag(TEXT("LiveEdit.ToggleMute")).HAlign(HAlign_Center).VAlign(VAlign_Center)
+				.ContentPadding(ActionButtonPadding)
+				.ToolTipText(LOCTEXT("ToggleMuteTip", "Mute / bypass the selected node live in PIE without reactivating the camera (Shortcut: D)."))
+				.IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session.IsLive() && Self->Session.GetSelectedNodeIndex() != INDEX_NONE;
+				})
+				.Text_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+					if (!Self.IsValid())
+					{
+						return LOCTEXT("MuteNodeBtn", "Mute Node (D)");
+					}
+					const int32 SelIdx = Self->Session.GetSelectedNodeIndex();
+					return (SelIdx != INDEX_NONE && Self->Session.IsNodeMuted(SelIdx))
+						? LOCTEXT("UnmuteNodeBtn", "Unmute Node (D)")
+						: LOCTEXT("MuteNodeBtn", "Mute Node (D)");
+				})
+				.OnClicked_Lambda([WeakPanel]()
+				{
+					if (const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin())
+					{
+						FString Reason;
+						Self->Session.ToggleSelectedNodeMuted(Reason);
+						Self->Status = FText::FromString(Reason);
+						Self->RefreshDescriptions();
+					}
+					return FReply::Handled();
+				})
+				]
 			]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0)
 			[
@@ -113,15 +162,22 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 				[
 				SNew(SButton).ButtonColorAndOpacity(FLinearColor(0.025f, 0.24f, 0.62f))
 				.Tag(TEXT("LiveEdit.ApplyToAsset")).HAlign(HAlign_Center).VAlign(VAlign_Center)
-				.IsEnabled_Lambda([this]() { return Session.HasChanges(); })
+				.IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session.HasChanges();
+				})
 				.ForegroundColor(FLinearColor::White).ContentPadding(ActionButtonPadding).Text(LOCTEXT("Apply", "Apply to Asset"))
 				.ToolTipText(LOCTEXT("ApplyTip", "Commit all edited node defaults in one Undo transaction. Trial stays active until Reset."))
-				.OnClicked_Lambda([this]()
+				.OnClicked_Lambda([WeakPanel]()
 				{
-					FString Reason;
-					Session.ApplyToAsset(Reason);
-					Status = FText::FromString(Reason);
-					RefreshDescriptions();
+					if (const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin())
+					{
+						FString Reason;
+						Self->Session.ApplyToAsset(Reason);
+						Self->Status = FText::FromString(Reason);
+						Self->RefreshDescriptions();
+					}
 					return FReply::Handled();
 				})
 				]
@@ -132,13 +188,20 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 				[
 				SNew(SButton).Text(LOCTEXT("Reset", "Reset Trial")).ContentPadding(ActionButtonPadding)
 				.Tag(TEXT("LiveEdit.ResetTrial")).HAlign(HAlign_Center).VAlign(VAlign_Center)
-				.IsEnabled_Lambda([this]() { return Session.HasOverrides(); })
-				.OnClicked_Lambda([this]()
+				.IsEnabled_Lambda([WeakPanel]()
 				{
-					Status = Session.Reset() ? LOCTEXT("ResetDone", "Trial cleared. Current graph / Modifier drivers restored.")
-						: LOCTEXT("ResetBlocked", "Runtime node unavailable. Pending values retained.");
-					for (const auto& Panel : NodePanels) Panel->Details->ForceRefresh();
-					RefreshDescriptions();
+					const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session.HasOverrides();
+				})
+				.OnClicked_Lambda([WeakPanel]()
+				{
+					if (const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin())
+					{
+						Self->Status = Self->Session.Reset() ? LOCTEXT("ResetDone", "Trial cleared. Current graph / Modifier drivers restored.")
+							: LOCTEXT("ResetBlocked", "Runtime node unavailable. Pending values retained.");
+						for (const auto& Panel : Self->NodePanels) Panel->Details->ForceRefresh();
+						Self->RefreshDescriptions();
+					}
 					return FReply::Handled();
 				})
 				]
@@ -168,14 +231,26 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 					SNew(SVerticalBox)
 					+ SVerticalBox::Slot().AutoHeight().Padding(4, 2, 4, 6)
 					[SNew(STextBlock).AutoWrapText(true).Font(FAppStyle::GetFontStyle("NormalFontBold"))
-						.ToolTipText_Lambda([this]() { return PropertyDescriptions; })
-						.Text_Lambda([this]() { return RuntimeParameterLabel; })]
+						.ToolTipText_Lambda([WeakPanel]()
+						{
+							const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+							return Self.IsValid() ? Self->PropertyDescriptions : FText::GetEmpty();
+						})
+						.Text_Lambda([WeakPanel]()
+						{
+							const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+							return Self.IsValid() ? Self->RuntimeParameterLabel : FText::GetEmpty();
+						})]
 					+ SVerticalBox::Slot().FillHeight(1)[SAssignNew(ParameterHost, SBox)]
 				]
 			]
 		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
-		[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]() { return Status; })]
+		[SNew(STextBlock).AutoWrapText(true).Text_Lambda([WeakPanel]()
+		{
+			const TSharedPtr<SComposableCameraLiveEditPanel> Self = WeakPanel.Pin();
+			return Self.IsValid() ? Self->Status : FText::GetEmpty();
+		})]
 	];
 	RebuildNodePanels();
 	TryAutoBindCamera();
@@ -184,6 +259,7 @@ void SComposableCameraLiveEditPanel::Construct(const FArguments& /*InArgs*/)
 
 SComposableCameraLiveEditPanel::~SComposableCameraLiveEditPanel()
 {
+	Session.OnSessionInvalidated.Unbind();
 	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(PropertyChangedHandle);
 	FEditorDelegates::PostPIEStarted.Remove(PIEStartedHandle);
 	FEditorDelegates::PrePIEEnded.Remove(PIEEndingHandle);
@@ -298,8 +374,23 @@ void SComposableCameraLiveEditPanel::TryAutoBindCamera()
 	}
 }
 
+void SComposableCameraLiveEditPanel::OnSessionInvalidated()
+{
+	// Synchronously detach any stale/reinstanced EditingNode pointers from live IDetailsViews;
+	// Tick() / RefreshDescriptions() detects ObservedSessionRevision != Session.GetSessionRevision()
+	// and rebuilds the Details panels cleanly.
+	for (const auto& Panel : NodePanels)
+	{
+		if (Panel.IsValid() && Panel->Details.IsValid())
+		{
+			Panel->Details->SetObject(nullptr);
+		}
+	}
+}
+
 void SComposableCameraLiveEditPanel::RebuildNodePanels()
 {
+	ObservedSessionRevision = Session.GetSessionRevision();
 	TGuardValue<bool> SelectionGuard(bUpdatingNodeSelection, true);
 	NodeChainEditor->ClearSelectionSet();
 	ParameterHost->SetContent(SNullWidget::NullWidget);
@@ -322,7 +413,9 @@ void SComposableCameraLiveEditPanel::RebuildNodePanels()
 		Node->NodePosY = 32;
 		NodeChainGraph->AddNode(Node, false, false);
 		const FSlateFontInfo& TitleFont = FAppStyle::GetWidgetStyle<FTextBlockStyle>("Graph.Node.NodeTitle").Font;
-		const auto TitleWidth = FSlateApplication::Get().GetRenderer()->GetFontMeasureService()->Measure(Node->GetNodeTitle(ENodeTitleType::FullTitle), TitleFont).X;
+		const double TitleWidth = (FSlateApplication::IsInitialized() && FSlateApplication::Get().GetRenderer())
+			? FSlateApplication::Get().GetRenderer()->GetFontMeasureService()->Measure(Node->GetNodeTitle(ENodeTitleType::FullTitle), TitleFont).X
+			: 220.0;
 		NodeX += FMath::Max(220, FMath::CeilToInt(TitleWidth + 100)) + 40;
 	};
 	if (!NodeIndices.IsEmpty())
@@ -335,7 +428,7 @@ void SComposableCameraLiveEditPanel::RebuildNodePanels()
 	for (int32 Index : NodeIndices)
 	{
 		auto* EditingNode = Session.GetEditingNode(Index);
-		if (!EditingNode) continue;
+		if (!IsValid(EditingNode)) continue;
 		auto Panel = MakeShared<FNodePanel>();
 		Panel->Index = Index;
 		Panel->Label = UComposableCameraGraphNodeBase::GetCameraNodeDisplayNameForClass(EditingNode->GetClass());
@@ -465,6 +558,10 @@ void SComposableCameraLiveEditPanel::OnPIEEnding(bool /*bSimulating*/)
 
 void SComposableCameraLiveEditPanel::RefreshDescriptions()
 {
+	if (ObservedSessionRevision != Session.GetSessionRevision())
+	{
+		RebuildNodePanels();
+	}
 	const bool bLive = Session.IsLive();
 	if (!bLive && Session.GetCamera() != nullptr)
 	{
@@ -484,7 +581,12 @@ void SComposableCameraLiveEditPanel::RefreshDescriptions()
 		TSet<FName> Editable;
 		if (bLive && Session.SelectNode(Panel->Index))
 		{
-			for (TFieldIterator<FProperty> It(Session.GetEditingNode(Panel->Index)->GetClass()); It; ++It)
+			UComposableCameraCameraNodeBase* EditingNode = Session.GetEditingNode(Panel->Index);
+			if (!IsValid(EditingNode))
+			{
+				continue;
+			}
+			for (TFieldIterator<FProperty> It(EditingNode->GetClass()); It; ++It)
 			{
 				FString Reason;
 				if (Session.CanEditProperty(It->GetFName(), Reason)) Editable.Add(It->GetFName());
@@ -502,6 +604,13 @@ void SComposableCameraLiveEditPanel::RefreshDescriptions()
 void SComposableCameraLiveEditPanel::Tick(const FGeometry& Geometry, double CurrentTime, float DeltaTime)
 {
 	SCompoundWidget::Tick(Geometry, CurrentTime, DeltaTime);
+	if (ObservedSessionRevision != Session.GetSessionRevision())
+	{
+		RebuildNodePanels();
+		RefreshDescriptions();
+		NextRefreshTime = CurrentTime + 0.25;
+		return;
+	}
 	if (CurrentTime >= NextRefreshTime)
 	{
 		if (bAllowAutoRebind && !Session.IsLive() && !Session.HasChanges())
@@ -511,5 +620,25 @@ void SComposableCameraLiveEditPanel::Tick(const FGeometry& Geometry, double Curr
 		RefreshDescriptions();
 		NextRefreshTime = CurrentTime + 0.25;
 	}
+}
+
+FReply SComposableCameraLiveEditPanel::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent)
+{
+	if (InKeyEvent.GetKey() == EKeys::D
+		&& !InKeyEvent.IsControlDown()
+		&& !InKeyEvent.IsAltDown()
+		&& !InKeyEvent.IsCommandDown()
+		&& Session.IsLive()
+		&& Session.GetSelectedNodeIndex() != INDEX_NONE)
+	{
+		FString Reason;
+		if (Session.ToggleSelectedNodeMuted(Reason))
+		{
+			Status = FText::FromString(Reason);
+			RefreshDescriptions();
+			return FReply::Handled();
+		}
+	}
+	return SCompoundWidget::OnKeyDown(MyGeometry, InKeyEvent);
 }
 #undef LOCTEXT_NAMESPACE

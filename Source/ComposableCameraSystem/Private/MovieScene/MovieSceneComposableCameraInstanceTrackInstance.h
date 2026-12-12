@@ -34,8 +34,12 @@ UCLASS()
 class UMovieSceneComposableCameraInstanceTrackInstance : public UMovieSceneTrackInstance
 {
 	GENERATED_BODY()
+	friend class FComposableCameraBatch7InstanceTrackUDSPreChangeTest;
 public:
 	void EvaluateFinalized();
+#if WITH_EDITOR
+	void HandleUserDefinedStructPreChange(const UScriptStruct* ChangedStruct);
+#endif
 private:
 #if WITH_EDITOR
 	virtual void OnInitialize() override;

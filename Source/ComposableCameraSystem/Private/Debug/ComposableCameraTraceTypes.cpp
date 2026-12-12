@@ -12,6 +12,16 @@ namespace
 	constexpr uint8 GComposableCameraPrimitiveStreamVersion_Label = 2;
 	constexpr int32 GComposableCameraMaxPrimitiveStreamCount = 16384;
 	constexpr int32 GComposableCameraPrimitiveStreamHeaderBytes = sizeof(uint8) + sizeof(uint8) + sizeof(int32);
+	constexpr int64 GComposableCameraMinPrimitiveBytesV1 =
+		sizeof(uint8)                     // KindValue
+		+ sizeof(FVector::FReal) * 3 * 4  // A, B, C, Extent
+		+ sizeof(FRotator::FReal) * 3     // Rotation
+		+ sizeof(uint32)                  // Color
+		+ sizeof(float) * 3               // Radius, Size, Thickness
+		+ sizeof(uint8) * 2;              // Alpha, DepthPriority
+	constexpr int64 GComposableCameraMinPrimitiveBytesV2 =
+		GComposableCameraMinPrimitiveBytesV1
+		+ sizeof(int32);                  // LabelString SaveNum
 
 	static bool IsValidComposableCameraDebugPrimitiveKind(uint8 Value)
 	{
@@ -173,6 +183,13 @@ void FComposableCameraDebugPrimitive::Serialize(FArchive& Ar, uint8 StreamVersio
 		}
 		else
 		{
+			// Cap FString deserialization before allocation to prevent OOM on corrupt/crafted
+			// streams (e.g. SaveNum = 0x7FFFFFFF), while still allowing modest >NAME_SIZE
+			// legacy labels to load and truncate safely to NAME_SIZE - 1 below.
+			static constexpr int64 MaxTraceLabelBytes = static_cast<int64>(NAME_SIZE) * 4;
+			TGuardValue<int64> MaxSizeGuard(
+				Ar.ArMaxSerializeSize,
+				(Ar.ArMaxSerializeSize > 0) ? FMath::Min<int64>(Ar.ArMaxSerializeSize, MaxTraceLabelBytes) : MaxTraceLabelBytes);
 			FString LabelString;
 			Ar << LabelString;
 			if (Ar.IsError() || LabelString.IsEmpty())
@@ -248,6 +265,16 @@ bool DeserializeComposableCameraDebugPrimitives(
 		|| !IsSupportedComposableCameraPrimitiveStreamVersion(Version)
 		|| Count < 0
 		|| Count > GComposableCameraMaxPrimitiveStreamCount)
+	{
+		OutPrimitives.Reset();
+		return false;
+	}
+
+	const int64 MinPrimitiveBytes = (Version >= GComposableCameraPrimitiveStreamVersion_Label)
+		? GComposableCameraMinPrimitiveBytesV2
+		: GComposableCameraMinPrimitiveBytesV1;
+	const int64 RemainingBytes = static_cast<int64>(Bytes.Num()) - Reader.Tell();
+	if (RemainingBytes < static_cast<int64>(Count) * MinPrimitiveBytes)
 	{
 		OutPrimitives.Reset();
 		return false;

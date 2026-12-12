@@ -9,6 +9,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "DataAssets/ComposableCameraTargetInfo.h"
 #include "Engine/HitResult.h"
+#include "Engine/Level.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
@@ -50,23 +51,135 @@ namespace
 	class FComposableCameraFadeMaterialOwnership final : public FGCObject
 	{
 	public:
+		inline static FComposableCameraFadeMaterialOwnership* GInstance = nullptr;
+#if WITH_DEV_AUTOMATION_TESTS
+		inline static std::atomic<uint64> GGetCallCount{ 0 };
+#endif
+
 		FComposableCameraFadeMaterialOwnership()
 		{
+			GInstance = this;
 			PostGCHandle = FCoreUObjectDelegates::GetPostGarbageCollect().AddRaw(
 				this, &FComposableCameraFadeMaterialOwnership::PruneInvalidOwners);
+			GCCompleteHandle = FCoreUObjectDelegates::GarbageCollectComplete.AddRaw(
+				this, &FComposableCameraFadeMaterialOwnership::PruneInvalidOwners);
+			// MIDs are outered to their component (-> Actor -> Level -> World). Drop every entry for an
+			// unloading world/level before GC verifies world cleanup, or this global FGCObject would
+			// keep the old PIE / streamed world reachable (fatal stale-world reference check).
+			WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddRaw(
+				this, &FComposableCameraFadeMaterialOwnership::HandleWorldCleanup);
+			PreLevelRemovedHandle = FWorldDelegates::PreLevelRemovedFromWorld.AddRaw(
+				this, &FComposableCameraFadeMaterialOwnership::HandlePreLevelRemoved);
 		}
 
 		virtual ~FComposableCameraFadeMaterialOwnership() override
 		{
+			if (GInstance == this)
+			{
+				GInstance = nullptr;
+			}
 			if (PostGCHandle.IsValid())
 			{
-				FCoreUObjectDelegates::GetPostGarbageCollect().Remove(PostGCHandle);
+				if (!GExitPurge)
+				{
+					FCoreUObjectDelegates::GetPostGarbageCollect().Remove(PostGCHandle);
+				}
 				PostGCHandle.Reset();
 			}
+			if (GCCompleteHandle.IsValid())
+			{
+				if (!GExitPurge)
+				{
+					FCoreUObjectDelegates::GarbageCollectComplete.Remove(GCCompleteHandle);
+				}
+				GCCompleteHandle.Reset();
+			}
+			if (WorldCleanupHandle.IsValid())
+			{
+				if (!GExitPurge)
+				{
+					FWorldDelegates::OnWorldCleanup.Remove(WorldCleanupHandle);
+				}
+				WorldCleanupHandle.Reset();
+			}
+			if (PreLevelRemovedHandle.IsValid())
+			{
+				if (!GExitPurge)
+				{
+					FWorldDelegates::PreLevelRemovedFromWorld.Remove(PreLevelRemovedHandle);
+				}
+				PreLevelRemovedHandle.Reset();
+			}
+		}
+
+		/** Drop (and, when safe, restore) every faded slot whose component matches Predicate. */
+		template <typename PredicateType>
+		void DropComponentsMatching(PredicateType&& Predicate, bool bRestoreMaterials)
+		{
+			for (auto CompIt = Components.CreateIterator(); CompIt; ++CompIt)
+			{
+				UPrimitiveComponent* Primitive = CompIt.Key().Get();
+				if (Primitive && !Predicate(Primitive))
+				{
+					continue;
+				}
+				if (bRestoreMaterials && IsValid(Primitive) && !GExitPurge && !IsGarbageCollecting()
+					&& !Primitive->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed))
+				{
+					TArray<FComposableCameraFadeSlotOwnership>& Slots = CompIt.Value();
+					for (int32 SlotIndex = 0; SlotIndex < Slots.Num(); ++SlotIndex)
+					{
+						const FComposableCameraFadeSlotOwnership& Slot = Slots[SlotIndex];
+						if (Slot.bOwnsInstalledMaterial && !Slot.Owners.IsEmpty()
+							&& SlotIndex < Primitive->GetNumMaterials()
+							&& Primitive->GetMaterial(SlotIndex) == Slot.InstalledMaterial)
+						{
+							Primitive->SetMaterial(SlotIndex, Slot.OriginalMaterial);
+						}
+					}
+				}
+				CompIt.RemoveCurrent();
+			}
+		}
+
+		void HandleWorldCleanup(UWorld* World, bool /*bSessionEnded*/, bool /*bCleanupResources*/)
+		{
+			if (!World || Components.IsEmpty())
+			{
+				return;
+			}
+			DropComponentsMatching(
+				[World](const UPrimitiveComponent* Primitive) { return Primitive->GetWorld() == World || Primitive->IsIn(World); },
+				/*bRestoreMaterials=*/false);
+		}
+
+		void HandlePreLevelRemoved(ULevel* Level, UWorld* World)
+		{
+			if (Components.IsEmpty())
+			{
+				return;
+			}
+			if (!Level)
+			{
+				// Null level == every level of World is being removed.
+				HandleWorldCleanup(World, false, false);
+				return;
+			}
+			DropComponentsMatching(
+				[Level](const UPrimitiveComponent* Primitive) { return Primitive->GetComponentLevel() == Level || Primitive->IsIn(Level); },
+				/*bRestoreMaterials=*/true);
+		}
+
+		static FComposableCameraFadeMaterialOwnership* TryGet()
+		{
+			return GInstance;
 		}
 
 		static FComposableCameraFadeMaterialOwnership& Get()
 		{
+#if WITH_DEV_AUTOMATION_TESTS
+			GGetCallCount.fetch_add(1, std::memory_order_relaxed);
+#endif
 			static FComposableCameraFadeMaterialOwnership Instance;
 			return Instance;
 		}
@@ -79,14 +192,46 @@ namespace
 			}
 		}
 
-		void UnregisterOwner(uint64 OwnerToken)
+		void RegisterStandaloneOwner(const void* StandaloneAnchorKey, uint64 OwnerToken)
+		{
+			RegisterOwner(OwnerToken);
+			if (StandaloneAnchorKey && OwnerToken != 0)
+			{
+				StandaloneAnchorTokens.AddUnique(StandaloneAnchorKey, OwnerToken);
+			}
+		}
+
+		void UnregisterOwner(uint64 OwnerToken, bool bAllowRenderStateMutation = true, const void* StandaloneAnchorKey = nullptr)
 		{
 			if (OwnerToken == 0)
 			{
 				return;
 			}
 			LiveOwnerTokens.Remove(OwnerToken);
-			if (!IsGarbageCollecting())
+			if (StandaloneAnchorKey)
+			{
+				StandaloneAnchorTokens.RemoveSingle(StandaloneAnchorKey, OwnerToken);
+			}
+			if (bAllowRenderStateMutation && !GExitPurge && !IsGarbageCollecting())
+			{
+				PruneInvalidOwners();
+			}
+		}
+
+		void UnregisterStandaloneAnchor(const void* StandaloneAnchorKey, bool bAllowRenderStateMutation = false)
+		{
+			if (!StandaloneAnchorKey)
+			{
+				return;
+			}
+			TArray<uint64, TInlineAllocator<4>> Tokens;
+			StandaloneAnchorTokens.MultiFind(StandaloneAnchorKey, Tokens);
+			StandaloneAnchorTokens.Remove(StandaloneAnchorKey);
+			for (uint64 Token : Tokens)
+			{
+				LiveOwnerTokens.Remove(Token);
+			}
+			if (bAllowRenderStateMutation && !Tokens.IsEmpty() && !GExitPurge && !IsGarbageCollecting())
 			{
 				PruneInvalidOwners();
 			}
@@ -107,7 +252,7 @@ namespace
 
 		void PruneInvalidOwners()
 		{
-			if (IsGarbageCollecting() || Components.IsEmpty())
+			if (GExitPurge || IsGarbageCollecting() || Components.IsEmpty())
 			{
 				return;
 			}
@@ -261,7 +406,7 @@ namespace
 
 			const bool bWasInstalledOwner = OwnerIndex == Slot.Owners.Num() - 1;
 			Slot.Owners.RemoveAt(OwnerIndex, EAllowShrinking::No);
-			if (bWasInstalledOwner && Slot.bOwnsInstalledMaterial && !IsGarbageCollecting()
+			if (bWasInstalledOwner && Slot.bOwnsInstalledMaterial && !GExitPurge && !IsGarbageCollecting()
 				&& IsValid(Primitive) && !Primitive->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed))
 			{
 				UMaterialInterface* Replacement = Slot.Owners.IsEmpty()
@@ -287,13 +432,28 @@ namespace
 		{
 			for (auto& ComponentEntry : Components)
 			{
+				// Never keep materials (whose outer chain roots the component's world) alive
+				// for dead / destroyed components; PruneInvalidOwners drops those entries.
+				const UPrimitiveComponent* Primitive = ComponentEntry.Key.Get();
+				if (!IsValid(Primitive) || Primitive->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed))
+				{
+					continue;
+				}
 				for (FComposableCameraFadeSlotOwnership& Slot : ComponentEntry.Value)
 				{
-					Collector.AddReferencedObject(Slot.OriginalMaterial);
-					Collector.AddReferencedObject(Slot.InstalledMaterial);
+					bool bAnyLiveOwner = false;
 					for (FComposableCameraFadeSlotOwner& Owner : Slot.Owners)
 					{
-						Collector.AddReferencedObject(Owner.Material);
+						if (IsOwnerAlive(Owner))
+						{
+							bAnyLiveOwner = true;
+							Collector.AddReferencedObject(Owner.Material);
+						}
+					}
+					if (bAnyLiveOwner)
+					{
+						Collector.AddReferencedObject(Slot.OriginalMaterial);
+						Collector.AddReferencedObject(Slot.InstalledMaterial);
 					}
 				}
 			}
@@ -305,9 +465,20 @@ namespace
 		}
 
 	private:
-		TMap<TWeakObjectPtr<UPrimitiveComponent>, TArray<FComposableCameraFadeSlotOwnership>> Components;
+		// TWeakObjectPtrMapKeyFuncs: FWeakObjectPtr::operator== treats any two invalid weak
+		// pointers as equal, which would conflate distinct GC'd components in one bucket.
+		using FComponentSlotMap = TMap<
+			TWeakObjectPtr<UPrimitiveComponent>,
+			TArray<FComposableCameraFadeSlotOwnership>,
+			FDefaultSetAllocator,
+			TWeakObjectPtrMapKeyFuncs<TWeakObjectPtr<UPrimitiveComponent>, TArray<FComposableCameraFadeSlotOwnership>>>;
+		FComponentSlotMap Components;
 		TSet<uint64> LiveOwnerTokens;
+		TMultiMap<const void*, uint64> StandaloneAnchorTokens;
 		FDelegateHandle PostGCHandle;
+		FDelegateHandle GCCompleteHandle;
+		FDelegateHandle WorldCleanupHandle;
+		FDelegateHandle PreLevelRemovedHandle;
 	};
 
 	/** Queries an already-installed MID on `Component` so a camera transition inherits active fade alpha instead of snapping opaque. */
@@ -352,16 +523,31 @@ namespace
 #endif
 
 UComposableCameraOcclusionFadeNode::UComposableCameraOcclusionFadeNode()
-	: StandaloneFadeOwnerToken(AllocateOcclusionFadeOwnerToken())
 {
 	PaletteCategory = TEXT("Collision & Occlusion");
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+bool UComposableCameraOcclusionFadeNode::IsFadeMaterialOwnershipConstructedForTest()
+{
+	return FComposableCameraFadeMaterialOwnership::TryGet() != nullptr;
+}
+
+uint64 UComposableCameraOcclusionFadeNode::GetFadeMaterialOwnershipGetCountForTest()
+{
+	return FComposableCameraFadeMaterialOwnership::GGetCallCount.load(std::memory_order_relaxed);
+}
+#endif
 
 void UComposableCameraOcclusionFadeNode::OnInitialize_Implementation()
 {
 	Super::OnInitialize_Implementation();
 
 	OnEvaluationStopped();
+	if (StandaloneFadeOwnerToken == 0)
+	{
+		StandaloneFadeOwnerToken = AllocateOcclusionFadeOwnerToken();
+	}
 	FComposableCameraFadeMaterialOwnership::Get().RegisterOwner(StandaloneFadeOwnerToken);
 
 	if (!OcclusionMaterial)
@@ -388,13 +574,29 @@ void UComposableCameraOcclusionFadeNode::OnEvaluationStopped()
 void UComposableCameraOcclusionFadeNode::OnTeardown()
 {
 	OnEvaluationStopped();
-	FComposableCameraFadeMaterialOwnership::Get().UnregisterOwner(StandaloneFadeOwnerToken);
+	if (StandaloneFadeOwnerToken != 0)
+	{
+		if (FComposableCameraFadeMaterialOwnership* Ownership = FComposableCameraFadeMaterialOwnership::TryGet())
+		{
+			Ownership->UnregisterOwner(StandaloneFadeOwnerToken);
+		}
+		StandaloneFadeOwnerToken = 0;
+	}
 	Super::OnTeardown();
 }
 
 void UComposableCameraOcclusionFadeNode::BeginDestroy()
 {
-	FComposableCameraFadeMaterialOwnership::Get().UnregisterOwner(StandaloneFadeOwnerToken);
+	if (FComposableCameraFadeMaterialOwnership* Ownership = FComposableCameraFadeMaterialOwnership::TryGet())
+	{
+		if (StandaloneFadeOwnerToken != 0)
+		{
+			Ownership->UnregisterOwner(
+				StandaloneFadeOwnerToken, /*bAllowRenderStateMutation=*/false);
+		}
+		Ownership->UnregisterStandaloneAnchor(this, /*bAllowRenderStateMutation=*/false);
+	}
+	StandaloneFadeOwnerToken = 0;
 	Super::BeginDestroy();
 }
 
@@ -410,6 +612,10 @@ void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 	if (AppliedOcclusionMaterial != OcclusionMaterial)
 	{
 		OnEvaluationStopped();
+		if (StandaloneFadeOwnerToken == 0)
+		{
+			StandaloneFadeOwnerToken = AllocateOcclusionFadeOwnerToken();
+		}
 		FComposableCameraFadeMaterialOwnership::Get().RegisterOwner(StandaloneFadeOwnerToken);
 		AppliedOcclusionMaterial = OcclusionMaterial;
 	}
@@ -440,7 +646,7 @@ void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 	}
 
 	const bool bUseSmoothScalarFade = !FadeParameterName.IsNone();
-	const float SafeDeltaTime = FMath::Max(0.f, DeltaTime);
+	const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
 
 	for (UPrimitiveComponent* Comp : DesiredFadedScratch)
 	{
@@ -481,7 +687,7 @@ void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 				continue;
 			}
 			Record.bFadingOut = true;
-			const float NewAlpha = FMath::Max(0.f, Record.CurrentFadeAlpha - SafeDeltaTime * FMath::Max(0.01f, FadeOutSpeed));
+			const float NewAlpha = FMath::Max(0.f, Record.CurrentFadeAlpha - SafeDeltaTime * (FMath::IsFinite(FadeOutSpeed) ? FMath::Max(0.01f, FadeOutSpeed) : 0.01f));
 			if (!FMath::IsNearlyEqual(NewAlpha, Record.CurrentFadeAlpha, 1e-4f))
 			{
 				Record.CurrentFadeAlpha = NewAlpha;
@@ -497,7 +703,7 @@ void UComposableCameraOcclusionFadeNode::OnTickNode_Implementation(
 			Record.bFadingOut = false;
 			if (bUseSmoothScalarFade && Record.CurrentFadeAlpha < 1.f)
 			{
-				const float NewAlpha = FMath::Min(1.f, Record.CurrentFadeAlpha + SafeDeltaTime * FMath::Max(0.01f, FadeInSpeed));
+				const float NewAlpha = FMath::Min(1.f, Record.CurrentFadeAlpha + SafeDeltaTime * (FMath::IsFinite(FadeInSpeed) ? FMath::Max(0.01f, FadeInSpeed) : 0.01f));
 				if (!FMath::IsNearlyEqual(NewAlpha, Record.CurrentFadeAlpha, 1e-4f))
 				{
 					Record.CurrentFadeAlpha = NewAlpha;
@@ -704,6 +910,11 @@ void UComposableCameraOcclusionFadeNode::ApplyOcclusionMaterial(UPrimitiveCompon
 	Record.CurrentFadeAlpha = SeededFadeAlpha;
 	Record.bFadingOut = false;
 
+	if (StandaloneFadeOwnerToken == 0)
+	{
+		StandaloneFadeOwnerToken = AllocateOcclusionFadeOwnerToken();
+	}
+
 	const int32 NumSlots = Component->GetNumMaterials();
 	Record.OverrideMaterials.Reserve(NumSlots);
 
@@ -732,9 +943,15 @@ void UComposableCameraOcclusionFadeNode::RestoreAndRemoveOverrideAt(int32 Index)
 	}
 
 	FComposableCameraOcclusionMaterialOverride& Record = AppliedMaterialOverrides[Index];
-	for (int32 SlotIdx = 0; SlotIdx < Record.OverrideMaterials.Num(); ++SlotIdx)
+	if (StandaloneFadeOwnerToken != 0)
 	{
-		FComposableCameraFadeMaterialOwnership::Get().Release(StandaloneFadeOwnerToken, Record.Component, SlotIdx);
+		if (FComposableCameraFadeMaterialOwnership* Ownership = FComposableCameraFadeMaterialOwnership::TryGet())
+		{
+			for (int32 SlotIdx = 0; SlotIdx < Record.OverrideMaterials.Num(); ++SlotIdx)
+			{
+				Ownership->Release(StandaloneFadeOwnerToken, Record.Component, SlotIdx);
+			}
+		}
 	}
 
 	AppliedMaterialOverrides.RemoveAtSwap(Index, EAllowShrinking::No);
@@ -1079,6 +1296,7 @@ namespace
 		TComposableCameraNodeInput<bool> bIgnorePivotActorInProximityIn;
 
 		uint64 OwnerToken = 0;
+		const void* StandaloneAnchorKey = nullptr;
 		TArray<FComposableCameraOcclusionMaterialOverride> AppliedMaterialOverrides;
 		TObjectPtr<UMaterialInterface> AppliedOcclusionMaterial = nullptr;
 		FTraceHandle PendingSweepHandle;
@@ -1099,17 +1317,43 @@ namespace
 
 	public:
 		FOcclusionFadeNodeEvaluator()
-			: OwnerToken(AllocateOcclusionFadeOwnerToken())
 		{
 			SetEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects);
 		}
 
 		virtual ~FOcclusionFadeNodeEvaluator() override
 		{
-			FComposableCameraFadeMaterialOwnership::Get().UnregisterOwner(OwnerToken);
+			if (OwnerToken != 0)
+			{
+				if (FComposableCameraFadeMaterialOwnership* Ownership = FComposableCameraFadeMaterialOwnership::TryGet())
+				{
+					Ownership->UnregisterOwner(
+						OwnerToken, /*bAllowRenderStateMutation=*/false, StandaloneAnchorKey);
+				}
+				OwnerToken = 0;
+				StandaloneAnchorKey = nullptr;
+			}
 		}
 
 	private:
+		void RegisterCurrentOwnerToken()
+		{
+			if (OwnerToken == 0)
+			{
+				OwnerToken = AllocateOcclusionFadeOwnerToken();
+			}
+			FComposableCameraFadeMaterialOwnership& Ownership = FComposableCameraFadeMaterialOwnership::Get();
+			if (!GetOwningEvaluator())
+			{
+				StandaloneAnchorKey = GetNodeTemplate();
+				Ownership.RegisterStandaloneOwner(StandaloneAnchorKey, OwnerToken);
+			}
+			else
+			{
+				StandaloneAnchorKey = nullptr;
+				Ownership.RegisterOwner(OwnerToken);
+			}
+		}
 		bool PassesFilters(
 			UPrimitiveComponent* Component,
 			bool bAffectStatic,
@@ -1160,9 +1404,15 @@ namespace
 				return;
 			}
 			FComposableCameraOcclusionMaterialOverride& Record = AppliedMaterialOverrides[Index];
-			for (int32 SlotIdx = 0; SlotIdx < Record.OverrideMaterials.Num(); ++SlotIdx)
+			if (OwnerToken != 0)
 			{
-				FComposableCameraFadeMaterialOwnership::Get().Release(OwnerToken, Record.Component, SlotIdx);
+				if (FComposableCameraFadeMaterialOwnership* Ownership = FComposableCameraFadeMaterialOwnership::TryGet())
+				{
+					for (int32 SlotIdx = 0; SlotIdx < Record.OverrideMaterials.Num(); ++SlotIdx)
+					{
+						Ownership->Release(OwnerToken, Record.Component, SlotIdx);
+					}
+				}
 			}
 			AppliedMaterialOverrides.RemoveAtSwap(Index, EAllowShrinking::No);
 		}
@@ -1201,10 +1451,17 @@ namespace
 			Record.CurrentFadeAlpha = SeededFadeAlpha;
 			Record.bFadingOut = false;
 
-			const UObject* Anchor = GetEvaluationContextOwner();
+			const UObject* Anchor = GetOwningEvaluator()
+				? GetEvaluationContextOwner()
+				: GetNodeTemplate();
 			if (!Anchor)
 			{
 				Anchor = GetNodeTemplate();
+			}
+
+			if (OwnerToken == 0 || (!GetOwningEvaluator() && StandaloneAnchorKey != GetNodeTemplate()))
+			{
+				RegisterCurrentOwnerToken();
 			}
 
 			const int32 NumSlots = Component->GetNumMaterials();
@@ -1253,7 +1510,7 @@ namespace
 		virtual void OnInitialize() override
 		{
 			OnEvaluationStopped();
-			FComposableCameraFadeMaterialOwnership::Get().RegisterOwner(OwnerToken);
+			RegisterCurrentOwnerToken();
 
 			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
 			if (!OcclusionMaterialIn.Get(DB))
@@ -1279,7 +1536,16 @@ namespace
 		virtual void OnTeardown() override
 		{
 			OnEvaluationStopped();
-			FComposableCameraFadeMaterialOwnership::Get().UnregisterOwner(OwnerToken);
+			if (OwnerToken != 0)
+			{
+				if (FComposableCameraFadeMaterialOwnership* Ownership = FComposableCameraFadeMaterialOwnership::TryGet())
+				{
+					Ownership->UnregisterOwner(
+						OwnerToken, /*bAllowRenderStateMutation=*/true, StandaloneAnchorKey);
+				}
+				OwnerToken = 0;
+				StandaloneAnchorKey = nullptr;
+			}
 		}
 
 		virtual void OnAddReferencedObjects(FReferenceCollector& Collector) override
@@ -1299,6 +1565,10 @@ namespace
 			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
 			const auto* T = GetNodeTemplate();
 			UWorld* World = GetWorld();
+			if (!World && T)
+			{
+				World = T->GetWorld();
+			}
 			UMaterialInterface* SourceMaterial = OcclusionMaterialIn.Get(DB);
 			if (!World || !IsValid(SourceMaterial))
 			{
@@ -1308,7 +1578,7 @@ namespace
 			if (AppliedOcclusionMaterial != SourceMaterial)
 			{
 				OnEvaluationStopped();
-				FComposableCameraFadeMaterialOwnership::Get().RegisterOwner(OwnerToken);
+				RegisterCurrentOwnerToken();
 				AppliedOcclusionMaterial = SourceMaterial;
 			}
 
@@ -1448,9 +1718,11 @@ namespace
 			}
 
 			const bool bUseSmoothScalarFade = !FadeParam.IsNone();
-			const float SafeDeltaTime = FMath::Max(0.f, DeltaTime);
-			const float InSpeed = FMath::Max(0.01f, FadeInSpeedIn.Get(DB));
-			const float OutSpeed = FMath::Max(0.01f, FadeOutSpeedIn.Get(DB));
+			const float SafeDeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
+			const float RawInSpeed = FadeInSpeedIn.Get(DB);
+		const float InSpeed = FMath::IsFinite(RawInSpeed) ? FMath::Max(0.01f, RawInSpeed) : 0.01f;
+			const float RawOutSpeed = FadeOutSpeedIn.Get(DB);
+		const float OutSpeed = FMath::IsFinite(RawOutSpeed) ? FMath::Max(0.01f, RawOutSpeed) : 0.01f;
 
 			for (UPrimitiveComponent* Comp : DesiredFadedScratch)
 			{

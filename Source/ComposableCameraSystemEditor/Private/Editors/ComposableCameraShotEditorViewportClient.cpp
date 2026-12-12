@@ -141,6 +141,7 @@ void FComposableCameraShotEditorViewportClient::ReleaseSceneResources()
 	// Same cleanup for any in-flight Alt+RMB Roll drag.
 	RollTransaction.Reset();
 	bRollDragActive = false;
+	PreviewScene = nullptr;
 }
 
 void FComposableCameraShotEditorViewportClient::SetMode(EShotEditorMode InMode)
@@ -245,21 +246,21 @@ FIntPoint FComposableCameraShotEditorViewportClient::GetRenderSize() const
 bool FComposableCameraShotEditorViewportClient::ShowFollowHandle() const
 {
 	const auto Session = AuthoringSession.Pin();
-	return ActiveShot && ComposableCameraSystem::ShotViewportDisplay::ShowFollowHandle(*ActiveShot,
+	return HasValidActiveShot() && ComposableCameraSystem::ShotViewportDisplay::ShowFollowHandle(*ActiveShot,
 		Session && Session->bShowFollowGuide);
 }
 
 bool FComposableCameraShotEditorViewportClient::ShowLookAtHandle() const
 {
 	const auto Session = AuthoringSession.Pin();
-	return ActiveShot && ComposableCameraSystem::ShotViewportDisplay::ShowLookAtHandle(*ActiveShot,
+	return HasValidActiveShot() && ComposableCameraSystem::ShotViewportDisplay::ShowLookAtHandle(*ActiveShot,
 		Session && Session->bShowLookAtGuide);
 }
 
 bool FComposableCameraShotEditorViewportClient::ShowOrbitControl() const
 {
 	const auto Session = AuthoringSession.Pin();
-	return ActiveShot && ActiveHost.IsValid() && ComposableCameraSystem::ShotViewportDisplay::ShowOrbitControl(*ActiveShot,
+	return HasValidActiveShot() && ComposableCameraSystem::ShotViewportDisplay::ShowOrbitControl(*ActiveShot,
 		Session && Session->bShowFollowGuide);
 }
 
@@ -436,7 +437,7 @@ void FComposableCameraShotEditorViewportClient::ResetViewToShot()
 
 EShotEditorReverseSolveStatus FComposableCameraShotEditorViewportClient::DiagnoseReverseSolveCurrentCamera() const
 {
-	if (!ActiveShot)
+	if (!HasValidActiveShot())
 	{
 		return EShotEditorReverseSolveStatus::NoActiveShot;
 	}

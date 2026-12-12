@@ -70,6 +70,7 @@ struct FComposableCameraModifierPinOverrideBinding
 	FName PinName;
 	const FProperty* Property = nullptr;
 	int32 FieldOffset = INDEX_NONE;
+	FName PropertyName = NAME_None;
 };
 
 /**
@@ -154,8 +155,13 @@ public:
 	UPROPERTY(EditDefaultsOnly, Category = "Node Metadata", meta = (NoPinExposure))
 	FName PaletteCategory = TEXT("Misc");
 
+	/** When true, this node is bypassed (muted) during evaluation; upstream pose passes through unchanged. */
+	UPROPERTY()
+	bool bIsMuted = false;
+
 	virtual void PostInitProperties() override;
 	virtual UWorld* GetWorld() const override;
+	static void AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector);
 
 	// --- Node-Level Evaluator Construction -------------------------------
 
@@ -188,12 +194,19 @@ public:
 
 	/** Release reversible world effects when this camera stops evaluating or
 	 *  ends play. Must be idempotent; resuming evaluation reuses node state. */
-	virtual void OnEvaluationStopped() {}
+	virtual void OnEvaluationStopped();
 
 	/** Permanent teardown hook invoked when the owning camera actor ends play or
 	 *  is destroyed outside garbage collection. Destroy node-owned helper actors here,
 	 *  NEVER inside UObject::BeginDestroy(). */
-	virtual void OnTeardown() {}
+	virtual void OnTeardown();
+
+#if WITH_EDITOR
+	/** Editor hook invoked before a UserDefinedStruct mutates layout in-place. Returns true if this node or any nested evaluator was affected. */
+	virtual bool OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct);
+	/** Editor hook invoked after a UserDefinedStruct finishes recompiling. */
+	virtual void OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct);
+#endif
 	
 	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Node",
 		meta = (DeprecatedFunction, DeprecationMessage = "Use GetOwningCameraTags instead."))
@@ -274,11 +287,61 @@ public:
 	{
 		RuntimeDataBlock = InDataBlock;
 		RuntimeNodeIndex = InNodeIndex;
+		ClearCompiledPinSlices();
+		CachedActiveSubobjectPinBindings.Reset();
+#if WITH_EDITORONLY_DATA
+		CachedSubobjectBindingsOwnerLayoutHash = 0;
+#endif
+	}
+
+	FComposableCameraRuntimeDataBlock* GetRuntimeDataBlock() const { return RuntimeDataBlock; }
+	int32 GetRuntimeNodeIndex() const { return RuntimeNodeIndex; }
+	FComposableCameraEvaluator* GetOwningEvaluator() const { return OwningEvaluator; }
+
+	void ClearCompiledPinSlices()
+	{
 		CompiledPinCopyOps = {};
 		CompiledOutputPins = {};
+		CompiledPinLayoutOwner.Reset();
 		bHasCompiledPinSlices = false;
-		CachedActiveSubobjectPinBindings.Reset();
+#if WITH_EDITORONLY_DATA
+		CompiledClassChainLayoutHash = 0;
+#endif
 	}
+
+	bool HasCompiledPinSlices() const
+	{
+		return bHasCompiledPinSlices && CompiledPinLayoutOwner.IsValid();
+	}
+
+	/** Bind evaluator/camera/PCM/DataBlock context onto a transient scratch node without running OnInitialize(). */
+	void BindContextForModifierScratch(
+		FComposableCameraEvaluator* InOwningEvaluator,
+		UComposableCameraInstance* InOwningCamera,
+		AComposableCameraPlayerCameraManager* InPlayerCameraManager,
+		FComposableCameraRuntimeDataBlock* InDataBlock,
+		int32 InNodeIndex)
+	{
+		OwningEvaluator = InOwningEvaluator;
+		OwningCamera = InOwningCamera;
+		OwningPlayerCameraManager = InPlayerCameraManager;
+		SetRuntimeDataBlock(InDataBlock, InNodeIndex);
+	}
+
+	void ClearContextForModifierScratch()
+	{
+		OwningEvaluator = nullptr;
+		OwningCamera = nullptr;
+		OwningPlayerCameraManager = nullptr;
+		SetRuntimeDataBlock(nullptr, INDEX_NONE);
+	}
+
+	/** Layout hash across a UStruct/UClass inheritance chain (pointer + FieldPathSerialNumber in editor builds). */
+	static uint64 ComputeStructChainLayoutHash(const UStruct* Struct);
+	static uint64 ComputeClassChainLayoutHash(const UClass* Class);
+
+	/** Re-resolve cached raw FProperty* entries in InPlaceModifierPinOverrides after a class layout change. */
+	void RevalidateInPlaceModifierOverrides();
 
 	// --- Pin Gathering (preferred entry point) --------------------------
 
@@ -322,6 +385,8 @@ public:
 	void RemoveLiveEditProperty(FName PropertyName);
 	bool HasLiveEditProperty(FName PropertyName) const;
 	void RefreshLiveEditState(FName PropertyName);
+	/** Re-resolve LiveEditProperties / LiveEditPinProperties / LiveEditSubobjectPinPaths after class/struct layout changes. */
+	void RevalidateLiveEditPropertyCaches();
 #endif
 
 	/**
@@ -348,6 +413,9 @@ public:
 	{
 		ModifierOverrideFieldOffsets.Reset();
 		InPlaceModifierPinOverrides.Reset();
+#if WITH_EDITORONLY_DATA
+		InPlaceModifierLayoutHash = 0;
+#endif
 	}
 
 	/**
@@ -417,6 +485,11 @@ private:
 	 *  re-activation re-triggers OnFirstTickNode on the new first frame. */
 	bool bHasHadFirstTick = false;
 
+	/** True after OnInitialize() ran for the legacy UObject tick path. Ensures
+	 *  native nodes falling back to the legacy path (due to legacy UObject overrides)
+	 *  always run OnInitialize() before their first OnTickNode(). */
+	bool bHasInitializedLegacyUObject = false;
+
 	/** Cached once at construction/init so native C++ nodes call _Implementation
 	 *  directly via vtable instead of UHT's per-frame FindFunctionChecked + ProcessEvent. */
 	bool bHasBlueprintInitOverride = false;
@@ -443,16 +516,28 @@ private:
 	/** Explicit pin reader cache shared by in-place and one-shot Custom modifiers. */
 	TArray<FComposableCameraModifierPinOverrideBinding, TInlineAllocator<4>>
 		InPlaceModifierPinOverrides;
+#if WITH_EDITORONLY_DATA
+	uint64 InPlaceModifierLayoutHash = 0;
+#endif
 
 #if WITH_EDITORONLY_DATA
 	UPROPERTY(Transient, DuplicateTransient)
 	TObjectPtr<UComposableCameraCameraNodeBase> LiveEditValues;
 #endif
 #if WITH_EDITOR
+	struct FLiveEditPropertyPathStep
+	{
+		const FProperty* Property = nullptr;
+		bool bIsInstancedObject = false;
+	};
 	TArray<FComposableCameraModifierPinOverrideBinding> LiveEditProperties;
 	TArray<FComposableCameraModifierPinOverrideBinding> LiveEditPinProperties;
-	TMap<FName, const FObjectPropertyBase*> LiveEditSubobjectPins;
+	TMap<FName, TArray<FLiveEditPropertyPathStep>> LiveEditSubobjectPinPaths;
+	TArray<TWeakObjectPtr<const UStruct>, TInlineAllocator<4>> LiveEditTrackedStructs;
+	uint64 LiveEditLayoutHash = 0;
 	bool bLiveEditValuesApplied = false;
+	uint64 ComputeLiveEditLayoutHash() const;
+	void RebuildLiveEditSubobjectPinCaches();
 	void SwapLiveEditValues();
 #endif
 
@@ -494,8 +579,15 @@ private:
 		FName PinName = NAME_None;
 		EComposableCameraPinType PinType = EComposableCameraPinType::Float;
 		UScriptStruct* StructType = nullptr;
+#if WITH_EDITORONLY_DATA
+		uint64 SubobjectLayoutHash = 0;
+#endif
 	};
 	TArray<FCachedSubobjectPinBinding> CachedActiveSubobjectPinBindings;
+#if WITH_EDITORONLY_DATA
+	uint64 CachedSubobjectBindingsOwnerLayoutHash = 0;
+	bool bIsRebuildingSubobjectPinBindings = false;
+#endif
 
 public:
 	/**
@@ -509,13 +601,17 @@ public:
 
 	void SetCompiledPinSlices(
 		TConstArrayView<struct FComposableCameraCompiledPinCopyOp> InPinCopyOps,
-		TConstArrayView<struct FComposableCameraCompiledOutputPinSlot> InOutputPins);
+		TConstArrayView<struct FComposableCameraCompiledOutputPinSlot> InOutputPins,
+		TSharedPtr<const struct FComposableCameraCompiledLayout> InCompiledLayoutOwner = nullptr,
+		uint64 InCompiledClassChainLayoutHash = 0);
 
 #if WITH_EDITOR
 	bool HasAnyLiveEditOverrides() const { return !LiveEditProperties.IsEmpty() || !LiveEditPinProperties.IsEmpty(); }
 #endif
 
 private:
+	/** Strong lifetime anchor for CompiledPinCopyOps / CompiledOutputPins views so they can never dangle if OwningEvaluator drops CompiledLayout. */
+	TSharedPtr<const struct FComposableCameraCompiledLayout> CompiledPinLayoutOwner;
 	TConstArrayView<struct FComposableCameraCompiledPinCopyOp> CompiledPinCopyOps;
 	TConstArrayView<struct FComposableCameraCompiledOutputPinSlot> CompiledOutputPins;
 	bool bHasCompiledPinSlices = false;
@@ -527,6 +623,8 @@ private:
 
 #if WITH_DEV_AUTOMATION_TESTS
 	friend class FCCSReviewPinRecompileTest;
+	friend class FComposableCameraBatch7InPlaceModifierRevalidateTest;
+	friend class FComposableCameraBatch7CompiledPinSlicesSafetyTest;
 #endif
 
 public:
@@ -599,6 +697,7 @@ public:
 	{
 		P_GET_PROPERTY(FNameProperty, PinName);
 
+		Stack.MostRecentProperty = nullptr;
 		Stack.MostRecentPropertyAddress = nullptr;
 		Stack.MostRecentPropertyContainer = nullptr;
 		Stack.StepCompiledIn<FProperty>(nullptr);
@@ -656,22 +755,27 @@ public:
 	 *  via the numeric-property API, normalizes to int64, and stores it in the
 	 *  data block slot. Callers on the consumer side read it back through the
 	 *  same int64 channel (see ResolveAllInputPins). */
-	UFUNCTION(BlueprintCallable, CustomThunk, Category = "ComposableCameraSystem|Node|Pins", meta = (CustomStructureParam = "Value"))
+	UFUNCTION(BlueprintCallable, CustomThunk, Category = "ComposableCameraSystem|Node|Pins", meta = (CustomStructureParam = "Value", AutoCreateRefTerm = "Value"))
 	void SetOutputPinValueEnum(FName PinName, const int32& Value);
 	DECLARE_FUNCTION(execSetOutputPinValueEnum)
 	{
 		P_GET_PROPERTY(FNameProperty, PinName);
 
-		Stack.MostRecentPropertyAddress = nullptr;
-		Stack.MostRecentPropertyContainer = nullptr;
-		Stack.StepCompiledIn<FProperty>(nullptr);
-
-		const FProperty* ValueProperty = Stack.MostRecentProperty;
-		const void* ValuePtr = Stack.MostRecentPropertyAddress;
+		int64 Normalized = 0;
+		const EBPEnumThunkStepResult StepResult = P_THIS->StepBPEnumThunkInput(Stack, Normalized);
 
 		P_FINISH;
 
-		if (ValueProperty == nullptr || ValuePtr == nullptr)
+		if (StepResult == EBPEnumThunkStepResult::InvalidNonEnumLiteral)
+		{
+			FBlueprintExceptionInfo ExceptionInfo(
+				EBlueprintExceptionType::AccessViolation,
+				NSLOCTEXT("ComposableCameraSystem", "InvalidLiteralSetOutputPinValueEnum", "SetOutputPinValueEnum received a non-enum literal value")
+			);
+			FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+			return;
+		}
+		if (StepResult == EBPEnumThunkStepResult::MissingProperty)
 		{
 			FBlueprintExceptionInfo ExceptionInfo(
 				EBlueprintExceptionType::AbortExecution,
@@ -680,13 +784,13 @@ public:
 			FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
 			return;
 		}
+		if (StepResult != EBPEnumThunkStepResult::ResolvedValue)
+		{
+			return;
+		}
 
 		P_NATIVE_BEGIN
-		int64 Normalized = 0;
-		if (P_THIS->ReadBPEnumPropertyAsInt64(ValueProperty, ValuePtr, Normalized))
-		{
-			P_THIS->SetOutputPinValue<int64>(PinName, Normalized);
-		}
+		P_THIS->SetOutputPinValue<int64>(PinName, Normalized);
 		P_NATIVE_END
 	}
 
@@ -709,6 +813,7 @@ public:
 	{
 		P_GET_PROPERTY(FNameProperty, VariableName);
 
+		Stack.MostRecentProperty = nullptr;
 		Stack.MostRecentPropertyAddress = nullptr;
 		Stack.MostRecentPropertyContainer = nullptr;
 		Stack.StepCompiledIn<FProperty>(nullptr);
@@ -746,22 +851,27 @@ public:
 	/** Write a wildcard enum value to an internal variable. Normalizes to int64
 	 *  via the caller's FEnumProperty/FByteProperty and stores in the data block
 	 *  slot. The same representation every other enum consumer reads. */
-	UFUNCTION(BlueprintCallable, CustomThunk, Category = "ComposableCameraSystem|Node|Variables", meta = (CustomStructureParam = "Value"))
+	UFUNCTION(BlueprintCallable, CustomThunk, Category = "ComposableCameraSystem|Node|Variables", meta = (CustomStructureParam = "Value", AutoCreateRefTerm = "Value"))
 	void SetInternalVariableEnum(FName VariableName, const int32& Value);
 	DECLARE_FUNCTION(execSetInternalVariableEnum)
 	{
 		P_GET_PROPERTY(FNameProperty, VariableName);
 
-		Stack.MostRecentPropertyAddress = nullptr;
-		Stack.MostRecentPropertyContainer = nullptr;
-		Stack.StepCompiledIn<FProperty>(nullptr);
-
-		const FProperty* ValueProperty = Stack.MostRecentProperty;
-		const void* ValuePtr = Stack.MostRecentPropertyAddress;
+		int64 Normalized = 0;
+		const EBPEnumThunkStepResult StepResult = P_THIS->StepBPEnumThunkInput(Stack, Normalized);
 
 		P_FINISH;
 
-		if (ValueProperty == nullptr || ValuePtr == nullptr)
+		if (StepResult == EBPEnumThunkStepResult::InvalidNonEnumLiteral)
+		{
+			FBlueprintExceptionInfo ExceptionInfo(
+				EBlueprintExceptionType::AccessViolation,
+				NSLOCTEXT("ComposableCameraSystem", "InvalidLiteralSetInternalVariableEnum", "SetInternalVariableEnum received a non-enum literal value")
+			);
+			FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+			return;
+		}
+		if (StepResult == EBPEnumThunkStepResult::MissingProperty)
 		{
 			FBlueprintExceptionInfo ExceptionInfo(
 				EBlueprintExceptionType::AbortExecution,
@@ -770,17 +880,29 @@ public:
 			FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
 			return;
 		}
+		if (StepResult != EBPEnumThunkStepResult::ResolvedValue)
+		{
+			return;
+		}
 
 		P_NATIVE_BEGIN
-		int64 Normalized = 0;
-		if (P_THIS->ReadBPEnumPropertyAsInt64(ValueProperty, ValuePtr, Normalized))
-		{
-			P_THIS->SetInternalVariable<int64>(VariableName, Normalized);
-		}
+		P_THIS->SetInternalVariable<int64>(VariableName, Normalized);
 		P_NATIVE_END
 	}
 
 private:
+	enum class EBPEnumThunkStepResult : uint8
+	{
+		ResolvedValue,
+		InvalidNonEnumLiteral,
+		MissingProperty,
+		InvalidPropertyType
+	};
+
+	/** Step the wildcard `Value` argument off `Stack` safely without ever passing `nullptr`
+	 *  to literal-constant Kismet VM opcodes (which write unconditionally to RESULT_PARAM). */
+	EBPEnumThunkStepResult StepBPEnumThunkInput(FFrame& Stack, int64& OutValue) const;
+
 	/** Shared helper used by all enum CustomThunks to normalize a Blueprint-side
 	 *  enum property (FEnumProperty or FByteProperty) into the data block's
 	 *  canonical int64 representation. Returns false if the property is not an
@@ -934,6 +1056,21 @@ public:
 template<typename T>
 T UComposableCameraCameraNodeBase::GetInputPinValue(FName PinName) const
 {
+#if WITH_EDITOR
+	if ((!LiveEditProperties.IsEmpty() || !LiveEditPinProperties.IsEmpty())
+		&& ComputeLiveEditLayoutHash() != LiveEditLayoutHash)
+	{
+		const_cast<UComposableCameraCameraNodeBase*>(this)->RevalidateLiveEditPropertyCaches();
+	}
+#endif
+#if WITH_EDITORONLY_DATA
+	if (!InPlaceModifierPinOverrides.IsEmpty()
+		&& ComputeClassChainLayoutHash(GetClass()) != InPlaceModifierLayoutHash)
+	{
+		const_cast<UComposableCameraCameraNodeBase*>(this)->RevalidateInPlaceModifierOverrides();
+	}
+#endif
+
 	// A trial supersedes Modifier / wire / parameter layers without changing their storage.
 	const int32 LayerCount =
 #if WITH_EDITOR
@@ -959,18 +1096,47 @@ T UComposableCameraCameraNodeBase::GetInputPinValue(FName PinName) const
 				continue;
 			}
 
-			const UObject* PinObject = ValueObject;
+			const void* LeafContainer = ValueObject;
 #if WITH_EDITOR
 			if (Layer == 0)
 			{
-				if (const FObjectPropertyBase* const* Parent = LiveEditSubobjectPins.Find(PinName))
+				if (const TArray<FLiveEditPropertyPathStep>* PathSteps = LiveEditSubobjectPinPaths.Find(PinName))
 				{
-					PinObject = (*Parent)->GetObjectPropertyValue_InContainer(ValueObject);
+					for (const FLiveEditPropertyPathStep& Step : *PathSteps)
+					{
+						if (!Step.Property || !LeafContainer)
+						{
+							LeafContainer = nullptr;
+							break;
+						}
+						if (Step.bIsInstancedObject)
+						{
+							const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Step.Property);
+							const UObject* SubObj = ObjProp
+								? ObjProp->GetObjectPropertyValue_InContainer(LeafContainer)
+								: nullptr;
+							if (!SubObj)
+							{
+								LeafContainer = nullptr;
+								break;
+							}
+							LeafContainer = SubObj;
+						}
+						else if (const FStructProperty* StructProp = CastField<FStructProperty>(Step.Property))
+						{
+							LeafContainer = StructProp->ContainerPtrToValuePtr<void>(LeafContainer);
+						}
+						else
+						{
+							LeafContainer = nullptr;
+							break;
+						}
+					}
 				}
 			}
 #endif
-			if (!PinObject) continue;
-			const void* ValuePtr = Override.Property->ContainerPtrToValuePtr<void>(PinObject);
+			if (!LeafContainer) continue;
+			const void* ValuePtr = Override.Property->ContainerPtrToValuePtr<void>(LeafContainer);
 			if constexpr (std::is_same_v<T, bool>)
 			{
 				if (const FBoolProperty* BoolProperty = CastField<FBoolProperty>(Override.Property))
@@ -989,7 +1155,9 @@ T UComposableCameraCameraNodeBase::GetInputPinValue(FName PinName) const
 				{
 					NumericProperty = CastField<FNumericProperty>(Override.Property);
 				}
-				if (NumericProperty)
+				// FFloatProperty/FDoubleProperty are FNumericProperty too; GetSignedIntPropertyValue
+				// on them hits check(TIsIntegral<TCppType>::Value). Only integer storage is read here.
+				if (NumericProperty && NumericProperty->IsInteger())
 				{
 					const int64 Value =
 						NumericProperty->GetSignedIntPropertyValue(ValuePtr);
@@ -1075,7 +1243,13 @@ void UComposableCameraCameraNodeBase::SetOutputPinValue(FName PinName, const T& 
 	{
 		return;
 	}
-	if (bHasCompiledPinSlices && !CompiledOutputPins.IsEmpty())
+	if (bHasCompiledPinSlices
+		&& CompiledPinLayoutOwner.IsValid()
+		&& (!OwningEvaluator || OwningEvaluator->CompiledLayout.Get() == CompiledPinLayoutOwner.Get())
+#if WITH_EDITORONLY_DATA
+		&& MatchesCompiledClassLayout()
+#endif
+		&& !CompiledOutputPins.IsEmpty())
 	{
 		constexpr EComposableCameraPinType ExpectedType = UE::ComposableCameras::Private::ExpectedPinTypeFor<T>();
 		if constexpr (ExpectedType != EComposableCameraPinType::Actor

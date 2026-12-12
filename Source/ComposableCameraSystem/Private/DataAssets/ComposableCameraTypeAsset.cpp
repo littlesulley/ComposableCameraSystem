@@ -2,16 +2,149 @@
 
 #include "DataAssets/ComposableCameraTypeAsset.h"
 
+#include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraSystemModule.h"
 #include "Core/ComposableCameraParameterBlock.h"
 #include "LevelSequence/ComposableCameraExposedBagUtils.h"
+#include "Misc/ScopeExit.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
+#include "Nodes/ComposableCameraMixingCameraNode.h"
+#include "Nodes/ComposableCameraSubGraphNode.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "UObject/LinkerLoad.h"
+#include "UObject/UnrealType.h"
 #if WITH_EDITOR
 #include "UObject/ObjectSaveContext.h"
 #endif
+
+namespace
+{
+	void PreloadInstancedSubobjectsRecursive(
+		const UStruct* StructType,
+		const void* ContainerPtr,
+		TSet<const UObject*>& Visited,
+		const TFunctionRef<void(UObject*)>& PreloadFn);
+
+	void PreloadInstancedPropertyValue(
+		const FProperty* Property,
+		const void* ValuePtr,
+		TSet<const UObject*>& Visited,
+		const TFunctionRef<void(UObject*)>& PreloadFn)
+	{
+		if (!Property || !ValuePtr)
+		{
+			return;
+		}
+
+		if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Property))
+		{
+			if (Property->HasAnyPropertyFlags(CPF_InstancedReference))
+			{
+				if (UObject* Subobject = ObjProp->GetObjectPropertyValue(ValuePtr))
+				{
+					if (!Visited.Contains(Subobject))
+					{
+						Visited.Add(Subobject);
+						PreloadFn(Subobject);
+						PreloadInstancedSubobjectsRecursive(Subobject->GetClass(), Subobject, Visited, PreloadFn);
+					}
+				}
+			}
+			return;
+		}
+
+		if (const FStructProperty* StructProp = CastField<FStructProperty>(Property))
+		{
+			if (Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference) && StructProp->Struct)
+			{
+				PreloadInstancedSubobjectsRecursive(StructProp->Struct, ValuePtr, Visited, PreloadFn);
+			}
+			return;
+		}
+
+		if (const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Property))
+		{
+			if (Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference) && ArrayProp->Inner)
+			{
+				FScriptArrayHelper Helper(ArrayProp, ValuePtr);
+				for (int32 Index = 0; Index < Helper.Num(); ++Index)
+				{
+					PreloadInstancedPropertyValue(ArrayProp->Inner, Helper.GetRawPtr(Index), Visited, PreloadFn);
+				}
+			}
+			return;
+		}
+
+		if (const FSetProperty* SetProp = CastField<FSetProperty>(Property))
+		{
+			if (Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference) && SetProp->ElementProp)
+			{
+				FScriptSetHelper Helper(SetProp, ValuePtr);
+				for (int32 Index = 0; Index < Helper.GetMaxIndex(); ++Index)
+				{
+					if (Helper.IsValidIndex(Index))
+					{
+						PreloadInstancedPropertyValue(SetProp->ElementProp, Helper.GetElementPtr(Index), Visited, PreloadFn);
+					}
+				}
+			}
+			return;
+		}
+
+		if (const FMapProperty* MapProp = CastField<FMapProperty>(Property))
+		{
+			if (Property->HasAnyPropertyFlags(CPF_ContainsInstancedReference))
+			{
+				FScriptMapHelper Helper(MapProp, ValuePtr);
+				for (int32 Index = 0; Index < Helper.GetMaxIndex(); ++Index)
+				{
+					if (!Helper.IsValidIndex(Index))
+					{
+						continue;
+					}
+					if (MapProp->KeyProp)
+					{
+						PreloadInstancedPropertyValue(MapProp->KeyProp, Helper.GetKeyPtr(Index), Visited, PreloadFn);
+					}
+					if (MapProp->ValueProp)
+					{
+						PreloadInstancedPropertyValue(MapProp->ValueProp, Helper.GetValuePtr(Index), Visited, PreloadFn);
+					}
+				}
+			}
+			return;
+		}
+	}
+
+	void PreloadInstancedSubobjectsRecursive(
+		const UStruct* StructType,
+		const void* ContainerPtr,
+		TSet<const UObject*>& Visited,
+		const TFunctionRef<void(UObject*)>& PreloadFn)
+	{
+		if (!StructType || !ContainerPtr)
+		{
+			return;
+		}
+
+		for (TFieldIterator<FProperty> PropIt(StructType); PropIt; ++PropIt)
+		{
+			const FProperty* Property = *PropIt;
+			if (!Property
+				|| !Property->HasAnyPropertyFlags(CPF_Edit)
+				|| !Property->HasAnyPropertyFlags(CPF_InstancedReference | CPF_ContainsInstancedReference))
+			{
+				continue;
+			}
+			for (int32 ArrayIdx = 0; ArrayIdx < Property->ArrayDim; ++ArrayIdx)
+			{
+				const void* ValuePtr = Property->ContainerPtrToValuePtr<void>(ContainerPtr, ArrayIdx);
+				PreloadInstancedPropertyValue(Property, ValuePtr, Visited, PreloadFn);
+			}
+		}
+	}
+}
 const FName FComposableCameraInternalVariable::InitialValuePropertyName(TEXT("InitialValue"));
 
 bool FComposableCameraInternalVariable::HasTypedInitialValue() const
@@ -352,6 +485,7 @@ bool UComposableCameraTypeAsset::DeduplicateExposedNames()
 	TSet<FName> SeenNames;
 	SeenNames.Reserve(ExposedParameters.Num() + ExposedVariables.Num() + InternalVariables.Num());
 	bool bAnyRenamed = false;
+	TMap<FGuid, FName> RenamedVariableGuids;
 
 	auto Suffix = [&SeenNames](FName BaseName) -> FName
 	{
@@ -409,6 +543,10 @@ bool UComposableCameraTypeAsset::DeduplicateExposedNames()
 			Var.VariableName = NewName;
 			SeenNames.Add(NewName);
 			bAnyRenamed = true;
+			if (Var.VariableGuid.IsValid())
+			{
+				RenamedVariableGuids.Add(Var.VariableGuid, NewName);
+			}
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("[%s] Duplicate exposed variable name '%s' renamed to '%s' during PostLoad migration."),
 				*GetName(), *OldName.ToString(), *NewName.ToString());
@@ -432,6 +570,7 @@ bool UComposableCameraTypeAsset::DeduplicateExposedNames()
 			Var.VariableName = NewName;
 			SeenNames.Add(NewName);
 			bAnyRenamed = true;
+			RenamedVariableGuids.Add(Var.VariableGuid, NewName);
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("[%s] Duplicate internal variable name '%s' renamed to '%s' during PostLoad migration."),
 				*GetName(), *OldName.ToString(), *NewName.ToString());
@@ -440,6 +579,37 @@ bool UComposableCameraTypeAsset::DeduplicateExposedNames()
 		{
 			SeenNames.Add(Var.VariableName);
 		}
+	}
+
+	// Propagate variable renames to SetVariable exec entries (and editor Get/Set records)
+	// by GUID so writes keep targeting the renamed declaration instead of the first-wins name.
+	if (!RenamedVariableGuids.IsEmpty())
+	{
+		for (TArray<FComposableCameraExecEntry>* Chain : { &FullExecChain, &ComputeFullExecChain })
+		{
+			for (FComposableCameraExecEntry& Entry : *Chain)
+			{
+				if (Entry.EntryType == EComposableCameraExecEntryType::SetVariable && Entry.VariableGuid.IsValid())
+				{
+					if (const FName* NewName = RenamedVariableGuids.Find(Entry.VariableGuid))
+					{
+						Entry.VariableName = *NewName;
+					}
+				}
+			}
+		}
+#if WITH_EDITORONLY_DATA
+		for (FComposableCameraVariableNodeRecord& Record : VariableNodes)
+		{
+			if (Record.VariableGuid.IsValid())
+			{
+				if (const FName* NewName = RenamedVariableGuids.Find(Record.VariableGuid))
+				{
+					Record.VariableName = *NewName;
+				}
+			}
+		}
+#endif
 	}
 
 	return bAnyRenamed;
@@ -464,6 +634,231 @@ void UComposableCameraTypeAsset::PostEditChangeChainProperty(FPropertyChangedCha
 
 	RebuildCompiledVariableReads();
 	Super::PostEditChangeChainProperty(PropertyChangedEvent);
+}
+
+bool UComposableCameraTypeAsset::DoesAssetReferenceStruct(
+	const UScriptStruct* TargetStruct,
+	bool bIncludeNestedAssets) const
+{
+	if (!TargetStruct)
+	{
+		return false;
+	}
+	TSet<const UComposableCameraTypeAsset*> VisitedAssets;
+	return DoesAssetReferenceStructInternal(TargetStruct, VisitedAssets, bIncludeNestedAssets);
+}
+
+bool UComposableCameraTypeAsset::DoesAssetReferenceStructInternal(
+	const UScriptStruct* TargetStruct,
+	TSet<const UComposableCameraTypeAsset*>& VisitedAssets,
+	bool bIncludeNestedAssets) const
+{
+	if (!TargetStruct || VisitedAssets.Contains(this))
+	{
+		return false;
+	}
+	VisitedAssets.Add(this);
+
+	// 1. Check cached compiled layout (slot shapes, struct slots, reset seeds, variable seed slots).
+	if (CachedCompiledLayout.IsValid())
+	{
+		if (CachedCompiledLayout->BaseLayoutDataBlock.DoesReferenceStruct(TargetStruct))
+		{
+			return true;
+		}
+		for (const FInstancedStruct& SeedSlot : CachedCompiledLayout->SeedStructSlotsWithVariables)
+		{
+			if (FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(SeedSlot, TargetStruct))
+			{
+				return true;
+			}
+		}
+	}
+
+	TSet<const UScriptStruct*> VisitedStructs;
+	auto CheckStruct = [&](const UScriptStruct* Candidate) -> bool
+	{
+		if (!Candidate)
+		{
+			return false;
+		}
+		VisitedStructs.Reset();
+		return FComposableCameraRuntimeDataBlock::DoesStructReferenceStruct(Candidate, TargetStruct, VisitedStructs);
+	};
+
+	// 2. Check ExposedParameters.
+	for (const FComposableCameraExposedParameter& Param : ExposedParameters)
+	{
+		if (CheckStruct(Param.StructType.Get()))
+		{
+			return true;
+		}
+	}
+
+	// 3. Check InternalVariables and ExposedVariables (including InitialValueBag).
+	auto CheckVariables = [&](const TArray<FComposableCameraInternalVariable>& Vars) -> bool
+	{
+		for (const FComposableCameraInternalVariable& Var : Vars)
+		{
+			if (CheckStruct(Var.StructType.Get()))
+			{
+				return true;
+			}
+			if (const UPropertyBag* BagStruct = Var.InitialValueBag.GetPropertyBagStruct())
+			{
+				if (CheckStruct(BagStruct))
+				{
+					return true;
+				}
+				const FConstStructView BagView = Var.InitialValueBag.GetValue();
+				if (BagView.IsValid()
+					&& FComposableCameraRuntimeDataBlock::DoesStructMemoryReferenceStruct(
+						BagStruct, BagView.GetMemory(), TargetStruct))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	if (CheckVariables(InternalVariables) || CheckVariables(ExposedVariables))
+	{
+		return true;
+	}
+
+	// 4. Check NodeTemplates and ComputeNodeTemplates (including class fields, native pin decls,
+	//    instanced subobjects, and optional recursive SubGraph / MixingCamera child assets).
+	TSet<const UObject*> VisitedObjects;
+	auto CheckObjectTree = [&](const UObject* RootObj, auto& CheckObjectRef) -> bool
+	{
+		if (!RootObj || VisitedObjects.Contains(RootObj))
+		{
+			return false;
+		}
+		VisitedObjects.Add(RootObj);
+
+		const UClass* ObjClass = RootObj->GetClass();
+		if (FComposableCameraRuntimeDataBlock::DoesStructMemoryReferenceStruct(ObjClass, RootObj, TargetStruct))
+		{
+			return true;
+		}
+
+		for (TFieldIterator<FProperty> PropIt(ObjClass); PropIt; ++PropIt)
+		{
+			const FProperty* Prop = *PropIt;
+			if (!Prop || !Prop->HasAnyPropertyFlags(CPF_InstancedReference))
+			{
+				continue;
+			}
+			if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop))
+			{
+				for (int32 ArrayIdx = 0; ArrayIdx < Prop->ArrayDim; ++ArrayIdx)
+				{
+					const UObject* SubObj = ObjProp->GetObjectPropertyValue(
+						ObjProp->ContainerPtrToValuePtr<void>(RootObj, ArrayIdx));
+					if (SubObj && CheckObjectRef(SubObj, CheckObjectRef))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	};
+
+	auto CheckNodeTemplate = [&](const UComposableCameraCameraNodeBase* Node) -> bool
+	{
+		if (!Node)
+		{
+			return false;
+		}
+		if (CheckObjectTree(Node, CheckObjectTree))
+		{
+			return true;
+		}
+		if (Node->GetClass()->HasAnyClassFlags(CLASS_Native) && !Node->IsA<UComposableCameraSubGraphNode>())
+		{
+			TArray<FComposableCameraNodePinDeclaration> Pins;
+			Node->GatherAllPinDeclarations(Pins);
+			for (const FComposableCameraNodePinDeclaration& Pin : Pins)
+			{
+				if (CheckStruct(Pin.StructType.Get()))
+				{
+					return true;
+				}
+			}
+		}
+		if (bIncludeNestedAssets)
+		{
+			if (const UComposableCameraSubGraphNode* SubNode = Cast<UComposableCameraSubGraphNode>(Node))
+			{
+				if (SubNode->SubGraphAsset
+					&& SubNode->SubGraphAsset->DoesAssetReferenceStructInternal(TargetStruct, VisitedAssets, true))
+				{
+					return true;
+				}
+			}
+			else if (const UComposableCameraMixingCameraNode* MixNode = Cast<UComposableCameraMixingCameraNode>(Node))
+			{
+				for (const FComposableCameraMixingCameraNodeCameraDefinition& Def : MixNode->Cameras)
+				{
+					if (Def.CameraTypeAsset
+						&& Def.CameraTypeAsset->DoesAssetReferenceStructInternal(TargetStruct, VisitedAssets, true))
+					{
+						return true;
+					}
+					if (*Def.CameraClass)
+					{
+						if (const AComposableCameraCameraBase* CamCDO = Def.CameraClass->GetDefaultObject<AComposableCameraCameraBase>())
+						{
+							for (const UComposableCameraCameraNodeBase* CamNode : CamCDO->CameraNodes)
+							{
+								if (CamNode && CheckObjectTree(CamNode, CheckObjectTree))
+								{
+									return true;
+								}
+							}
+							for (const UComposableCameraComputeNodeBase* CompNode : CamCDO->ComputeNodes)
+							{
+								if (CompNode && CheckObjectTree(CompNode, CheckObjectTree))
+								{
+									return true;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return false;
+	};
+
+	for (const UComposableCameraCameraNodeBase* Node : NodeTemplates)
+	{
+		if (CheckNodeTemplate(Node))
+		{
+			return true;
+		}
+	}
+	for (const UComposableCameraComputeNodeBase* ComputeNode : ComputeNodeTemplates)
+	{
+		if (CheckNodeTemplate(ComputeNode))
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+void UComposableCameraTypeAsset::InvalidateCompiledLayoutForStructChange(const UScriptStruct* ChangedStruct)
+{
+	if (ChangedStruct != nullptr && !DoesAssetReferenceStruct(ChangedStruct, /*bIncludeNestedAssets=*/true))
+	{
+		return;
+	}
+	CachedCompiledLayout.Reset();
+	++EvaluationRevision;
 }
 
 void UComposableCameraTypeAsset::PostEditUndo()
@@ -552,13 +947,49 @@ void UComposableCameraTypeAsset::PostLoad()
 
 	if (bLoadedInstance)
 	{
+		thread_local TSet<const UComposableCameraTypeAsset*> ActivePostLoadAssets;
+		const bool bInsertedSelf = !ActivePostLoadAssets.Contains(this);
+		if (bInsertedSelf)
+		{
+			ActivePostLoadAssets.Add(this);
+		}
+		ON_SCOPE_EXIT
+		{
+			if (bInsertedSelf)
+			{
+				ActivePostLoadAssets.Remove(this);
+			}
+		};
+
+		TSet<const UObject*> VisitedInstancedObjects;
+		VisitedInstancedObjects.Add(this);
 		for (UComposableCameraCameraNodeBase* Node : NodeTemplates)
 		{
 			PreloadAndPostLoadDependency(Node);
+			if (Node && !VisitedInstancedObjects.Contains(Node))
+			{
+				VisitedInstancedObjects.Add(Node);
+				PreloadInstancedSubobjectsRecursive(
+					Node->GetClass(), Node, VisitedInstancedObjects, PreloadAndPostLoadDependency);
+			}
+			if (UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(Node))
+			{
+				if (UComposableCameraTypeAsset* ChildSubGraph = SubGraphNode->SubGraphAsset.Get();
+					ChildSubGraph && ChildSubGraph != this && !ActivePostLoadAssets.Contains(ChildSubGraph))
+				{
+					PreloadAndPostLoadDependency(ChildSubGraph);
+				}
+			}
 		}
 		for (UComposableCameraComputeNodeBase* Node : ComputeNodeTemplates)
 		{
 			PreloadAndPostLoadDependency(Node);
+			if (Node && !VisitedInstancedObjects.Contains(Node))
+			{
+				VisitedInstancedObjects.Add(Node);
+				PreloadInstancedSubobjectsRecursive(
+					Node->GetClass(), Node, VisitedInstancedObjects, PreloadAndPostLoadDependency);
+			}
 		}
 		for (const FComposableCameraExposedParameter& Param : ExposedParameters)
 		{

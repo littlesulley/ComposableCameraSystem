@@ -15,6 +15,7 @@
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
+#include "UObject/LinkerLoad.h"
 
 #define LOCTEXT_NAMESPACE "ComposableCameraNodeGraph"
 
@@ -97,14 +98,35 @@ namespace ComposableCameraNodeGraphPrivate
 	 *  to find the next real non-reroute exec node (or nullptr on dangling/cycle). */
 	static UEdGraphNode* ResolveNextExecNodeThroughReroutes(UEdGraphPin* ExecOutPin)
 	{
-		if (!ExecOutPin || ExecOutPin->LinkedTo.IsEmpty() || !ExecOutPin->LinkedTo[0])
+		if (!ExecOutPin || ExecOutPin->LinkedTo.IsEmpty())
 		{
 			return nullptr;
 		}
-		TSet<const UEdGraphNode*> Visited;
-		UEdGraphNode* NextNode = ExecOutPin->LinkedTo[0]->GetOwningNode();
-		while (NextNode)
+
+		auto IsValidExecTargetPin = [](const UEdGraphPin* TargetPin) -> bool
 		{
+			if (!TargetPin)
+			{
+				return false;
+			}
+			if (const UComposableCameraRerouteGraphNode* TargetReroute =
+				Cast<UComposableCameraRerouteGraphNode>(TargetPin->GetOwningNode()))
+			{
+				return TargetPin == TargetReroute->GetInputPin();
+			}
+			return TargetPin->Direction == EGPD_Input
+				&& TargetPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec;
+		};
+
+		TSet<const UEdGraphNode*> Visited;
+		UEdGraphPin* TargetPin = ExecOutPin->LinkedTo[0];
+		while (IsValidExecTargetPin(TargetPin))
+		{
+			UEdGraphNode* NextNode = TargetPin->GetOwningNode();
+			if (!NextNode)
+			{
+				return nullptr;
+			}
 			const UComposableCameraRerouteGraphNode* Reroute = Cast<UComposableCameraRerouteGraphNode>(NextNode);
 			if (!Reroute)
 			{
@@ -116,11 +138,11 @@ namespace ComposableCameraNodeGraphPrivate
 			}
 			Visited.Add(Reroute);
 			UEdGraphPin* RerouteOut = Reroute->GetOutputPin();
-			if (!RerouteOut || RerouteOut->LinkedTo.IsEmpty() || !RerouteOut->LinkedTo[0])
+			if (!RerouteOut || RerouteOut->LinkedTo.IsEmpty())
 			{
 				return nullptr;
 			}
-			NextNode = RerouteOut->LinkedTo[0]->GetOwningNode();
+			TargetPin = RerouteOut->LinkedTo[0];
 		}
 		return nullptr;
 	}
@@ -141,8 +163,20 @@ void UComposableCameraNodeGraph::PostLoad()
 	}
 	if (OwningTypeAsset)
 	{
-		OwningTypeAsset->ConditionalPostLoad();
-		HydrateFromTypeAsset();
+		// UObject::ConditionalPostLoad runs subobject PostLoad (this graph) BEFORE the outer
+		// TypeAsset's own PostLoad. Only bind transient template pointers here; never Build()
+		// or mutate the asset/graph before OwningTypeAsset::PostLoad preloads its dependencies.
+		if (OwningTypeAsset->HasAnyFlags(RF_NeedLoad))
+		{
+			if (FLinkerLoad* Linker = OwningTypeAsset->GetLinker())
+			{
+				Linker->Preload(OwningTypeAsset);
+			}
+		}
+		if (!OwningTypeAsset->HasAnyFlags(RF_NeedLoad))
+		{
+			HydrateFromTypeAsset(/*bRunBuildAndMutate=*/false);
+		}
 	}
 }
 
@@ -160,7 +194,7 @@ void UComposableCameraNodeGraph::PostEditUndo()
 	}
 }
 
-bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
+bool UComposableCameraNodeGraph::HydrateFromTypeAsset(bool bRunBuildAndMutate)
 {
 	if (!OwningTypeAsset)
 	{
@@ -171,7 +205,10 @@ bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
 		return false;
 	}
 
-	OwningTypeAsset->EnsureTemplateGuids();
+	if (bRunBuildAndMutate)
+	{
+		OwningTypeAsset->EnsureTemplateGuids();
+	}
 
 	// Empty graph with no nodes at all cannot be hydrated (legacy or freshly created).
 	if (Nodes.IsEmpty())
@@ -219,7 +256,10 @@ bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
 	{
 		if (UComposableCameraRerouteGraphNode* Reroute = Cast<UComposableCameraRerouteGraphNode>(EdNode))
 		{
-			Reroute->PropagatePinType();
+			if (bRunBuildAndMutate)
+			{
+				Reroute->PropagatePinType();
+			}
 			continue;
 		}
 
@@ -229,7 +269,10 @@ bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
 			continue;
 		}
 
-		GraphNode->ClearCopyPasteCargo();
+		if (bRunBuildAndMutate)
+		{
+			GraphNode->ClearCopyPasteCargo();
+		}
 
 		if (GraphNode->bIsComputeNode)
 		{
@@ -310,8 +353,11 @@ bool UComposableCameraNodeGraph::HydrateFromTypeAsset()
 		return false;
 	}
 
-	OwningTypeAsset->Build(/*bLogResult=*/false);
-	ApplyBuildMessagesToGraphNodes();
+	if (bRunBuildAndMutate)
+	{
+		OwningTypeAsset->Build(/*bLogResult=*/false);
+		ApplyBuildMessagesToGraphNodes();
+	}
 	return true;
 }
 
@@ -1124,6 +1170,8 @@ void UComposableCameraNodeGraph::SyncPhase_MigrateExposedParameters(
 	TArray<FComposableCameraExposedParameter> MigratedExposed;
 	MigratedExposed.Reserve(OwningTypeAsset->ExposedParameters.Num());
 
+	TMap<const UComposableCameraCameraNodeBase*, TArray<FComposableCameraNodePinDeclaration>> DeclarationsCache;
+
 	for (FComposableCameraExposedParameter& Param : OwningTypeAsset->ExposedParameters)
 	{
 		UComposableCameraCameraNodeBase* const* OldTemplatePtr = OldIndexToTemplate.Find(Param.TargetNodeIndex);
@@ -1132,8 +1180,35 @@ void UComposableCameraNodeGraph::SyncPhase_MigrateExposedParameters(
 			continue;
 		}
 
-		const int32* NewIndexPtr = TemplateToNewIndex.Find(*OldTemplatePtr);
+		UComposableCameraCameraNodeBase* Template = *OldTemplatePtr;
+		const int32* NewIndexPtr = TemplateToNewIndex.Find(Template);
 		if (!NewIndexPtr)
+		{
+			continue;
+		}
+
+		// Validate that TargetPinName still exists as an input pin on NodeTemplate with a matching type.
+		// Prune stale exposed entries whose pin was removed or changed type (e.g. after Blueprint recompile).
+		TArray<FComposableCameraNodePinDeclaration>* CachedDecls = DeclarationsCache.Find(Template);
+		if (!CachedDecls)
+		{
+			TArray<FComposableCameraNodePinDeclaration>& NewDecls = DeclarationsCache.Add(Template);
+			Template->GatherAllPinDeclarations(NewDecls);
+			CachedDecls = &NewDecls;
+		}
+
+		const FComposableCameraNodePinDeclaration* MatchingDecl = CachedDecls->FindByPredicate(
+			[&Param](const FComposableCameraNodePinDeclaration& Decl)
+			{
+				return Decl.Direction == EComposableCameraPinDirection::Input
+					&& Decl.PinName == Param.TargetPinName;
+			});
+
+		if (!MatchingDecl
+			|| MatchingDecl->PinType != Param.PinType
+			|| MatchingDecl->StructType != Param.StructType
+			|| MatchingDecl->EnumType != Param.EnumType
+			|| MatchingDecl->SignatureFunction != Param.SignatureFunction)
 		{
 			continue;
 		}

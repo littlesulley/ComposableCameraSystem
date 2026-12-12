@@ -54,7 +54,7 @@ void FComposableCameraShotEditorViewportClient::RebuildProxies()
 	AttemptedPreviewMeshLoads.Reset();
 	LastRebuiltHost = ActiveHost;
 
-	if (!ActiveShot || !PreviewScene)
+	if (!HasValidActiveShot() || !PreviewScene)
 	{
 		return;
 	}
@@ -103,7 +103,7 @@ void FComposableCameraShotEditorViewportClient::DestroyProxies()
 
 void FComposableCameraShotEditorViewportClient::SyncProxyTransforms()
 {
-	if (!ActiveShot)
+	if (!HasValidActiveShot())
 	{
 		return;
 	}
@@ -224,13 +224,13 @@ void FComposableCameraShotEditorViewportClient::RunSolverAndDriveCamera(float De
 			CachedFocusDistance = Camera->CurrentFocusDistance;
 			CachedAperture = Camera->CurrentAperture;
 			bCachedDoFValid = true;
-			if (ActiveShot && EnsureEffectiveShotCache())
+			if (HasValidActiveShot() && EnsureEffectiveShotCache())
 				PreviewDiagnostic = DiagnoseShotPreview(CachedEffectiveShot, true, false, ViewFOV, true);
-			else if (ActiveShot) PreviewDiagnostic.Issue = EShotEditorDiagnosticIssue::SourceUnavailable;
+			else if (HasValidActiveShot()) PreviewDiagnostic.Issue = EShotEditorDiagnosticIssue::SourceUnavailable;
 			return;
 		}
 	}
-	if (!ActiveShot) return;
+	if (!HasValidActiveShot()) return;
 	// Detached templates and free inspection retain the configured camera aspect.
 	ControllingActorViewInfo.bConstrainAspectRatio = true;
 	ControllingActorViewInfo.AspectRatio = GetCameraAspectRatio();
@@ -347,7 +347,7 @@ void FComposableCameraShotEditorViewportClient::RunSolverAndDriveCamera(float De
 	else
 	{
 		FRotator FreeRot = GetViewRotation();
-		const float TargetRoll = ActiveShot ? ActiveShot->Roll: 0.f;
+		const float TargetRoll = HasValidActiveShot() ? ActiveShot->Roll: 0.f;
 		if (!FMath::IsNearlyEqual(FreeRot.Roll, TargetRoll, 1e-3f))
 		{
 			FreeRot.Roll = TargetRoll;
@@ -397,7 +397,7 @@ void FComposableCameraShotEditorViewportClient::RunSolverAndDriveCamera(float De
 AActor* FComposableCameraShotEditorViewportClient::ResolveSourceActorForTargetIndex(int32 TargetIndex) const
 {
 	if (TSharedPtr<FComposableCameraShotAuthoringSession> Session = AuthoringSession.Pin()) return Session->ResolveTarget(TargetIndex);
-	if (!ActiveShot || !ActiveShot->Targets.IsValidIndex(TargetIndex))
+	if (!HasValidActiveShot() || !ActiveShot->Targets.IsValidIndex(TargetIndex))
 	{
 		return nullptr;
 	}
@@ -414,7 +414,7 @@ AActor* FComposableCameraShotEditorViewportClient::ResolveSourceActorForTargetIn
 USkeletalMesh* FComposableCameraShotEditorViewportClient::ResolvePreviewMeshForTargetIndex(int32 TargetIndex) const
 {
 #if WITH_EDITORONLY_DATA
-	if (!ActiveShot || !ActiveShot->Targets.IsValidIndex(TargetIndex))
+	if (!HasValidActiveShot() || !ActiveShot->Targets.IsValidIndex(TargetIndex))
 	{
 		return nullptr;
 	}
@@ -443,7 +443,7 @@ USkeletalMesh* FComposableCameraShotEditorViewportClient::ResolvePreviewMeshForT
 FTransform FComposableCameraShotEditorViewportClient::ResolvePreviewTransformForTargetIndex(int32 TargetIndex) const
 {
 #if WITH_EDITORONLY_DATA
-	if (!ActiveShot || !ActiveShot->Targets.IsValidIndex(TargetIndex))
+	if (!HasValidActiveShot() || !ActiveShot->Targets.IsValidIndex(TargetIndex))
 	{
 		return FTransform::Identity;
 	}
@@ -457,7 +457,7 @@ bool FComposableCameraShotEditorViewportClient::EnsureEffectiveShotCache() const
 {
 	if (bEffectiveShotCacheValid) return bEffectiveShotCacheBuiltOk;
 
-	if (!ActiveShot)
+	if (!HasValidActiveShot())
 	{
 		bEffectiveShotCacheValid = true;
 		bEffectiveShotCacheBuiltOk = false;

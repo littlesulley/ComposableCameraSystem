@@ -5,6 +5,7 @@
 #include "ComposableCameraEditorStyle.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Editors/ComposableCameraNodeGraph.h"
+#include "Editors/ComposableCameraNodeGraphSchema.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphSchema_K2.h"
@@ -24,6 +25,11 @@
 const FName UComposableCameraVariableGraphNode::PN_Value(TEXT("Value"));
 const FName UComposableCameraVariableGraphNode::PN_ExecIn(TEXT("ExecIn"));
 const FName UComposableCameraVariableGraphNode::PN_ExecOut(TEXT("ExecOut"));
+
+bool UComposableCameraVariableGraphNode::CanCreateUnderSpecifiedSchema(const UEdGraphSchema* Schema) const
+{
+	return Schema && Schema->IsA<UComposableCameraNodeGraphSchema>();
+}
 
 void UComposableCameraVariableGraphNode::AllocateDefaultPins()
 {
@@ -290,6 +296,7 @@ void UComposableCameraVariableGraphNode::ReconstructPins()
 				&& OldPin->PinType == NewPin->PinType)
 			{
 				NewPin->MovePersistentDataFromOldPin(*OldPin);
+				OldPin->MarkAsGarbage();
 				OldPin = nullptr;
 				break;
 			}
@@ -622,7 +629,18 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny(bool bD
 						return FReply::Handled();
 					})]]];
 
+	const TWeakObjectPtr<UComposableCameraTypeAsset> WeakTypeAsset(TypeAsset);
+	const TWeakObjectPtr<UComposableCameraVariableGraphNode> WeakSelf(this);
+	const TWeakObjectPtr<UScriptStruct> WeakConflictStruct(ConflictStructType.Get());
+	const TWeakObjectPtr<UEnum> WeakConflictEnum(ConflictEnumType.Get());
+
 	FSlateApplication::Get().AddModalWindow(DialogWindow.ToSharedRef(), nullptr);
+
+	UComposableCameraTypeAsset* LiveTypeAsset = WeakTypeAsset.Get();
+	if (!WeakSelf.IsValid() || !IsValid(LiveTypeAsset))
+	{
+		return;
+	}
 
 	if (Choice < 0 || Choice > 2)
 	{
@@ -642,8 +660,8 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny(bool bD
 		Modify();
 		VariableGuid = ConflictGuid;
 		CachedVariableType = ConflictType;
-		CachedStructType = ConflictStructType;
-		CachedEnumType = ConflictEnumType;
+		CachedStructType = WeakConflictStruct.Get();
+		CachedEnumType = WeakConflictEnum.Get();
 		bCachedIsExposed = bConflictIsExposed;
 		bHasValidCachedType = true;
 		ReconstructPins();
@@ -664,12 +682,12 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny(bool bD
 			}
 			return nullptr;
 		};
-		VarToChange = FindByGuid(TypeAsset->InternalVariables);
-		if (!VarToChange) VarToChange = FindByGuid(TypeAsset->ExposedVariables);
+		VarToChange = FindByGuid(LiveTypeAsset->InternalVariables);
+		if (!VarToChange) VarToChange = FindByGuid(LiveTypeAsset->ExposedVariables);
 		if (!VarToChange) break; // Should never happen.
 
 		// Change the variable's type to match the pasted node's cached type and drop stale typed initial values.
-		TypeAsset->Modify();
+		LiveTypeAsset->Modify();
 		VarToChange->VariableType = CachedVariableType;
 		VarToChange->StructType = CachedStructType;
 		VarToChange->EnumType = CachedEnumType;
@@ -708,7 +726,7 @@ void UComposableCameraVariableGraphNode::HandleVariableTypeConflictIfAny(bool bD
 		}
 		if (bConflictIsExposed)
 		{
-			BroadcastExposedVariablesChanged(TypeAsset);
+			BroadcastExposedVariablesChanged(LiveTypeAsset);
 		}
 		break;
 	}

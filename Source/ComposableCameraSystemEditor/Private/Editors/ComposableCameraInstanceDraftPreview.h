@@ -14,6 +14,7 @@ class UCineCameraComponent;
 class FComposableCameraInstanceDraftPreview : public FGCObject
 {
 public:
+	FComposableCameraInstanceDraftPreview();
 	~FComposableCameraInstanceDraftPreview();
 	void Update(const UComposableCameraInstanceData& Source, ISequencer& Sequencer, bool bInvalidated);
 	void Release();
@@ -41,4 +42,8 @@ private:
 	FText CompatibilityWarning;
 	FName MissingInput;
 	bool bValidResult = false;
+	FDelegateHandle WorldCleanupHandle;
+	FDelegateHandle MapChangeHandle;
+	void OnWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources);
+	void OnMapChange(uint32 MapChangeFlags);
 };

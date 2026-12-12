@@ -44,6 +44,9 @@ void UComposableCameraPivotLookAheadNode::OnFirstTickNode_Implementation()
 void UComposableCameraPivotLookAheadNode::OnTickNode_Implementation(float DeltaTime,
 	const FComposableCameraPose& CurrentCameraPose, FComposableCameraPose& OutCameraPose)
 {
+	// Non-finite / negative dt (Sequencer reverse scrub) would hit CriticallyDampedSmoothing's
+	// InvExpApprox pole and permanently poison the smoothed velocity state.
+	DeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
 	FVector ResolvedVelocity = FVector::ZeroVector;
 	const AActor* EffectiveVelocityActor = ComposableCameraSystem::ResolveActorInput(
 		VelocityActorSource, VelocityActor.Get(), GetOwningPlayerCameraManager(), this);
@@ -284,6 +287,7 @@ namespace
 
 		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose&) override
 		{
+			DeltaTime = FMath::IsFinite(DeltaTime) ? FMath::Max(0.f, DeltaTime) : 0.f;
 			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
 			const FVector Pivot = PivotPositionIn.Get(DB);
 			FVector ResolvedVelocity = FVector::ZeroVector;

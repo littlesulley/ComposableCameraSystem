@@ -8,6 +8,7 @@
 #include "EnhancedInputSubsystems.h"
 #include "EnhancedPlayerInput.h"
 #include "GameFramework/PlayerController.h"
+#include "UObject/StrongObjectPtr.h"
 
 void UComposableCameraActionBase::BindScopedCamera(UComposableCameraInstance* InCamera)
 {
@@ -62,6 +63,10 @@ void UComposableCameraActionBase::ExecuteForCamera(UComposableCameraInstance* Ca
 	{
 		return;
 	}
+	// CanExecute / OnExecute may call RemoveCameraAction(this) (dropping the sole GC root in
+	// PCM->CameraActions) and then trigger GC. Keep `this` rooted until the guard below unwinds.
+	// TStrongObjectPtr uses the UObject internal ref-count (no heap allocation on this hot path).
+	const TStrongObjectPtr<UComposableCameraActionBase> SelfPin(this);
 	TGuardValue<UComposableCameraInstance*> ExecutingCameraGuard(CurrentExecutingCamera, Camera);
 
 	// A persistent action can be bound to both sides of a blend: only the

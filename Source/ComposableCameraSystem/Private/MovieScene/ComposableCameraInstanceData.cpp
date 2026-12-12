@@ -79,14 +79,44 @@ void UComposableCameraInstanceData::InitializeFromType(UComposableCameraTypeAsse
 	Camera.TypeAsset = Type;
 	Camera.RebuildBagsFromTypeAsset();
 	if (!Type) { RefreshTypeInterface(); return; }
-	for (const FComposableCameraExposedParameter& Parameter : Type->ExposedParameters)
-		if (!Parameter.ParameterName.IsNone())
-			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
-				Camera.Parameters, Parameter.ParameterName, Parameter.PinType, Parameter.StructType, Parameter.EnumType, Type->GetExposedParameterDefaultValue(Parameter));
-	for (const FComposableCameraInternalVariable& Variable : Type->ExposedVariables)
-		if (!Variable.VariableName.IsNone())
-			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
-				Camera.Variables, Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType, Variable.GetInitialValueAsString());
+	{
+		// First-wins seeding (matching UPropertyBag::GetOrCreateFromDescs): a later duplicate
+		// name must never overwrite the surviving descriptor's type.
+		TSet<FName> SeededParameters;
+		for (const FComposableCameraExposedParameter& Parameter : Type->ExposedParameters)
+		{
+			bool bAlreadySeeded = false;
+			if (Parameter.ParameterName.IsNone()
+				|| Parameter.PinType == EComposableCameraPinType::Delegate
+				|| (Parameter.PinType == EComposableCameraPinType::Struct && !Parameter.StructType))
+			{
+				continue;
+			}
+			SeededParameters.Add(Parameter.ParameterName, &bAlreadySeeded);
+			if (!bAlreadySeeded)
+			{
+				UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+					Camera.Parameters, Parameter.ParameterName, Parameter.PinType, Parameter.StructType, Parameter.EnumType, Type->GetExposedParameterDefaultValue(Parameter));
+			}
+		}
+		TSet<FName> SeededVariables;
+		for (const FComposableCameraInternalVariable& Variable : Type->ExposedVariables)
+		{
+			bool bAlreadySeeded = false;
+			if (Variable.VariableName.IsNone()
+				|| Variable.VariableType == EComposableCameraPinType::Delegate
+				|| (Variable.VariableType == EComposableCameraPinType::Struct && !Variable.StructType))
+			{
+				continue;
+			}
+			SeededVariables.Add(Variable.VariableName, &bAlreadySeeded);
+			if (!bAlreadySeeded)
+			{
+				UE::ComposableCameras::ExposedBag::SetBagValueFromString(
+					Camera.Variables, Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType, Variable.GetInitialValueAsString());
+			}
+		}
+	}
 	RefreshTypeInterface();
 	RefreshSubjectSlots();
 }
@@ -217,6 +247,10 @@ void UComposableCameraInstanceData::PostEditUndo()
 	Super::PostEditUndo();
 	// Undo restores serialized bags, not the process-local validation cache.
 	ValidatedType = nullptr; ValidatedRevision = 0; TypeInterfaceError.Reset();
+	if (UMovieSceneComposableCameraInstanceTrack* Track = GetTypedOuter<UMovieSceneComposableCameraInstanceTrack>())
+	{
+		Track->MarkAsChanged();
+	}
 }
 
 void UComposableCameraInstanceData::PostEditChangeProperty(FPropertyChangedEvent& Event)
@@ -345,6 +379,11 @@ bool UComposableCameraInstanceData::RefreshTypeInterface()
 			for (const auto& Desc : Layout->GetPropertyDescs())
 			{
 				const auto* NewDesc = Next.FindPropertyDescByName(Desc.Name);
+				if (!NewDesc || !NewDesc->CachedProperty || !Desc.CachedProperty
+					|| !NewDesc->CachedProperty->SameType(Desc.CachedProperty))
+				{
+					continue;
+				}
 				NewDesc->CachedProperty->CopyCompleteValue(
 					NewDesc->CachedProperty->ContainerPtrToValuePtr<void>(Next.GetMutableValue().GetMemory()),
 					Desc.CachedProperty->ContainerPtrToValuePtr<void>(Old.GetValue().GetMemory()));
@@ -352,14 +391,26 @@ bool UComposableCameraInstanceData::RefreshTypeInterface()
 	};
 	CopyValues(Camera.Parameters, Candidate.Parameters);
 	CopyValues(Camera.Variables, Candidate.Variables);
+	TSet<FName> SeededRefreshParameters;
 	for (const auto& Parameter : Camera.TypeAsset->ExposedParameters)
-		if (!Parameter.ParameterName.IsNone() && !Camera.Parameters.FindPropertyDescByName(Parameter.ParameterName))
+	{
+		bool bAlreadySeeded = false;
+		if (Parameter.ParameterName.IsNone()) continue;
+		SeededRefreshParameters.Add(Parameter.ParameterName, &bAlreadySeeded);
+		if (!bAlreadySeeded && !Camera.Parameters.FindPropertyDescByName(Parameter.ParameterName))
 			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
 				Candidate.Parameters, Parameter.ParameterName, Parameter.PinType, Parameter.StructType, Parameter.EnumType, Camera.TypeAsset->GetExposedParameterDefaultValue(Parameter));
+	}
+	TSet<FName> SeededRefreshVariables;
 	for (const auto& Variable : Camera.TypeAsset->ExposedVariables)
-		if (!Variable.VariableName.IsNone() && !Camera.Variables.FindPropertyDescByName(Variable.VariableName))
+	{
+		bool bAlreadySeeded = false;
+		if (Variable.VariableName.IsNone()) continue;
+		SeededRefreshVariables.Add(Variable.VariableName, &bAlreadySeeded);
+		if (!bAlreadySeeded && !Camera.Variables.FindPropertyDescByName(Variable.VariableName))
 			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
 				Candidate.Variables, Variable.VariableName, Variable.VariableType, Variable.StructType, Variable.EnumType, Variable.GetInitialValueAsString());
+	}
 	Camera.Parameters = MoveTemp(Candidate.Parameters);
 	Camera.Variables = MoveTemp(Candidate.Variables);
 	// Sequence Actor identity always comes from Subjects, including newly added inputs.

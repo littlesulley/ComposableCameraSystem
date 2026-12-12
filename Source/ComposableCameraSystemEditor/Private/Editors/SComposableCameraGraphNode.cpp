@@ -48,12 +48,19 @@ void SComposableCameraGraphNode::UpdateGraphNode()
 
 bool SComposableCameraGraphNode::IsDebugActive() const
 {
-	return CameraGraphNode && CameraGraphNode->DebugState.bIsActive;
+	const UComposableCameraNodeGraphNode* Node = CameraGraphNode.Get();
+	return IsValid(Node) && Node->DebugState.bIsActive;
 }
 
 TSharedPtr<IToolTip> SComposableCameraGraphNode::GetToolTip()
 {
-	if (!CameraGraphNode || !CameraGraphNode->DebugState.bHasRuntimeData)
+	const UComposableCameraNodeGraphNode* Node = CameraGraphNode.Get();
+	if (!IsValid(Node))
+	{
+		RuntimeDebugToolTip.Reset();
+		return nullptr;
+	}
+	if (!Node->DebugState.bHasRuntimeData)
 	{
 		RuntimeDebugToolTip.Reset();
 		return SGraphNode::GetToolTip();
@@ -151,19 +158,20 @@ TSharedRef<SToolTip> SComposableCameraGraphNode::BuildRuntimeDebugToolTip()
 TSharedRef<SWidget> SComposableCameraGraphNode::BuildRuntimeDebugCard(bool bShowPinAction)
 {
 	const TSharedRef<FComposableCameraEditorStyle> Style = FComposableCameraEditorStyle::Get();
-	const TWeakObjectPtr<UComposableCameraNodeGraphNode> WeakNode(CameraGraphNode);
-	const int32 ParameterCount = CameraGraphNode
-		? CameraGraphNode->DebugState.ParameterDisplayValues.Num()
+	const TWeakObjectPtr<UComposableCameraNodeGraphNode> WeakNode = CameraGraphNode;
+	const UComposableCameraNodeGraphNode* LiveNode = WeakNode.Get();
+	const int32 ParameterCount = IsValid(LiveNode)
+		? LiveNode->DebugState.ParameterDisplayValues.Num()
 		: 0;
 
 	FText NodeTitle = LOCTEXT("RuntimeTooltipUnknownNode", "Camera Node");
 	FText Description = FText::GetEmpty();
-	if (CameraGraphNode)
+	if (IsValid(LiveNode))
 	{
-		NodeTitle = CameraGraphNode->GetNodeTitle(ENodeTitleType::FullTitle);
-		if (CameraGraphNode->NodeTemplate)
+		NodeTitle = LiveNode->GetNodeTitle(ENodeTitleType::FullTitle);
+		if (LiveNode->NodeTemplate)
 		{
-			const UClass* NodeClass = CameraGraphNode->NodeTemplate->GetClass();
+			const UClass* NodeClass = LiveNode->NodeTemplate->GetClass();
 			const FString& ClassToolTip = NodeClass->GetMetaData(TEXT("ToolTip"));
 			Description = ClassToolTip.IsEmpty()
 				? NodeClass->GetDisplayNameText()
@@ -265,8 +273,8 @@ TSharedRef<SWidget> SComposableCameraGraphNode::BuildRuntimeDebugCard(bool bShow
 			[
 				SNew(SBorder)
 				.BorderImage(FAppStyle::GetBrush(TEXT("WhiteBrush")))
-				.BorderBackgroundColor(CameraGraphNode
-					? CameraGraphNode->GetNodeTitleColor()
+				.BorderBackgroundColor(IsValid(LiveNode)
+					? LiveNode->GetNodeTitleColor()
 					: FComposableCameraEditorColors::CameraNodeTitle)
 				.Padding(FMargin(2.f, 12.f))
 			]
@@ -352,7 +360,7 @@ TSharedRef<SWidget> SComposableCameraGraphNode::BuildRuntimeDebugCard(bool bShow
 		];
 	}
 
-	if (CameraGraphNode && CameraGraphNode->bHasCompilerMessage && !CameraGraphNode->ErrorMsg.IsEmpty())
+	if (IsValid(LiveNode) && LiveNode->bHasCompilerMessage && !LiveNode->ErrorMsg.IsEmpty())
 	{
 		Card->AddSlot()
 		.AutoHeight()
@@ -363,7 +371,7 @@ TSharedRef<SWidget> SComposableCameraGraphNode::BuildRuntimeDebugCard(bool bShow
 			.Padding(FMargin(8.f, 6.f))
 			[
 				SNew(STextBlock)
-				.Text(FText::FromString(CameraGraphNode->ErrorMsg))
+				.Text(FText::FromString(LiveNode->ErrorMsg))
 				.Font(LabelFont)
 				.ColorAndOpacity(FStyleColors::Error)
 				.AutoWrapText(true)
@@ -445,7 +453,8 @@ void SComposableCameraGraphNode::PinRuntimeDebugWindow()
 		return;
 	}
 
-	if (!CameraGraphNode || !CameraGraphNode->DebugState.bHasRuntimeData || !FSlateApplication::IsInitialized())
+	const UComposableCameraNodeGraphNode* Node = CameraGraphNode.Get();
+	if (!IsValid(Node) || !Node->DebugState.bHasRuntimeData || !FSlateApplication::IsInitialized())
 	{
 		return;
 	}
@@ -481,7 +490,7 @@ void SComposableCameraGraphNode::PinRuntimeDebugWindow()
 		PinnedCard = BuildRuntimeDebugCard(false);
 	}
 
-	const FText NodeTitle = CameraGraphNode->GetNodeTitle(ENodeTitleType::FullTitle);
+	const FText NodeTitle = Node->GetNodeTitle(ENodeTitleType::FullTitle);
 	const FText WindowTitle = FText::Format(
 		LOCTEXT("PinnedRuntimeDebugWindowTitle", "{0} - Runtime Debug"),
 		NodeTitle);
@@ -564,11 +573,25 @@ int32 SComposableCameraGraphNode::OnPaint(const FPaintArgs& Args,
 	const FWidgetStyle& InWidgetStyle,
 	bool bParentEnabled) const
 {
-	// Paint the standard node first.
-	LayerId = SGraphNode::OnPaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId, InWidgetStyle, bParentEnabled);
+	const UComposableCameraNodeGraphNode* Node = CameraGraphNode.Get();
+	if (!IsValid(Node))
+	{
+		return LayerId;
+	}
+
+	const bool bIsMuted = Node->NodeTemplate && Node->NodeTemplate->bIsMuted;
+
+	FWidgetStyle EffectiveStyle = InWidgetStyle;
+	if (bIsMuted)
+	{
+		EffectiveStyle.BlendColorAndOpacityTint(FLinearColor(0.65f, 0.65f, 0.68f, 0.52f));
+	}
+
+	// Paint the standard node first (dimmed when muted).
+	LayerId = SGraphNode::OnPaint(Args, AllottedGeometry, MyCullingRect, OutDrawElements, LayerId, EffectiveStyle, bParentEnabled);
 
 	// Paint debug data footer if this node was ticked this frame.
-	if (IsDebugActive())
+	if (!bIsMuted && IsDebugActive())
 	{
 		PaintDebugFooter(AllottedGeometry, MyCullingRect, OutDrawElements, LayerId);
 	}
@@ -576,9 +599,14 @@ int32 SComposableCameraGraphNode::OnPaint(const FPaintArgs& Args,
 	// Paint an inline warning / error badge if the backing GraphNode has a
 	// validation message. Reads the UEdGraphNode error fields fresh every
 	// frame, so fixing the issue removes the badge on the next sync.
-	if (CameraGraphNode && CameraGraphNode->bHasCompilerMessage)
+	const bool bHasValidationBadge = IsValid(Node) && Node->bHasCompilerMessage;
+	if (bHasValidationBadge)
 	{
 		PaintValidationBadge(AllottedGeometry, OutDrawElements, LayerId);
+	}
+	if (bIsMuted)
+	{
+		PaintMutedBadge(AllottedGeometry, OutDrawElements, LayerId, bHasValidationBadge);
 	}
 
 	return LayerId;
@@ -589,7 +617,8 @@ void SComposableCameraGraphNode::PaintDebugFooter(const FGeometry& AllottedGeome
 	FSlateWindowElementList& OutDrawElements,
 	int32 LayerId) const
 {
-	if (!CameraGraphNode)
+	const UComposableCameraNodeGraphNode* Node = CameraGraphNode.Get();
+	if (!IsValid(Node))
 	{
 		return;
 	}
@@ -604,7 +633,7 @@ void SComposableCameraGraphNode::PaintDebugFooter(const FGeometry& AllottedGeome
 
 	// Pose line.
 	{
-		const FComposableCameraPose& Pose = CameraGraphNode->DebugState.PoseAfterNode;
+		const FComposableCameraPose& Pose = Node->DebugState.PoseAfterNode;
 		Lines.Emplace(FString::Printf(TEXT("Pos (%.0f, %.0f, %.0f) Rot (P=%.1f, Y=%.1f) FOV %.0f"),
 				Pose.Position.X, Pose.Position.Y, Pose.Position.Z,
 				Pose.Rotation.Pitch, Pose.Rotation.Yaw,
@@ -613,7 +642,7 @@ void SComposableCameraGraphNode::PaintDebugFooter(const FGeometry& AllottedGeome
 	}
 
 	// One line per output pin value.
-	for (const TPair<FName, FString>& PinValue: CameraGraphNode->DebugState.OutputPinDisplayValues)
+	for (const TPair<FName, FString>& PinValue: Node->DebugState.OutputPinDisplayValues)
 	{
 		Lines.Emplace(FString::Printf(TEXT("%s: %s"), *PinValue.Key.ToString(), *PinValue.Value),
 			FLinearColor(0.7f, 1.0f, 0.5f));
@@ -681,7 +710,8 @@ void SComposableCameraGraphNode::PaintValidationBadge(const FGeometry& AllottedG
 	FSlateWindowElementList& OutDrawElements,
 	int32 LayerId) const
 {
-	if (!CameraGraphNode)
+	const UComposableCameraNodeGraphNode* Node = CameraGraphNode.Get();
+	if (!IsValid(Node))
 	{
 		return;
 	}
@@ -699,12 +729,12 @@ void SComposableCameraGraphNode::PaintValidationBadge(const FGeometry& AllottedG
 	// brush variants (which come and go across UE versions).
 	const FSlateBrush* BadgeBrush = nullptr;
 	FLinearColor BadgeTint = FLinearColor::White;
-	if (CameraGraphNode->ErrorType <= EMessageSeverity::Error)
+	if (Node->ErrorType <= EMessageSeverity::Error)
 	{
 		BadgeBrush = FAppStyle::GetBrush("Icons.Error");
 		BadgeTint = FLinearColor(1.0f, 0.2f, 0.2f);
 	}
-	else if (CameraGraphNode->ErrorType == EMessageSeverity::Warning)
+	else if (Node->ErrorType == EMessageSeverity::Warning)
 	{
 		BadgeBrush = FAppStyle::GetBrush("Icons.Warning");
 		BadgeTint = FLinearColor(1.0f, 0.8f, 0.0f);
@@ -740,6 +770,62 @@ void SComposableCameraGraphNode::PaintValidationBadge(const FGeometry& AllottedG
 		BadgeBrush,
 		ESlateDrawEffect::None,
 		BadgeTint);
+}
+
+void SComposableCameraGraphNode::PaintMutedBadge(const FGeometry& AllottedGeometry,
+	FSlateWindowElementList& OutDrawElements,
+	int32 LayerId,
+	bool bShiftForValidationBadge) const
+{
+	if (!FSlateApplication::IsInitialized())
+	{
+		return;
+	}
+
+	const FString Label = TEXT("MUTED");
+	const FSlateFontInfo BadgeFont = FCoreStyle::GetDefaultFontStyle("Bold", 7);
+	const TSharedRef<FSlateFontMeasure> FontMeasure =
+		FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+	const FScale2f ZoomScale = AllottedGeometry.GetAccumulatedRenderTransform().GetMatrix().GetScale();
+	const float RenderScale = FMath::Max(FMath::Max(FMath::Abs(ZoomScale.GetVector().X), FMath::Abs(ZoomScale.GetVector().Y)), 1.0f);
+	const FVector2D Measured = FontMeasure->Measure(Label, BadgeFont, RenderScale);
+	const float TextW = static_cast<float>(Measured.X) / RenderScale;
+	const float TextH = static_cast<float>(Measured.Y) / RenderScale;
+
+	constexpr float PadX = 5.0f;
+	constexpr float PadY = 2.0f;
+	constexpr float Inset = 3.0f;
+	const float PillW = TextW + PadX * 2.0f;
+	const float PillH = FMath::Max(14.0f, TextH + PadY * 2.0f);
+	const float RightOffset = bShiftForValidationBadge ? 22.0f : Inset;
+
+	const FVector2D NodeSize = AllottedGeometry.GetLocalSize();
+	const FVector2f PillPos(FMath::Max(Inset, static_cast<float>(NodeSize.X) - PillW - RightOffset), Inset);
+
+	const FPaintGeometry PillGeo = AllottedGeometry.ToPaintGeometry(
+		FVector2f(PillW, PillH),
+		FSlateLayoutTransform(PillPos));
+
+	FSlateDrawElement::MakeBox(
+		OutDrawElements,
+		LayerId + 11,
+		PillGeo,
+		FAppStyle::GetBrush("WhiteBrush"),
+		ESlateDrawEffect::None,
+		FLinearColor(0.68f, 0.38f, 0.06f, 0.95f));
+
+	const FPaintGeometry TextGeo = AllottedGeometry.ToPaintGeometry(
+		FVector2f(TextW, TextH),
+		FSlateLayoutTransform(PillPos + FVector2f(PadX, (PillH - TextH) * 0.5f)));
+
+	FSlateDrawElement::MakeText(
+		OutDrawElements,
+		LayerId + 12,
+		TextGeo,
+		Label,
+		BadgeFont,
+		ESlateDrawEffect::None,
+		FLinearColor::White);
 }
 
 #undef LOCTEXT_NAMESPACE

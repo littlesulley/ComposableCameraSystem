@@ -160,19 +160,86 @@ void UComposableCameraModifierManager::AddReferencedObjects(UObject* InThis, FRe
 		}
 	};
 
-	for (auto& NodeClassPair : This->ModifierData.ModifierData)
 	{
-		for (FModifierEntry& Entry : NodeClassPair.Value)
+		TArray<TPair<T_NodeClass, TArray<FModifierEntry>>, TInlineAllocator<4>> RehashedModifierData;
+		for (auto It = This->ModifierData.ModifierData.CreateIterator(); It; ++It)
 		{
-			AddEntryRefs(Entry);
+			TObjectPtr<UClass> KeyRef = It.Key().GetGCPtr();
+			const auto OldHandle = KeyRef.GetHandle();
+			Collector.AddReferencedObject(KeyRef);
+			if (!KeyRef)
+			{
+				It.RemoveCurrent();
+				continue;
+			}
+			for (FModifierEntry& Entry : It.Value())
+			{
+				AddEntryRefs(Entry);
+			}
+			if (KeyRef.GetHandle() != OldHandle)
+			{
+				RehashedModifierData.Emplace(T_NodeClass(KeyRef.Get()), MoveTemp(It.Value()));
+				It.RemoveCurrent();
+			}
+		}
+		for (auto& Staged : RehashedModifierData)
+		{
+			if (TArray<FModifierEntry>* Existing = This->ModifierData.ModifierData.Find(Staged.Key))
+			{
+				for (FModifierEntry& Entry : Staged.Value)
+				{
+					if (!Existing->Contains(Entry))
+					{
+						Existing->Add(MoveTemp(Entry));
+					}
+				}
+			}
+			else
+			{
+				This->ModifierData.ModifierData.Add(Staged.Key, MoveTemp(Staged.Value));
+			}
 		}
 	}
 
-	for (auto& EffectivePair : This->ModifierData.EffectiveModifiers)
 	{
-		for (auto& PropertyPair : EffectivePair.Value)
+		TArray<TPair<T_NodeClass, T_PropertyModifier>, TInlineAllocator<4>> RehashedEffectiveModifiers;
+		for (auto It = This->ModifierData.EffectiveModifiers.CreateIterator(); It; ++It)
 		{
-			AddEntryRefs(PropertyPair.Value);
+			TObjectPtr<UClass> KeyRef = It.Key().GetGCPtr();
+			const auto OldHandle = KeyRef.GetHandle();
+			Collector.AddReferencedObject(KeyRef);
+			if (!KeyRef)
+			{
+				It.RemoveCurrent();
+				continue;
+			}
+			for (auto& PropertyPair : It.Value())
+			{
+				AddEntryRefs(PropertyPair.Value);
+			}
+			if (KeyRef.GetHandle() != OldHandle)
+			{
+				RehashedEffectiveModifiers.Emplace(T_NodeClass(KeyRef.Get()), MoveTemp(It.Value()));
+				It.RemoveCurrent();
+			}
+		}
+		for (auto& Staged : RehashedEffectiveModifiers)
+		{
+			if (T_PropertyModifier* ExistingProps = This->ModifierData.EffectiveModifiers.Find(Staged.Key))
+			{
+				for (auto& PropPair : Staged.Value)
+				{
+					FModifierEntry* ExistingEntry = ExistingProps->Find(PropPair.Key);
+					if (!ExistingEntry || PropPair.Value.RegistrationOrder >= ExistingEntry->RegistrationOrder)
+					{
+						ExistingProps->Add(PropPair.Key, MoveTemp(PropPair.Value));
+					}
+				}
+			}
+			else
+			{
+				This->ModifierData.EffectiveModifiers.Add(Staged.Key, MoveTemp(Staged.Value));
+			}
 		}
 	}
 

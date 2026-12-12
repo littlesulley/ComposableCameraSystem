@@ -159,6 +159,19 @@ public:
 	/** True when the base context is currently at the top of the stack. */
 	bool IsBaseContextActive() const { return Entries.Num() == 1 || (Entries.Num() > 0 && Entries.Last().bIsBase); }
 
+	/** Return the base context's name, or NAME_None if the stack is empty. */
+	FName GetBaseContextName() const
+	{
+		for (const FComposableCameraContextEntry& Entry : Entries)
+		{
+			if (Entry.bIsBase)
+			{
+				return Entry.ContextName;
+			}
+		}
+		return Entries.Num() > 0 ? Entries[0].ContextName : NAME_None;
+	}
+
 	/**
 	 * Find the lowest non-base context currently above all contexts in OwnedContexts
 	 * whose ContextName is NOT in OwnedContexts (e.g. an active Cutscene or external gameplay override).

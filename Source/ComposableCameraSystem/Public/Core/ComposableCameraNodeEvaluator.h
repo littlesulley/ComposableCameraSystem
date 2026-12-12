@@ -459,12 +459,22 @@ public:
 	void StopEvaluation();
 	void Teardown();
 	void AddReferencedObjects(FReferenceCollector& Collector);
+	/** Report TemplateNode to GC and FArchiveReplaceObjectRef (keeps template alive and updated across BP reinstancing). */
+	void AddTemplateReference(FReferenceCollector& Collector);
+#if WITH_EDITOR
+	/** Editor hook invoked before a UserDefinedStruct changes layout in-place (override in nested-evaluator nodes). Returns true if affected. */
+	virtual bool OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct) { return false; }
+	/** Editor hook invoked after a UserDefinedStruct finishes recompiling. */
+	virtual void OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct) {}
+#endif
 
 	void NotifyModifierPropertyChanged(FName PropertyName) { OnModifierPropertyChanged(PropertyName); }
 
-	/** Set or clear an instanced-subobject template override (e.g. Modifier swapping an Interpolator class) without cloning UObjects. */
+	/** Set an instanced-subobject template override (including explicit nullptr to disable an authored subobject) without cloning UObjects. */
 	void SetInstancedSubobjectOverride(FName PropertyName, const UObject* OverrideTemplate);
+	void ClearInstancedSubobjectOverride(FName PropertyName);
 	void ClearInstancedSubobjectOverrides();
+	bool TryFindInstancedSubobjectOverride(FName PropertyName, const UObject*& OutOverride) const;
 	const UObject* FindInstancedSubobjectOverride(FName PropertyName) const;
 
 #if WITH_EDITOR
@@ -472,16 +482,28 @@ public:
 	UComposableCameraCameraNodeBase* EnsureLiveEditOverrideTemplate();
 	void ClearLiveEditOverrideTemplate();
 	bool HasLiveEditOverrideTemplate() const { return LiveEditOverrideTemplate.IsValid(); }
+	void AddLiveEditPropertyName(FName PropertyName)
+	{
+		if (!PropertyName.IsNone())
+		{
+			LiveEditPropertyNames.Add(PropertyName);
+		}
+	}
+	void RemoveLiveEditPropertyName(FName PropertyName)
+	{
+		LiveEditPropertyNames.Remove(PropertyName);
+	}
+	const TSet<FName>& GetLiveEditPropertyNames() const { return LiveEditPropertyNames; }
 	void RefreshLiveEdit(FName PropertyName)
 	{
 		BindPins();
 		OnLiveEditRefresh(PropertyName);
 	}
 #else
-	const UComposableCameraCameraNodeBase* GetEffectiveTemplateBase() const { return TemplateNode; }
+	const UComposableCameraCameraNodeBase* GetEffectiveTemplateBase() const { return TemplateNode.Get(); }
 #endif
 
-	const UComposableCameraCameraNodeBase* GetTemplateNode() const { return TemplateNode; }
+	const UComposableCameraCameraNodeBase* GetTemplateNode() const { return TemplateNode.Get(); }
 	UClass* GetNodeClass() const;
 	int32 GetRuntimeNodeIndex() const { return RuntimeNodeIndex; }
 	FComposableCameraEvaluator* GetOwningEvaluator() const { return OwningEvaluator; }
@@ -551,12 +573,13 @@ protected:
 #endif
 
 protected:
-	const UComposableCameraCameraNodeBase* TemplateNode = nullptr;
+	TObjectPtr<const UComposableCameraCameraNodeBase> TemplateNode = nullptr;
 	FComposableCameraEvaluator* OwningEvaluator = nullptr;
 	FComposableCameraRuntimeDataBlock* ExplicitDataBlock = nullptr;
 	int32 RuntimeNodeIndex = INDEX_NONE;
 	EComposableCameraNodeEvaluatorFlags EvaluatorFlags = EComposableCameraNodeEvaluatorFlags::None;
 	bool bHasHadFirstTick = false;
+	bool bTornDown = false;
 
 	/** Optional event-time subobject template overrides (e.g. Modifier overriding an Instanced Interpolator) — zero UObject clones. */
 	TArray<TPair<FName, TWeakObjectPtr<const UObject>>, TInlineAllocator<2>> InstancedSubobjectOverrides;
@@ -564,6 +587,8 @@ protected:
 #if WITH_EDITOR
 	/** Populated ONLY while a PIE LiveEdit trial actively edits this specific node; null in all normal PIE/Game frames. */
 	TStrongObjectPtr<UComposableCameraCameraNodeBase> LiveEditOverrideTemplate;
+	/** Explicit set of properties actively overridden by PIE LiveEdit (preserved even when value equals TemplateNode). */
+	TSet<FName> LiveEditPropertyNames;
 #endif
 
 #if CPUPROFILERTRACE_ENABLED
@@ -588,7 +613,8 @@ public:
 		FName PropertyName,
 		const UComposableCameraInterpolatorBase* AuthoredSubobject) const
 	{
-		if (const UObject* OverrideObj = FindInstancedSubobjectOverride(PropertyName))
+		const UObject* OverrideObj = nullptr;
+		if (TryFindInstancedSubobjectOverride(PropertyName, OverrideObj))
 		{
 			return Cast<UComposableCameraInterpolatorBase>(OverrideObj);
 		}
@@ -620,6 +646,11 @@ public:
 		return RuntimeInstance.Get();
 	}
 
+#if WITH_EDITOR
+	virtual bool OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct) override;
+	virtual void OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct) override;
+#endif
+
 protected:
 	virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override;
 	virtual void OnInitialize() override;
@@ -639,6 +670,9 @@ protected:
 #endif
 
 private:
+#if WITH_EDITOR
+	void EnsureRuntimeInstanceBound();
+#endif
 	TObjectPtr<UComposableCameraCameraNodeBase> RuntimeInstance = nullptr;
 	bool bOwnsClonedInstance = false;
 };

@@ -151,13 +151,13 @@ namespace
 						{
 							const auto Pinned = WeakToolkit.Pin();
 							const auto* Mode = Pinned ? static_cast<FComposableCameraMeshLayerEdMode*>(Pinned->GetEditorMode()) : nullptr;
-							return Mode && Mode->HasSelectedShape();
+							return Mode && Mode->HasActiveTargetLevel() && Mode->HasSelectedShape();
 						})
 						.OnClicked_Lambda([WeakToolkit]()
 						{
 							const auto Pinned = WeakToolkit.Pin();
 							auto* Mode = Pinned ? static_cast<FComposableCameraMeshLayerEdMode*>(Pinned->GetEditorMode()) : nullptr;
-							if (Mode) { Mode->DeleteSelectedShape(); }
+							if (Mode && Mode->HasActiveTargetLevel()) { Mode->DeleteSelectedShape(); }
 							return FReply::Handled();
 						})
 					]
@@ -244,7 +244,7 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 				.Visibility_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
 				{
 					const auto Pinned = WeakToolkit.Pin();
-					return Pinned && Pinned->Mode && Pinned->Mode->IsTargetLevelLocked()
+					return Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel() && Pinned->Mode->IsTargetLevelLocked()
 						? EVisibility::Visible
 						: EVisibility::Collapsed;
 				})
@@ -252,6 +252,29 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 					SNew(STextBlock)
 					.AutoWrapText(true)
 					.Text(LOCTEXT("TargetLevelLockedBanner", "Target Level is locked in the Levels window. Unlock it to Apply or Save."))
+					.Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
+					.ColorAndOpacity(FLinearColor(1.0f, 0.85f, 0.45f))
+				]
+			]
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(0.0f, 0.0f, 0.0f, 4.0f)
+			[
+				SNew(SBorder)
+				.BorderImage(FAppStyle::GetBrush("ToolPanel.DarkGroupBorder"))
+				.BorderBackgroundColor(FLinearColor(0.45f, 0.28f, 0.08f, 0.85f))
+				.Padding(FMargin(6.0f, 4.0f))
+				.Visibility_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode && !Pinned->Mode->HasActiveTargetLevel()
+						? EVisibility::Visible
+						: EVisibility::Collapsed;
+				})
+				[
+					SNew(STextBlock)
+					.AutoWrapText(true)
+					.Text(LOCTEXT("TargetLevelDetachedBanner", "Current Level is hidden or detached. Unhide it or make a visible Level current in the Levels window to edit."))
 					.Font(FAppStyle::GetFontStyle("PropertyWindow.BoldFont"))
 					.ColorAndOpacity(FLinearColor(1.0f, 0.85f, 0.45f))
 				]
@@ -277,6 +300,11 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 					SNew(SButton)
 					.Text(LOCTEXT("AddLayer", "Add"))
 					.ToolTipText(LOCTEXT("AddLayerTooltip", "Add and select a new mesh camera Layer."))
+					.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+					{
+						const auto Pinned = WeakToolkit.Pin();
+						return Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel();
+					})
 					.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleAddLayerClicked)
 				]
 				+ SHorizontalBox::Slot()
@@ -286,6 +314,13 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 					SNew(SButton)
 					.Text(LOCTEXT("DuplicateLayer", "Dup"))
 					.ToolTipText(LOCTEXT("DuplicateLayerTooltip", "Duplicate the selected Layer's settings, Profile, and ParameterOverrides into a new Layer."))
+					.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+					{
+						const auto Pinned = WeakToolkit.Pin();
+						const auto* Settings = Pinned && Pinned->Mode ? Pinned->Mode->GetSettings() : nullptr;
+						return Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel()
+							&& Settings && Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex);
+					})
 					.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleDuplicateLayerClicked)
 				]
 				+ SHorizontalBox::Slot()
@@ -361,7 +396,15 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 					+ SVerticalBox::Slot()
 					.AutoHeight()
 					[
-						LayerDetailsView.ToSharedRef()
+						SNew(SBox)
+						.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
+						{
+							const auto Pinned = WeakToolkit.Pin();
+							return Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel();
+						})
+						[
+							LayerDetailsView.ToSharedRef()
+						]
 					]
 					+ SVerticalBox::Slot()
 					.AutoHeight()
@@ -435,8 +478,9 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 						.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
 						{
 							const auto Pinned = WeakToolkit.Pin();
-							return Pinned && Pinned->Mode && !Pinned->Mode->IsTargetLevelLocked()
-								&& (Pinned->Mode->IsDirty() || Pinned->Mode->IsCreatingShapes());
+							return Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel()
+								&& !Pinned->Mode->IsTargetLevelLocked()
+								&& (Pinned->Mode->IsDirty() || Pinned->Mode->IsCreatingShapes() || Pinned->Mode->NeedsFlushToStorageActor());
 						})
 						.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleApplyClicked)
 					]
@@ -460,8 +504,9 @@ void FComposableCameraMeshLayerModeToolkit::Init(
 						.IsEnabled_Lambda([WeakToolkit = TWeakPtr<FComposableCameraMeshLayerModeToolkit>(SharedThis(this))]()
 						{
 							const auto Pinned = WeakToolkit.Pin();
-							return Pinned && Pinned->Mode && !Pinned->Mode->IsTargetLevelLocked()
-								&& (Pinned->Mode->IsDirty() || Pinned->Mode->IsCreatingShapes());
+							return Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel()
+								&& !Pinned->Mode->IsTargetLevelLocked()
+								&& (Pinned->Mode->IsDirty() || Pinned->Mode->IsCreatingShapes() || Pinned->Mode->NeedsFlushToStorageActor());
 						})
 						.OnClicked(this, &FComposableCameraMeshLayerModeToolkit::HandleSaveClicked)
 					]
@@ -642,6 +687,11 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildToolPanel()
 				.HAlign(HAlign_Center)
 				.Text(LOCTEXT("ClearShapeErasures", "Clear Shape Erasures"))
 				.ToolTipText(LOCTEXT("ClearShapeErasuresTip", "Remove all erased cutouts from the selected Shape and restore its full projected floor outline."))
+				.IsEnabled_Lambda([WeakToolkit]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel() && Pinned->Mode->HasSelectedShapeErasures();
+				})
 				.Visibility_Lambda([WeakToolkit]()
 				{
 					const auto Pinned = WeakToolkit.Pin();
@@ -649,7 +699,7 @@ TSharedRef<SWidget> FComposableCameraMeshLayerModeToolkit::BuildToolPanel()
 				})
 				.OnClicked_Lambda([WeakToolkit]()
 				{
-					if (const auto Pinned = WeakToolkit.Pin(); Pinned && Pinned->Mode)
+					if (const auto Pinned = WeakToolkit.Pin(); Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel())
 					{
 						Pinned->Mode->ClearSelectedShapeErasures();
 					}
@@ -840,6 +890,11 @@ TSharedRef<ITableRow> FComposableCameraMeshLayerModeToolkit::GenerateLayerRow(
 			.Padding(0.0f, 0.0f, 6.0f, 0.0f)
 			[
 				SNew(SCheckBox)
+				.IsEnabled_Lambda([WeakToolkit]()
+				{
+					const auto Pinned = WeakToolkit.Pin();
+					return Pinned && Pinned->Mode && Pinned->Mode->HasActiveTargetLevel();
+				})
 				.IsChecked_Lambda([WeakToolkit, Item]() -> ECheckBoxState
 				{
 					const auto Pinned = WeakToolkit.Pin();
@@ -912,7 +967,11 @@ void FComposableCameraMeshLayerModeToolkit::HandleLayerEnabledChanged(
 	ECheckBoxState NewState,
 	FLayerListItem Item)
 {
-	UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr;
+	if (!Mode || !Mode->HasActiveTargetLevel())
+	{
+		return;
+	}
+	UComposableCameraMeshLayerToolSettings* Settings = Mode->GetSettings();
 	if (!Settings || !Item.IsValid())
 	{
 		return;
@@ -940,8 +999,12 @@ void FComposableCameraMeshLayerModeToolkit::HandleLayerEnabledChanged(
 
 FReply FComposableCameraMeshLayerModeToolkit::HandleAddLayerClicked()
 {
+	if (!Mode || !Mode->HasActiveTargetLevel())
+	{
+		return FReply::Handled();
+	}
 	ReleaseActiveLayerDetails();
-	if (UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr)
+	if (UComposableCameraMeshLayerToolSettings* Settings = Mode->GetSettings())
 	{
 		Settings->AddLayer();
 		RefreshLayerItems();
@@ -951,8 +1014,12 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleAddLayerClicked()
 
 FReply FComposableCameraMeshLayerModeToolkit::HandleDuplicateLayerClicked()
 {
+	if (!Mode || !Mode->HasActiveTargetLevel())
+	{
+		return FReply::Handled();
+	}
 	ReleaseActiveLayerDetails();
-	if (UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr)
+	if (UComposableCameraMeshLayerToolSettings* Settings = Mode->GetSettings())
 	{
 		Settings->DuplicateActiveLayer();
 		RefreshLayerItems();
@@ -962,8 +1029,12 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleDuplicateLayerClicked()
 
 FReply FComposableCameraMeshLayerModeToolkit::HandleClearLayerClicked()
 {
+	if (!Mode || !Mode->HasActiveTargetLevel())
+	{
+		return FReply::Handled();
+	}
 	ReleaseActiveLayerDetails();
-	if (UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr)
+	if (UComposableCameraMeshLayerToolSettings* Settings = Mode->GetSettings())
 	{
 		Settings->ClearActiveLayerGeometry();
 		RefreshLayerItems();
@@ -973,8 +1044,12 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleClearLayerClicked()
 
 FReply FComposableCameraMeshLayerModeToolkit::HandleDeleteLayerClicked()
 {
+	if (!Mode || !Mode->HasActiveTargetLevel())
+	{
+		return FReply::Handled();
+	}
 	ReleaseActiveLayerDetails();
-	if (UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr)
+	if (UComposableCameraMeshLayerToolSettings* Settings = Mode->GetSettings())
 	{
 		Settings->RemoveActiveLayer();
 		RefreshLayerItems();
@@ -984,8 +1059,12 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleDeleteLayerClicked()
 
 FReply FComposableCameraMeshLayerModeToolkit::HandleMoveLayerClicked(int32 Direction)
 {
+	if (!Mode || !Mode->HasActiveTargetLevel())
+	{
+		return FReply::Handled();
+	}
 	ReleaseActiveLayerDetails();
-	if (UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr)
+	if (UComposableCameraMeshLayerToolSettings* Settings = Mode->GetSettings())
 	{
 		Settings->MoveActiveLayer(Direction);
 		RefreshLayerItems();
@@ -995,7 +1074,7 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleMoveLayerClicked(int32 Direc
 
 FReply FComposableCameraMeshLayerModeToolkit::HandleApplyClicked()
 {
-	if (Mode)
+	if (Mode && Mode->HasActiveTargetLevel())
 	{
 		Mode->ApplyWorkingDataToLevel();
 	}
@@ -1004,7 +1083,7 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleApplyClicked()
 
 FReply FComposableCameraMeshLayerModeToolkit::HandleSaveClicked()
 {
-	if (Mode)
+	if (Mode && Mode->HasActiveTargetLevel())
 	{
 		Mode->SaveWorkingData();
 	}
@@ -1020,20 +1099,20 @@ FReply FComposableCameraMeshLayerModeToolkit::HandleDiscardClicked()
 
 bool FComposableCameraMeshLayerModeToolkit::CanClearActiveLayer() const
 {
-	const UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr;
+	const UComposableCameraMeshLayerToolSettings* Settings = Mode && Mode->HasActiveTargetLevel() ? Mode->GetSettings() : nullptr;
 	return Settings && Settings->HasActiveLayerGeometry();
 }
 
 bool FComposableCameraMeshLayerModeToolkit::CanDeleteActiveLayer() const
 {
-	const UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr;
+	const UComposableCameraMeshLayerToolSettings* Settings = Mode && Mode->HasActiveTargetLevel() ? Mode->GetSettings() : nullptr;
 	return Settings && Settings->Layers.Num() > 1
 		&& Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex);
 }
 
 bool FComposableCameraMeshLayerModeToolkit::CanMoveActiveLayer(int32 Direction) const
 {
-	const UComposableCameraMeshLayerToolSettings* Settings = Mode ? Mode->GetSettings() : nullptr;
+	const UComposableCameraMeshLayerToolSettings* Settings = Mode && Mode->HasActiveTargetLevel() ? Mode->GetSettings() : nullptr;
 	return Settings && Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex)
 		&& Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex + FMath::Sign(Direction));
 }

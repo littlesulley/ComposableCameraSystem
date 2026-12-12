@@ -1548,17 +1548,41 @@ bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 		const FProperty* Property = FindFProperty<FProperty>(UComposableCameraMeshLayerSelection::StaticClass(), Name);
 		TestTrue(TEXT("Shape selection state never exposes an edit-condition checkbox"), Property && Property->HasMetaData(TEXT("HideEditConditionToggle")));
 	}
-	const auto HasComboButtonInWidget = [](const TSharedPtr<SWidget>& Root)
+	const auto TickDetailsTree = [](const TSharedPtr<SWidget>& Root)
 	{
-		bool bFound = false;
+		if (!Root.IsValid()) { return; }
+		const FGeometry Geo = FGeometry::MakeRoot(FVector2D(400.0f, 800.0f), FSlateLayoutTransform());
+		Root->SlatePrepass(1.0f);
+		TFunction<void(const TSharedRef<SWidget>&)> TickRec;
+		TickRec = [&](const TSharedRef<SWidget>& W)
+		{
+			W->Tick(Geo, 0.0, 0.016f);
+			FChildren* Children = W->GetChildren();
+			for (int32 Idx = 0; Children && Idx < Children->Num(); ++Idx)
+			{
+				TickRec(Children->GetChildAt(Idx));
+			}
+		};
+		TickRec(Root.ToSharedRef());
+		Root->SlatePrepass(1.0f);
+	};
+	const auto HasDrawingTypeRowInWidget = [&TickDetailsTree](const TSharedPtr<SWidget>& Root)
+	{
+		TickDetailsTree(Root);
+		bool bFoundLabel = false;
+		bool bFoundCombo = false;
 		TFunction<void(const TSharedPtr<SWidget>&)> Walk;
 		Walk = [&](const TSharedPtr<SWidget>& Current)
 		{
-			if (!Current.IsValid() || bFound) { return; }
-			if (Current->GetType() == FName(TEXT("SComboButton")) && Current->GetVisibility().IsVisible())
+			if (!Current.IsValid() || !Current->GetVisibility().IsVisible()) { return; }
+			if (Current->GetType() == FName(TEXT("STextBlock"))
+				&& StaticCastSharedPtr<STextBlock>(Current)->GetText().ToString() == TEXT("Drawing Type"))
 			{
-				bFound = true;
-				return;
+				bFoundLabel = true;
+			}
+			else if (Current->GetType() == FName(TEXT("SComboButton")))
+			{
+				bFoundCombo = true;
 			}
 			FChildren* Children = Current->GetChildren();
 			for (int32 Idx = 0; Children && Idx < Children->Num(); ++Idx)
@@ -1567,11 +1591,11 @@ bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 			}
 		};
 		Walk(Root);
-		return bFound;
+		return bFoundLabel && bFoundCombo;
 	};
 	Panel->SlatePrepass();
 	TestEqual(TEXT("Tool panel uses clean 4-slot layout without extra Draw bar"), Panel->GetChildren()->Num(), 4);
-	TestTrue(TEXT("Draw Options exposes Drawing Type dropdown parameter"), HasComboButtonInWidget(Toolkit->GetToolDetailsViewForTesting()));
+	TestTrue(TEXT("Draw Options exposes Drawing Type dropdown parameter"), HasDrawingTypeRowInWidget(Toolkit->GetToolDetailsViewForTesting()));
 	TestTrue(TEXT("Shape panel is hidden outside Select"), Panel->GetChildren()->GetChildAt(2)->GetVisibility() == EVisibility::Collapsed);
 
 	Mode.bDrawingShape = true;
@@ -1585,7 +1609,7 @@ bool FComposableCameraMeshToolPanelsTest::RunTest(const FString&)
 	TestFalse(TEXT("Select omits drawing projection options"), ContainsProperty(Toolkit->GetToolDetailsViewForTesting(), TEXT("ProjectionDistance")));
 	TestTrue(TEXT("Select shows retained Circle parameters"), ContainsProperty(Toolkit->GetShapeDetailsViewForTesting(), TEXT("Radius")));
 	Panel->SlatePrepass();
-	TestFalse(TEXT("Drawing Type parameter hides in Select"), HasComboButtonInWidget(Toolkit->GetToolDetailsViewForTesting()));
+	TestFalse(TEXT("Drawing Type parameter hides in Select"), HasDrawingTypeRowInWidget(Toolkit->GetToolDetailsViewForTesting()));
 	TestTrue(TEXT("Select shows Shape panel"), Panel->GetChildren()->GetChildAt(2)->GetVisibility() == EVisibility::Visible);
 
 	Toolkit->HandleToolModeChangedForTesting(EComposableCameraMeshToolMode::Erase);

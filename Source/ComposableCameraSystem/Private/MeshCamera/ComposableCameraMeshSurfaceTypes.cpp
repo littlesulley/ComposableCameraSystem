@@ -141,7 +141,7 @@ void FComposableCameraMeshSurfaceRuntimeData::RebuildSpatialIndex()
 		for (int32 Corner = 0; Corner < 3; ++Corner)
 		{
 			const int32 VertexIndex = Indices[TriangleIndex * 3 + Corner];
-			if (!Vertices.IsValidIndex(VertexIndex)) { bValid = false; break; }
+			if (!Vertices.IsValidIndex(VertexIndex) || Vertices[VertexIndex].ContainsNaN()) { bValid = false; break; }
 			Bounds += FVector(Vertices[VertexIndex]);
 		}
 		if (bValid)
@@ -214,19 +214,25 @@ bool FComposableCameraMeshSurfaceRuntimeData::QueryLocalRayLayers(
 	FVector& OutLocalSurfacePosition,
 	double& OutRayDistance,
 	int32* OutTriangleTests,
-	TArray<double, TInlineAllocator<16>>* OutLayerRayDistances) const
+	TArray<double, TInlineAllocator<16>>* OutLayerRayDistances,
+	double PreferredRayDistance) const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_MeshSurface_Query);
 	OutLayerIndices.Reset();
 	if (OutLayerRayDistances) OutLayerRayDistances->Reset();
 	if (OutTriangleTests) *OutTriangleTests = 0;
-	if (!IsConsistent() || Vertices.IsEmpty() || Indices.IsEmpty())
+	if (!IsConsistent() || Vertices.IsEmpty() || Indices.IsEmpty()
+		|| LocalOrigin.ContainsNaN()
+		|| LocalDirection.ContainsNaN()
+		|| !FMath::IsFinite(MaxDistance) || MaxDistance < 0.0
+		|| !FMath::IsFinite(SameSurfaceTolerance) || SameSurfaceTolerance < 0.0
+		|| !FMath::IsFinite(PreferredRayDistance))
 	{
 		return false;
 	}
 
 	const FVector Direction = LocalDirection.GetSafeNormal();
-	if (Direction.IsNearlyZero())
+	if (Direction.ContainsNaN() || Direction.IsNearlyZero())
 	{
 		return false;
 	}
@@ -278,7 +284,10 @@ bool FComposableCameraMeshSurfaceRuntimeData::QueryLocalRayLayers(
 		const int32 Index2 = Indices[IndexOffset + 2];
 		if (!Vertices.IsValidIndex(Index0)
 			|| !Vertices.IsValidIndex(Index1)
-			|| !Vertices.IsValidIndex(Index2))
+			|| !Vertices.IsValidIndex(Index2)
+			|| Vertices[Index0].ContainsNaN()
+			|| Vertices[Index1].ContainsNaN()
+			|| Vertices[Index2].ContainsNaN())
 		{
 			return false;
 		}
@@ -292,46 +301,136 @@ bool FComposableCameraMeshSurfaceRuntimeData::QueryLocalRayLayers(
 			OutDistance) && OutDistance <= MaxDistance;
 	};
 
-	// Single-pass BVH traversal: collect each enabled Layer's nearest hit while
-	// monotonically tightening the pruning bound to Min(MaxDistance, BestDistance + SameSurfaceTolerance).
-	// Since FinalBestDistance <= CurrentBestDistance, no valid hit within SameSurfaceTolerance
-	// of FinalBestDistance can ever exceed CurrentBestDistance + SameSurfaceTolerance.
+	const bool bUsePreferredDistance = PreferredRayDistance >= 0.0;
+	auto IsCloserToTarget = [](double Target, double Candidate, double Current) -> bool
+	{
+		const double CandidateDelta = FMath::Abs(Candidate - Target);
+		const double CurrentDelta = FMath::Abs(Current - Target);
+		return (CandidateDelta != CurrentDelta)
+			? (CandidateDelta < CurrentDelta)
+			: (Candidate < Current);
+	};
+
 	TArray<TPair<int32, double>, TInlineAllocator<16>> LayerHits;
-	VisitTriangles(
-		[&]() { return bFound ? FMath::Min(MaxDistance, BestDistance + SameSurfaceTolerance) : MaxDistance; },
-		[&](int32 TriangleIndex)
+	if (bUsePreferredDistance && SameSurfaceTolerance < MaxDistance)
+	{
+		// Two-pass stackless traversal when filtering a narrow tolerance band around PreferredRayDistance:
+		// Pass 1 finds the exact global BestDistance closest to PreferredRayDistance (zero LayerHits writes).
+		// Pass 2 collects each Layer's hit closest to BestDistance within [BestDistance - SameSurfaceTolerance,
+		// Min(MaxDistance, BestDistance + SameSurfaceTolerance)] so a multi-elevation Layer with another hit
+		// slightly closer to PreferredRayDistance cannot shadow its valid hit on BestDistance's surface.
+		VisitTriangles(
+			[MaxDistance]() { return MaxDistance; },
+			[&](int32 TriangleIndex)
+			{
+				double Distance = 0.0;
+				if (!GetTriangleHit(TriangleIndex, Distance))
+				{
+					return;
+				}
+				if (!bFound || IsCloserToTarget(PreferredRayDistance, Distance, BestDistance))
+				{
+					bFound = true;
+					BestDistance = Distance;
+				}
+			});
+
+		if (!bFound)
 		{
-			const int32 LayerIndex = TriangleLayerIndices[TriangleIndex];
-			double Distance = 0.0;
-			if (!GetTriangleHit(TriangleIndex, Distance))
-			{
-				return;
-			}
-			if (!bFound || Distance < BestDistance)
-			{
-				bFound = true;
-				BestDistance = Distance;
-			}
-			if (auto* Hit = LayerHits.FindByPredicate([LayerIndex](const auto& Candidate)
-				{ return Candidate.Key == LayerIndex; }))
-			{
-				Hit->Value = FMath::Min(Hit->Value, Distance);
-			}
-			else
-			{
-				LayerHits.Emplace(LayerIndex, Distance);
-			}
-		});
+			return false;
+		}
 
-	if (!bFound)
-	{
-		return false;
+		const double MinAllowedDistance = BestDistance - SameSurfaceTolerance;
+		const double MaxAllowedDistance = FMath::Min(MaxDistance, BestDistance + SameSurfaceTolerance);
+		VisitTriangles(
+			[MaxAllowedDistance]() { return MaxAllowedDistance; },
+			[&](int32 TriangleIndex)
+			{
+				const int32 LayerIndex = TriangleLayerIndices[TriangleIndex];
+				double Distance = 0.0;
+				if (!GetTriangleHit(TriangleIndex, Distance))
+				{
+					return;
+				}
+				if (Distance < MinAllowedDistance || Distance > MaxAllowedDistance
+					|| FMath::Abs(Distance - BestDistance) > SameSurfaceTolerance)
+				{
+					return;
+				}
+				if (auto* Hit = LayerHits.FindByPredicate([LayerIndex](const auto& Candidate)
+					{ return Candidate.Key == LayerIndex; }))
+				{
+					if (IsCloserToTarget(BestDistance, Distance, Hit->Value))
+					{
+						Hit->Value = Distance;
+					}
+				}
+				else
+				{
+					LayerHits.Emplace(LayerIndex, Distance);
+				}
+			});
 	}
-
-	LayerHits.RemoveAllSwap([&](const TPair<int32, double>& Hit)
+	else
 	{
-		return FMath::Abs(Hit.Value - BestDistance) > SameSurfaceTolerance;
-	}, EAllowShrinking::No);
+		// Single-pass stackless fast path:
+		// - When !bUsePreferredDistance: collect each Layer's nearest-to-origin hit while monotonically
+		//   tightening the BVH bound to Min(MaxDistance, BestDistance + SameSurfaceTolerance).
+		// - When bUsePreferredDistance && SameSurfaceTolerance >= MaxDistance: every hit in [0, MaxDistance]
+		//   is guaranteed within SameSurfaceTolerance of BestDistance, so single-pass preferred selection is exact.
+		auto IsCloserSinglePass = [bUsePreferredDistance, PreferredRayDistance, &IsCloserToTarget](double Candidate, double Current) -> bool
+		{
+			return bUsePreferredDistance
+				? IsCloserToTarget(PreferredRayDistance, Candidate, Current)
+				: (Candidate < Current);
+		};
+
+		VisitTriangles(
+			[&]()
+			{
+				if (bUsePreferredDistance)
+				{
+					return MaxDistance;
+				}
+				return bFound ? FMath::Min(MaxDistance, BestDistance + SameSurfaceTolerance) : MaxDistance;
+			},
+			[&](int32 TriangleIndex)
+			{
+				const int32 LayerIndex = TriangleLayerIndices[TriangleIndex];
+				double Distance = 0.0;
+				if (!GetTriangleHit(TriangleIndex, Distance))
+				{
+					return;
+				}
+				if (!bFound || IsCloserSinglePass(Distance, BestDistance))
+				{
+					bFound = true;
+					BestDistance = Distance;
+				}
+				if (auto* Hit = LayerHits.FindByPredicate([LayerIndex](const auto& Candidate)
+					{ return Candidate.Key == LayerIndex; }))
+				{
+					if (IsCloserSinglePass(Distance, Hit->Value))
+					{
+						Hit->Value = Distance;
+					}
+				}
+				else
+				{
+					LayerHits.Emplace(LayerIndex, Distance);
+				}
+			});
+
+		if (!bFound)
+		{
+			return false;
+		}
+
+		LayerHits.RemoveAllSwap([&](const TPair<int32, double>& Hit)
+		{
+			return FMath::Abs(Hit.Value - BestDistance) > SameSurfaceTolerance;
+		}, EAllowShrinking::No);
+	}
 
 	if (LayerHits.IsEmpty())
 	{
@@ -481,12 +580,24 @@ bool FComposableCameraMeshSurfaceEditorPreview::Serialize(FArchive& Ar)
 			return CurrentPos >= 0 && CurrentPos <= TotalSize && (TotalSize - CurrentPos) >= RequiredBytes;
 		};
 
-		TArray<FGuid> LayerPalette;
-		Ar << LayerPalette;
-		if (LayerPalette.Num() > MaxSaneCellCount || Ar.IsError())
+		int32 PaletteCount = 0;
+		Ar << PaletteCount;
+		if (PaletteCount < 0 || PaletteCount > MaxSaneCellCount || Ar.IsError()
+			|| !HasRemainingBytes(static_cast<int64>(PaletteCount) * static_cast<int64>(sizeof(FGuid))))
 		{
 			Cells.Reset();
 			Ar.SetError();
+			return true;
+		}
+		TArray<FGuid> LayerPalette;
+		LayerPalette.SetNum(PaletteCount);
+		for (int32 PaletteIdx = 0; PaletteIdx < PaletteCount; ++PaletteIdx)
+		{
+			Ar << LayerPalette[PaletteIdx];
+		}
+		if (Ar.IsError())
+		{
+			Cells.Reset();
 			return true;
 		}
 

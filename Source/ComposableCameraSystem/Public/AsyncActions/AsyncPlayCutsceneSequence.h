@@ -81,6 +81,7 @@ public:
 
 	// UBlueprintAsyncActionBase interface.
 	virtual void Activate() override;
+	virtual void BeginDestroy() override;
 
 private:
 	friend class FComposableCameraCutsceneOwnershipTest;
@@ -127,6 +128,7 @@ private:
 	bool bCleaningUp = false;
 
 	FName CutsceneContextName;
+	FName PreCutsceneActiveContextName;
 	FMovieSceneSequencePlaybackSettings CachedPlaybackSettings;
 	FDelegateHandle WorldCleanupHandle;
 	bool bIsActive { false };

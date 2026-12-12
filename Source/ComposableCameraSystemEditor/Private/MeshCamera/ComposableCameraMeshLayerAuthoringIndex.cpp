@@ -64,7 +64,7 @@ namespace UE::ComposableCamera::MeshEditor
 	bool FMeshLayerAuthoringIndex::IsCurrent(const FComposableCameraMeshSurfaceAuthoringData& Data, const FGuid& InRevision) const
 	{
 		return IndexedTriangles == Data.TriangleLayerIds.Num() && IndexedVertices == Data.Vertices.Num()
-			&& (!InRevision.IsValid() || !IndexedRevision.IsValid() || IndexedRevision == InRevision)
+			&& (!InRevision.IsValid() || IndexedRevision == InRevision)
 			&& ChangedBlocks.IsEmpty() && Data.IsConsistent();
 	}
 	void FMeshLayerAuthoringIndex::RefreshBlock(const FComposableCameraMeshSurfaceAuthoringData& Data, int32 Block)
@@ -109,6 +109,7 @@ namespace UE::ComposableCamera::MeshEditor
 		if (TreeLeaves < Blocks.Num()) { RebuildTree(); }
 		else { for (int32 Block = FirstTriangle / TrianglesPerBlock; Block < Blocks.Num(); ++Block) { UpdateTreeLeaf(Block); } }
 		CaptureCounts(Data);
+		IndexedRevision.Invalidate();
 	}
 	void FMeshLayerAuthoringIndex::MarkChanged(int32 FirstTriangle, int32 EndTriangle)
 	{
@@ -130,6 +131,7 @@ namespace UE::ComposableCamera::MeshEditor
 			for (int32 Block = Blocks.Num(); Block < OldBlocks; ++Block) { UpdateTreeLeaf(Block); }
 		}
 		ChangedBlocks.Reset(); CaptureCounts(Data);
+		IndexedRevision.Invalidate();
 	}
 	FBox2D FMeshLayerAuthoringIndex::GetProjectedBounds(TConstArrayView<FComposableCameraMeshLayerDefinition> Layers) const
 	{

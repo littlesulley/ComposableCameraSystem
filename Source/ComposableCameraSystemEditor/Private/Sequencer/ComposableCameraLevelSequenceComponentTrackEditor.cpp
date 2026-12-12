@@ -160,6 +160,12 @@ void FComposableCameraLevelSequenceComponentTrackEditor::BuildObjectBindingConte
 
 void FComposableCameraLevelSequenceComponentTrackEditor::BuildCameraTypeAssetSection(FMenuBuilder& MenuBuilder, TArray<FGuid> ObjectBindings)
 {
+	TSharedPtr<ISequencer> SequencerPtr = GetSequencer();
+	UMovieScene* Scene = GetFocusedMovieScene();
+	if (!SequencerPtr.IsValid() || SequencerPtr->IsReadOnly() || !Scene || Scene->IsReadOnly())
+	{
+		return;
+	}
 	UComposableCameraLevelSequenceComponent* Component = GetComponentForBinding(ObjectBindings[0]);
 	if (!Component || Component->bCameraInstanceDriven)
 	{
@@ -562,6 +568,13 @@ void FComposableCameraLevelSequenceComponentTrackEditor::AddCameraTypeAssetSubMe
 void FComposableCameraLevelSequenceComponentTrackEditor::OnCameraTypeAssetSelected(const FAssetData& AssetData, TArray<FGuid> ObjectBindings)
 {
 	FSlateApplication::Get().DismissAllMenus();
+
+	TSharedPtr<ISequencer> SequencerPtr = GetSequencer();
+	UMovieScene* Scene = GetFocusedMovieScene();
+	if (!SequencerPtr.IsValid() || SequencerPtr->IsReadOnly() || !Scene || Scene->IsReadOnly())
+	{
+		return;
+	}
 
 	UComposableCameraTypeAsset* SelectedAsset = Cast<UComposableCameraTypeAsset>(AssetData.GetAsset());
 	if (!SelectedAsset || ObjectBindings.Num() == 0)

@@ -9,6 +9,7 @@
 #include "EditorModeManager.h"
 #include "EditorModes.h"
 #include "EditorViewportClient.h"
+#include "Engine/Engine.h"
 #include "Engine/Level.h"
 #include "Engine/LevelStreaming.h"
 #include "Engine/World.h"
@@ -25,6 +26,7 @@
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Toolkits/ToolkitManager.h"
 #include "UObject/ObjectSaveContext.h"
+#include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 #include "Utilities/ComposableCameraMeshLayerTool.h"
 
@@ -43,6 +45,21 @@ struct HComposableCameraMeshShapeControl : public HHitProxy
 };
 IMPLEMENT_HIT_PROXY(HComposableCameraMeshShapeControl, HHitProxy);
 
+FComposableCameraMeshLayerEdMode::FProbeMatchedLayer FComposableCameraMeshLayerEdMode::FProbeMatchedLayer::FromQueryResult(
+	const FComposableCameraMeshLayerQueryResult& QueryResult)
+{
+	FProbeMatchedLayer Result;
+	Result.LayerId = QueryResult.LayerId;
+	Result.LayerName = QueryResult.LayerName;
+	Result.LayerOrder = QueryResult.LayerOrder;
+	Result.Priority = QueryResult.Priority;
+	Result.Profile = QueryResult.Profile.Get();
+	Result.SurfacePosition = QueryResult.SurfacePosition;
+	Result.VerticalDistance = QueryResult.VerticalDistance;
+	Result.StorageActor = QueryResult.StorageActor.Get();
+	return Result;
+}
+
 FComposableCameraMeshLayerEdMode::FComposableCameraMeshLayerEdMode()
 	: EditPreview(MakeUnique<UE::ComposableCamera::MeshEditor::FMeshLayerEditPreview>()),
 	  AuthoringIndex(MakeUnique<UE::ComposableCamera::MeshEditor::FMeshLayerAuthoringIndex>()),
@@ -59,6 +76,7 @@ FComposableCameraMeshLayerEdMode::~FComposableCameraMeshLayerEdMode()
 	ResetOtherLevelPreviews();
 	UnbindLifecycleDelegates();
 	UnbindInternalDelegates();
+	LoadedStorageActorRef.Reset();
 	RetireEditingCheckpoint();
 }
 
@@ -108,8 +126,11 @@ void FComposableCameraMeshLayerEdMode::AdvanceOtherLevelPreviews(FEditorViewport
 	for (TActorIterator<AComposableCameraMeshSurfaceStorageActor> It(World); It; ++It)
 	{
 		AComposableCameraMeshSurfaceStorageActor* OtherStorage = *It;
-		if (!IsValid(OtherStorage) || OtherStorage->IsActorBeingDestroyed()
-			|| OtherStorage == StorageActor.Get() || OtherStorage->GetLevel() == TargetLevel.Get())
+		const ULevel* OtherLevel = IsValid(OtherStorage) ? OtherStorage->GetLevel() : nullptr;
+		if (!OtherLevel || !OtherLevel->bIsVisible || OtherLevel->bIsBeingRemoved
+			|| OtherLevel->bIsDisassociatingLevel
+			|| OtherStorage->IsActorBeingDestroyed()
+			|| OtherStorage == StorageActor.Get() || OtherLevel == TargetLevel.Get())
 		{
 			continue;
 		}
@@ -227,10 +248,20 @@ void FComposableCameraMeshLayerEdMode::UnbindLifecycleDelegates()
 		FEditorDelegates::PreSaveWorldWithContext.Remove(PreSaveWorldHandle);
 		PreSaveWorldHandle.Reset();
 	}
-	if (PostSaveWorldHandle.IsValid())
+	if (PreSaveExternalActorsHandle.IsValid())
 	{
-		FEditorDelegates::PostSaveWorldWithContext.Remove(PostSaveWorldHandle);
-		PostSaveWorldHandle.Reset();
+		FEditorDelegates::PreSaveExternalActors.Remove(PreSaveExternalActorsHandle);
+		PreSaveExternalActorsHandle.Reset();
+	}
+	if (PrepareWorldsForExplicitSaveHandle.IsValid())
+	{
+		FEditorFileUtils::OnPrepareWorldsForExplicitSave.Remove(PrepareWorldsForExplicitSaveHandle);
+		PrepareWorldsForExplicitSaveHandle.Reset();
+	}
+	if (PackageSavedHandle.IsValid())
+	{
+		UPackage::PackageSavedWithContextEvent.Remove(PackageSavedHandle);
+		PackageSavedHandle.Reset();
 	}
 	if (PreBeginPIEHandle.IsValid())
 	{
@@ -242,10 +273,28 @@ void FComposableCameraMeshLayerEdMode::UnbindLifecycleDelegates()
 		FEditorDelegates::NewCurrentLevel.Remove(NewCurrentLevelHandle);
 		NewCurrentLevelHandle.Reset();
 	}
+	if (PreLevelRemovedHandle.IsValid())
+	{
+		FWorldDelegates::PreLevelRemovedFromWorld.Remove(PreLevelRemovedHandle);
+		PreLevelRemovedHandle.Reset();
+	}
 	if (LevelRemovedHandle.IsValid())
 	{
 		FWorldDelegates::LevelRemovedFromWorld.Remove(LevelRemovedHandle);
 		LevelRemovedHandle.Reset();
+	}
+	if (LevelAddedHandle.IsValid())
+	{
+		FWorldDelegates::LevelAddedToWorld.Remove(LevelAddedHandle);
+		LevelAddedHandle.Reset();
+	}
+	if (LevelActorListChangedHandle.IsValid())
+	{
+		if (GEngine)
+		{
+			GEngine->OnLevelActorListChanged().Remove(LevelActorListChangedHandle);
+		}
+		LevelActorListChangedHandle.Reset();
 	}
 	if (GEditor)
 	{
@@ -345,30 +394,37 @@ void FComposableCameraMeshLayerEdMode::Tick(FEditorViewportClient* ViewportClien
 			ViewportClient->AddRealtimeOverride(true, SystemName);
 		}
 	}
+	ReconcileTargetLevelVisibility();
 	bool bAdvanced = false;
-	if (LastDocumentTickFrame != GFrameCounter && (bVisualizationDirty || bEditPreviewDirty || DocumentBuild->HasPending()))
+	if (HasActiveTargetLevel() && LastDocumentTickFrame != GFrameCounter
+		&& (bVisualizationDirty || bEditPreviewDirty || DocumentBuild->HasPending()))
 	{
 		LastDocumentTickFrame = GFrameCounter;
 		AdvanceDocumentPreview(GetViewportFocusLocal2D(ViewportClient));
 		bAdvanced = true;
 		if (ViewportClient) { ViewportClient->Invalidate(false, false); }
 	}
-	if ((bPainting || StrokeCoverage->HasPending() || EditPreview->HasQueuedUpdates()) && LastStrokeTickFrame != GFrameCounter)
+	if (HasActiveTargetLevel() && (bPainting || StrokeCoverage->HasPending() || EditPreview->HasQueuedUpdates())
+		&& LastStrokeTickFrame != GFrameCounter)
 	{
 		LastStrokeTickFrame = GFrameCounter;
 		AdvancePainting();
+		if (bDirty)
+		{
+			MarkTargetPackageDirtyForPendingEdits();
+		}
 		bAdvanced = true;
 		if (ViewportClient) { ViewportClient->Invalidate(false, false); }
 	}
 	// Multiple viewports tick the same mode. Spend the projection budget once.
-	if (!PendingShapes.IsEmpty() && LastShapeTickFrame != GFrameCounter)
+	if (HasActiveTargetLevel() && !PendingShapes.IsEmpty() && LastShapeTickFrame != GFrameCounter)
 	{
 		LastShapeTickFrame = GFrameCounter;
 		AdvanceShapeCreation();
 		bAdvanced = true;
 	}
 	RememberPreview();
-	if ((bLiveShapeRequested || LiveShapeTask) && LastLiveShapeTickFrame != GFrameCounter)
+	if (HasActiveTargetLevel() && (bLiveShapeRequested || LiveShapeTask) && LastLiveShapeTickFrame != GFrameCounter)
 	{
 		LastLiveShapeTickFrame = GFrameCounter; AdvanceLiveShapePreview(); bAdvanced = true;
 	}
@@ -398,7 +454,7 @@ void FComposableCameraMeshLayerEdMode::Enter()
 	SelectionEditor->OnBeforeEdit.BindRaw(this, &FComposableCameraMeshLayerEdMode::BeforeSelectionEdit);
 	SelectionEditor->OnLayerEdited.BindRaw(this, &FComposableCameraMeshLayerEdMode::ApplySelectedLayer);
 	SelectionEditor->OnShapeEdited.BindRaw(this, &FComposableCameraMeshLayerEdMode::ApplySelectedShape);
-	if (!InitializeWorkingDocument())
+	if (!GetSafeWorld())
 	{
 		UnbindInternalDelegates();
 		Settings = nullptr;
@@ -407,40 +463,62 @@ void FComposableCameraMeshLayerEdMode::Enter()
 		RequestDeletion();
 		return;
 	}
+	// Stay open in detached state if the current Level is hidden or unloading so lifecycle
+	// delegates remain bound and automatically re-attach once a visible Level becomes active.
+	InitializeWorkingDocument();
 	SetViewportRealtimeOverride(true);
 	if (GEditor) { GEditor->RegisterForUndo(this); }
 	PreSaveWorldHandle = FEditorDelegates::PreSaveWorldWithContext.AddLambda(
-		[this](UWorld* InWorld, FObjectPreSaveContext /*SaveContext*/)
+		[this](UWorld* InWorld, FObjectPreSaveContext SaveContext)
 		{
-			if (!bExiting && (IsDirty() || IsCreatingShapes() || bPainting)
-				&& TargetLevel.IsValid() && TargetLevel->GetWorld() == InWorld)
+			if (!bExiting
+				&& (SaveContext.GetSaveFlags() & SAVE_FromAutosave) == 0
+				&& !SaveContext.IsProceduralSave()
+				&& !SaveContext.IsCooking()
+				&& NeedsFlushToStorageActor()
+				&& CanFlushTargetLevel()
+				&& InWorld && InWorld->PersistentLevel == TargetLevel.Get()
+				&& !IsTargetLevelLocked())
 			{
 				ApplyWorkingDataToLevel();
 			}
 		});
-	PostSaveWorldHandle = FEditorDelegates::PostSaveWorldWithContext.AddLambda(
-		[this](UWorld* InWorld, FObjectPostSaveContext SaveContext)
+	PreSaveExternalActorsHandle = FEditorDelegates::PreSaveExternalActors.AddLambda(
+		[this](UWorld* InWorld)
 		{
-			if (!bExiting && SaveContext.SaveSucceeded() && TargetLevel.IsValid() && TargetLevel->GetWorld() == InWorld && !bPendingSaveCreatedActor)
+			if (!bExiting
+				&& (!GEditor || !GEditor->IsAutosaving())
+				&& InWorld
+				&& NeedsFlushToStorageActor()
+				&& CanFlushTargetLevel()
+				&& !IsTargetLevelLocked()
+				&& TargetLevel->GetWorld() == InWorld)
 			{
-				if (AComposableCameraMeshSurfaceStorageActor* Actor = StorageActor.Get())
+				ApplyWorkingDataToLevel();
+			}
+		});
+	PrepareWorldsForExplicitSaveHandle = FEditorFileUtils::OnPrepareWorldsForExplicitSave.AddLambda(
+		[this](TArray<UWorld*> Worlds)
+		{
+			if (!bExiting
+				&& NeedsFlushToStorageActor()
+				&& CanFlushTargetLevel()
+				&& !IsTargetLevelLocked())
+			{
+				ULevel* Level = TargetLevel.Get();
+				UWorld* OwningWorld = Level ? Level->GetWorld() : nullptr;
+				UWorld* OuterWorld = Level ? Level->GetTypedOuter<UWorld>() : nullptr;
+				if ((OwningWorld && Worlds.Contains(OwningWorld))
+					|| (OuterWorld && Worlds.Contains(OuterWorld)))
 				{
-					if (!Actor->GetOutermost()->IsDirty() && !TargetLevel->GetOutermost()->IsDirty())
-					{
-						bDirty = false;
-						CaptureSavedDocument();
-					}
+					ApplyWorkingDataToLevel();
 				}
 			}
 		});
-	PreBeginPIEHandle = FEditorDelegates::PreBeginPIE.AddLambda(
-		[this](const bool /*bIsSimulating*/)
-		{
-			if (!bExiting && (IsDirty() || IsCreatingShapes() || bPainting))
-			{
-				ApplyWorkingDataToLevel();
-			}
-		});
+	PackageSavedHandle = UPackage::PackageSavedWithContextEvent.AddRaw(
+		this, &FComposableCameraMeshLayerEdMode::HandlePackageSaved);
+	PreBeginPIEHandle = FEditorDelegates::PreBeginPIE.AddRaw(
+		this, &FComposableCameraMeshLayerEdMode::HandlePreBeginPIE);
 	NewCurrentLevelHandle = FEditorDelegates::NewCurrentLevel.AddLambda(
 		[this]()
 		{
@@ -449,14 +527,17 @@ void FComposableCameraMeshLayerEdMode::Enter()
 				HandleTargetLevelChanged();
 			}
 		});
-	LevelRemovedHandle = FWorldDelegates::LevelRemovedFromWorld.AddLambda(
-		[this](ULevel* RemovedLevel, UWorld* InWorld)
-		{
-			if (!bExiting && RemovedLevel && InWorld == GetSafeWorld() && TargetLevel.Get() == RemovedLevel)
-			{
-				HandleTargetLevelChanged();
-			}
-		});
+	PreLevelRemovedHandle = FWorldDelegates::PreLevelRemovedFromWorld.AddRaw(
+		this, &FComposableCameraMeshLayerEdMode::HandlePreLevelRemovedFromWorld);
+	LevelRemovedHandle = FWorldDelegates::LevelRemovedFromWorld.AddRaw(
+		this, &FComposableCameraMeshLayerEdMode::HandleLevelRemovedFromWorld);
+	LevelAddedHandle = FWorldDelegates::LevelAddedToWorld.AddRaw(
+		this, &FComposableCameraMeshLayerEdMode::HandleLevelAddedToWorld);
+	if (GEngine)
+	{
+		LevelActorListChangedHandle = GEngine->OnLevelActorListChanged().AddRaw(
+			this, &FComposableCameraMeshLayerEdMode::ReconcileTargetLevelVisibility);
+	}
 	RefreshSelectionEditor();
 
 	if (!Toolkit.IsValid())
@@ -473,16 +554,21 @@ void FComposableCameraMeshLayerEdMode::Exit()
 	// Match UE Landscape/Foliage lifecycle: flush finished/pending work onto the Level's
 	// StorageActor automatically on mode exit without a destructive modal disk-save prompt.
 	UWorld* CurrentWorld = GetSafeWorld();
-	if (TargetLevel.IsValid() && CurrentWorld && CurrentWorld->ContainsLevel(TargetLevel.Get())
+	if (CanFlushTargetLevel() && CurrentWorld && CurrentWorld->ContainsLevel(TargetLevel.Get())
 		&& !FLevelUtils::IsLevelLocked(TargetLevel.Get())
-		&& (IsDirty() || IsCreatingShapes() || bPainting))
+		&& (IsDirty() || NeedsFlushToStorageActor()))
 	{
 		ApplyWorkingDataToLevel();
 	}
 
 	bExiting = true;
+	bDocumentDetached = false;
 	SetViewportRealtimeOverride(false);
 	ResetOtherLevelPreviews();
+	if (bPainting)
+	{
+		FinishStroke(/*bRevert=*/true);
+	}
 	CancelInteraction();
 	CancelDocumentBuild(); StrokeCoverage->Cancel();
 	RetireEditingCheckpoint();
@@ -503,7 +589,14 @@ void FComposableCameraMeshLayerEdMode::Exit()
 
 	bPainting = false;
 	bHasHoverHit = false;
+	bHoverRayCacheValid = false;
+	LastProbeResult.Reset();
 	SavedDocument = nullptr;
+	LastAppliedRevision.Invalidate();
+	LastAppliedActor.Reset();
+	LastAppliedActorRevision = 0;
+	CurrentDocumentSessionId.Invalidate();
+	LoadedStorageActorRef.Reset();
 	PendingSaveActor.Reset();
 	bPendingSaveCreatedActor = false;
 	bPendingSaveNeedsDiscard = false;
@@ -551,16 +644,27 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 	{
 		ViewportClient->Invalidate(false, false);
 	}
-	if (Event == IE_Pressed && ViewportClient && ViewportClient->IsCtrlPressed()
-		&& (Key == EKeys::Z || Key == EKeys::Y))
+	const auto IsCtrlPressedSafe = [ViewportClient]() -> bool
 	{
+		return ViewportClient && ViewportClient->Viewport && ViewportClient->IsCtrlPressed();
+	};
+	const auto IsAltPressedSafe = [ViewportClient]() -> bool
+	{
+		return ViewportClient && ViewportClient->Viewport && ViewportClient->IsAltPressed();
+	};
+	if (Event == IE_Pressed && (Key == EKeys::Z || Key == EKeys::Y) && IsCtrlPressedSafe())
+	{
+		if (!CanMutateWorkingDocument())
+		{
+			return FEdMode::InputKey(ViewportClient, Viewport, Key, Event);
+		}
 		if (Key == EKeys::Z && !ViewportClient->IsShiftPressed())
 		{
 			if (!DeferredStrokes.IsEmpty()) { DeferredStrokes.Pop(); return true; }
 			if (!PendingShapes.IsEmpty())
 			{
 				RetirePendingShape(PendingShapes.Num() - 1);
-				if (PendingShapes.IsEmpty() && bEditPreviewDirty && !bVisualizationDirty && Settings && TargetLevel.IsValid())
+				if (PendingShapes.IsEmpty() && bEditPreviewDirty && !bVisualizationDirty && Settings && HasActiveTargetLevel())
 				{
 					if (EditPreview->QueueRestoreRevision(*TargetLevel.Get(), Settings->DocumentRevision))
 					{
@@ -583,7 +687,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 		}
 		return true;
 	}
-	if (Event == IE_Pressed && Key == EKeys::Delete && HasSelectedShape())
+	if (Event == IE_Pressed && Key == EKeys::Delete && CanMutateWorkingDocument() && HasSelectedShape())
 	{
 		DeleteSelectedShape();
 		return true;
@@ -595,7 +699,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 		CancelInteraction();
 		return true;
 	}
-	const bool bNoModifiersOrCameraFly = (!ViewportClient || (!ViewportClient->IsCtrlPressed() && !ViewportClient->IsAltPressed()))
+	const bool bNoModifiersOrCameraFly = (!IsCtrlPressedSafe() && !IsAltPressedSafe())
 		&& (!Viewport || !Viewport->KeyState(EKeys::RightMouseButton));
 	if (Settings && bNoModifiersOrCameraFly && (Event == IE_Pressed || Event == IE_Repeat)
 		&& (Key == EKeys::LeftBracket || Key == EKeys::RightBracket))
@@ -631,6 +735,7 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 	{
 		if (Key == EKeys::Enter && Event == IE_Pressed)
 		{
+			if (!CanMutateWorkingDocument()) { CancelInteraction(); return true; }
 			CommitShape(ShapePoints);
 			return true;
 		}
@@ -642,8 +747,9 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 			else { UpdateShapePreview(); }
 			return true;
 		}
-		if (Key == EKeys::LeftMouseButton && Event == IE_DoubleClick && ViewportClient && !ViewportClient->IsAltPressed())
+		if (Key == EKeys::LeftMouseButton && Event == IE_DoubleClick && ViewportClient && !IsAltPressedSafe())
 		{
+			if (!CanMutateWorkingDocument()) { CancelInteraction(); return true; }
 			CommitShape(ShapePoints);
 			return true;
 		}
@@ -652,10 +758,13 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 	if (Key == EKeys::LeftMouseButton && Event == IE_Released)
 	{
 		if (!DeferredStrokes.IsEmpty() && !DeferredStrokes.Last().bReleased)
-		{ DeferredStrokes.Last().bReleased = true; return true; }
+		{
+			if (!CanMutateWorkingDocument()) { DeferredStrokes.Reset(); FinishStroke(true); return true; }
+			DeferredStrokes.Last().bReleased = true; return true;
+		}
 		if (bEditingShape)
 		{
-			if (bEditMovedPastDeadzone || bEditHasValidFloorMove)
+			if (CanMutateWorkingDocument() && (bEditMovedPastDeadzone || bEditHasValidFloorMove))
 			{
 				UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
 				UpdateEditPreview();
@@ -666,27 +775,46 @@ bool FComposableCameraMeshLayerEdMode::InputKey(
 		}
 		if (bPainting)
 		{
+			if (!CanMutateWorkingDocument())
+			{
+				FinishStroke(/*bRevert=*/true);
+				return true;
+			}
 			bStrokeReleased = true;
-			if (!StrokeTask && QueuedStampIndex >= QueuedStamps.Num()) { FinishStroke(false, true); }
+			if (!StrokeTask && QueuedStampIndex >= QueuedStamps.Num())
+			{
+				FinishStroke(false, true);
+				if (bDirty)
+				{
+					MarkTargetPackageDirtyForPendingEdits();
+				}
+			}
 			return true;
 		}
 		if (bDrawingShape && Settings)
 		{
 			if (Settings->Tool != EComposableCameraMeshDrawTool::Polygon)
 			{
-				UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
-				UpdateShapePreview();
-				if (bHasHoverHit || bShapeHasValidFloorEndpoint) { CommitShape(ShapePreview); }
-				else { ShapeFeedback = LOCTEXT("ShapeMissingEndpoint", "Release over a valid floor to create the shape."); }
+				if (CanMutateWorkingDocument())
+				{
+					UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
+					UpdateShapePreview();
+					if (bHasHoverHit || bShapeHasValidFloorEndpoint) { CommitShape(ShapePreview); }
+					else { ShapeFeedback = LOCTEXT("ShapeMissingEndpoint", "Release over a valid floor to create the shape."); }
+				}
 				ResetInteraction();
 			}
 			return true;
 		}
 	}
-	if (Key == EKeys::LeftMouseButton && ViewportClient && !ViewportClient->IsAltPressed())
+	if (Key == EKeys::LeftMouseButton && ViewportClient && !IsAltPressedSafe())
 	{
 		if (Event == IE_Pressed && Settings)
 		{
+			if (Settings->Tool != EComposableCameraMeshDrawTool::Probe && !CanMutateWorkingDocument())
+			{
+				return FEdMode::InputKey(ViewportClient, Viewport, Key, Event);
+			}
 			UpdateHoverHit(ViewportClient, /*bForceTrace=*/true);
 			if (Settings->Tool == EComposableCameraMeshDrawTool::Probe)
 			{
@@ -861,15 +989,20 @@ bool FComposableCameraMeshLayerEdMode::MouseMove(
 	{
 		return false;
 	}
-	const bool bNeedsHoverPreview = bEditingShape
-		|| bDrawingShape
-		|| (bPainting && (!bStrokeReleased || !DeferredStrokes.IsEmpty()))
-		|| (Settings && (Settings->Tool == EComposableCameraMeshDrawTool::Brush
-			|| Settings->Tool == EComposableCameraMeshDrawTool::Erase
-			|| Settings->Tool == EComposableCameraMeshDrawTool::Probe));
+	const bool bCanAuthor = CanMutateWorkingDocument();
+	const bool bNeedsHoverPreview = (Settings && Settings->Tool == EComposableCameraMeshDrawTool::Probe)
+		|| (bCanAuthor && (bEditingShape
+			|| bDrawingShape
+			|| (bPainting && (!bStrokeReleased || !DeferredStrokes.IsEmpty()))
+			|| (Settings && (Settings->Tool == EComposableCameraMeshDrawTool::Brush
+				|| Settings->Tool == EComposableCameraMeshDrawTool::Erase))));
 	if (bNeedsHoverPreview)
 	{
 		UpdateHoverHit(ViewportClient, /*bForceTrace=*/false);
+	}
+	if (!bCanAuthor)
+	{
+		return false;
 	}
 	if (bEditingShape)
 	{
@@ -1057,6 +1190,10 @@ void FComposableCameraMeshLayerEdMode::ResetInteraction()
 {
 	CancelLiveShapePreview();
 	FinishStroke();
+	if (bDirty)
+	{
+		MarkTargetPackageDirtyForPendingEdits();
+	}
 	RememberPreview();
 	bEditingShape = false;
 	bDrawingShape = false;
@@ -1102,7 +1239,7 @@ void FComposableCameraMeshLayerEdMode::BeforeSelectionEdit()
 
 void FComposableCameraMeshLayerEdMode::ApplySelectedLayer()
 {
-	if (!Settings || !SelectionEditor || !Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex)) { return; }
+	if (!CanMutateWorkingDocument() || !Settings || !SelectionEditor || !Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex)) { return; }
 	const auto Previous = Settings->Layers[Settings->ActiveLayerIndex];
 	const FGuid LayerId = Settings->GetActiveLayerId();
 	Settings->Layers[Settings->ActiveLayerIndex] = SelectionEditor->Layer;
@@ -1115,7 +1252,16 @@ void FComposableCameraMeshLayerEdMode::ApplySelectedLayer()
 		{
 			// Name/Profile/Channel are prospective metadata. Color changes only the render parameter.
 			const FGuid PreviousRevision = Settings->DocumentRevision;
-			Settings->TouchDocument(); bDirty = Settings->DocumentRevision != SavedRevision;
+			Settings->TouchDocument();
+			bDirty = Settings->DocumentRevision != SavedRevision;
+			if (bDirty)
+			{
+				MarkTargetPackageDirtyForPendingEdits();
+			}
+			if (AuthoringIndex->IsCurrent(Settings->WorkingData, PreviousRevision))
+			{
+				AuthoringIndex->SetRevision(Settings->DocumentRevision);
+			}
 			EditPreview->UpdateLayerAppearance(Settings->Layers);
 			DocumentBuild->RetagRevision(Settings->DocumentRevision);
 			// Metadata can alias a current snapshot, but cannot make source captured
@@ -1127,7 +1273,7 @@ void FComposableCameraMeshLayerEdMode::ApplySelectedLayer()
 				CancelPendingShapes();
 				InvalidateHoverRayCache();
 			}
-			if (!bVisualizationDirty && !bEditPreviewDirty && !StrokeCoverage->HasPending())
+			if (!bVisualizationDirty && !bEditPreviewDirty && !StrokeCoverage->HasPending() && !EditPreview->HasQueuedUpdates())
 			{ PreviewRevision = Settings->DocumentRevision; RememberPreview(); }
 			if (GEditor) { GEditor->RedrawLevelEditingViewports(false); }
 		}
@@ -1167,7 +1313,7 @@ void FComposableCameraMeshLayerEdMode::RefreshSelectionEditor()
 
 void FComposableCameraMeshLayerEdMode::ApplySelectedShape(const FPropertyChangedEvent& Event)
 {
-	if (!HasSelectedShape() || !SelectionEditor) { return; }
+	if (!CanMutateWorkingDocument() || !HasSelectedShape() || !SelectionEditor) { return; }
 	const FComposableCameraMeshAuthoredShape* FoundShape = Settings->WorkingData.Shapes.FindByPredicate(
 		[this](const auto& Item) { return Item.ShapeId == SelectedShapeId; });
 	if (!FoundShape || FoundShape->ControlPoints.IsEmpty()) { return; }
@@ -1230,16 +1376,16 @@ void FComposableCameraMeshLayerEdMode::Render(
 	FEdMode::Render(View, Viewport, PDI);
 	// Rendering only submits existing fill/controls. Full document resolution and
 	// publication progress in Tick, including when the camera remains stationary.
-	if (Settings && !bVisualizationDirty && !DocumentBuild->HasPending()
+	if (Settings && HasActiveTargetLevel() && !bVisualizationDirty && !DocumentBuild->HasPending()
 		&& !StrokeTask && !StrokeCoverage->HasPending() && !EditPreview->HasQueuedUpdates())
 	{
-		// Retain the original path if publication is unavailable (e.g. a tearing-down Level).
+		// Retain the original path if publication is unavailable for an active Level.
 		if (!EditPreview->IsReadyFor(TargetLevel.Get()))
 		{
 			UE::ComposableCamera::MeshEditor::DrawVisualization(PDI, AnchorTransform, GetVisualization(), Settings->Layers);
 		}
 	}
-	if (Settings)
+	if (Settings && CanMutateWorkingDocument())
 	{
 		if (!LiveDraftFill.Indices.IsEmpty()) { UE::ComposableCamera::MeshEditor::DrawShapePreview(PDI, AnchorTransform, LiveDraftFill); }
 		for (int32 Index = 0; Index < PendingShapes.Num(); ++Index)
@@ -1248,7 +1394,7 @@ void FComposableCameraMeshLayerEdMode::Render(
 		}
 	}
 
-	if (Settings && Settings->Tool != EComposableCameraMeshDrawTool::Select && Settings->bShowOccludedWireframe)
+	if (Settings && HasActiveTargetLevel() && Settings->Tool != EComposableCameraMeshDrawTool::Select && Settings->bShowOccludedWireframe)
 	{
 		FLinearColor ActiveWireColor(0.35f, 0.85f, 1.0f, 0.45f);
 		if (Settings->Layers.IsValidIndex(Settings->ActiveLayerIndex))
@@ -1265,7 +1411,7 @@ void FComposableCameraMeshLayerEdMode::Render(
 		}
 	}
 
-	if (Settings && Settings->Tool == EComposableCameraMeshDrawTool::Select)
+	if (Settings && HasActiveTargetLevel() && Settings->Tool == EComposableCameraMeshDrawTool::Select)
 	{
 		for (const FShapeOverlay& Overlay : ShapeOverlays)
 		{
@@ -1331,7 +1477,7 @@ void FComposableCameraMeshLayerEdMode::Render(
 			PDI->DrawPoint(GetShapePlanePosition(ShapeStart) + Up * 2.0, Color, 8.0f, SDPG_Foreground);
 		}
 	}
-	else if (bHasHoverHit && Settings && (Settings->Tool == EComposableCameraMeshDrawTool::Brush || Settings->Tool == EComposableCameraMeshDrawTool::Erase))
+	else if (bHasHoverHit && CanMutateWorkingDocument() && Settings && (Settings->Tool == EComposableCameraMeshDrawTool::Brush || Settings->Tool == EComposableCameraMeshDrawTool::Erase))
 	{
 		const FVector Normal = HoverHit.ImpactNormal.GetSafeNormal();
 		FVector TangentX = FVector::CrossProduct(FVector::UpVector, Normal).GetSafeNormal();
@@ -1360,7 +1506,7 @@ void FComposableCameraMeshLayerEdMode::Render(
 		const FVector TangentY = FVector::CrossProduct(Normal, TangentX).GetSafeNormal();
 
 		const bool bMatched = !LastProbeResult.MatchedLayers.IsEmpty();
-		const bool bMatchedMissingProfile = bMatched && !IsValid(LastProbeResult.MatchedLayers[0].Profile);
+		const bool bMatchedMissingProfile = bMatched && !LastProbeResult.MatchedLayers[0].Profile.IsValid();
 		const FLinearColor ProbeColor = !bMatched
 			? (LastProbeResult.NearestRejectedLayerId.IsValid() ? FLinearColor(1.0f, 0.45f, 0.1f) : FLinearColor(0.95f, 0.2f, 0.2f))
 			: (bMatchedMissingProfile ? FLinearColor(1.0f, 0.8f, 0.15f) : FLinearColor(0.15f, 0.95f, 0.35f));
@@ -1409,7 +1555,22 @@ FText FComposableCameraMeshLayerEdMode::GetTargetLevelDisplayText() const
 {
 	if (!TargetLevel.IsValid())
 	{
+		if (UWorld* World = GetSafeWorld())
+		{
+			if (ULevel* CurrentLevel = World->GetCurrentLevel())
+			{
+				return FText::Format(
+					LOCTEXT("DetachedTargetLevelFmt", "Target Level: {0} (Hidden / Detached)"),
+					FText::FromString(FPackageName::GetShortName(CurrentLevel->GetOutermost()->GetName())));
+			}
+		}
 		return LOCTEXT("NoTargetLevel", "Target Level: <None>");
+	}
+	if (!HasActiveTargetLevel())
+	{
+		return FText::Format(
+			LOCTEXT("InactiveTargetLevelFmt", "Target Level: {0} (Hidden / Unloading)"),
+			FText::FromString(FPackageName::GetShortName(TargetLevel->GetOutermost()->GetName())));
 	}
 	return FText::Format(
 		LOCTEXT("TargetLevelFmt", "Target Level: {0}"),
@@ -1419,14 +1580,18 @@ FText FComposableCameraMeshLayerEdMode::GetTargetLevelDisplayText() const
 void FComposableCameraMeshLayerEdMode::HandleTargetLevelChanged()
 {
 	UWorld* World = GetSafeWorld();
-	if (!World || World->GetCurrentLevel() == TargetLevel.Get())
+	ULevel* CurrentLevel = World ? World->GetCurrentLevel() : nullptr;
+	if (!World || (CurrentLevel == TargetLevel.Get() && (HasActiveTargetLevel() || (!CurrentLevel && bDocumentDetached))))
 	{
 		return;
 	}
-	if ((IsDirty() || IsCreatingShapes() || bPainting) && TargetLevel.IsValid() && World->ContainsLevel(TargetLevel.Get()))
+	if ((IsDirty() || NeedsFlushToStorageActor()) && CanFlushTargetLevel()
+		&& World->ContainsLevel(TargetLevel.Get())
+		&& !FLevelUtils::IsLevelLocked(TargetLevel.Get()))
 	{
 		ApplyWorkingDataToLevel();
 	}
+	ResetOtherLevelPreviews();
 	CancelInteraction();
 	InitializeWorkingDocument();
 	RefreshSelectionEditor();
@@ -1441,6 +1606,280 @@ void FComposableCameraMeshLayerEdMode::HandleTargetLevelChanged()
 	}
 }
 
+void FComposableCameraMeshLayerEdMode::HandlePackageSaved(
+	const FString& /*PackageFileName*/,
+	UPackage* SavedPackage,
+	FObjectPostSaveContext SaveContext)
+{
+	if (bExiting
+		|| !SavedPackage
+		|| !SaveContext.SaveSucceeded()
+		|| (SaveContext.GetSaveFlags() & SAVE_FromAutosave) != 0
+		|| SaveContext.IsProceduralSave()
+		|| SaveContext.IsCooking()
+		|| (SaveContext.GetSaveFlags() & SAVE_KeepDirty) != 0
+		|| !TargetLevel.IsValid()
+		|| !Settings
+		|| !LastAppliedRevision.IsValid()
+		|| Settings->DocumentRevision != LastAppliedRevision
+		|| IsCreatingShapes()
+		|| bPainting
+		|| NeedsFlushToStorageActor())
+	{
+		return;
+	}
+
+	AComposableCameraMeshSurfaceStorageActor* Actor = StorageActor.Get();
+	if (!Actor
+		|| Actor != LastAppliedActor.Get()
+		|| Actor->GetEditorDataRevision() != LastAppliedActorRevision)
+	{
+		return;
+	}
+
+	UPackage* ActorPackage = Actor->GetPackage();
+	UPackage* LevelPackage = TargetLevel->GetPackage();
+	if (!ActorPackage || !LevelPackage)
+	{
+		return;
+	}
+
+	if (SavedPackage != ActorPackage && SavedPackage != LevelPackage)
+	{
+		return;
+	}
+
+	if (!ActorPackage->IsDirty() && (Actor->IsPackageExternal() || !LevelPackage->IsDirty()))
+	{
+		bPendingSaveCreatedActor = false;
+		bPendingSaveNeedsDiscard = false;
+		bDirty = false;
+		CaptureSavedDocument();
+	}
+}
+
+void FComposableCameraMeshLayerEdMode::HandlePreBeginPIE(const bool /*bIsSimulating*/)
+{
+	if (!bExiting && NeedsFlushToStorageActor()
+		&& CanFlushTargetLevel() && !IsTargetLevelLocked())
+	{
+		ApplyWorkingDataToLevel();
+	}
+}
+
+void FComposableCameraMeshLayerEdMode::HandlePreLevelRemovedFromWorld(ULevel* RemovedLevel, UWorld* InWorld)
+{
+	if (!bExiting
+		&& RemovedLevel
+		&& InWorld && InWorld == GetSafeWorld()
+		&& RemovedLevel == TargetLevel.Get()
+		&& !RemovedLevel->bIsBeingRemoved
+		&& RemovedLevel->bIsVisible
+		&& !IsTargetLevelLocked()
+		&& (IsDirty() || NeedsFlushToStorageActor()))
+	{
+		TGuardValue<bool> LevelRemovalGuard(bInLevelRemovalCallback, true);
+		ApplyWorkingDataToLevel();
+	}
+}
+
+void FComposableCameraMeshLayerEdMode::DetachWorkingDocument()
+{
+	if (bPainting)
+	{
+		FinishStroke(/*bRevert=*/true);
+	}
+	ResetOtherLevelPreviews();
+	CancelInteraction();
+	CancelDocumentBuild();
+	StrokeCoverage->Cancel();
+	EditPreview->Reset();
+	RetireEditingCheckpoint();
+	Visualization.Reset();
+	AuthoringIndex->Reset();
+	bHistoricalPreview = false;
+	bVisualizationDirty = false;
+	bEditPreviewDirty = false;
+	PreviewRevision.Invalidate();
+	SelectedShapeId.Invalidate();
+	EditControlIndex = INDEX_NONE;
+	ShapeFeedback = FText::GetEmpty();
+	ShapeMeasurement = FText::GetEmpty();
+	ShapeOverlays.Reset();
+	bHasHoverHit = false;
+	HoverHit = FHitResult();
+	bHoverRayCacheValid = false;
+	LastHoverWorld.Reset();
+	LastHoverLayerId.Invalidate();
+	LastProbeResult.Reset();
+	ProbeRuntimeCache.Reset();
+	ProbeCacheRevision.Invalidate();
+	TargetLevel.Reset();
+	StorageActor.Reset();
+	LoadedStorageActorRef.Reset();
+	PendingSaveActor.Reset();
+	bPendingSaveNeedsDiscard = false;
+	bPendingSaveCreatedActor = false;
+	bDirty = false;
+	bDocumentDetached = true;
+	LastAppliedRevision.Invalidate();
+	LastAppliedActor.Reset();
+	LastAppliedActorRevision = 0;
+	// Keep a fresh valid session id so cross-level Undo/Redo stays armed while detached.
+	CurrentDocumentSessionId = FGuid::NewGuid();
+	const FGuid DetachedRevision = FGuid::NewGuid();
+	if (Settings)
+	{
+		Settings->WorkingData.Reset();
+		Settings->Layers.Reset();
+		Settings->ActiveLayerIndex = 0;
+		Settings->DocumentSessionId = CurrentDocumentSessionId;
+		Settings->DocumentRevision = DetachedRevision;
+	}
+	if (!SavedDocument)
+	{
+		SavedDocument = NewObject<UComposableCameraMeshLayerToolSettings>(GetTransientPackage(), NAME_None, RF_Transient);
+	}
+	if (SavedDocument)
+	{
+		SavedDocument->WorkingData.Reset();
+		SavedDocument->Layers.Reset();
+		SavedDocument->ActiveLayerIndex = 0;
+		SavedDocument->DocumentSessionId = CurrentDocumentSessionId;
+		SavedDocument->DocumentRevision = DetachedRevision;
+	}
+	SavedRevision = DetachedRevision;
+	SyncCachedCoverageLayers();
+	if (SelectionEditor)
+	{
+		SelectionEditor->Layer = FComposableCameraMeshLayerDefinition();
+		SelectionEditor->bHasShape = false;
+		SelectionEditor->Vertices.Reset();
+	}
+	RefreshSelectionEditor();
+	if (Toolkit.IsValid())
+	{
+		StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->RefreshDocument();
+		StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->RefreshSelectionDetails();
+	}
+	if (GEditor)
+	{
+		GEditor->RedrawLevelEditingViewports(false);
+	}
+}
+
+void FComposableCameraMeshLayerEdMode::HandleLevelRemovedFromWorld(ULevel* RemovedLevel, UWorld* InWorld)
+{
+	if (!bExiting && RemovedLevel && InWorld && InWorld == GetSafeWorld())
+	{
+		// EvaluateProbeAtWorldHit queries all loaded streaming sublevels, so any removed
+		// sublevel in this world invalidates cached probe diagnostics and weak references.
+		LastProbeResult.Reset();
+		if (TargetLevel.Get() == RemovedLevel)
+		{
+			TGuardValue<bool> LevelRemovalGuard(bInLevelRemovalCallback, true);
+			if (InWorld->GetCurrentLevel() != RemovedLevel)
+			{
+				HandleTargetLevelChanged();
+			}
+			else
+			{
+				DetachWorkingDocument();
+			}
+		}
+	}
+}
+
+void FComposableCameraMeshLayerEdMode::HandleLevelAddedToWorld(ULevel* AddedLevel, UWorld* InWorld)
+{
+	if (!bExiting
+		&& !HasActiveTargetLevel()
+		&& AddedLevel
+		&& AddedLevel->bIsVisible
+		&& !AddedLevel->bIsBeingRemoved
+		&& InWorld && InWorld == GetSafeWorld()
+		&& AddedLevel == InWorld->GetCurrentLevel())
+	{
+		InitializeWorkingDocument();
+		RefreshSelectionEditor();
+		if (Toolkit.IsValid())
+		{
+			StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->RefreshDocument();
+			StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->RefreshSelectionDetails();
+		}
+		if (GEditor)
+		{
+			GEditor->RedrawLevelEditingViewports(false);
+		}
+	}
+}
+
+void FComposableCameraMeshLayerEdMode::ReconcileTargetLevelVisibility()
+{
+	if (bExiting || bReconcilingTargetLevelVisibility || bInLevelRemovalCallback)
+	{
+		return;
+	}
+	TGuardValue<bool> ReconcileGuard(bReconcilingTargetLevelVisibility, true);
+	if (TargetLevel.IsValid()
+		&& TargetLevel->IsPersistentLevel()
+		&& !TargetLevel->bIsVisible
+		&& !TargetLevel->bIsBeingRemoved)
+	{
+		TGuardValue<bool> LevelRemovalGuard(bInLevelRemovalCallback, true);
+		if (!IsTargetLevelLocked() && (IsDirty() || NeedsFlushToStorageActor()))
+		{
+			ApplyWorkingDataToLevel();
+		}
+		DetachWorkingDocument();
+	}
+	else if (!HasActiveTargetLevel())
+	{
+		UWorld* World = GetSafeWorld();
+		ULevel* CurrentLevel = World ? World->GetCurrentLevel() : nullptr;
+		if (CurrentLevel && CurrentLevel->bIsVisible && !CurrentLevel->bIsBeingRemoved)
+		{
+			InitializeWorkingDocument();
+			RefreshSelectionEditor();
+			if (Toolkit.IsValid())
+			{
+				StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->RefreshDocument();
+				StaticCastSharedPtr<FComposableCameraMeshLayerModeToolkit>(Toolkit)->RefreshSelectionDetails();
+			}
+			if (GEditor)
+			{
+				GEditor->RedrawLevelEditingViewports(false);
+			}
+		}
+	}
+}
+
+bool FComposableCameraMeshLayerEdMode::HasActiveTargetLevel() const
+{
+	return TargetLevel.IsValid() && TargetLevel->bIsVisible && !TargetLevel->bIsBeingRemoved;
+}
+
+bool FComposableCameraMeshLayerEdMode::CanFlushTargetLevel() const
+{
+	ULevel* Level = TargetLevel.Get();
+	UWorld* World = Level ? Level->GetWorld() : nullptr;
+	return Level && World && !World->IsBeingCleanedUp()
+		&& !Level->bIsBeingRemoved
+		&& (Level->bIsVisible || Level->IsPersistentLevel());
+}
+
+bool FComposableCameraMeshLayerEdMode::CanMutateWorkingDocument() const
+{
+	if (HasActiveTargetLevel())
+	{
+		return true;
+	}
+	// All editor sessions (Owner != nullptr), explicitly detached documents, and bound inactive
+	// levels require an active visible target level before mutating Settings or spawning tasks.
+	// Pure headless geometry unit tests without an Owner/World/TargetLevel still execute.
+	return !Owner && !bDocumentDetached && !TargetLevel.IsValid() && !CurrentDocumentSessionId.IsValid();
+}
+
 bool FComposableCameraMeshLayerEdMode::IsTargetLevelLocked() const
 {
 	return TargetLevel.IsValid() && FLevelUtils::IsLevelLocked(TargetLevel.Get());
@@ -1451,13 +1890,15 @@ FText FComposableCameraMeshLayerEdMode::GetCompactSummaryText() const
 	const int32 LayerCount = Settings ? Settings->Layers.Num() : 0;
 	const int32 TriangleCount = Settings ? (Settings->WorkingData.Indices.Num() / 3) : 0;
 	const int32 ShapeCount = Settings ? Settings->WorkingData.Shapes.Num() : 0;
-	const FText StateText = IsTargetLevelLocked()
-		? LOCTEXT("SummaryLocked", "Level Locked")
-		: (bStrokeReleased
-			? LOCTEXT("SummaryStroke", "Stroking...")
-			: (IsCreatingShapes()
-				? LOCTEXT("SummaryProjecting", "Projecting...")
-				: (IsDirty() ? LOCTEXT("SummaryUnsaved", "Unsaved") : LOCTEXT("SummarySaved", "Saved"))));
+	const FText StateText = !HasActiveTargetLevel()
+		? LOCTEXT("SummaryDetached", "Detached (Level Hidden)")
+		: (IsTargetLevelLocked()
+			? LOCTEXT("SummaryLocked", "Level Locked")
+			: (bStrokeReleased
+				? LOCTEXT("SummaryStroke", "Stroking...")
+				: (IsCreatingShapes()
+					? LOCTEXT("SummaryProjecting", "Projecting...")
+					: (IsDirty() ? LOCTEXT("SummaryUnsaved", "Unsaved") : LOCTEXT("SummarySaved", "Saved")))));
 	return FText::Format(
 		LOCTEXT("CompactSummaryFmt", "Layers: {0}  |  Shapes: {1}  |  Tris: {2}  |  {3}"),
 		FText::AsNumber(LayerCount),
@@ -1476,7 +1917,8 @@ FText FComposableCameraMeshLayerEdMode::GetDocumentInfoText() const
 		FText::FromString(LevelName),
 		FText::AsNumber(Settings ? Settings->Layers.Num() : 0),
 		FText::AsNumber(Settings ? Settings->WorkingData.Indices.Num() / 3 : 0),
-		bStrokeReleased ? LOCTEXT("StrokeCompleting", "Completing brush stroke")
+		!HasActiveTargetLevel() ? LOCTEXT("DetachedState", "Detached (Level Hidden)")
+			: bStrokeReleased ? LOCTEXT("StrokeCompleting", "Completing brush stroke")
 			: IsCreatingShapes() ? LOCTEXT("ShapePreparing", "Completing floor projection")
 			: IsDirty() ? LOCTEXT("Dirty", "Unsaved") : LOCTEXT("Saved", "Saved"));
 }
@@ -1521,8 +1963,9 @@ void FComposableCameraMeshLayerEdMode::EvaluateProbeAtWorldHit(
 	const double EffectiveTolerance = FMath::Max(0.0, SurfaceTolerance);
 	const double DiagnosticWindow = FMath::Max(EffectiveTolerance * 2.0, 200.0);
 
+	const bool bCanQueryWorkingDocument = CanMutateWorkingDocument();
 	// Lazily rebuild disposable BVH for live working document when DocumentRevision changes.
-	if (ProbeCacheRevision != Settings->DocumentRevision)
+	if (bCanQueryWorkingDocument && ProbeCacheRevision != Settings->DocumentRevision)
 	{
 		ProbeCacheRevision = Settings->DocumentRevision;
 		ProbeRuntimeCache.Reset();
@@ -1616,19 +2059,19 @@ void FComposableCameraMeshLayerEdMode::EvaluateProbeAtWorldHit(
 				continue;
 			}
 			const FComposableCameraMeshLayerDefinition& Layer = Layers[LayerIdx];
-			if (OutResult.MatchedLayers.ContainsByPredicate([&](const FComposableCameraMeshLayerQueryResult& Existing)
+			if (OutResult.MatchedLayers.ContainsByPredicate([&](const FProbeMatchedLayer& Existing)
 			{
 				return Existing.StorageActor.Get() == OwningActor && Existing.LayerId == Layer.LayerId;
 			}))
 			{
 				continue;
 			}
-			FComposableCameraMeshLayerQueryResult& Match = OutResult.MatchedLayers.AddDefaulted_GetRef();
+			FProbeMatchedLayer& Match = OutResult.MatchedLayers.AddDefaulted_GetRef();
 			Match.LayerId = Layer.LayerId;
 			Match.LayerName = Layer.Name;
 			Match.LayerOrder = LayerIdx;
 			Match.Priority = Layer.Priority;
-			Match.Profile = Layer.Profile;
+			Match.Profile = Layer.Profile.Get();
 			Match.SurfacePosition = WorldSurfacePos;
 			Match.VerticalDistance = VerticalDelta;
 			Match.StorageActor = OwningActor;
@@ -1738,15 +2181,21 @@ void FComposableCameraMeshLayerEdMode::EvaluateProbeAtWorldHit(
 		}
 	};
 
-	CollectMatchesFromSurface(ProbeRuntimeCache, Settings->Layers, AnchorTransform, StorageActor.Get());
+	if (bCanQueryWorkingDocument)
+	{
+		CollectMatchesFromSurface(ProbeRuntimeCache, Settings->Layers, AnchorTransform, StorageActor.Get());
+	}
 
 	if (UWorld* World = GetSafeWorld())
 	{
 		for (TActorIterator<AComposableCameraMeshSurfaceStorageActor> It(World); It; ++It)
 		{
 			AComposableCameraMeshSurfaceStorageActor* OtherActor = *It;
-			if (!IsValid(OtherActor) || OtherActor->IsActorBeingDestroyed()
-				|| OtherActor == StorageActor.Get() || OtherActor->GetLevel() == TargetLevel.Get())
+			const ULevel* OtherLevel = IsValid(OtherActor) ? OtherActor->GetLevel() : nullptr;
+			if (!OtherLevel || !OtherLevel->bIsVisible || OtherLevel->bIsBeingRemoved
+				|| OtherLevel->bIsDisassociatingLevel
+				|| OtherActor->IsActorBeingDestroyed()
+				|| OtherActor == StorageActor.Get() || OtherLevel == TargetLevel.Get())
 			{
 				continue;
 			}
@@ -1756,14 +2205,20 @@ void FComposableCameraMeshLayerEdMode::EvaluateProbeAtWorldHit(
 
 	if (OutResult.MatchedLayers.IsEmpty())
 	{
-		CollectMissDiagnosticsFromSurface(ProbeRuntimeCache, Settings->Layers, AnchorTransform);
+		if (bCanQueryWorkingDocument)
+		{
+			CollectMissDiagnosticsFromSurface(ProbeRuntimeCache, Settings->Layers, AnchorTransform);
+		}
 		if (UWorld* World = GetSafeWorld())
 		{
 			for (TActorIterator<AComposableCameraMeshSurfaceStorageActor> It(World); It; ++It)
 			{
 				AComposableCameraMeshSurfaceStorageActor* OtherActor = *It;
-				if (!IsValid(OtherActor) || OtherActor->IsActorBeingDestroyed()
-					|| OtherActor == StorageActor.Get() || OtherActor->GetLevel() == TargetLevel.Get())
+				const ULevel* OtherLevel = IsValid(OtherActor) ? OtherActor->GetLevel() : nullptr;
+				if (!OtherLevel || !OtherLevel->bIsVisible || OtherLevel->bIsBeingRemoved
+					|| OtherLevel->bIsDisassociatingLevel
+					|| OtherActor->IsActorBeingDestroyed()
+					|| OtherActor == StorageActor.Get() || OtherLevel == TargetLevel.Get())
 				{
 					continue;
 				}
@@ -1772,7 +2227,7 @@ void FComposableCameraMeshLayerEdMode::EvaluateProbeAtWorldHit(
 		}
 	}
 
-	OutResult.MatchedLayers.Sort([](const FComposableCameraMeshLayerQueryResult& A, const FComposableCameraMeshLayerQueryResult& B)
+	OutResult.MatchedLayers.Sort([](const FProbeMatchedLayer& A, const FProbeMatchedLayer& B)
 	{
 		if (A.Priority != B.Priority)
 		{
@@ -1836,7 +2291,7 @@ void FComposableCameraMeshLayerEdMode::EvaluateProbeAtWorldHit(
 			OutResult.MatchedLayers.Num() == 1 ? TEXT("") : TEXT("s"));
 		for (int32 Idx = 0; Idx < OutResult.MatchedLayers.Num(); ++Idx)
 		{
-			const FComposableCameraMeshLayerQueryResult& Hit = OutResult.MatchedLayers[Idx];
+			const FProbeMatchedLayer& Hit = OutResult.MatchedLayers[Idx];
 			Report += FString::Printf(TEXT("  #%d %s '%s' (Prio %d, Row %d, dZ %.2f cm) -> %s"),
 				Idx + 1,
 				Idx == 0 ? TEXT("[TOP]") : TEXT("     "),
@@ -1844,7 +2299,7 @@ void FComposableCameraMeshLayerEdMode::EvaluateProbeAtWorldHit(
 				Hit.Priority,
 				Hit.LayerOrder,
 				Hit.VerticalDistance,
-				*DescribeProfile(Hit.Profile));
+				*DescribeProfile(Hit.Profile.Get()));
 			if (Idx + 1 < OutResult.MatchedLayers.Num())
 			{
 				Report += TEXT("\n");

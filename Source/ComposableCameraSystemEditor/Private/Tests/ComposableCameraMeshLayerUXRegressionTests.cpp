@@ -794,6 +794,21 @@ bool FComposableCameraMeshPoisonedSavedPreviewAndStreamingTest::RunTest(const FS
 	const TSharedRef<SBox> HostBox = SNew(SBox).WidthOverride(300.0f)[ToolPanel];
 	HostBox->Invalidate(EInvalidateWidgetReason::Prepass);
 	HostBox->SlatePrepass(1.0f);
+	{
+		const FGeometry Geo = FGeometry::MakeRoot(FVector2D(400.0f, 800.0f), FSlateLayoutTransform());
+		TFunction<void(const TSharedRef<SWidget>&)> TickRec;
+		TickRec = [&](const TSharedRef<SWidget>& W)
+		{
+			W->Tick(Geo, 0.0, 0.016f);
+			FChildren* Kids = W->GetChildren();
+			for (int32 Idx = 0; Kids && Idx < Kids->Num(); ++Idx)
+			{
+				TickRec(Kids->GetChildAt(Idx));
+			}
+		};
+		TickRec(Toolkit->GetToolDetailsViewForTesting().ToSharedRef());
+		HostBox->SlatePrepass(1.0f);
+	}
 
 	FChildren* PanelSlots = ToolPanel->GetChildren();
 	TestTrue(TEXT("BuildToolPanel has 4 slots with no separate Draw sub-bar"), PanelSlots && PanelSlots->Num() == 4);

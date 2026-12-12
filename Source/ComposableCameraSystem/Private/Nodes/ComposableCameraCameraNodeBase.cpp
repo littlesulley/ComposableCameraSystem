@@ -24,6 +24,84 @@ namespace
 	}
 }
 
+void UComposableCameraCameraNodeBase::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
+{
+	UComposableCameraCameraNodeBase* This = CastChecked<UComposableCameraCameraNodeBase>(InThis);
+	if (This->CompiledPinLayoutOwner.IsValid())
+	{
+		const_cast<FComposableCameraCompiledLayout*>(This->CompiledPinLayoutOwner.Get())->AddReferencedObjects(Collector);
+	}
+	if (This->StandaloneNodeEvaluator)
+	{
+		This->StandaloneNodeEvaluator->AddTemplateReference(Collector);
+		if (This->StandaloneNodeEvaluator->HasEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects))
+		{
+			This->StandaloneNodeEvaluator->AddReferencedObjects(Collector);
+		}
+	}
+	Super::AddReferencedObjects(InThis, Collector);
+}
+
+void UComposableCameraCameraNodeBase::OnEvaluationStopped()
+{
+	if (StandaloneNodeEvaluator)
+	{
+		StandaloneNodeEvaluator->StopEvaluation();
+	}
+}
+
+void UComposableCameraCameraNodeBase::OnTeardown()
+{
+	ClearCompiledPinSlices();
+	if (StandaloneNodeEvaluator)
+	{
+		StandaloneNodeEvaluator->Teardown();
+	}
+}
+
+#if WITH_EDITOR
+bool UComposableCameraCameraNodeBase::OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct)
+{
+	bool bAffected = false;
+	if (CompiledPinLayoutOwner.IsValid())
+	{
+		TSet<const UScriptStruct*> Visited;
+		bool bLayoutAffected = (ChangedStruct == nullptr)
+			|| CompiledPinLayoutOwner->BaseLayoutDataBlock.DoesReferenceStruct(ChangedStruct)
+			|| FComposableCameraRuntimeDataBlock::DoesUStructReferenceStruct(GetClass(), ChangedStruct, Visited);
+		if (!bLayoutAffected)
+		{
+			for (const FInstancedStruct& SeedSlot : CompiledPinLayoutOwner->SeedStructSlotsWithVariables)
+			{
+				if (FComposableCameraRuntimeDataBlock::DoesInstancedStructReferenceStruct(SeedSlot, ChangedStruct))
+				{
+					bLayoutAffected = true;
+					break;
+				}
+			}
+		}
+		if (bLayoutAffected)
+		{
+			ClearCompiledPinSlices();
+			bAffected = true;
+		}
+	}
+	if (StandaloneNodeEvaluator && StandaloneNodeEvaluator->OnUserDefinedStructPreChange(ChangedStruct))
+	{
+		bAffected = true;
+	}
+	return bAffected;
+}
+
+void UComposableCameraCameraNodeBase::OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct)
+{
+	if (StandaloneNodeEvaluator)
+	{
+		StandaloneNodeEvaluator->OnUserDefinedStructPostChange(ChangedStruct);
+	}
+}
+#endif
+
 void UComposableCameraCameraNodeBase::PostInitProperties()
 {
 	Super::PostInitProperties();
@@ -159,10 +237,16 @@ void UComposableCameraCameraNodeBase::InitializeForEvaluator(
 
 	// Reset so OnFirstTickNode fires again on the first tick of this activation.
 	bHasHadFirstTick = false;
+	bHasInitializedLegacyUObject = false;
 
 	if (HasNativeNodeEvaluator())
 	{
-		StandaloneNodeEvaluator = nullptr;
+		if (StandaloneNodeEvaluator)
+		{
+			StandaloneNodeEvaluator->StopEvaluation();
+			StandaloneNodeEvaluator->Teardown();
+			StandaloneNodeEvaluator = nullptr;
+		}
 		if (StandaloneEvaluatorStorage)
 		{
 			StandaloneEvaluatorStorage->DestroyObjects(/*bFreeMemory=*/false);
@@ -171,6 +255,7 @@ void UComposableCameraCameraNodeBase::InitializeForEvaluator(
 		return;
 	}
 
+	bHasInitializedLegacyUObject = true;
 	OnInitialize();
 }
 
@@ -217,6 +302,22 @@ void UComposableCameraCameraNodeBase::TickNode(float DeltaTime, const FComposabl
 		if (!CachedActiveSubobjectPinBindings.IsEmpty())
 		{
 			ResolveCachedSubobjectPins();
+		}
+	}
+
+	// If a native node fell back to this legacy UObject path because of legacy UObject overrides,
+	// ensure OnInitialize() has run once before OnFirstTickNode()/OnTickNode().
+	if (HasNativeNodeEvaluator() && !bHasInitializedLegacyUObject)
+	{
+		bHasInitializedLegacyUObject = true;
+		AutoApplySubobjectPinValues();
+		if (bHasBlueprintInitOverride)
+		{
+			OnInitialize();
+		}
+		else
+		{
+			OnInitialize_Implementation();
 		}
 	}
 
@@ -455,6 +556,77 @@ bool UComposableCameraCameraNodeBase::HasModifierOverrideFieldOffset(int32 Field
 	return ModifierOverrideFieldOffsets.Contains(FieldOffset);
 }
 
+uint64 UComposableCameraCameraNodeBase::ComputeStructChainLayoutHash(const UStruct* Struct)
+{
+#if WITH_EDITORONLY_DATA
+	if (!Struct)
+	{
+		return 0;
+	}
+	uint64 Hash = 0xCBF29CE484222325ULL;
+	for (const UStruct* Iter = Struct; Iter; Iter = Iter->GetSuperStruct())
+	{
+		Hash ^= reinterpret_cast<UPTRINT>(Iter) + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
+		Hash ^= static_cast<uint64>(Iter->FieldPathSerialNumber) + 0x9E3779B97F4A7C15ULL + (Hash << 6) + (Hash >> 2);
+	}
+	return Hash != 0 ? Hash : 1ULL;
+#else
+	return 0;
+#endif
+}
+
+uint64 UComposableCameraCameraNodeBase::ComputeClassChainLayoutHash(const UClass* Class)
+{
+	return ComputeStructChainLayoutHash(Class);
+}
+
+void UComposableCameraCameraNodeBase::RevalidateInPlaceModifierOverrides()
+{
+#if WITH_EDITORONLY_DATA
+	const UClass* NodeClass = GetClass();
+	const uint64 CurrentHash = ComputeClassChainLayoutHash(NodeClass);
+	if (InPlaceModifierLayoutHash == CurrentHash)
+	{
+		return;
+	}
+
+	// Pass 1: remove all old field offsets owned by InPlaceModifierPinOverrides while
+	// preserving any non-pin offsets registered directly in ModifierOverrideFieldOffsets.
+	for (const FComposableCameraModifierPinOverrideBinding& Entry : InPlaceModifierPinOverrides)
+	{
+		if (Entry.FieldOffset >= 0)
+		{
+			ModifierOverrideFieldOffsets.RemoveSingle(Entry.FieldOffset);
+		}
+	}
+
+	// Pass 2: resolve fresh FProperty* on GetClass(), drop deleted entries, and re-register
+	// all surviving new offsets without colliding with sibling entries' old offsets.
+	for (int32 Index = InPlaceModifierPinOverrides.Num() - 1; Index >= 0; --Index)
+	{
+		FComposableCameraModifierPinOverrideBinding& Entry = InPlaceModifierPinOverrides[Index];
+		const FName LookupName = !Entry.PropertyName.IsNone() ? Entry.PropertyName : Entry.PinName;
+		const FProperty* FreshProp = (NodeClass && !LookupName.IsNone())
+			? NodeClass->FindPropertyByName(LookupName)
+			: nullptr;
+		if (FreshProp)
+		{
+			const int32 NewOffset = FreshProp->GetOffset_ForInternal();
+			Entry.Property = FreshProp;
+			Entry.FieldOffset = NewOffset;
+			Entry.PropertyName = FreshProp->GetFName();
+			RegisterModifierOverrideFieldOffset(NewOffset);
+		}
+		else
+		{
+			InPlaceModifierPinOverrides.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+		}
+	}
+
+	InPlaceModifierLayoutHash = CurrentHash;
+#endif
+}
+
 void UComposableCameraCameraNodeBase::RegisterInPlaceModifierOverride(
 	const FProperty* Property,
 	FName PinName)
@@ -464,6 +636,14 @@ void UComposableCameraCameraNodeBase::RegisterInPlaceModifierOverride(
 		return;
 	}
 
+#if WITH_EDITORONLY_DATA
+	if (!InPlaceModifierPinOverrides.IsEmpty()
+		&& ComputeClassChainLayoutHash(GetClass()) != InPlaceModifierLayoutHash)
+	{
+		RevalidateInPlaceModifierOverrides();
+	}
+#endif
+
 	const int32 FieldOffset = Property->GetOffset_ForInternal();
 	RegisterModifierOverrideFieldOffset(FieldOffset);
 
@@ -472,17 +652,25 @@ void UComposableCameraCameraNodeBase::RegisterInPlaceModifierOverride(
 		return;
 	}
 
+	const FName PropName = Property->GetFName();
 	for (FComposableCameraModifierPinOverrideBinding& Existing : InPlaceModifierPinOverrides)
 	{
 		if (Existing.FieldOffset == FieldOffset)
 		{
 			Existing.PinName = PinName;
 			Existing.Property = Property;
+			Existing.PropertyName = PropName;
+#if WITH_EDITORONLY_DATA
+			InPlaceModifierLayoutHash = ComputeClassChainLayoutHash(GetClass());
+#endif
 			return;
 		}
 	}
 
-	InPlaceModifierPinOverrides.Add({ PinName, Property, FieldOffset });
+	InPlaceModifierPinOverrides.Add({ PinName, Property, FieldOffset, PropName });
+#if WITH_EDITORONLY_DATA
+	InPlaceModifierLayoutHash = ComputeClassChainLayoutHash(GetClass());
+#endif
 }
 
 void UComposableCameraCameraNodeBase::UnregisterInPlaceModifierOverride(int32 FieldOffset)

@@ -7,6 +7,7 @@
 #include "DetailLayoutBuilder.h"
 #include "DetailWidgetRow.h"
 #include "EdGraphSchema_K2.h"
+#include "Editor.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "IDetailChildrenBuilder.h"
 #include "IPropertyUtilities.h"
@@ -18,12 +19,166 @@
 #include "ScopedTransaction.h"
 #include "UObject/StructOnScope.h"
 #include "UObject/UObjectIterator.h"
+#include "UObject/UnrealType.h"
 #include "Widgets/Input/SComboButton.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SNullWidget.h"
 #include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "ComposableCameraInternalVariableCustomization"
+
+namespace
+{
+	bool DoesPropertyReferenceUserStruct(const FProperty* Prop, const UUserDefinedStruct* Target, TSet<const UStruct*>& Visited);
+
+	bool DoesStructReferenceUserStruct(const UStruct* Candidate, const UUserDefinedStruct* Target, TSet<const UStruct*>& Visited)
+	{
+		if (!Target)
+		{
+			return true;
+		}
+		if (!Candidate)
+		{
+			return false;
+		}
+		if (Candidate == Target)
+		{
+			return true;
+		}
+		if (!IsValid(Candidate) || Visited.Contains(Candidate))
+		{
+			return false;
+		}
+		Visited.Add(Candidate);
+		for (TFieldIterator<FProperty> It(Candidate); It; ++It)
+		{
+			if (DoesPropertyReferenceUserStruct(*It, Target, Visited))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool DoesPropertyReferenceUserStruct(const FProperty* Prop, const UUserDefinedStruct* Target, TSet<const UStruct*>& Visited)
+	{
+		if (!Prop)
+		{
+			return false;
+		}
+		if (const FStructProperty* StructProp = CastField<FStructProperty>(Prop))
+		{
+			return DoesStructReferenceUserStruct(StructProp->Struct, Target, Visited);
+		}
+		if (const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
+		{
+			return DoesPropertyReferenceUserStruct(ArrayProp->Inner, Target, Visited);
+		}
+		if (const FSetProperty* SetProp = CastField<FSetProperty>(Prop))
+		{
+			return DoesPropertyReferenceUserStruct(SetProp->ElementProp, Target, Visited);
+		}
+		if (const FMapProperty* MapProp = CastField<FMapProperty>(Prop))
+		{
+			return DoesPropertyReferenceUserStruct(MapProp->KeyProp, Target, Visited)
+				|| DoesPropertyReferenceUserStruct(MapProp->ValueProp, Target, Visited);
+		}
+		return false;
+	}
+}
+
+FComposableCameraInternalVariableCustomization::~FComposableCameraInternalVariableCustomization()
+{
+	if (PostUndoRedoHandle.IsValid())
+	{
+		FEditorDelegates::PostUndoRedo.Remove(PostUndoRedoHandle);
+		PostUndoRedoHandle.Reset();
+	}
+	DetachStructDefaultValue();
+}
+
+void FComposableCameraInternalVariableCustomization::DetachStructDefaultValue()
+{
+	if (StructDefaultValueView.IsValid())
+	{
+		StructDefaultValueView->SetStructureData(nullptr);
+		StructDefaultValueView.Reset();
+	}
+	if (StructDefaultValueScope.IsValid())
+	{
+		StructDefaultValueScope->Reset();
+		StructDefaultValueScope.Reset();
+	}
+}
+
+void FComposableCameraInternalVariableCustomization::PreChange(
+	const UUserDefinedStruct* Struct,
+	FStructureEditorUtils::EStructureEditorChangeInfo /*Info*/)
+{
+	if (!StructDefaultValueScope.IsValid())
+	{
+		return;
+	}
+
+	const UStruct* ScopeStruct = StructDefaultValueScope->GetStructPtr().GetEvenIfUnreachable();
+	TSet<const UStruct*> Visited;
+	if (Struct == nullptr || DoesStructReferenceUserStruct(ScopeStruct, Struct, Visited))
+	{
+		DetachStructDefaultValue();
+		bPendingRefreshAfterStructChange = true;
+	}
+}
+
+void FComposableCameraInternalVariableCustomization::PostChange(
+	const UUserDefinedStruct* Struct,
+	FStructureEditorUtils::EStructureEditorChangeInfo /*Info*/)
+{
+	if (bPendingRefreshAfterStructChange || Struct == nullptr)
+	{
+		bPendingRefreshAfterStructChange = false;
+		if (const TSharedPtr<IPropertyUtilities> PinnedUtils = CachedPropertyUtilities.Pin())
+		{
+			PinnedUtils->RequestForceRefresh();
+		}
+	}
+}
+
+void FComposableCameraInternalVariableCustomization::HandlePostUndoRedo()
+{
+	bool bNeedsRefresh = StructDefaultValueScope.IsValid();
+	if (!bNeedsRefresh && bHasSnapshot && StructHandle.IsValid() && StructHandle->IsValidHandle())
+	{
+		TArray<void*> RawData;
+		StructHandle->AccessRawData(RawData);
+		if (RawData.Num() != 1 || !RawData[0])
+		{
+			bNeedsRefresh = true;
+		}
+		else
+		{
+			const FComposableCameraInternalVariable* Var = static_cast<const FComposableCameraInternalVariable*>(RawData[0]);
+			if (Var->VariableType != SnapshotVariableType
+				|| SnapshotStructType.IsStale()
+				|| Var->StructType.Get() != SnapshotStructType.Get()
+				|| SnapshotEnumType.IsStale()
+				|| Var->EnumType.Get() != SnapshotEnumType.Get())
+			{
+				bNeedsRefresh = true;
+			}
+		}
+	}
+
+	if (!bNeedsRefresh)
+	{
+		return;
+	}
+
+	DetachStructDefaultValue();
+	if (const TSharedPtr<IPropertyUtilities> PinnedUtils = CachedPropertyUtilities.Pin())
+	{
+		PinnedUtils->RequestForceRefresh();
+	}
+}
 
 TSharedRef<IPropertyTypeCustomization> FComposableCameraInternalVariableCustomization::MakeInstance()
 {
@@ -45,13 +200,23 @@ void FComposableCameraInternalVariableCustomization::Unregister(FPropertyEditorM
 	}
 }
 
+void FComposableCameraInternalVariableCustomization::AddReferencedObjects(FReferenceCollector& Collector)
+{
+	if (StructDefaultValueScope.IsValid()
+		&& StructDefaultValueScope->GetStructMemory()
+		&& Cast<UScriptStruct>(StructDefaultValueScope->GetStructPtr().GetEvenIfUnreachable()))
+	{
+		StructDefaultValueScope->AddReferencedObjects(Collector);
+	}
+}
+
 void FComposableCameraInternalVariableCustomization::CustomizeHeader(
 	TSharedRef<IPropertyHandle> PropertyHandle,
 	FDetailWidgetRow& HeaderRow,
 	IPropertyTypeCustomizationUtils& Utils)
 {
 	StructHandle = PropertyHandle;
-	PropertyUtilities = Utils.GetPropertyUtilities();
+	CachedPropertyUtilities = Utils.GetPropertyUtilities();
 
 	TSharedPtr<IPropertyHandle> NameHandle =
 		PropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraInternalVariable, VariableName));
@@ -68,6 +233,35 @@ void FComposableCameraInternalVariableCustomization::CustomizeChildren(
 	IDetailChildrenBuilder& ChildBuilder,
 	IPropertyTypeCustomizationUtils& Utils)
 {
+	StructHandle = PropertyHandle;
+	CachedPropertyUtilities = Utils.GetPropertyUtilities();
+	DetachStructDefaultValue();
+
+	bHasSnapshot = false;
+	SnapshotVariableType = EComposableCameraPinType::Float;
+	SnapshotStructType.Reset();
+	SnapshotEnumType.Reset();
+	if (PropertyHandle->IsValidHandle())
+	{
+		TArray<void*> RawData;
+		PropertyHandle->AccessRawData(RawData);
+		if (RawData.Num() == 1 && RawData[0])
+		{
+			const FComposableCameraInternalVariable* Var = static_cast<const FComposableCameraInternalVariable*>(RawData[0]);
+			SnapshotVariableType = Var->VariableType;
+			SnapshotStructType = Var->StructType.Get();
+			SnapshotEnumType = Var->EnumType.Get();
+			bHasSnapshot = true;
+		}
+	}
+
+	if (!PostUndoRedoHandle.IsValid())
+	{
+		PostUndoRedoHandle = FEditorDelegates::PostUndoRedo.AddSP(
+			this,
+			&FComposableCameraInternalVariableCustomization::HandlePostUndoRedo);
+	}
+
 	TSharedPtr<IPropertyHandle> TypeHandle =
 		PropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraInternalVariable, VariableType));
 	TSharedPtr<IPropertyHandle> StructTypeHandle =
@@ -79,7 +273,7 @@ void FComposableCameraInternalVariableCustomization::CustomizeChildren(
 	TSharedPtr<IPropertyHandle> InitialValueStringHandle =
 		PropertyHandle->GetChildHandle(GET_MEMBER_NAME_CHECKED(FComposableCameraInternalVariable, InitialValueString));
 
-	const TWeakPtr<IPropertyUtilities> WeakUtils = PropertyUtilities;
+	const TWeakPtr<IPropertyUtilities> WeakUtils = CachedPropertyUtilities;
 	auto BindRefreshOnChange = [&WeakUtils](const TSharedPtr<IPropertyHandle>& Handle)
 	{
 		if (Handle.IsValid())
@@ -207,9 +401,18 @@ TSharedRef<SWidget> FComposableCameraInternalVariableCustomization::BuildTypedDe
 		return FString();
 	};
 
-	auto SetValueString = [VarHandle, BagHandle, LegacyStringHandle, PinType, StructType, EnumType](const FString& NewValue)
+	const TWeakObjectPtr<UScriptStruct> WeakStructType(StructType);
+	const TWeakObjectPtr<UEnum> WeakEnumType(EnumType);
+	auto SetValueString = [VarHandle, BagHandle, LegacyStringHandle, PinType, WeakStructType, WeakEnumType](const FString& NewValue)
 	{
 		if (!VarHandle.IsValid() || !VarHandle->IsValidHandle() || !BagHandle.IsValid() || !BagHandle->IsValidHandle())
+		{
+			return;
+		}
+		UScriptStruct* LiveStructType = WeakStructType.Get();
+		UEnum* LiveEnumType = WeakEnumType.Get();
+		if ((PinType == EComposableCameraPinType::Struct && !IsValid(LiveStructType))
+			|| (PinType == EComposableCameraPinType::Enum && !IsValid(LiveEnumType)))
 		{
 			return;
 		}
@@ -220,16 +423,25 @@ TSharedRef<SWidget> FComposableCameraInternalVariableCustomization::BuildTypedDe
 			return;
 		}
 		FComposableCameraInternalVariable* Var = static_cast<FComposableCameraInternalVariable*>(RawData[0]);
+		if (Var->VariableType != PinType
+			|| (PinType == EComposableCameraPinType::Struct && Var->StructType.Get() != LiveStructType)
+			|| (PinType == EComposableCameraPinType::Enum && Var->EnumType.Get() != LiveEnumType))
+		{
+			return;
+		}
 
 		const FScopedTransaction Transaction(LOCTEXT("EditInternalVarInitialValue", "Edit Variable Initial Value"));
 		BagHandle->NotifyPreChange();
-		if (LegacyStringHandle.IsValid()) LegacyStringHandle->NotifyPreChange();
+		if (LegacyStringHandle.IsValid() && LegacyStringHandle->IsValidHandle())
+		{
+			LegacyStringHandle->NotifyPreChange();
+		}
 		if (UE::ComposableCameras::ExposedBag::SetBagValueFromString(
 			Var->InitialValueBag,
 			FComposableCameraInternalVariable::InitialValuePropertyName,
 			PinType,
-			StructType,
-			EnumType,
+			LiveStructType,
+			LiveEnumType,
 			NewValue))
 		{
 			Var->InitialValueString.Reset();
@@ -238,10 +450,22 @@ TSharedRef<SWidget> FComposableCameraInternalVariableCustomization::BuildTypedDe
 		{
 			Var->InitialValueString = NewValue;
 		}
-		BagHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
-		if (LegacyStringHandle.IsValid()) LegacyStringHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
-		BagHandle->NotifyFinishedChangingProperties();
-		if (LegacyStringHandle.IsValid()) LegacyStringHandle->NotifyFinishedChangingProperties();
+		if (BagHandle->IsValidHandle())
+		{
+			BagHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
+		}
+		if (LegacyStringHandle.IsValid() && LegacyStringHandle->IsValidHandle())
+		{
+			LegacyStringHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
+		}
+		if (BagHandle->IsValidHandle())
+		{
+			BagHandle->NotifyFinishedChangingProperties();
+		}
+		if (LegacyStringHandle.IsValid() && LegacyStringHandle->IsValidHandle())
+		{
+			LegacyStringHandle->NotifyFinishedChangingProperties();
+		}
 	};
 
 	return ComposableCameraStringValueWidgets::BuildTypedStringValueWidget(
@@ -315,11 +539,13 @@ void FComposableCameraInternalVariableCustomization::BuildStructDefaultValueRows
 	StructDefaultValueView = PropertyModule.CreateStructureDetailView(ViewArgs, StructViewArgs, StructDefaultValueScope);
 
 	TWeakPtr<FStructOnScope> WeakScope = StructDefaultValueScope;
+	const TWeakObjectPtr<UScriptStruct> WeakStructType(InStructType);
 	StructDefaultValueView->GetOnFinishedChangingPropertiesDelegate().AddLambda(
-		[WeakScope, VarHandle, BagHandle, LegacyStringHandle, InStructType](const FPropertyChangedEvent&)
+		[WeakScope, VarHandle, BagHandle, LegacyStringHandle, WeakStructType](const FPropertyChangedEvent&)
 		{
 			TSharedPtr<FStructOnScope> ScopePinned = WeakScope.Pin();
-			if (!ScopePinned.IsValid()
+			UScriptStruct* LiveStructType = WeakStructType.Get();
+			if (!ScopePinned.IsValid() || !ScopePinned->IsValid() || !IsValid(LiveStructType) || ScopePinned->GetStruct() != LiveStructType
 				|| !VarHandle.IsValid() || !VarHandle->IsValidHandle()
 				|| !BagHandle.IsValid() || !BagHandle->IsValidHandle())
 			{
@@ -332,26 +558,52 @@ void FComposableCameraInternalVariableCustomization::BuildStructDefaultValueRows
 				return;
 			}
 			FComposableCameraInternalVariable* Var = static_cast<FComposableCameraInternalVariable*>(RawData[0]);
+			if (Var->VariableType != EComposableCameraPinType::Struct || Var->StructType.Get() != LiveStructType)
+			{
+				return;
+			}
 
 			const FScopedTransaction Transaction(LOCTEXT("EditInternalVarStructInitialValue", "Edit Variable Struct Initial Value"));
 			BagHandle->NotifyPreChange();
-			if (LegacyStringHandle.IsValid()) LegacyStringHandle->NotifyPreChange();
-			if (!Var->HasTypedInitialValue())
+			if (LegacyStringHandle.IsValid() && LegacyStringHandle->IsValidHandle())
 			{
-				Var->InitialValueBag.AddProperty(
-					FComposableCameraInternalVariable::InitialValuePropertyName,
-					EPropertyBagPropertyType::Struct,
-					InStructType,
-					/*bOverwrite=*/true);
+				LegacyStringHandle->NotifyPreChange();
 			}
-			Var->InitialValueBag.SetValueStruct(
-				FComposableCameraInternalVariable::InitialValuePropertyName,
-				FConstStructView(InStructType, ScopePinned->GetStructMemory()));
-			Var->InitialValueString.Reset();
-			BagHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
-			if (LegacyStringHandle.IsValid()) LegacyStringHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
-			BagHandle->NotifyFinishedChangingProperties();
-			if (LegacyStringHandle.IsValid()) LegacyStringHandle->NotifyFinishedChangingProperties();
+			const FName PropName = FComposableCameraInternalVariable::InitialValuePropertyName;
+			FInstancedPropertyBag& Bag = Var->InitialValueBag;
+			const FPropertyBagPropertyDesc* Existing = Bag.FindPropertyDescByName(PropName);
+			if (!Existing
+				|| Existing->ValueType != EPropertyBagPropertyType::Struct
+				|| Existing->ContainerTypes.Num() > 0
+				|| Existing->ValueTypeObject.Get() != LiveStructType
+				|| !Existing->CachedProperty)
+			{
+				if (Existing && Existing->ContainerTypes.Num() > 0)
+				{
+					Bag.RemovePropertyByName(PropName);
+				}
+				Bag.AddProperty(PropName, EPropertyBagPropertyType::Struct, LiveStructType, /*bOverwrite=*/true);
+			}
+			if (Bag.SetValueStruct(PropName, FConstStructView(LiveStructType, ScopePinned->GetStructMemory())) == EPropertyBagResult::Success)
+			{
+				Var->InitialValueString.Reset();
+			}
+			if (BagHandle->IsValidHandle())
+			{
+				BagHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
+			}
+			if (LegacyStringHandle.IsValid() && LegacyStringHandle->IsValidHandle())
+			{
+				LegacyStringHandle->NotifyPostChange(EPropertyChangeType::ValueSet);
+			}
+			if (BagHandle->IsValidHandle())
+			{
+				BagHandle->NotifyFinishedChangingProperties();
+			}
+			if (LegacyStringHandle.IsValid() && LegacyStringHandle->IsValidHandle())
+			{
+				LegacyStringHandle->NotifyFinishedChangingProperties();
+			}
 		});
 
 	TSharedPtr<SWidget> ViewWidget = StructDefaultValueView->GetWidget();
@@ -434,15 +686,16 @@ TSharedRef<SWidget> FComposableCameraInternalVariableCustomization::BuildEnumTyp
 
 	for (UEnum* EnumValue : SortedEnums)
 	{
+		const TWeakObjectPtr<UEnum> WeakEnumValue(EnumValue);
 		MenuBuilder.AddMenuEntry(
 			FText::FromString(EnumValue->GetName()),
 			FText::FromString(EnumValue->GetPathName()),
 			FSlateIcon(),
-			FUIAction(FExecuteAction::CreateLambda([EnumTypeHandle, EnumValue]()
+			FUIAction(FExecuteAction::CreateLambda([EnumTypeHandle, WeakEnumValue]()
 			{
-				if (EnumTypeHandle.IsValid() && EnumTypeHandle->IsValidHandle())
+				if (UEnum* LiveEnum = WeakEnumValue.Get(); IsValid(LiveEnum) && EnumTypeHandle.IsValid() && EnumTypeHandle->IsValidHandle())
 				{
-					EnumTypeHandle->SetValue(static_cast<UObject*>(EnumValue));
+					EnumTypeHandle->SetValue(static_cast<UObject*>(LiveEnum));
 				}
 			})));
 	}

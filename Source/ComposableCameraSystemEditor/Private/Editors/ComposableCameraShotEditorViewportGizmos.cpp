@@ -495,7 +495,7 @@ bool FComposableCameraShotEditorViewportClient::TryAdjustDistanceFromMouseWheel(
 	// Wheel must not nest a transaction or emit a commit halfway through a captured gesture.
 	if (IsEditingGesture()) return false;
 	if (TSharedPtr<FComposableCameraShotAuthoringSession> Session = AuthoringSession.Pin(); Session && !Session->CanEdit()) return false;
-	if (!ActiveShot)
+	if (!HasValidActiveShot())
 	{
 		return false;
 	}
@@ -632,7 +632,7 @@ bool FComposableCameraShotEditorViewportClient::InputKey(const FInputKeyEventArg
 	{
 		if (EventArgs.Key == EKeys::LeftMouseButton && Viewport)
 		{
-			if (EventArgs.Event == IE_Pressed && ActiveShot)
+			if (EventArgs.Event == IE_Pressed && HasValidActiveShot())
 			{
 				FHandleScreenPosCache Hit;
 				if (HitTestHandles(Viewport->GetMouseX(), Viewport->GetMouseY(), Hit))

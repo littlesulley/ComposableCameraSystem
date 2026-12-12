@@ -166,6 +166,11 @@ private:
 	 */
 	TSharedPtr<FPostProcessSettings> PostProcessPayload;
 
+	/** Generation token stamped by FPostProcessPayloadPool when PostProcessPayload was acquired
+	 *  from the active pool; 0 means unpooled (exclusive when IsUnique()). Prevents COW aliasing
+	 *  across pool Shutdown/Startup cycles. */
+	uint32 PostProcessPayloadPoolGeneration = 0;
+
 public:
 	// --- API ---
 
@@ -182,7 +187,11 @@ public:
 	COMPOSABLECAMERASYSTEM_API void SetPostProcessSettings(const FPostProcessSettings& InSettings);
 
 	/** Drop any post-process payload carried by this pose. */
-	void ClearPostProcessSettings() { PostProcessPayload.Reset(); }
+	void ClearPostProcessSettings()
+	{
+		PostProcessPayload.Reset();
+		PostProcessPayloadPoolGeneration = 0;
+	}
 
 	/** Surface UObject references inside PostProcessPayload (LUT textures, blendable materials) to GC. */
 	COMPOSABLECAMERASYSTEM_API void AddStructReferencedObjects(class FReferenceCollector& Collector) const;

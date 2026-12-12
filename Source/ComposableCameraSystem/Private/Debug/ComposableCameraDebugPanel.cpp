@@ -558,22 +558,24 @@ namespace
 				{
 					if (GEngine)
 					{
-						if (APlayerController* FirstLocalPC = GEngine->GetFirstLocalPlayerController(World))
+						if (APlayerController* FirstLocalPC = GEngine->GetFirstLocalPlayerController(World); IsValid(FirstLocalPC))
 						{
-							if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(FirstLocalPC->PlayerCameraManager))
+							if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(FirstLocalPC->PlayerCameraManager); IsValid(PCM))
 							{
 								return PCM;
 							}
 						}
 					}
-					if (APlayerController* PC = World->GetFirstPlayerController())
+					if (APlayerController* PC = World->GetFirstPlayerController(); IsValid(PC))
 					{
-						if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager))
+						if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager); IsValid(PCM))
 						{
 							return PCM;
 						}
 					}
 				}
+				// Viewport is bound to a specific world: do not fall back across worlds to another PIE client's PCM.
+				return nullptr;
 			}
 		}
 
@@ -593,9 +595,9 @@ namespace
 			{
 				continue;
 			}
-			if (APlayerController* PC = World->GetFirstPlayerController())
+			if (APlayerController* PC = World->GetFirstPlayerController(); IsValid(PC))
 			{
-				if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager))
+				if (auto* PCM = Cast<AComposableCameraPlayerCameraManager>(PC->PlayerCameraManager); IsValid(PCM))
 				{
 					return PCM;
 				}

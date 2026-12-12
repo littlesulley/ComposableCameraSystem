@@ -218,9 +218,18 @@ void UMovieSceneComposableCameraPatchSection::RebuildBagsFromPatchAsset()
 		Variables.Reset();
 	}
 
+	TSet<FName> SeededParameters;
 	for (const FComposableCameraExposedParameter& Param : PatchAsset->ExposedParameters)
 	{
-		if (!Param.ParameterName.IsNone() && !SurvivingParameters.Contains(Param.ParameterName))
+		if (Param.ParameterName.IsNone()
+			|| Param.PinType == EComposableCameraPinType::Delegate
+			|| (Param.PinType == EComposableCameraPinType::Struct && !Param.StructType))
+		{
+			continue;
+		}
+		bool bAlreadySeeded = false;
+		SeededParameters.Add(Param.ParameterName, &bAlreadySeeded);
+		if (!bAlreadySeeded && !SurvivingParameters.Contains(Param.ParameterName))
 		{
 			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
 				Parameters,
@@ -232,9 +241,18 @@ void UMovieSceneComposableCameraPatchSection::RebuildBagsFromPatchAsset()
 		}
 	}
 
+	TSet<FName> SeededVariables;
 	for (const FComposableCameraInternalVariable& Var : PatchAsset->ExposedVariables)
 	{
-		if (!Var.VariableName.IsNone() && !SurvivingVariables.Contains(Var.VariableName))
+		if (Var.VariableName.IsNone()
+			|| Var.VariableType == EComposableCameraPinType::Delegate
+			|| (Var.VariableType == EComposableCameraPinType::Struct && !Var.StructType))
+		{
+			continue;
+		}
+		bool bAlreadySeeded = false;
+		SeededVariables.Add(Var.VariableName, &bAlreadySeeded);
+		if (!bAlreadySeeded && !SurvivingVariables.Contains(Var.VariableName))
 		{
 			UE::ComposableCameras::ExposedBag::SetBagValueFromString(
 				Variables,
@@ -366,10 +384,9 @@ namespace
 	 * Returns true and writes into OutBlock if a matching curve exists AND the
 	 * channel produced a value. Returns false to signal "fall back to bag".
 	 *
-	 * Walks each curve list (Scalar / Bool / Vector2D / Vector / Color) in
-	 * lookup order; first match wins. Param-curve arrays are typically very
-	 * short (<=N exposed parameters, each in at most one list), so the linear
-	 * scan is acceptable.
+	 * Dispatches strictly by `DestType` so orphaned channels of a previous type
+	 * under the same parameter name never shadow a newer channel or corrupt the
+	 * parameter block with a mismatched type.
 	 */
 	bool TrySampleChannelForName(
 		const UMovieSceneComposableCameraPatchSection& Section,
@@ -378,47 +395,63 @@ namespace
 		FFrameTime Time,
 		FComposableCameraParameterBlock& OutBlock)
 	{
-		// Scalar (Float / Double)
-		for (const FScalarParameterNameAndCurve& C : Section.GetScalarParameterNamesAndCurves())
+		switch (DestType)
 		{
-			if (C.ParameterName == Name)
+		case EComposableCameraPinType::Float:
+		case EComposableCameraPinType::Double:
+			for (const FScalarParameterNameAndCurve& C : Section.GetScalarParameterNamesAndCurves())
 			{
-				return SampleScalarChannel(C.ParameterCurve, Time, DestType, Name, OutBlock);
+				if (C.ParameterName == Name)
+				{
+					return SampleScalarChannel(C.ParameterCurve, Time, DestType, Name, OutBlock);
+				}
 			}
-		}
-		// Bool
-		for (const FBoolParameterNameAndCurve& C : Section.GetBoolParameterNamesAndCurves())
-		{
-			if (C.ParameterName == Name)
+			return false;
+
+		case EComposableCameraPinType::Bool:
+			for (const FBoolParameterNameAndCurve& C : Section.GetBoolParameterNamesAndCurves())
 			{
-				return SampleBoolChannel(C.ParameterCurve, Time, Name, OutBlock);
+				if (C.ParameterName == Name)
+				{
+					return SampleBoolChannel(C.ParameterCurve, Time, Name, OutBlock);
+				}
 			}
-		}
-		// Vector2D
-		for (const FVector2DParameterNameAndCurves& C : Section.GetVector2DParameterNamesAndCurves())
-		{
-			if (C.ParameterName == Name && DestType == EComposableCameraPinType::Vector2D)
+			return false;
+
+		case EComposableCameraPinType::Vector2D:
+			for (const FVector2DParameterNameAndCurves& C : Section.GetVector2DParameterNamesAndCurves())
 			{
-				return SampleVector2DCurves(C, Time, OutBlock);
+				if (C.ParameterName == Name)
+				{
+					return SampleVector2DCurves(C, Time, OutBlock);
+				}
 			}
-		}
-		// Vector3D / Rotator
-		for (const FVectorParameterNameAndCurves& C : Section.GetVectorParameterNamesAndCurves())
-		{
-			if (C.ParameterName == Name)
+			return false;
+
+		case EComposableCameraPinType::Vector3D:
+		case EComposableCameraPinType::Rotator:
+			for (const FVectorParameterNameAndCurves& C : Section.GetVectorParameterNamesAndCurves())
 			{
-				return SampleVectorCurves(C, Time, Name, DestType, OutBlock);
+				if (C.ParameterName == Name)
+				{
+					return SampleVectorCurves(C, Time, Name, DestType, OutBlock);
+				}
 			}
-		}
-		// Vector4 via Color curves (re-use RGBA channel quad).
-		for (const FColorParameterNameAndCurves& C : Section.GetColorParameterNamesAndCurves())
-		{
-			if (C.ParameterName == Name && DestType == EComposableCameraPinType::Vector4)
+			return false;
+
+		case EComposableCameraPinType::Vector4:
+			for (const FColorParameterNameAndCurves& C : Section.GetColorParameterNamesAndCurves())
 			{
-				return SampleColorCurvesAsVector4(C, Time, Name, OutBlock);
+				if (C.ParameterName == Name)
+				{
+					return SampleColorCurvesAsVector4(C, Time, Name, OutBlock);
+				}
 			}
+			return false;
+
+		default:
+			return false;
 		}
-		return false;
 	}
 }
 
@@ -431,12 +464,23 @@ void UMovieSceneComposableCameraPatchSection::BuildParameterBlock(
 void UMovieSceneComposableCameraPatchSection::BuildParameterBlock(
 	FFrameTime Time, FComposableCameraParameterBlock& OutBlock) const
 {
-	OutBlock.Reset();
+	// Legacy merged block (variables overwrite same-named parameters).
+	BuildParameterAndVariableBlocks(Time, OutBlock, OutBlock);
+}
+
+void UMovieSceneComposableCameraPatchSection::BuildParameterAndVariableBlocks(
+	FFrameTime Time, FComposableCameraParameterBlock& OutParameters, FComposableCameraParameterBlock& OutVariables) const
+{
+	OutParameters.Reset();
+	if (&OutVariables != &OutParameters)
+	{
+		OutVariables.Reset();
+	}
 	if (!PatchAsset)
 	{
 		return;
 	}
-	OutBlock.Reserve(PatchAsset->ExposedParameters.Num() + PatchAsset->ExposedVariables.Num());
+	OutParameters.Reserve(PatchAsset->ExposedParameters.Num() + PatchAsset->ExposedVariables.Num());
 
 	// For each ExposedParameter on the asset:
 	//   1. Try to sample a matching channel (if user promoted this param to keyable).
@@ -447,13 +491,13 @@ void UMovieSceneComposableCameraPatchSection::BuildParameterBlock(
 		{
 			continue;
 		}
-		if (TrySampleChannelForName(*this, Param.ParameterName, Param.PinType, Time, OutBlock))
+		if (TrySampleChannelForName(*this, Param.ParameterName, Param.PinType, Time, OutParameters))
 		{
 			continue;
 		}
 		// Bag fallback. Identical to FComposableCameraTypeAssetReference::BuildParameterBlock.
 		UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
-			Parameters, Param.ParameterName, Param.PinType, Param.StructType, Param.EnumType, OutBlock);
+			Parameters, Param.ParameterName, Param.PinType, Param.StructType, Param.EnumType, OutParameters);
 	}
 
 	for (const FComposableCameraInternalVariable& Var : PatchAsset->ExposedVariables)
@@ -462,11 +506,11 @@ void UMovieSceneComposableCameraPatchSection::BuildParameterBlock(
 		{
 			continue;
 		}
-		if (TrySampleChannelForName(*this, Var.VariableName, Var.VariableType, Time, OutBlock))
+		if (TrySampleChannelForName(*this, Var.VariableName, Var.VariableType, Time, OutVariables))
 		{
 			continue;
 		}
 		UE::ComposableCameras::ExposedBag::CopyBagValueIntoBlock(
-			Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, OutBlock);
+			Variables, Var.VariableName, Var.VariableType, Var.StructType, Var.EnumType, OutVariables);
 	}
 }

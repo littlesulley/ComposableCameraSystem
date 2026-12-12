@@ -17,8 +17,9 @@ void FComposableCameraShotTarget::RefreshAutoBoundsCache()
 	AActor* Actor = Target.ResolveActor();
 	if (!Actor)
 	{
-		// Leave the cache at whatever it was; the next valid refresh will
-		// repopulate. GetEffectiveBoundsExtent returns Zero in this state.
+		CachedAutoBoundsExtent = FVector::ZeroVector;
+		CachedBoundsMeshComponent.Reset();
+		CachedBoundsSourceComponentName = NAME_None;
 		return;
 	}
 

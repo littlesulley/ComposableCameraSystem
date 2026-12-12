@@ -1,12 +1,18 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
 #include "Editors/ComposableCameraGraphNodeBase.h"
+#include "Editors/ComposableCameraNodeGraphSchema.h"
 #include "EdGraphSchema_K2.h"
 
 #define LOCTEXT_NAMESPACE "ComposableCameraGraphNodeBase"
 
 const FName UComposableCameraGraphNodeBase::PN_ExecIn(TEXT("ExecIn"));
 const FName UComposableCameraGraphNodeBase::PN_ExecOut(TEXT("ExecOut"));
+
+bool UComposableCameraGraphNodeBase::CanCreateUnderSpecifiedSchema(const UEdGraphSchema* Schema) const
+{
+	return Schema && Schema->IsA<UComposableCameraNodeGraphSchema>();
+}
 
 UEdGraphPin* UComposableCameraGraphNodeBase::CreateExecInPin()
 {

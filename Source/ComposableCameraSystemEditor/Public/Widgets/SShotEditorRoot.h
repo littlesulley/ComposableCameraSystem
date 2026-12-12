@@ -66,6 +66,8 @@ public:
 	bool CanRevealDiagnostic() const;
 #if WITH_DEV_AUTOMATION_TESTS
 	TSharedPtr<STextBlock> GetHostNameLabelForTesting() const { return HostNameLabel; }
+	FComposableCameraShot* GetActiveShotForTesting() const { return ActiveShot; }
+	TSharedPtr<IStructureDetailsView> GetStructureDetailsViewForTesting() const { return StructureDetailsView; }
 #endif
 
 	/**
@@ -132,6 +134,11 @@ private:
 	TSharedPtr<FComposableCameraShotAuthoringSession> AuthoringSession;
 	TSharedPtr<SShotEditorAuthoringPanel> AuthoringPanel;
 	bool bAuthoringRefreshPending = false;
+	bool bIsDestroying = false;
+	bool bSyncingFromAuthoringSession = false;
+	FDelegateHandle PreGCHandle;
+	FDelegateHandle PostGCHandle;
+	FDelegateHandle ObjectsReplacedHandle;
 	FText CachedGenericStatus;
 
 	/** Collapses the viewport-local command strip down to a small Tools
@@ -164,6 +171,18 @@ private:
 	 * ActiveShot + ActiveHost. Called from OnActiveShotChanged. Clears
 	 * the panel when no Shot is bound. */
 	void RefreshDetailsView();
+
+	/** Immediately drops all non-owning FStructOnScope pointers across
+	 * StructureDetailsView, InstanceDetailsView, AuthoringPanel, and Viewport. */
+	void ClearBoundShotSourcesImmediately();
+
+	/** Synchronize ActiveShot/ActiveHost/Viewport/Details from AuthoringSession without re-entering Bind. */
+	void SyncFromAuthoringSession();
+
+	/** GC & reinstancing guards for the non-owning FStructOnScope pointers. */
+	void OnPreGarbageCollect();
+	void OnPostGarbageCollect();
+	void OnObjectsReplaced(const TMap<UObject*, UObject*>& ReplacementMap);
 
 	/** Update label text, preview proxies, and Details panel when ActiveShot
 	 * or ActiveHost changes. */

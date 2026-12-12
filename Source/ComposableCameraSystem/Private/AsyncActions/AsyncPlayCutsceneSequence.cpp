@@ -14,6 +14,7 @@
 #include "LevelSequencePlayer.h"
 #include "LevelSequenceActor.h"
 #include "GameFramework/PlayerController.h"
+#include "Misc/ScopeExit.h"
 #include "Utils/ComposableCameraProjectSettings.h"
 
 UAsyncPlayCutsceneSequence* UAsyncPlayCutsceneSequence::Create(
@@ -92,6 +93,7 @@ void UAsyncPlayCutsceneSequence::Activate()
 
 	bool bUsedTemporaryContext = false;
 	UComposableCameraDirector* PrePushDirector = Stack->GetActiveDirector();
+	PreCutsceneActiveContextName = Stack->GetActiveContextName();
 	if (CutsceneContextName == NAME_None)
 	{
 		CutsceneContextName = CachedPCM->PushTemporaryCameraContext(TEXT("Cutscene"));
@@ -184,14 +186,25 @@ void UAsyncPlayCutsceneSequence::Activate()
 
 	// 2. Create the LS player. Engine CameraCut calls will reach the PCM's
 	//    SetViewTarget override, which handles proxy camera creation.
+	//    Force bAutoPlay = false so CreateLevelSequencePlayer -> FinishSpawning ->
+	//    BeginPlay never calls Play() synchronously before OnFinished/OnStop
+	//    delegates are bound and bIsActive is set true.
 	//    Force bDisableCameraCuts = false so CameraCut events flow through
 	//    CCS's implicit activation path regardless of user settings.
-	FMovieSceneSequencePlaybackSettings PlaybackSettings = CachedPlaybackSettings;
-	PlaybackSettings.bDisableCameraCuts = false;
+	//    Force bPauseAtEnd = true on the underlying player so natural completion
+	//    pauses and invokes OnFinished before any StopInternal() runs; otherwise
+	//    UE's FinishPlaybackInternal() fires OnStop (broadcasting OnCancelled) and
+	//    restores pre-animated ViewTarget outside our suppression guard before
+	//    OnSequenceFinished() executes. CachedPlaybackSettings.bPauseAtEnd stays
+	//    authoritative inside OnSequenceFinished().
+	FMovieSceneSequencePlaybackSettings EffectiveSettings = CachedPlaybackSettings;
+	EffectiveSettings.bAutoPlay = false;
+	EffectiveSettings.bDisableCameraCuts = false;
+	EffectiveSettings.bPauseAtEnd = true;
 
 	ALevelSequenceActor* OutActor = nullptr;
 	SequencePlayer = ULevelSequencePlayer::CreateLevelSequencePlayer(
-		World, LevelSequence.Get(), PlaybackSettings, OutActor);
+		World, LevelSequence.Get(), EffectiveSettings, OutActor);
 	SequenceActor = OutActor;
 
 	if (!SequencePlayer || !SequenceActor)
@@ -292,6 +305,25 @@ void UAsyncPlayCutsceneSequence::OnSequenceStopped()
 	{
 		return;
 	}
+
+	// If an external caller invoked SequencePlayer->Stop() directly, MovieScene's
+	// pre-animated ViewTarget restore ran inside StopInternal() before OnStop
+	// broadcast. Pop any spurious implicit ViewTarget context it pushed on top.
+	if (CachedPCM.IsValid())
+	{
+		if (const UComposableCameraContextStack* Stack = CachedPCM->GetContextStack())
+		{
+			const FName ActiveName = Stack->GetActiveContextName();
+			if (!ActiveName.IsNone()
+				&& ActiveName != CutsceneContextName
+				&& ActiveName != PreCutsceneActiveContextName
+				&& ActiveName.ToString().StartsWith(TEXT("__CCS_Temporary_ImplicitViewTarget_")))
+			{
+				CachedPCM->PopCameraContext(ActiveName);
+			}
+		}
+	}
+
 	const bool bShouldBroadcastCancelled = !bFinishedNaturally;
 	CleanUp();
 	if (bShouldBroadcastCancelled)
@@ -315,6 +347,16 @@ void UAsyncPlayCutsceneSequence::HandleWorldCleanup(UWorld* InWorld, bool /*bSes
 	}
 }
 
+void UAsyncPlayCutsceneSequence::BeginDestroy()
+{
+	if (WorldCleanupHandle.IsValid())
+	{
+		FWorldDelegates::OnWorldCleanup.Remove(WorldCleanupHandle);
+		WorldCleanupHandle.Reset();
+	}
+	Super::BeginDestroy();
+}
+
 void UAsyncPlayCutsceneSequence::CleanUp(UComposableCameraTransitionDataAsset* PopTransition)
 {
 	if (bCleaningUp) return;
@@ -330,30 +372,51 @@ void UAsyncPlayCutsceneSequence::CleanUp(UComposableCameraTransitionDataAsset* P
 	// Release our identity before callbacks. A replacement with the same name
 	// belongs to its new owner, even if the old Director is still retained by GC.
 	const TWeakObjectPtr<UComposableCameraDirector> Director = OwnedContextDirector;
-	if (CachedPCM.IsValid() && Director.IsValid())
-	{
-		CachedPCM->ClearExplicitViewTargetDirector(Director.Get());
-	}
 	OwnedContextDirector.Reset();
 	InitialCamera.Reset();
-	// Stop before popping: Sequencer can restore its previous view target during
-	// Stop, and that restore must run while our Context still exists. Camera-cut
-	// disabling does not suppress UE's preanimated-state restore path.
-	if (SequencePlayer)
+
+	// Stop/Destroy before clearing ExplicitViewTargetDirector and before popping:
+	// Sequencer can restore its pre-animated ViewTarget during Stop/EndPlay, and
+	// camera-cut disabling does not suppress UE's preanimated-state restore path.
+	// Suppress implicit ViewTarget activation around Stop/Destroy so restoring an
+	// ACameraActor ViewTarget cannot push a rogue __CCS_Temporary_ImplicitViewTarget_*
+	// context on top of ContextStack.
 	{
-		SequencePlayer->OnFinished.RemoveDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceFinished);
-		SequencePlayer->OnStop.RemoveDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceStopped);
-		SequencePlayer->Stop();
+		const TWeakObjectPtr<AComposableCameraPlayerCameraManager> SuppressPCM = CachedPCM;
+		if (SuppressPCM.IsValid())
+		{
+			SuppressPCM->PushSuppressImplicitViewTargetActivation();
+		}
+		ON_SCOPE_EXIT
+		{
+			if (SuppressPCM.IsValid())
+			{
+				SuppressPCM->PopSuppressImplicitViewTargetActivation();
+			}
+		};
+
+		if (IsValid(SequencePlayer))
+		{
+			SequencePlayer->OnFinished.RemoveDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceFinished);
+			SequencePlayer->OnStop.RemoveDynamic(this, &UAsyncPlayCutsceneSequence::OnSequenceStopped);
+			SequencePlayer->Stop();
+		}
 		SequencePlayer = nullptr;
-	}
-	if (SequenceActor)
-	{
-		// EndPlay also stops/tears down the player; finish that before the Pop.
-		SequenceActor->Destroy();
+		if (IsValid(SequenceActor))
+		{
+			// EndPlay also stops/tears down the player; finish that before the Pop.
+			SequenceActor->Destroy();
+		}
 		SequenceActor = nullptr;
+
+		if (CachedPCM.IsValid() && Director.IsValid())
+		{
+			CachedPCM->ClearExplicitViewTargetDirector(Director.Get());
+		}
 	}
 
-	// Stop/EndPlay may invoke external delegates. Recheck after those callbacks.
+	// Stop/EndPlay may invoke external delegates. Recheck after those callbacks and
+	// pop only our owned cutscene Director instance.
 	if (CachedPCM.IsValid() && Director.IsValid())
 	{
 		const UComposableCameraContextStack* Stack = CachedPCM->GetContextStack();

@@ -125,6 +125,10 @@ public:
 	 *  Resets OutBlock while retaining its internal hash-table capacity. */
 	COMPOSABLECAMERASYSTEM_API void BuildParameterBlock(FFrameTime CurrentTime, FComposableCameraParameterBlock& OutBlock) const;
 	COMPOSABLECAMERASYSTEM_API void BuildParameterBlock(FFrameNumber CurrentFrame, FComposableCameraParameterBlock& OutBlock) const;
+	/** Emit ExposedParameters and ExposedVariables into separate blocks (distinct slot namespaces
+	 *  that may share a name). Passing the same block for both reproduces the legacy merge. */
+	COMPOSABLECAMERASYSTEM_API void BuildParameterAndVariableBlocks(FFrameTime CurrentTime,
+		FComposableCameraParameterBlock& OutParameters, FComposableCameraParameterBlock& OutVariables) const;
 
 public:
 	/** The Patch asset to add when the section enters its range. Required -

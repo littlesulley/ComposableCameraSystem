@@ -22,6 +22,7 @@ public:
 	virtual void PostLoad() override;
 	virtual void BeginDestroy() override;
 	virtual void PostPlacedNewNode() override;
+	virtual void PostPasteNode() override;
 	virtual void AllocateDefaultPins() override;
 	virtual void ReallocatePinsDuringReconstruction(TArray<UEdGraphPin*>& OldPins) override;
 	virtual void PinDefaultValueChanged(UEdGraphPin* Pin) override;
@@ -40,6 +41,7 @@ public:
 
 private:
 	static void EnsureActionAssetPreloaded(UComposableCameraActionTypeAsset* ActionAsset);
+	void RecoverActionAssetFromPins(const TArray<UEdGraphPin*>& InPins, bool bClearIfEmpty);
 	void CreateDynamicParameterPins();
 	void RefreshAsset();
 	void SubscribeToAssetChanges();

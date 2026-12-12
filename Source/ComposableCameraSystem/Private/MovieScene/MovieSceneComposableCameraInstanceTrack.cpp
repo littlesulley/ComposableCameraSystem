@@ -330,6 +330,20 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 			return StartA != StartB ? StartA < StartB : A.TrackOrder < B.TrackOrder;
 		});
 
+		bool bHasOverlappingSlices = false;
+		for (int32 SliceIdx = 1; SliceIdx < Slices.Num(); ++SliceIdx)
+		{
+			if (Slices[SliceIdx - 1].Range.Overlaps(Slices[SliceIdx].Range))
+			{
+				bHasOverlappingSlices = true;
+				break;
+			}
+		}
+		if (bHasOverlappingSlices)
+		{
+			continue;
+		}
+
 		if (!bAnyRepaired)
 		{
 			Cuts->SetIsAutoManagingSections(false);
@@ -364,8 +378,8 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 				if (Right)
 				{
 					SetRemainderRange(*Right, Remainders[1], ConsolidatedRange);
-					ApplyDeterministicSignatureIfCooking(Right, CutsSeedSignature, 0x2000u, DeterministicSerial++);
 					Cuts->AddSection(*Right);
+					ApplyDeterministicSignatureIfCooking(Right, CutsSeedSignature, 0x2000u, DeterministicSerial++);
 					NextFragments.Add(Right);
 				}
 			}
@@ -374,12 +388,12 @@ bool UMovieSceneComposableCameraInstanceTrack::RepairConsolidatedMigratedCameraC
 			auto* NewCut = CastChecked<UMovieSceneCameraCutSection>(Cuts->CreateNewSection());
 			NewCut->SetRange(Slice.Range);
 			NewCut->SetCameraBindingID(Slice.Track->OutputBinding);
+			Cuts->AddSection(*NewCut);
 			ApplyDeterministicSignatureIfCooking(
 				NewCut,
 				FGuid::Combine(CutsSeedSignature, Slice.Track->GetSignature()),
 				static_cast<uint32>(Slice.Range.GetLowerBoundValue().Value),
 				static_cast<uint32>(Slice.Range.GetUpperBoundValue().Value));
-			Cuts->AddSection(*NewCut);
 			const FGuid TrackSeedSignature = Slice.Track->GetSignature();
 			Slice.Track->ManagedCut = NewCut;
 			Slice.Track->MarkAsChanged();

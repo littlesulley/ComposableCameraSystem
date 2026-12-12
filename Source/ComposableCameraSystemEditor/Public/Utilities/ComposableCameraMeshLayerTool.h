@@ -12,6 +12,10 @@ public:
 	static void TogglePreviewMode();
 	static bool IsPreviewModeActive();
 
+#if WITH_DEV_AUTOMATION_TESTS
+	static void NotifyEditModeChangedForTesting(bool bEntered) { NotifyEditModeChanged(bEntered); }
+#endif
+
 private:
 	friend class FComposableCameraMeshLayerEdMode;
 	friend class FComposableCameraMeshLayerPreviewModeResumeTest;

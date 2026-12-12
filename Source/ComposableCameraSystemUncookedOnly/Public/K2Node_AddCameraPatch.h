@@ -36,6 +36,7 @@ protected:
 	virtual UComposableCameraTypeAsset* GetParameterSourceAsset() const override;
 	virtual void RecoverParameterSourceAssetFromOldPins(const TArray<UEdGraphPin*>& OldPins) override;
 	virtual void GetFixedInputPinNames(TArray<FName, TInlineAllocator<8>>& OutFixedInputNames) const override;
+	virtual void OnPrePostLoadParameterSetup() override;
 	virtual FText GetContextMenuSectionLabel() const override;
 	virtual FText GetAssetKindDisplayName() const override;
 

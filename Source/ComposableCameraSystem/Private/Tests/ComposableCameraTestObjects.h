@@ -4,11 +4,17 @@
 
 #include "CoreMinimal.h"
 #include "Actions/ComposableCameraActionBase.h"
+#include "DataAssets/ComposableCameraAutoDirectorDataAsset.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
+#include "Interpolator/ComposableCameraInterpolatorBase.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "GameplayTagAssetInterface.h"
+#include "GameplayTagContainer.h"
+#include "Components/SceneComponent.h"
 #include "ComposableCameraTestObjects.generated.h"
 
 class AComposableCameraPlayerCameraManager;
@@ -397,5 +403,207 @@ public:
 	{
 		++ExecuteCount;
 		SetInternalVariable<float>(TEXT("SeededVar"), PublishedOffset);
+	}
+};
+
+/** Test Pawn implementing IGameplayTagAssetInterface with controllable velocity and movable SceneComponent root. */
+UCLASS(Hidden, MinimalAPI)
+class AComposableCameraTaggedTestPawn : public APawn, public IGameplayTagAssetInterface
+{
+	GENERATED_BODY()
+
+public:
+	AComposableCameraTaggedTestPawn()
+	{
+		USceneComponent* Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+		Root->SetMobility(EComponentMobility::Movable);
+		SetRootComponent(Root);
+	}
+
+	FGameplayTagContainer OwnedTags;
+	FVector TestVelocity = FVector::ZeroVector;
+
+	virtual void GetOwnedGameplayTags(FGameplayTagContainer& TagContainer) const override
+	{
+		// Deliberately overwrites TagContainer (matching several engine/game implementations)
+		// to verify callers isolate interface queries into a scratch container before appending.
+		TagContainer = OwnedTags;
+	}
+
+	virtual FVector GetVelocity() const override
+	{
+		return TestVelocity;
+	}
+};
+
+// ============================================================================
+// Cycle 5 Regression Test Fixtures
+// ============================================================================
+
+/** Padded interpolator fixture with float Speed at a higher byte offset than smaller sibling subclasses. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraCycle5PaddedInterpolatorA : public UComposableCameraInterpolatorBase
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, Category = "Test")
+	FVector PaddingA = FVector::ZeroVector;
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	FVector PaddingB = FVector::ZeroVector;
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	float Speed = 1.f;
+};
+
+/** Smaller interpolator fixture with same-named Speed property of a DIFFERENT type at offset 0. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraCycle5MismatchedInterpolatorB : public UComposableCameraInterpolatorBase
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, Category = "Test")
+	FName Speed = TEXT("NotAFloat");
+};
+
+/** AutoDirector condition fixture whose EvaluateNative runs a test-supplied re-entrant callback. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraCycle5ReentrantAutoDirectorCondition : public UComposableCameraAutoDirectorConditionBase
+{
+	GENERATED_BODY()
+
+public:
+	TFunction<void()> OnEvaluateCallback;
+	bool bReturnValue = true;
+	mutable int32 EvalCount = 0;
+
+protected:
+	virtual bool EvaluateNative(
+		const AActor* SubjectActor,
+		const AComposableCameraPlayerCameraManager* CameraManager) const override
+	{
+		++EvalCount;
+		if (OnEvaluateCallback)
+		{
+			OnEvaluateCallback();
+		}
+		return bReturnValue;
+	}
+};
+
+/** Tagged pawn fixture whose GetOwnedGameplayTags runs an optional re-entrant callback. */
+UCLASS(Hidden, MinimalAPI)
+class AComposableCameraCycle5ReentrantTagPawn : public AComposableCameraTaggedTestPawn
+{
+	GENERATED_BODY()
+
+public:
+	TFunction<void()> OnQueryTagsCallback;
+
+	virtual void GetOwnedGameplayTags(FGameplayTagContainer& TagContainer) const override
+	{
+		if (OnQueryTagsCallback)
+		{
+			OnQueryTagsCallback();
+		}
+		Super::GetOwnedGameplayTags(TagContainer);
+	}
+};
+
+/** Stateful patch condition fixture that latches false permanently once EvalCount exceeds LatchAfterCalls. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraCycle5LatchPatchCondition : public UComposableCameraPatchConditionBase
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, Category = "Test")
+	int32 LatchAfterCalls = 2;
+
+	int32 EvalCount = 0;
+	bool bLatchedFalse = false;
+
+	virtual bool CanRemain_Implementation(float DeltaTime, const FComposableCameraPose& UpstreamPose) override
+	{
+		if (bLatchedFalse)
+		{
+			return false;
+		}
+		++EvalCount;
+		if (EvalCount > LatchAfterCalls)
+		{
+			bLatchedFalse = true;
+			return false;
+		}
+		return true;
+	}
+};
+
+/** Legacy camera node fixture whose OnTeardown invokes a static test callback across DuplicateObject clones. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraCycle5ReentrantTeardownNode : public UComposableCameraCameraNodeBase
+{
+	GENERATED_BODY()
+
+public:
+	inline static TFunction<void(int32)> GOnTeardownCallback;
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	int32 TeardownId = 0;
+
+	virtual void OnTeardown() override
+	{
+		if (GOnTeardownCallback)
+		{
+			GOnTeardownCallback(TeardownId);
+		}
+		Super::OnTeardown();
+	}
+};
+
+/** Legacy camera node fixture exposing both a non-AActor UObject* pin and an AActor* pin for InstanceTrack tests. */
+UCLASS(Hidden, MinimalAPI)
+class UComposableCameraCycle5ObjectParamNode : public UComposableCameraCameraNodeBase
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, Category = "Test")
+	TObjectPtr<UObject> CurveAsset = nullptr;
+
+	UPROPERTY(EditAnywhere, Category = "Test")
+	TObjectPtr<AActor> SubjectActor = nullptr;
+
+	virtual void GetPinDeclarations_Implementation(
+		TArray<FComposableCameraNodePinDeclaration>& OutPins) const override
+	{
+		{
+			FComposableCameraNodePinDeclaration& Pin = OutPins.AddDefaulted_GetRef();
+			Pin.PinName = GET_MEMBER_NAME_CHECKED(UComposableCameraCycle5ObjectParamNode, CurveAsset);
+			Pin.DisplayName = FText::FromString(TEXT("Curve Asset"));
+			Pin.Direction = EComposableCameraPinDirection::Input;
+			Pin.PinType = EComposableCameraPinType::Object;
+			Pin.bRequired = false;
+		}
+		{
+			FComposableCameraNodePinDeclaration& Pin = OutPins.AddDefaulted_GetRef();
+			Pin.PinName = GET_MEMBER_NAME_CHECKED(UComposableCameraCycle5ObjectParamNode, SubjectActor);
+			Pin.DisplayName = FText::FromString(TEXT("Subject Actor"));
+			Pin.Direction = EComposableCameraPinDirection::Input;
+			Pin.PinType = EComposableCameraPinType::Actor;
+			Pin.bRequired = false;
+		}
+	}
+
+	virtual void OnTickNode_Implementation(
+		float DeltaTime,
+		const FComposableCameraPose& CurrentCameraPose,
+		FComposableCameraPose& OutCameraPose) override
+	{
+		OutCameraPose = CurrentCameraPose;
+		OutCameraPose.Position.X = (CurveAsset.Get() != nullptr) ? 777.0 : -1.0;
+		OutCameraPose.Position.Y = (SubjectActor.Get() != nullptr) ? 333.0 : -1.0;
 	}
 };

@@ -3,6 +3,8 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Async/Mutex.h"
+#include "Async/UniqueLock.h"
 #include "Containers/BitArray.h"
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
@@ -51,6 +53,8 @@ struct FComposableCameraCompiledNodeSpan
 	int32 PinCopyOpCount = 0;
 	int32 OutputPinStart = 0;
 	int32 OutputPinCount = 0;
+	/** Class-chain layout hash captured when this span's PinCopyOps were compiled. */
+	uint64 CompiledClassChainLayoutHash = 0;
 };
 
 struct FComposableCameraCompiledFloatInput
@@ -513,6 +517,10 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraCompiledLayout
 
 	void AddReferencedObjects(FReferenceCollector& Collector)
 	{
+		// One compiled layout is shared (TSharedPtr) between the TypeAsset cache and every live
+		// evaluator. Parallel GC can run their AROs concurrently and KillReference() writes
+		// nullptr non-atomically into these slots, so serialize collection on the shared layout.
+		UE::TUniqueLock<UE::FMutex> Lock(GCReferenceMutex.Mutex);
 		BaseLayoutDataBlock.AddReferencedObjects(Collector);
 		for (auto& Pair : SeedObjectRefsWithVariables)
 		{
@@ -520,15 +528,17 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraCompiledLayout
 		}
 		for (FInstancedStruct& Slot : SeedStructSlotsWithVariables)
 		{
-			if (Slot.IsValid())
-			{
-				if (const UScriptStruct* ConstStruct = Slot.GetScriptStruct())
-				{
-					TObjectPtr<UScriptStruct> TypeRef = const_cast<UScriptStruct*>(ConstStruct);
-					Collector.AddReferencedObject(TypeRef);
-					Collector.AddPropertyReferencesWithStructARO(ConstStruct, Slot.GetMutableMemory());
-				}
-			}
+			Slot.AddStructReferencedObjects(Collector);
 		}
 	}
+
+	/** Copyable wrapper so the layout stays copy/move-constructible. Copies get a fresh mutex. */
+	struct FGCMutex
+	{
+		mutable UE::FMutex Mutex;
+		FGCMutex() = default;
+		FGCMutex(const FGCMutex&) {}
+		FGCMutex& operator=(const FGCMutex&) { return *this; }
+	};
+	FGCMutex GCReferenceMutex;
 };

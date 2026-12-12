@@ -3,11 +3,15 @@
 #include "SGraphPinComposableCameraDataTable.h"
 
 #include "AssetRegistry/AssetData.h"
+#include "ComposableCameraK2ParameterPins.h"
 #include "ContentBrowserModule.h"
 #include "Engine/DataTable.h"
 #include "IContentBrowserSingleton.h"
+#include "Misc/PackageName.h"
 #include "Modules/ModuleManager.h"
 #include "UObject/Class.h"
+#include "UObject/SoftObjectPath.h"
+#include "UObject/UObjectGlobals.h"
 #include "Widgets/Layout/SBox.h"
 
 #include "K2Node_ActivateComposableCameraFromDataTable.h"
@@ -58,6 +62,100 @@ namespace ComposableCameraDataTablePin
 		}
 
 		return false;
+	}
+
+	/** Resolve a RowStructure/RowStructurePath tag to an already-loaded UScriptStruct without triggering any disk load. */
+	static const UScriptStruct* ResolveStructFromTagInMemory(const FString& TagValue)
+	{
+		FString CleanTag = TagValue.TrimStartAndEnd();
+		CleanTag.TrimQuotesInline();
+		CleanTag = FPackageName::ExportTextPathToObjectPath(CleanTag);
+		CleanTag.TrimQuotesInline();
+		if (CleanTag.Len() >= 2 && CleanTag[0] == TEXT('\'') && CleanTag[CleanTag.Len() - 1] == TEXT('\''))
+		{
+			CleanTag.MidInline(1, CleanTag.Len() - 2);
+		}
+		if (CleanTag.IsEmpty() || CleanTag.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+		{
+			return nullptr;
+		}
+
+		if (const UScriptStruct* DirectStruct = FindObject<UScriptStruct>(nullptr, *CleanTag))
+		{
+			return DirectStruct;
+		}
+		if (FPackageName::IsValidObjectPath(CleanTag))
+		{
+			if (const UScriptStruct* ResolvedStruct = Cast<UScriptStruct>(FSoftObjectPath(CleanTag).ResolveObject()))
+			{
+				return ResolvedStruct;
+			}
+		}
+		return FindFirstObjectSafe<UScriptStruct>(*CleanTag);
+	}
+}
+
+namespace ComposableCameraK2ParameterPins
+{
+	bool ShouldFilterDataTableAsset(const FAssetData& AssetData, const UScriptStruct* RequiredStruct)
+	{
+		// Fast-reject anything that's not a DataTable.
+		if (!AssetData.IsInstanceOf(UDataTable::StaticClass()))
+		{
+			return true;
+		}
+
+		if (!RequiredStruct)
+		{
+			return false;
+		}
+
+		// Fast path: AssetRegistry tag comparison + in-memory UScriptStruct lookup (zero disk loads
+		// for all known unrelated or derived row structs).
+		auto TryFilterByTag = [&AssetData, RequiredStruct](FName TagName, bool& OutShouldFilter) -> bool
+		{
+			FString TagValue;
+			if (!AssetData.GetTagValue(TagName, TagValue) || TagValue.IsEmpty())
+			{
+				return false;
+			}
+			if (ComposableCameraDataTablePin::DoesTagValueMatchStruct(TagValue, RequiredStruct))
+			{
+				OutShouldFilter = false;
+				return true;
+			}
+			if (const UScriptStruct* FoundStruct = ComposableCameraDataTablePin::ResolveStructFromTagInMemory(TagValue))
+			{
+				OutShouldFilter = !FoundStruct->IsChildOf(RequiredStruct);
+				return true;
+			}
+			return false;
+		};
+
+		bool bShouldFilterByTag = true;
+		if (TryFilterByTag(ComposableCameraDataTablePin::RowStructurePathTag, bShouldFilterByTag)
+			|| TryFilterByTag(ComposableCameraDataTablePin::RowStructureTag, bShouldFilterByTag))
+		{
+			return bShouldFilterByTag;
+		}
+
+		// Fallback when tags are missing or reference an unloaded struct: check already-loaded
+		// DataTable first, and only sync-load when CanSynchronouslyLoadAsset() permits.
+		const UDataTable* DataTable = Cast<UDataTable>(AssetData.FastGetAsset(/*bLoad=*/false));
+		if (!DataTable && CanSynchronouslyLoadAsset())
+		{
+			DataTable = Cast<UDataTable>(AssetData.GetAsset());
+		}
+		if (DataTable)
+		{
+			const UScriptStruct* RowStruct = DataTable->GetRowStruct();
+			if (RowStruct && RowStruct->IsChildOf(RequiredStruct))
+			{
+				return false;
+			}
+		}
+
+		return true;
 	}
 }
 
@@ -118,57 +216,7 @@ void SGraphPinComposableCameraDataTable::HandleAssetEnterPressed(const TArray<FA
 
 bool SGraphPinComposableCameraDataTable::ShouldFilterDataTable(const FAssetData& AssetData) const
 {
-	// Fast-reject anything that's not even a DataTable. The picker is
-	// already configured for UDataTable so this is mostly defensive.
-	if (!AssetData.IsInstanceOf(UDataTable::StaticClass()))
-	{
-		return true;
-	}
-
-	const UScriptStruct* RequiredStruct =
-		UK2Node_ActivateComposableCameraFromDataTable::GetRequiredRowStruct();
-	if (!RequiredStruct)
-	{
-		// No requirement - accept all DataTables. This branch exists only
-		// to keep the widget robust if the K2 node's static is ever
-		// changed to return nullptr in some configuration.
-		return false;
-	}
-
-	// Fast path: asset registry tag comparison 
-	// Both known tag names are checked, and the comparator accepts the
-	// full path name, the short name, and the path-object-name portion.
-	// This avoids loading the asset when the metadata is sufficient.
-	FString TagValue;
-	if (AssetData.GetTagValue(ComposableCameraDataTablePin::RowStructurePathTag, TagValue))
-	{
-		if (ComposableCameraDataTablePin::DoesTagValueMatchStruct(TagValue, RequiredStruct))
-		{
-			return false;
-		}
-	}
-	if (AssetData.GetTagValue(ComposableCameraDataTablePin::RowStructureTag, TagValue))
-	{
-		if (ComposableCameraDataTablePin::DoesTagValueMatchStruct(TagValue, RequiredStruct))
-		{
-			return false;
-		}
-	}
-
-	// Slow path: sync-load and inspect the actual row struct 
-	// Fallback for the case where the asset registry tag format changes
-	// or is missing entirely. DataTable assets are small, and the picker
-	// only runs this on the tiny set of DataTable assets in the project,
-	// so the one-shot sync load here is tolerable. The correct answer
-	// always wins over the cheap one.
-	if (const UDataTable* DataTable = Cast<UDataTable>(AssetData.GetAsset()))
-	{
-		const UScriptStruct* RowStruct = DataTable->GetRowStruct();
-		if (RowStruct && RowStruct->IsChildOf(RequiredStruct))
-		{
-			return false;
-		}
-	}
-
-	return true;
+	return ComposableCameraK2ParameterPins::ShouldFilterDataTableAsset(
+		AssetData,
+		UK2Node_ActivateComposableCameraFromDataTable::GetRequiredRowStruct());
 }

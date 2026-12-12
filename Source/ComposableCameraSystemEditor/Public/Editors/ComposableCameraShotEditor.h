@@ -58,6 +58,9 @@ public:
 	 * delegate. Call from `ShutdownModule`. */
 	static void UnregisterTabSpawner();
 
+	/** Returns the currently live Shot Editor nomad tab (even if docked in a child TabManager), or nullptr. */
+	static TSharedPtr<SDockTab> FindLiveTab();
+
 	/**
 	 * Open the Shot Editor tab for `Shot` (owned by `HostObject`). If the
 	 * tab is already open, just swap context - single-instance per Q6

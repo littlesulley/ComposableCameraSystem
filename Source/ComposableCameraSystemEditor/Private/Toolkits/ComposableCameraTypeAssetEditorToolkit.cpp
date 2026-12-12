@@ -13,6 +13,8 @@
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
+#include "Nodes/ComposableCameraSubGraphNode.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
 #include "ComposableCameraSystemEditorModule.h"
@@ -20,6 +22,7 @@
 #include "Core/ComposableCameraDebugSnapshot.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "UObject/UObjectIterator.h"
+#include "Widgets/SComposableCameraFindInGraph.h"
 #include "Widgets/SComposableCameraRuntimeDebugPanel.h"
 #include "Widgets/SComposableCameraRuntimePreviewer.h"
 
@@ -43,6 +46,8 @@
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Framework/Commands/GenericCommands.h"
 #include "Framework/Commands/UICommandList.h"
+#include "Misc/ITransaction.h"
+#include "Misc/TransactionObjectEvent.h"
 #include "ScopedTransaction.h"
 #include "ToolMenus.h"
 #include "Styling/AppStyle.h"
@@ -60,11 +65,45 @@
 
 #define LOCTEXT_NAMESPACE "ComposableCameraTypeAssetEditorToolkit"
 
+namespace ComposableCameraTypeAssetEditorToolkitPrivate
+{
+	/** Weak forwarder handed to NodeDetailsView instead of raw `this` (SDetailsViewBase and
+	 *  IPropertyHandle cache raw FNotifyHook*; Slate deferred deletion can outlive the toolkit). */
+	struct FWeakToolkitNotifyHook final : public FNotifyHook
+	{
+		TWeakPtr<FComposableCameraTypeAssetEditorToolkit> WeakToolkit;
+		FNotifyHook* RawToolkit = nullptr;
+		FNotifyHook* Resolve() const
+		{
+			if (RawToolkit) { return RawToolkit; }
+			const TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Pinned = WeakToolkit.Pin();
+			return Pinned.IsValid() ? static_cast<FNotifyHook*>(Pinned.Get()) : nullptr;
+		}
+		virtual void NotifyPreChange(FProperty* PropertyAboutToChange) override
+		{
+			if (FNotifyHook* Hook = Resolve()) { Hook->NotifyPreChange(PropertyAboutToChange); }
+		}
+		virtual void NotifyPreChange(FEditPropertyChain* PropertyAboutToChange) override
+		{
+			if (FNotifyHook* Hook = Resolve()) { Hook->NotifyPreChange(PropertyAboutToChange); }
+		}
+		virtual void NotifyPostChange(const FPropertyChangedEvent& PropertyChangedEvent, FProperty* PropertyThatChanged) override
+		{
+			if (FNotifyHook* Hook = Resolve()) { Hook->NotifyPostChange(PropertyChangedEvent, PropertyThatChanged); }
+		}
+		virtual void NotifyPostChange(const FPropertyChangedEvent& PropertyChangedEvent, FEditPropertyChain* PropertyThatChanged) override
+		{
+			if (FNotifyHook* Hook = Resolve()) { Hook->NotifyPostChange(PropertyChangedEvent, PropertyThatChanged); }
+		}
+	};
+}
+
 // Tab IDs 
 
 const FName FComposableCameraTypeAssetEditorToolkit::GraphEditorTabId(TEXT("ComposableCameraTypeAsset_GraphEditor"));
 const FName FComposableCameraTypeAssetEditorToolkit::DetailsTabId(TEXT("ComposableCameraTypeAsset_Details"));
 const FName FComposableCameraTypeAssetEditorToolkit::BuildMessagesTabId(TEXT("ComposableCameraTypeAsset_BuildMessages"));
+const FName FComposableCameraTypeAssetEditorToolkit::FindInGraphTabId(TEXT("ComposableCameraTypeAsset_FindInGraph"));
 const FName FComposableCameraTypeAssetEditorToolkit::RuntimeDebugTabId(TEXT("ComposableCameraTypeAsset_RuntimeDebug"));
 const FName FComposableCameraTypeAssetEditorToolkit::RuntimePreviewerTabId(TEXT("ComposableCameraTypeAsset_RuntimePreviewer"));
 
@@ -76,9 +115,8 @@ FComposableCameraTypeAssetEditorToolkit::FComposableCameraTypeAssetEditorToolkit
 	// Override FBaseAssetToolkit's default layout with our custom dock layout.
 	// Must be set in the constructor - FBaseAssetToolkit reads this during InitAssetEditor().
 	//
-	// v3 adds the left Runtime Debug / Runtime Previewer stack. Bumping the
-	// layout prevents a saved v2 layout from hiding the new default-open tab.
-	StandaloneDefaultLayout = FTabManager::NewLayout("ComposableCameraTypeAssetEditor_Layout_v3")
+	// v4 registers FindInGraphTabId alongside BuildMessagesTabId in the bottom stack.
+	StandaloneDefaultLayout = FTabManager::NewLayout("ComposableCameraTypeAssetEditor_Layout_v4")
 		->AddArea
 		(FTabManager::NewPrimaryArea()
 			->SetOrientation(Orient_Vertical)
@@ -105,8 +143,9 @@ FComposableCameraTypeAssetEditorToolkit::FComposableCameraTypeAssetEditorToolkit
 			)
 			->Split
 			(FTabManager::NewStack()
-				->SetSizeCoefficient(0.15f)
+				->SetSizeCoefficient(0.18f)
 				->AddTab(BuildMessagesTabId, ETabState::OpenedTab)
+				->AddTab(FindInGraphTabId, ETabState::ClosedTab)
 			)
 		);
 }
@@ -153,6 +192,7 @@ FComposableCameraTypeAssetEditorToolkit::~FComposableCameraTypeAssetEditorToolki
 	ClearRuntimePreviewer(ERuntimePreviewerStatus::NoPIE);
 	RuntimePreviewerWidget.Reset();
 	RuntimeDebugWidget.Reset();
+	FindInGraphWidget.Reset();
 
 	if (NodeGraph)
 	{
@@ -164,6 +204,7 @@ FComposableCameraTypeAssetEditorToolkit::~FComposableCameraTypeAssetEditorToolki
 		if (GraphChangedDelegateHandle.IsValid())
 		{
 			NodeGraph->RemoveOnGraphChangedHandler(GraphChangedDelegateHandle);
+			GraphChangedDelegateHandle.Reset();
 		}
 	}
 
@@ -176,13 +217,21 @@ FComposableCameraTypeAssetEditorToolkit::~FComposableCameraTypeAssetEditorToolki
 	// and re-created without us re-saving the handle).
 	if (NodeDetailsView.IsValid())
 	{
+		if (DetailsNotifyHook.IsValid())
+		{
+			static_cast<ComposableCameraTypeAssetEditorToolkitPrivate::FWeakToolkitNotifyHook*>(DetailsNotifyHook.Get())->RawToolkit = nullptr;
+			static_cast<ComposableCameraTypeAssetEditorToolkitPrivate::FWeakToolkitNotifyHook*>(DetailsNotifyHook.Get())->WeakToolkit.Reset();
+		}
 		if (NodeDetailsPropertyChangedHandle.IsValid())
 		{
 			NodeDetailsView->OnFinishedChangingProperties().Remove(NodeDetailsPropertyChangedHandle);
 			NodeDetailsPropertyChangedHandle.Reset();
 		}
 		NodeDetailsView->OnFinishedChangingProperties().RemoveAll(this);
+		NodeDetailsView->SetObject(nullptr);
 	}
+	NodeDetailsView.Reset();
+	DetailsView.Reset();
 }
 
 void FComposableCameraTypeAssetEditorToolkit::SetTypeAsset(UComposableCameraTypeAsset* InTypeAsset)
@@ -219,6 +268,12 @@ void FComposableCameraTypeAssetEditorToolkit::RegisterTabSpawners(const TSharedR
 		.SetGroup(LocalWorkspaceMenuCategory)
 		.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "LevelEditor.Tabs.StatsViewer"));
 
+	InTabManager->RegisterTabSpawner(FindInGraphTabId,
+		FOnSpawnTab::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::SpawnTab_FindInGraph))
+		.SetDisplayName(LOCTEXT("FindInGraphTab", "Find Results"))
+		.SetGroup(LocalWorkspaceMenuCategory)
+		.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), "Kismet.Tabs.FindResults"));
+
 	InTabManager->RegisterTabSpawner(RuntimeDebugTabId,
 		FOnSpawnTab::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::SpawnTab_RuntimeDebug))
 		.SetDisplayName(LOCTEXT("RuntimeDebugTab", "Runtime Debug"))
@@ -237,6 +292,7 @@ void FComposableCameraTypeAssetEditorToolkit::UnregisterTabSpawners(const TShare
 	InTabManager->UnregisterTabSpawner(GraphEditorTabId);
 	InTabManager->UnregisterTabSpawner(DetailsTabId);
 	InTabManager->UnregisterTabSpawner(BuildMessagesTabId);
+	InTabManager->UnregisterTabSpawner(FindInGraphTabId);
 	InTabManager->UnregisterTabSpawner(RuntimeDebugTabId);
 	InTabManager->UnregisterTabSpawner(RuntimePreviewerTabId);
 
@@ -265,9 +321,14 @@ TSharedRef<SDockTab> FComposableCameraTypeAssetEditorToolkit::SpawnTab_GraphEdit
 		.GraphEvents(GraphEvents)
 		.IsEditable(true);
 
-	// Subscribe to graph changes for syncing.
+	// Subscribe to graph changes for syncing (remove any previous handle first in case the tab is respawned).
 	if (NodeGraph)
 	{
+		if (GraphChangedDelegateHandle.IsValid())
+		{
+			NodeGraph->RemoveOnGraphChangedHandler(GraphChangedDelegateHandle);
+			GraphChangedDelegateHandle.Reset();
+		}
 		GraphChangedDelegateHandle = NodeGraph->AddOnGraphChangedHandler(FOnGraphChanged::FDelegate::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::OnGraphChanged));
 	}
 
@@ -290,6 +351,62 @@ TSharedRef<SDockTab> FComposableCameraTypeAssetEditorToolkit::SpawnTab_BuildMess
 	return SNew(SDockTab)
 		.Label(LOCTEXT("BuildMessagesTabLabel", "Build Messages"))
 		[BuildBuildMessagesWidget()];
+}
+
+TSharedRef<SDockTab> FComposableCameraTypeAssetEditorToolkit::SpawnTab_FindInGraph(const FSpawnTabArgs& Args)
+{
+	EnsureEditorGraph();
+	const TWeakPtr<FComposableCameraTypeAssetEditorToolkit> WeakToolkit = SharedThis(this);
+
+	FindInGraphWidget = SNew(SComposableCameraFindInGraph)
+		.TypeAsset(TypeAsset)
+		.NodeGraph(NodeGraph)
+		.OnJumpToNode_Lambda([WeakToolkit](UEdGraphNode* TargetNode)
+		{
+			if (const TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Toolkit = WeakToolkit.Pin())
+			{
+				if (IsValid(TargetNode) && Toolkit->NodeGraph && Toolkit->NodeGraph->Nodes.Contains(TargetNode) && Toolkit->GraphEditorWidget.IsValid())
+				{
+					Toolkit->GraphEditorWidget->JumpToNode(TargetNode, /*bRequestRename=*/false, /*bSelectNode=*/true);
+				}
+			}
+		})
+		.OnFocusTypeAssetRoot_Lambda([WeakToolkit]()
+		{
+			if (const TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Toolkit = WeakToolkit.Pin())
+			{
+				if (Toolkit->GraphEditorWidget.IsValid())
+				{
+					Toolkit->GraphEditorWidget->ClearSelectionSet();
+				}
+				if (Toolkit->NodeDetailsView.IsValid() && Toolkit->TypeAsset)
+				{
+					Toolkit->NodeDetailsView->SetObject(Toolkit->TypeAsset);
+					Toolkit->CurrentDetailsObject = Toolkit->TypeAsset;
+				}
+			}
+		})
+		.OnDismissSearch_Lambda([WeakToolkit]()
+		{
+			if (const TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Toolkit = WeakToolkit.Pin())
+			{
+				if (Toolkit->GraphEditorWidget.IsValid() && FSlateApplication::IsInitialized())
+				{
+					FSlateApplication::Get().SetKeyboardFocus(Toolkit->GraphEditorWidget, EFocusCause::SetDirectly);
+				}
+			}
+		});
+
+	return SNew(SDockTab)
+		.Label(LOCTEXT("FindInGraphTabLabel", "Find Results"))
+		.OnTabClosed_Lambda([WeakToolkit](TSharedRef<SDockTab>)
+		{
+			if (const TSharedPtr<FComposableCameraTypeAssetEditorToolkit> Toolkit = WeakToolkit.Pin())
+			{
+				Toolkit->FindInGraphWidget.Reset();
+			}
+		})
+		[FindInGraphWidget.ToSharedRef()];
 }
 
 TSharedRef<SDockTab> FComposableCameraTypeAssetEditorToolkit::SpawnTab_RuntimeDebug(const FSpawnTabArgs& Args)
@@ -350,8 +467,30 @@ void FComposableCameraTypeAssetEditorToolkit::CreateWidgets()
 	DetailsArgs.NameAreaSettings = FDetailsViewArgs::HideNameArea;
 	DetailsArgs.bHideSelectionTip = true;
 	DetailsArgs.bAllowSearch = true;
+	// Never hand Slate a raw `this` NotifyHook: SDetailsViewBase / IPropertyHandle cache the
+	// raw FNotifyHook* and Slate deferred deletion can keep NodeDetailsView alive past this
+	// toolkit's destructor. The weak forwarder is kept alive by a delegate bound on the view.
+	{
+		using ComposableCameraTypeAssetEditorToolkitPrivate::FWeakToolkitNotifyHook;
+		TSharedRef<FWeakToolkitNotifyHook> Hook = MakeShared<FWeakToolkitNotifyHook>();
+		if (DoesSharedInstanceExist())
+		{
+			Hook->WeakToolkit = SharedThis(this);
+		}
+		else
+		{
+			// Headless tests constructing the toolkit without a shared owner; detached in ~Toolkit.
+			Hook->RawToolkit = this;
+		}
+		DetailsNotifyHook = Hook;
+		DetailsArgs.NotifyHook = &Hook.Get();
+	}
 
 	NodeDetailsView = PropertyModule.CreateDetailView(DetailsArgs);
+	// Keep the weak forwarder alive exactly as long as NodeDetailsView (and its cached
+	// IPropertyHandles) exist. This binding is intentionally NOT removed in ~Toolkit.
+	NodeDetailsView->OnFinishedChangingProperties().AddLambda(
+		[KeepAlive = DetailsNotifyHook](const FPropertyChangedEvent&) {});
 
 	// FBaseAssetToolkit requires DetailsView to be set, otherwise it crashes
 	// when SetObjectsToEdit is called during initialization.
@@ -544,6 +683,40 @@ void FComposableCameraTypeAssetEditorToolkit::SaveAssetAs_Execute()
 	FBaseAssetToolkit::SaveAssetAs_Execute();
 }
 
+bool FComposableCameraTypeAssetEditorToolkit::MatchesContext(
+	const FTransactionContext& InContext,
+	const TArray<TPair<UObject*, FTransactionObjectEvent>>& TransactionObjectContexts) const
+{
+	if (!TypeAsset && !NodeGraph)
+	{
+		return false;
+	}
+
+	auto MatchesOwnedObject = [this](const UObject* Obj) -> bool
+	{
+		return Obj != nullptr
+			&& (Obj == TypeAsset
+				|| Obj == NodeGraph
+				|| (TypeAsset && Obj->IsIn(TypeAsset))
+				|| (NodeGraph && Obj->IsIn(NodeGraph)));
+	};
+
+	if (MatchesOwnedObject(InContext.PrimaryObject))
+	{
+		return true;
+	}
+
+	for (const TPair<UObject*, FTransactionObjectEvent>& Pair : TransactionObjectContexts)
+	{
+		if (MatchesOwnedObject(Pair.Key))
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
 void FComposableCameraTypeAssetEditorToolkit::PostUndo(bool bSuccess)
 {
 	if (!bSuccess || !NodeGraph || !TypeAsset)
@@ -551,11 +724,41 @@ void FComposableCameraTypeAssetEditorToolkit::PostUndo(bool bSuccess)
 		return;
 	}
 
-	if (!NodeGraph->HydrateFromTypeAsset())
+	const bool bHydrated = NodeGraph->HydrateFromTypeAsset();
+	if (bHydrated)
 	{
-		NodeGraph->SyncToTypeAsset(/*bLogBuildResult=*/false);
+		// Reconcile variable and camera node pins AFTER FTransaction::Apply() has finished
+		// resolving all sibling pin references, so Details edits to InternalVariables,
+		// ExposedVariables, and ExposedParameters stay in sync across Undo/Redo.
+		{
+			FComposableCameraDetailsRebuildScope RebuildScope(NodeGraph);
+			for (UEdGraphNode* EdNode : NodeGraph->Nodes)
+			{
+				if (UComposableCameraVariableGraphNode* VarNode = Cast<UComposableCameraVariableGraphNode>(EdNode))
+				{
+					VarNode->ReconstructPins();
+				}
+				else if (UComposableCameraNodeGraphNode* CameraNode = Cast<UComposableCameraNodeGraphNode>(EdNode))
+				{
+					CameraNode->ReconstructPins(/*bPreservePinDefaults=*/false);
+				}
+			}
+			NodeGraph->bPendingSyncDuringDetailsRebuild = false;
+		}
+		NodeGraph->SyncAndNotifyGraphChanged(/*bLogBuildResult=*/false);
 	}
-	NodeGraph->NotifyGraphChanged();
+	else
+	{
+		// Hydration failed (e.g. unhydrated graph nodes with null templates or mismatched GUIDs).
+		// Rebuild directly from the authoritative TypeAsset rather than syncing broken graph
+		// state back onto TypeAsset and wiping its templates.
+		NodeGraph->RebuildFromTypeAsset();
+		{
+			TGuardValue<bool> SyncGuard(NodeGraph->bIsSyncingToTypeAsset, true);
+			NodeGraph->NotifyGraphChanged();
+		}
+	}
+	ReconcileSelectionAndDetails();
 
 	if (TabManager.IsValid())
 	{
@@ -567,6 +770,10 @@ void FComposableCameraTypeAssetEditorToolkit::PostUndo(bool bSuccess)
 	if (NodeDetailsView.IsValid())
 	{
 		NodeDetailsView->ForceRefresh();
+	}
+	if (FindInGraphWidget.IsValid())
+	{
+		FindInGraphWidget->SetSearchTargets(TypeAsset, NodeGraph);
 	}
 }
 
@@ -650,8 +857,14 @@ void FComposableCameraTypeAssetEditorToolkit::EnsureEditorGraph()
 			for (UEdGraphNode* EdNode : NodeGraph->Nodes)
 			{
 				UComposableCameraNodeGraphNode* GraphNode = Cast<UComposableCameraNodeGraphNode>(EdNode);
-				if (!GraphNode || !GraphNode->NodeTemplate
-					|| GraphNode->NodeTemplate->GetClass()->HasAnyClassFlags(CLASS_Native))
+				if (!GraphNode || !GraphNode->NodeTemplate)
+				{
+					continue;
+				}
+				const bool bHasDynamicExternalPins =
+					!GraphNode->NodeTemplate->GetClass()->HasAnyClassFlags(CLASS_Native)
+					|| GraphNode->NodeTemplate->IsA<UComposableCameraSubGraphNode>();
+				if (!bHasDynamicExternalPins)
 				{
 					continue;
 				}
@@ -739,7 +952,8 @@ void FComposableCameraTypeAssetEditorToolkit::OnGraphSelectionChanged(const TSet
 	if (!bHasPendingSelection)
 	{
 		bHasPendingSelection = true;
-		PendingSelectionTickerHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FComposableCameraTypeAssetEditorToolkit::ApplyPendingSelectionToDetails),
+		PendingSelectionTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateSP(this, &FComposableCameraTypeAssetEditorToolkit::ApplyPendingSelectionToDetails),
 			0.0f);
 	}
 }
@@ -856,64 +1070,274 @@ void FComposableCameraTypeAssetEditorToolkit::OnGraphNodeDoubleClicked(UEdGraphN
 	if (UComposableCameraNodeGraphNode* CameraNode =
 		Cast<UComposableCameraNodeGraphNode>(Node))
 	{
+		if (!bIsPIEActive)
+		{
+			if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(CameraNode->NodeTemplate))
+			{
+				if (SubGraphNode->SubGraphAsset && GEditor)
+				{
+					if (UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+					{
+						AssetEditorSubsystem->OpenEditorForAsset(SubGraphNode->SubGraphAsset);
+						return;
+					}
+				}
+			}
+		}
 		ShowRuntimeDebugForNode(CameraNode);
 	}
 }
 
 void FComposableCameraTypeAssetEditorToolkit::OnGraphChanged(const FEdGraphEditAction& Action)
 {
-	if (!NodeGraph || NodeGraph->bIsSyncingToTypeAsset || NodeGraph->bIsRebuildingFromTypeAsset)
+	if (!NodeGraph || NodeGraph->bIsRebuildingFromTypeAsset)
 	{
 		return;
 	}
 
-	if (NodeGraph->DetailsRebuildScopeDepth > 0)
+	if (!NodeGraph->bIsSyncingToTypeAsset)
 	{
-		NodeGraph->bPendingSyncDuringDetailsRebuild = true;
-		return;
+		if (NodeGraph->DetailsRebuildScopeDepth > 0)
+		{
+			NodeGraph->bPendingSyncDuringDetailsRebuild = true;
+			return;
+		}
+
+		NodeGraph->SyncToTypeAsset();
 	}
 
-	NodeGraph->SyncToTypeAsset();
+	ReconcileSelectionAndDetails();
 	RefreshBuildMessagesTab();
+	if (FindInGraphWidget.IsValid())
+	{
+		FindInGraphWidget->RefreshSearchResults();
+	}
+}
+
+void FComposableCameraTypeAssetEditorToolkit::ReconcileSelectionAndDetails()
+{
+	if (!NodeGraph || !TypeAsset)
+	{
+		return;
+	}
+
+	if (GraphEditorWidget.IsValid())
+	{
+		const FGraphPanelSelectionSet SelectedNodes = GraphEditorWidget->GetSelectedNodes();
+		bool bHasOrphanedSelection = false;
+		TArray<UEdGraphNode*> SurvivingNodes;
+		SurvivingNodes.Reserve(SelectedNodes.Num());
+
+		for (UObject* SelectedObj : SelectedNodes)
+		{
+			UEdGraphNode* EdNode = Cast<UEdGraphNode>(SelectedObj);
+			if (!EdNode || !IsValid(EdNode) || !NodeGraph->Nodes.Contains(EdNode))
+			{
+				bHasOrphanedSelection = true;
+			}
+			else
+			{
+				SurvivingNodes.Add(EdNode);
+			}
+		}
+
+		if (bHasOrphanedSelection)
+		{
+			GraphEditorWidget->ClearSelectionSet();
+			for (UEdGraphNode* SurvivingNode : SurvivingNodes)
+			{
+				GraphEditorWidget->SetNodeSelection(SurvivingNode, true);
+			}
+		}
+	}
+
+	bool bPendingHadOrphan = false;
+	for (auto It = PendingSelection.CreateIterator(); It; ++It)
+	{
+		UObject* PendingObj = It->Get();
+		const UEdGraphNode* PendingEdNode = Cast<UEdGraphNode>(PendingObj);
+		if (!IsValid(PendingObj) || (PendingEdNode && !NodeGraph->Nodes.Contains(PendingEdNode)))
+		{
+			It.RemoveCurrent();
+			bPendingHadOrphan = true;
+		}
+	}
+	if (bPendingHadOrphan && PendingSelection.IsEmpty() && bHasPendingSelection)
+	{
+		bHasPendingSelection = false;
+		if (PendingSelectionTickerHandle.IsValid())
+		{
+			FTSTicker::GetCoreTicker().RemoveTicker(PendingSelectionTickerHandle);
+			PendingSelectionTickerHandle.Reset();
+		}
+	}
+
+	bool bDetailsOrphaned = false;
+	if (UObject* DetailsObj = CurrentDetailsObject.Get())
+	{
+		if (const UEdGraphNode* DetailsEdNode = Cast<UEdGraphNode>(DetailsObj))
+		{
+			if (!IsValid(DetailsEdNode) || !NodeGraph->Nodes.Contains(DetailsEdNode))
+			{
+				bDetailsOrphaned = true;
+			}
+		}
+	}
+	else if (CurrentDetailsObject.IsStale())
+	{
+		bDetailsOrphaned = true;
+	}
+
+	if (bDetailsOrphaned)
+	{
+		if (NodeDetailsView.IsValid())
+		{
+			NodeDetailsView->SetObject(TypeAsset);
+		}
+		CurrentDetailsObject = TypeAsset;
+	}
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+void FComposableCameraTypeAssetEditorToolkit::SetDetailsObjectForTesting(UObject* InObject)
+{
+	CurrentDetailsObject = InObject;
+	if (NodeDetailsView.IsValid())
+	{
+		NodeDetailsView->SetObject(InObject);
+	}
+}
+#endif
+
+void FComposableCameraTypeAssetEditorToolkit::NotifyPostChange(
+	const FPropertyChangedEvent& PropertyChangedEvent,
+	FProperty* PropertyThatChanged)
+{
+	if (PropertyChangedEvent.ChangeType == EPropertyChangeType::Interactive)
+	{
+		return;
+	}
+
+	if (ReconcileDetailsPropertyChange(PropertyChangedEvent, PropertyThatChanged, /*bDeferDetailsRefresh=*/true))
+	{
+		const FProperty* EffectiveProp = PropertyChangedEvent.MemberProperty
+			? PropertyChangedEvent.MemberProperty
+			: (PropertyThatChanged ? PropertyThatChanged : PropertyChangedEvent.Property);
+		LastNotifyHookReconciledMember = EffectiveProp ? EffectiveProp->GetFName() : NAME_None;
+		LastNotifyHookReconciledFrame = GFrameCounter;
+	}
 }
 
 void FComposableCameraTypeAssetEditorToolkit::OnTypeAssetPropertyChanged(const FPropertyChangedEvent& PropertyChangedEvent)
 {
-	// We only care about edits to the type asset itself (not to a node template
-	// that happens to be in the details view). Bail out if the current object
-	// is not the type asset.
-	if (CurrentDetailsObject.Get() != TypeAsset)
+	const FProperty* EffectiveProp = PropertyChangedEvent.MemberProperty
+		? PropertyChangedEvent.MemberProperty
+		: PropertyChangedEvent.Property;
+	const FName MemberName = EffectiveProp ? EffectiveProp->GetFName() : NAME_None;
+
+	if (LastNotifyHookReconciledMember != NAME_None
+		&& LastNotifyHookReconciledMember == MemberName
+		&& LastNotifyHookReconciledFrame == GFrameCounter)
+	{
+		LastNotifyHookReconciledMember = NAME_None;
+		LastNotifyHookReconciledFrame = MAX_uint64;
+		if (bPendingDetailsRefreshAfterNotifyHook)
+		{
+			bPendingDetailsRefreshAfterNotifyHook = false;
+			if (NodeDetailsView.IsValid())
+			{
+				NodeDetailsView->ForceRefresh();
+			}
+		}
+		return;
+	}
+
+	LastNotifyHookReconciledMember = NAME_None;
+	LastNotifyHookReconciledFrame = MAX_uint64;
+	bPendingDetailsRefreshAfterNotifyHook = false;
+
+	if (PropertyChangedEvent.ChangeType == EPropertyChangeType::Interactive)
 	{
 		return;
 	}
 
+	ReconcileDetailsPropertyChange(PropertyChangedEvent, /*PropertyThatChanged=*/nullptr, /*bDeferDetailsRefresh=*/false);
+}
+
+bool FComposableCameraTypeAssetEditorToolkit::ReconcileDetailsPropertyChange(
+	const FPropertyChangedEvent& PropertyChangedEvent,
+	FProperty* PropertyThatChanged,
+	bool bDeferDetailsRefresh)
+{
 	if (!TypeAsset || !NodeGraph)
 	{
-		return;
+		return false;
 	}
 
-	const FName MemberName = PropertyChangedEvent.MemberProperty
-		? PropertyChangedEvent.MemberProperty->GetFName()
-		: NAME_None;
+	const FProperty* EffectiveProp = PropertyChangedEvent.MemberProperty
+		? PropertyChangedEvent.MemberProperty
+		: (PropertyThatChanged ? PropertyThatChanged : PropertyChangedEvent.Property);
+	const FName MemberName = EffectiveProp ? EffectiveProp->GetFName() : NAME_None;
+	if (MemberName.IsNone())
+	{
+		return false;
+	}
+
+	if (UComposableCameraNodeGraphNode* SelectedCameraNode = Cast<UComposableCameraNodeGraphNode>(CurrentDetailsObject.Get()))
+	{
+		if (SelectedCameraNode->NodeTemplate
+			&& SelectedCameraNode->NodeTemplate->IsA<UComposableCameraSubGraphNode>()
+			&& MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraSubGraphNode, SubGraphAsset))
+		{
+			{
+				FComposableCameraDetailsRebuildScope RebuildScope(NodeGraph);
+				SelectedCameraNode->ReconstructPins(/*bPreservePinDefaults=*/true);
+			}
+			NodeGraph->SyncAndNotifyGraphChanged();
+			RefreshBuildMessagesTab();
+			if (bDeferDetailsRefresh)
+			{
+				bPendingDetailsRefreshAfterNotifyHook = true;
+			}
+			else if (NodeDetailsView.IsValid())
+			{
+				NodeDetailsView->ForceRefresh();
+			}
+			return true;
+		}
+		return false;
+	}
+
+	if (CurrentDetailsObject.Get() != TypeAsset)
+	{
+		return false;
+	}
 
 	// Issue 2: When InternalVariables or ExposedVariables changes (name, type,
 	// etc.), refresh every Get/Set variable graph node that references a
 	// variable from either array. Identity is GUID-based, so renames survive
 	// and the node's title / pin type will pick up the new values via
 	// FindVariable() - which now searches both arrays uniformly.
+	// Runs inside Details' already-open transaction via NotifyPostChange so
+	// property mutation + pin reconstruction + graph sync land in ONE atomic
+	// Undo transaction without splitting Undo history.
 	const bool bInternalVarsEdit = (MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraTypeAsset, InternalVariables));
 	const bool bExposedVarsEdit = (MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraTypeAsset, ExposedVariables));
+	const bool bExposedParamsEdit = (MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraTypeAsset, ExposedParameters));
 	if (bInternalVarsEdit || bExposedVarsEdit)
 	{
-		for (UEdGraphNode* GraphNode: NodeGraph->Nodes)
 		{
-			if (UComposableCameraVariableGraphNode* VarNode = Cast<UComposableCameraVariableGraphNode>(GraphNode))
+			FComposableCameraDetailsRebuildScope RebuildScope(NodeGraph);
+			for (UEdGraphNode* GraphNode : NodeGraph->Nodes)
 			{
-				// ReconstructPins is wire-preserving (see the matching fix for
-				// Issue 4), so wires survive unless the variable's type actually
-				// changed - in which case we deliberately drop the incompatible
-				// link.
-				VarNode->ReconstructPins();
+				if (UComposableCameraVariableGraphNode* VarNode = Cast<UComposableCameraVariableGraphNode>(GraphNode))
+				{
+					// ReconstructPins is wire-preserving (see the matching fix for
+					// Issue 4), so wires survive unless the variable's type actually
+					// changed - in which case we deliberately drop the incompatible
+					// link.
+					VarNode->ReconstructPins();
+				}
 			}
 		}
 
@@ -922,7 +1346,26 @@ void FComposableCameraTypeAssetEditorToolkit::OnTypeAssetPropertyChanged(const F
 		// InternalVariables / ExposedVariables, not on the records) but it
 		// keeps the editor in sync with any side-effects of the reconstruct.
 		NodeGraph->SyncAndNotifyGraphChanged();
+		return true;
 	}
+	if (bExposedParamsEdit)
+	{
+		{
+			FComposableCameraDetailsRebuildScope RebuildScope(NodeGraph);
+			for (UEdGraphNode* GraphNode : NodeGraph->Nodes)
+			{
+				if (UComposableCameraNodeGraphNode* CameraNode = Cast<UComposableCameraNodeGraphNode>(GraphNode))
+				{
+					CameraNode->ReconstructPins(/*bPreservePinDefaults=*/true);
+				}
+			}
+		}
+
+		NodeGraph->SyncAndNotifyGraphChanged();
+		return true;
+	}
+
+	return false;
 }
 
 // Graph Editor Commands 
@@ -1191,8 +1634,11 @@ void FComposableCameraTypeAssetEditorToolkit::OnBlueprintCompiled()
 	}
 
 	// Re-hydrate Transient GraphNode->NodeTemplate pointers from freshly reinstanced TypeAsset arrays,
-	// reconstruct visual pins for Blueprint nodes, re-sync to TypeAsset, and refresh Details As-Pin rows.
-	NodeGraph->HydrateFromTypeAsset();
+	// falling back to RebuildFromTypeAsset if hydration cannot resolve every template.
+	if (!NodeGraph->HydrateFromTypeAsset())
+	{
+		NodeGraph->RebuildFromTypeAsset();
+	}
 	{
 		FComposableCameraDetailsRebuildScope RebuildScope(NodeGraph);
 		for (UEdGraphNode* EdNode : NodeGraph->Nodes)
@@ -1208,6 +1654,7 @@ void FComposableCameraTypeAssetEditorToolkit::OnBlueprintCompiled()
 
 	NodeGraph->SyncToTypeAsset();
 	NodeGraph->NotifyGraphChanged();
+	ReconcileSelectionAndDetails();
 	if (TabManager.IsValid())
 	{
 		if (TSharedPtr<SDockTab> BuildTab = TabManager->FindExistingLiveTab(BuildMessagesTabId))

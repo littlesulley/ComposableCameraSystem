@@ -113,6 +113,8 @@ public:
 	virtual void BeginDestroy() override;
 #if WITH_EDITOR
 	virtual void OnLiveEditRefresh(FName PropertyName) override;
+	virtual bool OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct) override;
+	virtual void OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct) override;
 #endif
 	virtual void GetPinDeclarations_Implementation(TArray<FComposableCameraNodePinDeclaration>& OutPins) const override;
 

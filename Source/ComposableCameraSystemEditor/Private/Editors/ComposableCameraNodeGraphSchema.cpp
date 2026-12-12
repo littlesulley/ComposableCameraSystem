@@ -15,9 +15,12 @@
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
+#include "Nodes/ComposableCameraSubGraphNode.h"
+#include "Subsystems/AssetEditorSubsystem.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "EdGraph/EdGraphPin.h"
 #include "EdGraphSchema_K2.h"
+#include "GameFramework/Actor.h"
 #include "GraphEditorActions.h"
 #include "ScopedTransaction.h"
 #include "ToolMenu.h"
@@ -34,6 +37,158 @@
 #include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "ComposableCameraNodeGraphSchema"
+
+namespace ComposableCameraNodeGraphSchemaPrivate
+{
+	struct FChainMask
+	{
+		bool bHasCamera = false;
+		bool bHasCompute = false;
+
+		bool HasBoth() const
+		{
+			return bHasCamera && bHasCompute;
+		}
+	};
+
+	static bool IsGetVariableNode(const UEdGraphNode* Node)
+	{
+		const UComposableCameraVariableGraphNode* VarNode = Cast<UComposableCameraVariableGraphNode>(Node);
+		return VarNode != nullptr && !VarNode->bIsSetter;
+	}
+
+	/** Cycle-guarded helper collecting all definite chains (Camera / Compute) reachable from Node.
+	 *  For SetVariable nodes, traverses (a) ExecIn backward, (b) ExecOut forward (both through reroutes
+	 *  and chained SetVariables), and (c) Value input's non-GetVariable upstream real nodes through reroutes. */
+	static void CollectDefiniteChainsForNode(
+		const UEdGraphNode* Node,
+		FChainMask& OutMask,
+		TSet<const UEdGraphNode*>& Visited)
+	{
+		if (!Node || Visited.Contains(Node))
+		{
+			return;
+		}
+		Visited.Add(Node);
+
+		if (Node->IsA<UComposableCameraBeginPlayStartGraphNode>())
+		{
+			OutMask.bHasCompute = true;
+			return;
+		}
+
+		if (Node->IsA<UComposableCameraStartGraphNode>() || Node->IsA<UComposableCameraOutputGraphNode>())
+		{
+			OutMask.bHasCamera = true;
+			return;
+		}
+
+		if (const UComposableCameraNodeGraphNode* CameraGraphNode = Cast<UComposableCameraNodeGraphNode>(Node))
+		{
+			const bool bIsCompute = CameraGraphNode->NodeTemplate
+				? CameraGraphNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>()
+				: CameraGraphNode->bIsComputeNode;
+			if (bIsCompute)
+			{
+				OutMask.bHasCompute = true;
+			}
+			else
+			{
+				OutMask.bHasCamera = true;
+			}
+			return;
+		}
+
+		if (const UComposableCameraVariableGraphNode* VarNode = Cast<UComposableCameraVariableGraphNode>(Node))
+		{
+			if (!VarNode->bIsSetter)
+			{
+				// Get variable nodes are chain-agnostic pure data readers.
+				return;
+			}
+
+			auto WalkThroughReroutes = [&](const UEdGraphPin* StartPin, bool bWalkBackward)
+			{
+				if (!StartPin)
+				{
+					return;
+				}
+				TSet<const UComposableCameraRerouteGraphNode*> LocalVisitedKnots;
+				TArray<const UEdGraphPin*, TInlineAllocator<8>> PinStack;
+				PinStack.Add(StartPin);
+				while (!PinStack.IsEmpty())
+				{
+					const UEdGraphPin* CurrPin = PinStack.Pop();
+					for (const UEdGraphPin* Linked : CurrPin->LinkedTo)
+					{
+						const UEdGraphNode* Neighbor = Linked ? Linked->GetOwningNode() : nullptr;
+						if (!Neighbor)
+						{
+							continue;
+						}
+						if (const UComposableCameraRerouteGraphNode* Knot = Cast<UComposableCameraRerouteGraphNode>(Neighbor))
+						{
+							if (!LocalVisitedKnots.Contains(Knot))
+							{
+								LocalVisitedKnots.Add(Knot);
+								const UEdGraphPin* NextPin = bWalkBackward ? Knot->GetInputPin() : Knot->GetOutputPin();
+								if (NextPin)
+								{
+									PinStack.Add(NextPin);
+								}
+							}
+						}
+						else if (!IsGetVariableNode(Neighbor))
+						{
+							CollectDefiniteChainsForNode(Neighbor, OutMask, Visited);
+						}
+					}
+				}
+			};
+
+			// (a) ExecIn backward (through reroutes and chained SetVariable nodes).
+			if (const UEdGraphPin* ExecIn = VarNode->FindPin(UComposableCameraVariableGraphNode::PN_ExecIn, EGPD_Input))
+			{
+				WalkThroughReroutes(ExecIn, /*bWalkBackward=*/true);
+			}
+
+			// (b) ExecOut forward (through reroutes and chained SetVariable nodes).
+			if (const UEdGraphPin* ExecOut = VarNode->FindPin(UComposableCameraVariableGraphNode::PN_ExecOut, EGPD_Output))
+			{
+				WalkThroughReroutes(ExecOut, /*bWalkBackward=*/false);
+			}
+
+			// (c) Value input's non-GetVariable upstream real nodes (through reroutes).
+			if (const UEdGraphPin* ValueIn = VarNode->FindPin(UComposableCameraVariableGraphNode::PN_Value, EGPD_Input))
+			{
+				WalkThroughReroutes(ValueIn, /*bWalkBackward=*/true);
+			}
+			return;
+		}
+
+		if (const UComposableCameraRerouteGraphNode* Reroute = Cast<UComposableCameraRerouteGraphNode>(Node))
+		{
+			for (const UEdGraphPin* Pin : { Reroute->GetInputPin(), Reroute->GetOutputPin() })
+			{
+				if (!Pin)
+				{
+					continue;
+				}
+				for (const UEdGraphPin* Linked : Pin->LinkedTo)
+				{
+					const UEdGraphNode* Neighbor = Linked ? Linked->GetOwningNode() : nullptr;
+					if (Neighbor && !IsGetVariableNode(Neighbor))
+					{
+						CollectDefiniteChainsForNode(Neighbor, OutMask, Visited);
+					}
+				}
+			}
+			return;
+		}
+
+		OutMask.bHasCamera = true;
+	}
+}
 
 // Connection Validation 
 
@@ -72,6 +227,10 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 
 	const bool bOutputIsWildcard = OutputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard;
 	const bool bInputIsWildcard = InputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Wildcard;
+	const bool bOutputIsWildcardReroute =
+		bOutputIsWildcard && OutputPin->GetOwningNode()->IsA<UComposableCameraRerouteGraphNode>();
+	const bool bInputIsWildcardReroute =
+		bInputIsWildcard && InputPin->GetOwningNode()->IsA<UComposableCameraRerouteGraphNode>();
 
 	// Execution pin handling
 	const bool bIsExecConnection =
@@ -80,18 +239,21 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 		InputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec;
 
 	// Exec pins can only connect to other exec pins (or a wildcard reroute).
-	if (!bOutputIsWildcard && !bInputIsWildcard && bIsExecConnection != bTargetIsExec)
+	// Missing-variable PC_Wildcard data pins are NOT reroutes and must never connect to PC_Exec.
+	if (!bOutputIsWildcardReroute && !bInputIsWildcardReroute && bIsExecConnection != bTargetIsExec)
 	{
 		return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
 			LOCTEXT("ExecMismatch", "Cannot connect execution pins to data pins."));
 	}
 
-	// Collect real non-reroute upstream sources and downstream targets across any reroute chains.
+	// Collect real non-reroute upstream sources and downstream targets (nodes and pins) across any reroute chains.
 	TArray<const UEdGraphNode*, TInlineAllocator<4>> UpstreamRealNodes;
+	TArray<const UEdGraphPin*, TInlineAllocator<4>> UpstreamRealPins;
 	{
 		if (!OutputPin->GetOwningNode()->IsA<UComposableCameraRerouteGraphNode>())
 		{
 			UpstreamRealNodes.Add(OutputPin->GetOwningNode());
+			UpstreamRealPins.Add(OutputPin);
 		}
 		else
 		{
@@ -116,6 +278,7 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 						else
 						{
 							UpstreamRealNodes.AddUnique(Owner);
+							UpstreamRealPins.AddUnique(Linked);
 						}
 					}
 				}
@@ -124,10 +287,12 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 	}
 
 	TArray<const UEdGraphNode*, TInlineAllocator<8>> DownstreamRealNodes;
+	TArray<const UEdGraphPin*, TInlineAllocator<8>> DownstreamRealPins;
 	{
 		if (!InputPin->GetOwningNode()->IsA<UComposableCameraRerouteGraphNode>())
 		{
 			DownstreamRealNodes.Add(InputPin->GetOwningNode());
+			DownstreamRealPins.Add(InputPin);
 		}
 		else
 		{
@@ -152,9 +317,35 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 						else
 						{
 							DownstreamRealNodes.AddUnique(Owner);
+							DownstreamRealPins.AddUnique(Linked);
 						}
 					}
 				}
+			}
+		}
+	}
+
+	// Enforce exec-vs-data separation across wildcard reroutes (e.g. a wildcard reroute attached to
+	// a missing-variable PC_Wildcard Value pin or conflicting data consumers must not bridge PC_Exec).
+	const bool bAnyExecPin = bIsExecConnection || bTargetIsExec
+		|| UpstreamRealPins.ContainsByPredicate([](const UEdGraphPin* Pin) { return Pin && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec; })
+		|| DownstreamRealPins.ContainsByPredicate([](const UEdGraphPin* Pin) { return Pin && Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Exec; });
+	if (bAnyExecPin)
+	{
+		for (const UEdGraphPin* SrcPin : UpstreamRealPins)
+		{
+			if (SrcPin && SrcPin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+			{
+				return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
+					LOCTEXT("ExecMismatch", "Cannot connect execution pins to data pins."));
+			}
+		}
+		for (const UEdGraphPin* DstPin : DownstreamRealPins)
+		{
+			if (DstPin && DstPin->PinType.PinCategory != UEdGraphSchema_K2::PC_Exec)
+			{
+				return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
+					LOCTEXT("ExecMismatch", "Cannot connect execution pins to data pins."));
 			}
 		}
 	}
@@ -168,7 +359,7 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 				return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
 					LOCTEXT("SameNodeThroughReroute", "Cannot connect a node to itself."));
 			}
-			if (!bIsExecConnection && !bTargetIsExec
+			if (!bAnyExecPin
 				&& SrcNode->IsA<UComposableCameraVariableGraphNode>()
 				&& DstNode->IsA<UComposableCameraVariableGraphNode>())
 			{
@@ -180,10 +371,11 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 
 	// Reject any directed cycle (reroute-to-reroute, multi-node exec cycle, or multi-node data cycle).
 	{
-		const bool bDomainExec = bIsExecConnection || bTargetIsExec;
+		const bool bDomainExec = bAnyExecPin;
 		const bool bRerouteOnlyCheck = OutputPin->GetOwningNode()->IsA<UComposableCameraRerouteGraphNode>()
 			&& InputPin->GetOwningNode()->IsA<UComposableCameraRerouteGraphNode>()
-			&& bOutputIsWildcard && bInputIsWildcard;
+			&& bOutputIsWildcard && bInputIsWildcard
+			&& !bAnyExecPin;
 
 		TSet<const UEdGraphNode*> Visited;
 		TArray<const UEdGraphNode*, TInlineAllocator<16>> Stack;
@@ -241,33 +433,47 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 	}
 
 	// Cross-chain enforcement.
-	const EComposableCameraGraphChain OutputChain = ClassifyChainForNode(OutputPin->GetOwningNode());
-	const EComposableCameraGraphChain InputChain = ClassifyChainForNode(InputPin->GetOwningNode());
-	if (OutputChain != InputChain)
+	// Allow cross-chain data wires from Get variable nodes (including via Reroutes).
+	const bool bOutputIsGetVariable = [&]()
 	{
-		const bool bEitherIsUnclassified =
-			OutputChain == EComposableCameraGraphChain::Unclassified ||
-			InputChain == EComposableCameraGraphChain::Unclassified;
-
-		// Allow cross-chain data wires from Get variable nodes (including via Reroutes).
-		const bool bOutputIsGetVariable = [&]()
+		if (UpstreamRealNodes.IsEmpty())
 		{
-			if (UpstreamRealNodes.IsEmpty())
+			return false;
+		}
+		for (const UEdGraphNode* SrcNode : UpstreamRealNodes)
+		{
+			if (!ComposableCameraNodeGraphSchemaPrivate::IsGetVariableNode(SrcNode))
 			{
 				return false;
 			}
-			for (const UEdGraphNode* SrcNode : UpstreamRealNodes)
-			{
-				const auto* VarNode = Cast<UComposableCameraVariableGraphNode>(SrcNode);
-				if (!VarNode || VarNode->bIsSetter)
-				{
-					return false;
-				}
-			}
-			return true;
-		}();
+		}
+		return true;
+	}();
 
-		if (!bEitherIsUnclassified && !bOutputIsGetVariable)
+	// Enforce cross-chain isolation across every reachable real node (including SetVariable nodes'
+	// ExecIn, ExecOut, and Value chains through reroutes and chained SetVariables).
+	// GetVariable sources are pure chain-agnostic data readers and may fan out to both chains.
+	if (!bOutputIsGetVariable)
+	{
+		ComposableCameraNodeGraphSchemaPrivate::FChainMask CombinedChains;
+		TSet<const UEdGraphNode*> ChainVisited;
+		for (const UEdGraphNode* SrcNode : UpstreamRealNodes)
+		{
+			if (!ComposableCameraNodeGraphSchemaPrivate::IsGetVariableNode(SrcNode))
+			{
+				ComposableCameraNodeGraphSchemaPrivate::CollectDefiniteChainsForNode(SrcNode, CombinedChains, ChainVisited);
+			}
+		}
+		if (UpstreamRealNodes.IsEmpty())
+		{
+			ComposableCameraNodeGraphSchemaPrivate::CollectDefiniteChainsForNode(
+				OutputPin->GetOwningNode(), CombinedChains, ChainVisited);
+		}
+		for (const UEdGraphNode* DstNode : DownstreamRealNodes)
+		{
+			ComposableCameraNodeGraphSchemaPrivate::CollectDefiniteChainsForNode(DstNode, CombinedChains, ChainVisited);
+		}
+		if (CombinedChains.HasBoth())
 		{
 			return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
 				LOCTEXT("CrossChainDisallowed",
@@ -276,7 +482,7 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 	}
 
 	// For exec connections: single connection per exec in AND per exec out.
-	if (bIsExecConnection || bTargetIsExec)
+	if (bAnyExecPin)
 	{
 		return FPinConnectionResponse(CONNECT_RESPONSE_BREAK_OTHERS_AB,
 			LOCTEXT("ExecConnectionAllowed", ""));
@@ -293,30 +499,55 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 			LOCTEXT("VarToVar", "Variable nodes must be connected to camera node pins, not to each other."));
 	}
 
-	const bool bTargetIsOutputNode = InputPin->GetOwningNode()->IsA<UComposableCameraOutputGraphNode>();
-
-	// Enforce type compatibility (wildcard reroute pins accept any pin type).
-	if (!bOutputIsWildcard && !bInputIsWildcard && !ArePinTypesCompatible(OutputPin->PinType, InputPin->PinType))
+	auto CheckPinTypeCompatibility = [](const FEdGraphPinType& SrcType, const FEdGraphPinType& DstType) -> TOptional<FPinConnectionResponse>
 	{
-		if (OutputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Real
-			&& InputPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Real
-			&& OutputPin->PinType.PinSubCategory != InputPin->PinType.PinSubCategory)
+		if (SrcType.PinCategory == UEdGraphSchema_K2::PC_Wildcard
+			|| DstType.PinCategory == UEdGraphSchema_K2::PC_Wildcard)
 		{
-			return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
-				LOCTEXT("FloatDoubleMismatch", "Float and Double pins cannot alias directly; insert a 'Math: Float To Double' or 'Math: Double To Float' node."));
+			return {};
 		}
-		return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
-			LOCTEXT("TypeMismatch", "Pin types are not compatible."));
+		if (!ArePinTypesCompatible(SrcType, DstType))
+		{
+			if (SrcType.PinCategory == UEdGraphSchema_K2::PC_Real
+				&& DstType.PinCategory == UEdGraphSchema_K2::PC_Real
+				&& SrcType.PinSubCategory != DstType.PinSubCategory)
+			{
+				return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
+					LOCTEXT("FloatDoubleMismatch", "Float and Double pins cannot alias directly; insert a 'Math: Float To Double' or 'Math: Double To Float' node."));
+			}
+			return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
+				LOCTEXT("TypeMismatch", "Pin types are not compatible."));
+		}
+		return {};
+	};
+
+	// Enforce type compatibility on direct endpoints (wildcard reroute pins accept any pin type).
+	if (TOptional<FPinConnectionResponse> DirectMismatch = CheckPinTypeCompatibility(OutputPin->PinType, InputPin->PinType))
+	{
+		return DirectMismatch.GetValue();
 	}
 
-	// Check that the target input pin is not exposed as a parameter.
+	// Enforce type compatibility across every reachable real (SrcPin, DstPin) pair through reroutes
+	// so fanned-out reroutes cannot bypass covariant PC_Object downcast or Actor/Object domain checks.
+	for (const UEdGraphPin* SrcPin : UpstreamRealPins)
+	{
+		for (const UEdGraphPin* DstPin : DownstreamRealPins)
+		{
+			if (TOptional<FPinConnectionResponse> PairMismatch = CheckPinTypeCompatibility(SrcPin->PinType, DstPin->PinType))
+			{
+				return PairMismatch.GetValue();
+			}
+		}
+	}
+
+	// Check that no downstream target input pin (directly or through reroutes) is exposed as a parameter.
 	// (Only applicable to regular camera node graph nodes, not the Output node.)
-	if (!bTargetIsOutputNode)
+	for (const UEdGraphPin* DstPin : DownstreamRealPins)
 	{
 		if (const UComposableCameraNodeGraphNode* TargetGraphNode =
-			Cast<UComposableCameraNodeGraphNode>(InputPin->GetOwningNode()))
+			Cast<UComposableCameraNodeGraphNode>(DstPin->GetOwningNode()))
 		{
-			if (TargetGraphNode->IsInputPinExposed(InputPin->PinName))
+			if (TargetGraphNode->IsInputPinExposed(DstPin->PinName))
 			{
 				return FPinConnectionResponse(CONNECT_RESPONSE_DISALLOW,
 					LOCTEXT("PinExposed", "This input pin is exposed as a camera parameter. Unexpose it first."));
@@ -324,8 +555,9 @@ const FPinConnectionResponse UComposableCameraNodeGraphSchema::CanCreateConnecti
 		}
 	}
 
-	// Single source per input: if the input already has a connection, break it.
-	return FPinConnectionResponse(CONNECT_RESPONSE_BREAK_OTHERS_B,
+	// Single source per input: break existing connections on whichever side is the input pin.
+	return FPinConnectionResponse(
+		(A == InputPin) ? CONNECT_RESPONSE_BREAK_OTHERS_A : CONNECT_RESPONSE_BREAK_OTHERS_B,
 		LOCTEXT("ConnectionAllowed", ""));
 }
 
@@ -348,10 +580,13 @@ bool UComposableCameraNodeGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGr
 		OutputPin->BreakAllPinLinks(/*bNotifyNodes=*/true);
 		InputPin->BreakAllPinLinks(/*bNotifyNodes=*/true);
 	}
+	else if (Response.Response == CONNECT_RESPONSE_BREAK_OTHERS_A)
+	{
+		A->BreakAllPinLinks(/*bNotifyNodes=*/true);
+	}
 	else if (Response.Response == CONNECT_RESPONSE_BREAK_OTHERS_B)
 	{
-		// Data pins: single source per input.
-		InputPin->BreakAllPinLinks(/*bNotifyNodes=*/true);
+		B->BreakAllPinLinks(/*bNotifyNodes=*/true);
 	}
 
 	OutputPin->MakeLinkTo(InputPin);
@@ -375,6 +610,7 @@ bool UComposableCameraNodeGraphSchema::TryCreateConnection(UEdGraphPin* A, UEdGr
 
 void UComposableCameraNodeGraphSchema::BreakSinglePinLink(UEdGraphPin* SourcePin, UEdGraphPin* TargetPin) const
 {
+	const FScopedTransaction Transaction(LOCTEXT("BreakSinglePinLink", "Break Pin Link"), !GIsTransacting);
 	Super::BreakSinglePinLink(SourcePin, TargetPin);
 
 	if (SourcePin)
@@ -404,6 +640,7 @@ void UComposableCameraNodeGraphSchema::BreakSinglePinLink(UEdGraphPin* SourcePin
 
 void UComposableCameraNodeGraphSchema::BreakPinLinks(UEdGraphPin& TargetPin, bool bSendsNodeNotification) const
 {
+	const FScopedTransaction Transaction(LOCTEXT("BreakPinLinks", "Break Pin Links"), !GIsTransacting);
 	TArray<UComposableCameraRerouteGraphNode*> AffectedKnots;
 	if (UComposableCameraRerouteGraphNode* SelfKnot = Cast<UComposableCameraRerouteGraphNode>(TargetPin.GetOwningNode()))
 	{
@@ -438,6 +675,7 @@ void UComposableCameraNodeGraphSchema::BreakPinLinks(UEdGraphPin& TargetPin, boo
 
 void UComposableCameraNodeGraphSchema::BreakNodeLinks(UEdGraphNode& TargetNode) const
 {
+	const FScopedTransaction Transaction(LOCTEXT("BreakNodeLinks", "Break Node Links"), !GIsTransacting);
 	TArray<UComposableCameraRerouteGraphNode*> AffectedKnots;
 	if (UComposableCameraRerouteGraphNode* SelfKnot = Cast<UComposableCameraRerouteGraphNode>(&TargetNode))
 	{
@@ -565,8 +803,20 @@ struct FComposableCameraNodeGraphSchemaAction_NewNode: public FEdGraphSchemaActi
 			return nullptr;
 		}
 
+		// Wrap both node creation and FromPin auto-wiring in a single outer
+		// transaction so breaking any prior link on FromPin and wiring the new
+		// node are recorded atomically with AddNodeToGraph (which opens a nested
+		// FScopedTransaction). Ctrl+Z then removes the new node and restores
+		// FromPin's previous connection cleanly with zero dangling pin links.
+		FScopedTransaction Transaction(LOCTEXT("AddAndWireNode", "Add Camera Node"));
 		UEdGraphNode* NewGraphNode = UComposableCameraNodeGraphSchema::AddNodeToGraph(ParentGraph, NodeClass, Location);
-		if (NewGraphNode && FromPin && ParentGraph->GetSchema())
+		if (!NewGraphNode)
+		{
+			Transaction.Cancel();
+			return nullptr;
+		}
+
+		if (FromPin && ParentGraph->GetSchema())
 		{
 			const EEdGraphPinDirection TargetDirection = (FromPin->Direction == EGPD_Output) ? EGPD_Input : EGPD_Output;
 			for (UEdGraphPin* CandidatePin : NewGraphNode->Pins)
@@ -575,6 +825,10 @@ struct FComposableCameraNodeGraphSchemaAction_NewNode: public FEdGraphSchemaActi
 				{
 					if (ParentGraph->GetSchema()->CanCreateConnection(FromPin, CandidatePin).Response != CONNECT_RESPONSE_DISALLOW)
 					{
+						if (UEdGraphNode* FromOwningNode = FromPin->GetOwningNode())
+						{
+							FromOwningNode->Modify();
+						}
 						ParentGraph->GetSchema()->TryCreateConnection(FromPin, CandidatePin);
 						break;
 					}
@@ -1511,6 +1765,82 @@ void UComposableCameraNodeGraphSchema::BuildNodeContextMenuActions(UToolMenu* Me
 	if (const UComposableCameraNodeGraphNode* CameraNode =
 		Cast<UComposableCameraNodeGraphNode>(ClickedNode))
 	{
+		if (CameraNode->NodeTemplate)
+		{
+			FToolMenuSection& ExecutionSection = Menu->AddSection(
+				"ComposableCameraNodeExecution",
+				LOCTEXT("NodeExecutionSectionLabel", "Execution"));
+			const TWeakObjectPtr<UComposableCameraNodeGraphNode> WeakMuteNode(
+				const_cast<UComposableCameraNodeGraphNode*>(CameraNode));
+			const bool bCurrentlyMuted = CameraNode->NodeTemplate->bIsMuted;
+
+			ExecutionSection.AddMenuEntry(
+				"ToggleMuteCameraNode",
+				bCurrentlyMuted
+					? LOCTEXT("UnmuteCameraNode", "Unmute Node (D)")
+					: LOCTEXT("MuteCameraNode", "Mute / Bypass Node (D)"),
+				LOCTEXT("ToggleMuteCameraNodeTooltip", "Bypass this node during camera evaluation so the upstream pose passes through unchanged (Shortcut: D)."),
+				FSlateIcon(FAppStyle::GetAppStyleSetName(), bCurrentlyMuted ? "Icons.Visible" : "Icons.Hidden"),
+				FUIAction(FExecuteAction::CreateLambda([WeakMuteNode]()
+				{
+					UComposableCameraNodeGraphNode* Node = WeakMuteNode.Get();
+					if (!Node || !Node->NodeTemplate)
+					{
+						return;
+					}
+					const FScopedTransaction Transaction(Node->NodeTemplate->bIsMuted
+						? LOCTEXT("UnmuteNodeTx", "Unmute Camera Node")
+						: LOCTEXT("MuteNodeTx", "Mute Camera Node"));
+					if (UEdGraph* Graph = Node->GetGraph())
+					{
+						Graph->Modify();
+					}
+					Node->Modify();
+					Node->NodeTemplate->Modify();
+					Node->NodeTemplate->bIsMuted = !Node->NodeTemplate->bIsMuted;
+					if (UComposableCameraNodeGraph* CamGraph = Cast<UComposableCameraNodeGraph>(Node->GetGraph()))
+					{
+						if (CamGraph->OwningTypeAsset)
+						{
+							CamGraph->OwningTypeAsset->Modify();
+						}
+						CamGraph->SyncAndNotifyGraphChanged();
+					}
+				})));
+		}
+
+		if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(CameraNode->NodeTemplate))
+		{
+			FToolMenuSection& SubGraphSection = Menu->AddSection(
+				"ComposableCameraSubGraph",
+				LOCTEXT("SubGraphSectionLabel", "Sub-Graph"));
+			const TWeakObjectPtr<UComposableCameraTypeAsset> WeakSubAsset(SubGraphNode->SubGraphAsset.Get());
+
+			SubGraphSection.AddMenuEntry(
+				"OpenSubGraphAsset",
+				LOCTEXT("OpenSubGraphAsset", "Open Sub-Graph Asset"),
+				LOCTEXT("OpenSubGraphAssetTooltip", "Open the referenced Camera Type Asset in its visual graph editor."),
+				FSlateIcon(FAppStyle::GetAppStyleSetName(), "SystemWideCommands.FindInContentBrowser.Small"),
+				FUIAction(
+					FExecuteAction::CreateLambda([WeakSubAsset]()
+					{
+						if (UComposableCameraTypeAsset* SubAsset = WeakSubAsset.Get())
+						{
+							if (GEditor)
+							{
+								if (UAssetEditorSubsystem* Subsys = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+								{
+									Subsys->OpenEditorForAsset(SubAsset);
+								}
+							}
+						}
+					}),
+					FCanExecuteAction::CreateLambda([WeakSubAsset]()
+					{
+						return WeakSubAsset.IsValid();
+					})));
+		}
+
 		if (!CameraNode->NodeTemplate ||
 			!CameraNode->NodeTemplate->IsA<UComposableCameraComputeNodeBase>())
 		{
@@ -1986,6 +2316,19 @@ EComposableCameraGraphChain UComposableCameraNodeGraphSchema::ClassifyChainForNo
 				Current = Predecessor;
 			}
 
+			// If ExecIn is unwired, fall back to any unambiguous chain reachable via ExecOut or Value.
+			ComposableCameraNodeGraphSchemaPrivate::FChainMask FallbackChains;
+			TSet<const UEdGraphNode*> FallbackVisited;
+			ComposableCameraNodeGraphSchemaPrivate::CollectDefiniteChainsForNode(VarNode, FallbackChains, FallbackVisited);
+			if (FallbackChains.bHasCamera && !FallbackChains.bHasCompute)
+			{
+				return EComposableCameraGraphChain::Camera;
+			}
+			if (FallbackChains.bHasCompute && !FallbackChains.bHasCamera)
+			{
+				return EComposableCameraGraphChain::Compute;
+			}
+
 			return EComposableCameraGraphChain::Unclassified;
 		}
 
@@ -2054,16 +2397,20 @@ bool UComposableCameraNodeGraphSchema::ArePinTypesCompatible(const FEdGraphPinTy
 	}
 
 	// For Object type, enforce covariant inheritance (OutputClass must be TargetClass or a subclass;
-	// disallow unsafe downcasts such as AActor* -> ACharacter*).
+	// disallow unsafe downcasts such as AActor* -> ACharacter*) AND keep Actor vs non-Actor Object
+	// domains disjoint (runtime FComposableCameraRuntimeDataBlock stores Actor pins in weak
+	// ActorReferenceSlots and Object pins in strong ObjectReferenceSlots).
 	if (SourceType.PinCategory == UEdGraphSchema_K2::PC_Object)
 	{
 		const UClass* SourceClass = Cast<UClass>(SourceType.PinSubCategoryObject.Get());
 		const UClass* TargetClass = Cast<UClass>(TargetType.PinSubCategoryObject.Get());
-		if (SourceClass && TargetClass)
+		const UClass* EffectiveSource = SourceClass ? SourceClass : UObject::StaticClass();
+		const UClass* EffectiveTarget = TargetClass ? TargetClass : UObject::StaticClass();
+		if (EffectiveSource->IsChildOf(AActor::StaticClass()) != EffectiveTarget->IsChildOf(AActor::StaticClass()))
 		{
-			return SourceClass->IsChildOf(TargetClass);
+			return false;
 		}
-		return TargetClass == nullptr;
+		return EffectiveSource->IsChildOf(EffectiveTarget);
 	}
 
 	// Bool, Int32 - exact match (already matched by category).

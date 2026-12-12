@@ -35,8 +35,19 @@ public:
 		const FWidgetStyle& InWidgetStyle,
 		bool bParentEnabled) const override;
 
+#if WITH_DEV_AUTOMATION_TESTS
+	bool IsVariableGraphNodeValidForTesting() const { return VariableGraphNode.IsValid(); }
+	bool IsDebugActiveForTesting() const { return IsDebugActive(); }
+	void PaintDebugFooterForTesting(const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect,
+		FSlateWindowElementList& OutDrawElements, int32 LayerId) const
+	{
+		PaintDebugFooter(AllottedGeometry, MyCullingRect, OutDrawElements, LayerId);
+	}
+#endif
+
 private:
-	UComposableCameraVariableGraphNode* VariableGraphNode = nullptr;
+	/** Weak reference to the backing graph node so Slate deferred destruction never dereferences a GC'd node. */
+	TWeakObjectPtr<UComposableCameraVariableGraphNode> VariableGraphNode;
 
 	bool IsDebugActive() const;
 	void PaintDebugFooter(const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect,

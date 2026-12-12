@@ -8,6 +8,7 @@
 #include "ComposableCameraInstanceData.generated.h"
 
 class UComposableCameraShotAsset;
+class UScriptStruct;
 struct FComposableCameraRuntimeDataBlock;
 
 UENUM()
@@ -80,8 +81,13 @@ public:
 	const FString& GetTypeInterfaceError() const { return TypeInterfaceError; }
 	/** Reflection/path compilation is an authoring/activation operation, never a frame operation. */
 	void GatherFields(TArray<FComposableCameraInstanceField>& OutFields);
-	/** Reapply exposed inputs without rebuilding a temporary ParameterBlock each frame. */
-	void ApplyInputs(FComposableCameraRuntimeDataBlock& Block) const;
+	/** Reapply exposed inputs without rebuilding a temporary ParameterBlock each frame.
+	 *  When bApplyPersistentVariables is false, !bResetEveryFrame exposed variables are only
+	 *  written if their bag value changed relative to InOutLastAppliedVariables. */
+	void ApplyInputs(
+		FComposableCameraRuntimeDataBlock& Block,
+		bool bApplyPersistentVariables = true,
+		FInstancedPropertyBag* InOutLastAppliedVariables = nullptr) const;
 	virtual void PostLoad() override;
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& Event) override;
@@ -96,3 +102,10 @@ private:
 	uint32 ValidatedRevision = 0;
 	FString TypeInterfaceError;
 };
+
+#if WITH_EDITOR
+namespace UE::ComposableCameras
+{
+	COMPOSABLECAMERASYSTEM_API void NotifyCameraInstanceTrackInstancesUserDefinedStructPreChange(const UScriptStruct* ChangedStruct);
+}
+#endif

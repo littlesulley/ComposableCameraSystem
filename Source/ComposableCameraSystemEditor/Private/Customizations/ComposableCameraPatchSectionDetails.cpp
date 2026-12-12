@@ -61,4 +61,8 @@ void FComposableCameraPatchSectionDetails::CustomizeDetails(IDetailLayoutBuilder
 	// Duration pair (bOverride + value).
 	HideChild(GET_MEMBER_NAME_CHECKED(FComposableCameraPatchActivateParams, bOverrideDuration));
 	HideChild(GET_MEMBER_NAME_CHECKED(FComposableCameraPatchActivateParams, Duration));
+
+	// Single-instance concurrency policy applies to imperative PCM PatchManager calls, not timeline sections.
+	HideChild(GET_MEMBER_NAME_CHECKED(FComposableCameraPatchActivateParams, bOverrideSingleInstancePolicy));
+	HideChild(GET_MEMBER_NAME_CHECKED(FComposableCameraPatchActivateParams, SingleInstancePolicy));
 }

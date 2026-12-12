@@ -14,6 +14,7 @@
 namespace
 {
 	TWeakPtr<SComposableCameraSystemEditWindow> LiveWindow;
+	TWeakPtr<SDockTab> LiveTab;
 }
 
 const FName FComposableCameraSystemEditWindow::TabId(TEXT("ComposableCameraSystemEditWindow"));
@@ -34,24 +35,33 @@ void FComposableCameraSystemEditWindow::UnregisterTabSpawner()
 	LiveWindow.Reset();
 	if (FSlateApplication::IsInitialized())
 	{
-		if (const TSharedPtr<SDockTab> Tab = FGlobalTabmanager::Get()->FindExistingLiveTab(FTabId(TabId)))
+		TSharedPtr<SDockTab> Tab = LiveTab.Pin();
+		if (!Tab.IsValid())
+		{
+			Tab = FGlobalTabmanager::Get()->FindExistingLiveTab(FTabId(TabId));
+		}
+		if (Tab.IsValid())
 		{
 			// Drop value attributes and callbacks while their module still exists.
+			Tab->SetCanCloseTab(SDockTab::FCanCloseTab());
 			Tab->SetContent(SNullWidget::NullWidget);
 			Tab->RequestCloseTab();
 		}
 		FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(TabId);
 	}
+	LiveTab.Reset();
 }
 
 TSharedRef<SDockTab> FComposableCameraSystemEditWindow::SpawnTab(const FSpawnTabArgs& /*Args*/)
 {
 	TSharedRef<SComposableCameraSystemEditWindow> Content = SNew(SComposableCameraSystemEditWindow);
 	LiveWindow = Content;
-	return SNew(SDockTab)
+	TSharedRef<SDockTab> Tab = SNew(SDockTab)
 		.TabRole(ETabRole::NomadTab)
 		.Label(LOCTEXT("Title", "Composable Camera System Edit Window"))
 		[Content];
+	LiveTab = Tab;
+	return Tab;
 }
 
 void FComposableCameraSystemEditWindow::OpenLiveEditing(UComposableCameraInstance* Camera)

@@ -3,7 +3,9 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Delegates/Delegate.h"
 #include "UObject/GCObject.h"
+#include "UObject/UObjectGlobals.h"
 
 class UComposableCameraInstance;
 class UComposableCameraCameraNodeBase;
@@ -14,6 +16,11 @@ class FProperty;
 class FComposableCameraLiveEditSession : public FGCObject
 {
 public:
+	FComposableCameraLiveEditSession();
+	virtual ~FComposableCameraLiveEditSession() override;
+	FComposableCameraLiveEditSession(const FComposableCameraLiveEditSession&) = delete;
+	FComposableCameraLiveEditSession& operator=(const FComposableCameraLiveEditSession&) = delete;
+
 	bool BindCamera(UComposableCameraInstance* InCamera);
 	bool SelectNode(int32 NodeIndex);
 	UComposableCameraCameraNodeBase* GetEditingNode() const;
@@ -27,10 +34,15 @@ public:
 	bool IsLive() const;
 	bool CanEditProperty(FName PropertyName, FString& OutReason) const;
 	bool ApplyProperty(FName PropertyName, FString& OutReason);
+	bool IsNodeMuted(int32 NodeIndex) const;
+	bool SetNodeMuted(int32 NodeIndex, bool bMuted, FString& OutReason);
+	bool ToggleSelectedNodeMuted(FString& OutReason);
 	bool ApplyToAsset(FString& OutReason);
 	bool Reset();
 	void DetachRuntime();
 	FString DescribeProperties() const;
+	uint64 GetSessionRevision() const { return SessionRevision; }
+	FSimpleDelegate OnSessionInvalidated;
 	static bool IsLiveEditProperty(const FProperty* Property);
 
 	virtual void AddReferencedObjects(FReferenceCollector& Collector) override;
@@ -50,11 +62,18 @@ private:
 		TMap<FName, FString> AcceptedValues;
 		TSet<FName> ChangedProperties;
 		TSet<FName> OverrideProperties;
+		/** Live-edit properties whose PIE-only references were cleared by DetachRuntime (Name -> scrubbed value signature). */
+		TMap<FName, FString> ScrubbedPieSignatures;
+		bool bBaselineMuted = false;
+		bool bSourceMuted = false;
+		bool bMuteChanged = false;
+		bool bMuteOverridden = false;
 	};
 	FNodeState* FindSelectedState();
 	const FNodeState* FindSelectedState() const;
 	bool WriteRuntimeProperty(FNodeState& State, FName Name, UObject* Values, bool bRestoring);
 	void CaptureSourceValues(FNodeState& State);
+	void HandleObjectsReinstanced(const FCoreUObjectDelegates::FReplacementObjectMap& ReplacementMap);
 
 	TWeakObjectPtr<UComposableCameraInstance> Camera;
 	TWeakObjectPtr<UComposableCameraTypeAsset> SourceAsset;
@@ -63,4 +82,6 @@ private:
 	TArray<FNodeState> Nodes;
 	TArray<int32> StartNodeOrder;
 	int32 SelectedNodeIndex = INDEX_NONE;
+	uint64 SessionRevision = 0;
+	FDelegateHandle ObjectsReinstancedHandle;
 };

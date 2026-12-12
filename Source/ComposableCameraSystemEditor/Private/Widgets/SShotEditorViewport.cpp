@@ -50,11 +50,13 @@ SShotEditorViewport::~SShotEditorViewport()
 		ViewportClient->Viewport = nullptr;
 		ViewportClient->ReleaseSceneResources();
 	}
-	// Don't explicitly Reset() ViewportClient or PreviewScene - let member
-	// destruction (reverse decl: ViewportClient->PreviewScene) handle them
-	// in the right order. The proxies were already drained above, so the
-	// later client destruction in `~SEditorViewport` has nothing scene-bound
-	// to clean up.
+	// Release SEditorViewport::Client BEFORE PreviewScene destructs so ~FEditorViewportClient
+	// never runs with a dangling PreviewScene pointer. Do NOT call SceneViewport.Reset() here:
+	// SEditorViewport::~SEditorViewport() asserts check(SceneViewport.IsUnique()), which is false
+	// on a null TSharedPtr.
+	ViewportClient.Reset();
+	Client.Reset();
+	PreviewScene.Reset();
 }
 
 void SShotEditorViewport::SetActiveShot(FComposableCameraShot* Shot, UObject* HostObject)

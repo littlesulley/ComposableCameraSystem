@@ -275,6 +275,64 @@ public:
 		FComposableCameraParameterBlock Parameters);
 
 	/**
+	 * Frame-polled continuous Camera Patch request (expanded from UK2Node_RequestCameraPatchThisFrame).
+	 * Keeps a single frame-polled Patch instance alive as long as called each frame and automatically
+	 * fades it out via ExitDuration on the first frame it is no longer requested.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintInternalUseOnly, Category = "ComposableCameraSystem|Patch", meta = (WorldContext = "WorldContextObject"))
+	static void RequestCameraPatchThisFrame(
+		const UObject* WorldContextObject,
+		int32 PlayerIndex,
+		UComposableCameraPatchTypeAsset* PatchAsset,
+		UPARAM(meta = (GetOptions = "ComposableCameraSystem.ComposableCameraProjectSettings.GetContextNames")) FName ContextName,
+		bool bGlobalPatch,
+		FComposableCameraPatchActivateParams Params,
+		FComposableCameraParameterBlock Parameters);
+
+	/**
+	 * Compute radial distance attenuation [0..1] for a spatial world Camera Patch / shake.
+	 */
+	UFUNCTION(BlueprintPure, Category = "ComposableCameraSystem|Patch")
+	static float ComputeWorldCameraPatchAttenuation(
+		FVector Epicenter,
+		FVector ListenerLocation,
+		float InnerRadius,
+		float OuterRadius,
+		float Falloff = 1.0f);
+
+	/**
+	 * Trigger a radially distance-attenuated Camera Patch on all local ComposableCameraPlayerCameraManagers
+	 * within OuterRadius of Epicenter (expanded from UK2Node_AddWorldCameraPatch).
+	 * Attaches to each affected player's GlobalPatchManager so world shakes survive context switches.
+	 *
+	 * @return Number of local players within range that received the Patch.
+	 */
+	UFUNCTION(BlueprintCallable, BlueprintInternalUseOnly, Category = "ComposableCameraSystem|Patch", meta = (WorldContext = "WorldContextObject"))
+	static int32 AddWorldCameraPatch(
+		const UObject* WorldContextObject,
+		UComposableCameraPatchTypeAsset* PatchAsset,
+		FVector Epicenter,
+		float InnerRadius,
+		float OuterRadius,
+		float Falloff,
+		bool bOrientTowardsEpicenter,
+		FComposableCameraPatchActivateParams Params,
+		FComposableCameraParameterBlock Parameters);
+
+	/** C++ entry point identical to AddWorldCameraPatch that optionally collects spawned per-player Patch handles. */
+	static int32 AddWorldCameraPatchWithHandles(
+		const UObject* WorldContextObject,
+		UComposableCameraPatchTypeAsset* PatchAsset,
+		const FVector& Epicenter,
+		float InnerRadius,
+		float OuterRadius,
+		float Falloff,
+		bool bOrientTowardsEpicenter,
+		const FComposableCameraPatchActivateParams& Params,
+		const FComposableCameraParameterBlock& Parameters,
+		TArray<UComposableCameraPatchHandle*>* OutSpawnedHandles);
+
+	/**
 	 * Manually retire a Patch by its handle. Flips the Patch to Exiting via
 	 * the normal envelope ramp; the actual removal happens at the end of the
 	 * next Apply pass.
@@ -332,7 +390,7 @@ public:
 	 * @param ParameterName The parameter name key.
 	 * @param Value The value to set (type-erased via CustomStructureParam).
 	 */
-	UFUNCTION(BlueprintCallable, CustomThunk, meta = (BlueprintInternalUseOnly = "true", CustomStructureParam = "Value"))
+	UFUNCTION(BlueprintCallable, CustomThunk, meta = (BlueprintInternalUseOnly = "true", CustomStructureParam = "Value", AutoCreateRefTerm = "Value"))
 	static void SetParameterBlockValue(UPARAM(ref) FComposableCameraParameterBlock& ParameterBlock, FName ParameterName, const int32& Value);
 	DECLARE_FUNCTION(execSetParameterBlockValue);
 
@@ -415,6 +473,9 @@ public:
 
 	UFUNCTION(BlueprintCallable, meta=(BlueprintInternalUseOnly="true"))
 	static void SetParameterBlockObject(UPARAM(ref) FComposableCameraParameterBlock& ParameterBlock, FName ParameterName, UObject* Value);
+
+	UFUNCTION(BlueprintCallable, meta=(BlueprintInternalUseOnly="true"))
+	static void ResetParameterBlock(UPARAM(ref) FComposableCameraParameterBlock& ParameterBlock);
 
 	UFUNCTION(BlueprintCallable, meta=(BlueprintInternalUseOnly="true"))
 	static void SetParameterBlockStructFromString(UPARAM(ref) FComposableCameraParameterBlock& ParameterBlock, FName ParameterName, UScriptStruct* StructType, const FString& ValueString);

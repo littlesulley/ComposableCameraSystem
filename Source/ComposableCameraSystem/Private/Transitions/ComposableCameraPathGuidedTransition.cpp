@@ -51,7 +51,7 @@ namespace
 		{
 			LoadedRail = RailActorPtr.LoadSynchronous();
 		}
-		if (!LoadedRail)
+		if (!IsValid(LoadedRail))
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("PathGuidedTransition: RailActor '%s' failed to load. Transition will hard-cut to target."),
@@ -61,7 +61,7 @@ namespace
 		}
 
 		const USplineComponent* RailSpline = LoadedRail->GetRailSplineComponent();
-		if (!RailSpline)
+		if (!IsValid(RailSpline))
 		{
 			UE_LOG(LogComposableCameraSystem, Warning,
 				TEXT("PathGuidedTransition: Rail '%s' has no spline component. Transition will hard-cut to target."),
@@ -90,8 +90,8 @@ namespace
 		FSplineCurves& OutSplineCurves,
 		FTransform& OutSplineTransform)
 	{
-		const USplineComponent* SourceSpline = Rail ? Rail->GetRailSplineComponent() : nullptr;
-		if (!SourceSpline || SourceSpline->GetNumberOfSplinePoints() < 1)
+		const USplineComponent* SourceSpline = IsValid(Rail) ? Rail->GetRailSplineComponent() : nullptr;
+		if (!IsValid(SourceSpline) || SourceSpline->GetNumberOfSplinePoints() < 1)
 		{
 			return false;
 		}
@@ -253,8 +253,8 @@ namespace
 				return;
 			}
 
-			const USplineComponent* SplineToDraw = Rail ? Rail->GetRailSplineComponent() : nullptr;
-			if (!SplineToDraw)
+			const USplineComponent* SplineToDraw = IsValid(Rail) ? Rail->GetRailSplineComponent() : nullptr;
+			if (!IsValid(SplineToDraw))
 			{
 				return;
 			}
@@ -351,7 +351,7 @@ namespace
 				OutPose = CurrentTargetPose;
 				return;
 			}
-			if (!Rail)
+			if (!IsValid(Rail))
 			{
 				UE_LOG(LogComposableCameraSystem, Warning, TEXT("SplineActor is not valid in ComposableCameraPathGuidedTransition."));
 				OutPose = CurrentTargetPose;
@@ -443,6 +443,7 @@ namespace
 	private:
 		void ResetEvaluatorState()
 		{
+			Rail = nullptr;
 			bInertializedRailReady = false;
 			bHasSampledInertializedRail = false;
 			InertializedElapsedTime = 0.f;
@@ -455,8 +456,8 @@ namespace
 
 		const FComposableCameraPose& TickInertializedRailPose(float DeltaTime)
 		{
-			const USplineComponent* RailSpline = Rail ? Rail->GetRailSplineComponent() : nullptr;
-			if (!RailSpline)
+			const USplineComponent* RailSpline = IsValid(Rail) ? Rail->GetRailSplineComponent() : nullptr;
+			if (!IsValid(RailSpline))
 			{
 				return CurrentInertializedRailPose;
 			}
@@ -528,11 +529,15 @@ bool UComposableCameraPathGuidedTransition::ResolveAndValidateRail()
 
 void UComposableCameraPathGuidedTransition::AddReferencedObjects(UObject* InThis, FReferenceCollector& Collector)
 {
+	UComposableCameraPathGuidedTransition* This = CastChecked<UComposableCameraPathGuidedTransition>(InThis);
+	This->CurrentInertializedRailPose.AddStructReferencedObjects(Collector);
+	This->PreviousInertializedRailPose.AddStructReferencedObjects(Collector);
 	Super::AddReferencedObjects(InThis, Collector);
 }
 
 void UComposableCameraPathGuidedTransition::ResetEvaluatorState()
 {
+	Rail = nullptr;
 	bInertializedRailReady = false;
 	bHasSampledInertializedRail = false;
 	InertializedElapsedTime = 0.f;
@@ -558,8 +563,8 @@ void UComposableCameraPathGuidedTransition::BeginDestroy()
 
 FComposableCameraPose UComposableCameraPathGuidedTransition::TickInertializedRailPose(float DeltaTime)
 {
-	const USplineComponent* RailSpline = Rail ? Rail->GetRailSplineComponent() : nullptr;
-	if (!RailSpline)
+	const USplineComponent* RailSpline = IsValid(Rail) ? Rail->GetRailSplineComponent() : nullptr;
+	if (!IsValid(RailSpline))
 	{
 		return CurrentInertializedRailPose;
 	}
@@ -673,7 +678,7 @@ FComposableCameraPose UComposableCameraPathGuidedTransition::OnEvaluate_Implemen
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT("DrivingTransition is not valid in ComposableCameraPathGuidedTransition."));
 		return CurrentTargetPose;
 	}
-	if (!Rail)
+	if (!IsValid(Rail))
 	{
 		UE_LOG(LogComposableCameraSystem, Warning, TEXT("SplineActor is not valid in ComposableCameraPathGuidedTransition."));
 		return CurrentTargetPose;
@@ -814,7 +819,7 @@ void UComposableCameraPathGuidedTransition::CopyRuntimeStateTo(UComposableCamera
 		TypedTarget->ExitTransition = Cast<UComposableCameraInertializedTransition>(
 			ExitTransition->CloneTransitionInstance(TypedTarget));
 	}
-	if (!bFirstFrame && !bFinished && Rail)
+	if (!bFirstFrame && !bFinished && IsValid(Rail))
 	{
 		TWeakObjectPtr<UComposableCameraPathGuidedTransition> WeakTarget(TypedTarget);
 		TypedTarget->OnTransitionFinishesDelegate.AddLambda([WeakTarget]()
@@ -866,8 +871,8 @@ void UComposableCameraPathGuidedTransition::DrawTransitionDebug(FComposableCamer
 		return;
 	}
 
-	const USplineComponent* SplineToDraw = Rail ? Rail->GetRailSplineComponent() : nullptr;
-	if (!SplineToDraw)
+	const USplineComponent* SplineToDraw = IsValid(Rail) ? Rail->GetRailSplineComponent() : nullptr;
+	if (!IsValid(SplineToDraw))
 	{
 		return;
 	}

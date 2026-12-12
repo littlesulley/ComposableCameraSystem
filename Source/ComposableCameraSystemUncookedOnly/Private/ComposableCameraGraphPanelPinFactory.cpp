@@ -9,6 +9,7 @@
 #include "K2Node_ActivateComposableCameraFromDataTable.h"
 #include "K2Node_AddCameraPatch.h"
 #include "K2Node_PlayCutsceneSequence.h"
+#include "K2Node_RequestCameraPatchThisFrame.h"
 #include "SGraphPinComposableCameraContextName.h"
 #include "SGraphPinComposableCameraDataTable.h"
 #include "SGraphPinComposableCameraRowName.h"
@@ -82,6 +83,18 @@ TSharedPtr<class SGraphPin> FComposableCameraGraphPanelPinFactory::CreatePin(cla
 	{
 		if (InPin->Direction == EGPD_Input
 			&& InPin->PinName == UK2Node_AddCameraPatch::PN_ContextName
+			&& InPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Name)
+		{
+			return SNew(SGraphPinComposableCameraContextName, InPin);
+		}
+	}
+
+	// UK2Node_RequestCameraPatchThisFrame - ContextName pin
+	if (UK2Node_RequestCameraPatchThisFrame* RequestPatchNode =
+			Cast<UK2Node_RequestCameraPatchThisFrame>(Outer))
+	{
+		if (InPin->Direction == EGPD_Input
+			&& InPin->PinName == UK2Node_RequestCameraPatchThisFrame::PN_ContextName
 			&& InPin->PinType.PinCategory == UEdGraphSchema_K2::PC_Name)
 		{
 			return SNew(SGraphPinComposableCameraContextName, InPin);

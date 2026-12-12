@@ -98,8 +98,29 @@ void SShotEditorAuthoringPanel::Construct(const FArguments& Args)
 
 SShotEditorAuthoringPanel::~SShotEditorAuthoringPanel()
 {
+	ClearImmediately();
 	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(TemplatePropertyChangedHandle);
 	FCoreUObjectDelegates::OnObjectTransacted.Remove(TemplateTransactedHandle);
+}
+
+void SShotEditorAuthoringPanel::ClearImmediately()
+{
+	bRefreshPending = false;
+	DisplayedActors.Reset();
+	for (const TSharedPtr<SShotEditorParameterPanel>& Panel : { FollowPanel, LookAtPanel, LensFocusPanel, MotionPanel })
+	{
+		if (Panel)
+		{
+			Panel->ClearImmediately();
+		}
+	}
+	for (const TSharedPtr<SShotEditorParameterPanel>& SubjectPanel : EditSubjectPanels)
+	{
+		if (SubjectPanel)
+		{
+			SubjectPanel->ClearImmediately();
+		}
+	}
 }
 
 void SShotEditorAuthoringPanel::AddReferencedObjects(FReferenceCollector& Collector)
@@ -331,9 +352,12 @@ void SShotEditorAuthoringPanel::UpdateGuideSelection()
 
 TSharedRef<SWidget> SShotEditorAuthoringPanel::Section(const FText& Label, TSharedRef<SWidget> Content)
 {
-	return SNew(SBox).WidthOverride_Lambda([this]()
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
+	return SNew(SBox).WidthOverride_Lambda([WeakPanel]()
 		{
-			return ComposableCameraSystem::ShotEditorStyle::ColumnWidth(static_cast<float>(GetCachedGeometry().GetLocalSize().X) - 40.f);
+			const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+			const float Width = Self.IsValid() ? static_cast<float>(Self->GetCachedGeometry().GetLocalSize().X) - 40.f : 0.f;
+			return ComposableCameraSystem::ShotEditorStyle::ColumnWidth(Width);
 		})[ComposableCameraSystem::ShotEditorStyle::Group(Label, Content)];
 }
 
@@ -374,26 +398,47 @@ void SShotEditorAuthoringPanel::Rebuild()
 #if WITH_DEV_AUTOMATION_TESTS
 	++PageBuildCount;
 #endif
-	EditPageWidget = SNew(SWidgetSwitcher).WidgetIndex_Lambda([this]() { return Session->IsGenericInstance() ? 1 : 0; })
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
+	EditPageWidget = SNew(SWidgetSwitcher).WidgetIndex_Lambda([WeakPanel]()
+		{
+			const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+			return Self.IsValid() && Self->Session->IsGenericInstance() ? 1 : 0;
+		})
 		+ SWidgetSwitcher::Slot()[EditPage()]
 		+ SWidgetSwitcher::Slot()[GenericEditPage()];
 	CreatePageWidget = CreatePage();
 	// Switchers keep page widgets alive. Navigation does not rebuild controls,
 	// rebind the source or disturb a numeric gesture.
 	Body->AddSlot().FillHeight(1.f)
-	[SNew(SWidgetSwitcher).WidgetIndex_Lambda([this]() { return static_cast<int32>(ActivePage); })
+	[SNew(SWidgetSwitcher).WidgetIndex_Lambda([WeakPanel]()
+		{
+			const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+			return Self.IsValid() ? static_cast<int32>(Self->ActivePage) : 0;
+		})
 		+ SWidgetSwitcher::Slot()[ShotAuthoringPageScroll(CreatePageWidget.ToSharedRef())]
 		+ SWidgetSwitcher::Slot()[EditPageWidget.ToSharedRef()]
 		+ SWidgetSwitcher::Slot()[ShotAuthoringPageScroll(SequenceActions())]
 		+ SWidgetSwitcher::Slot()[ShotAuthoringPageScroll(PresetActions())]
 		+ SWidgetSwitcher::Slot()
-		[SNew(SBox).IsEnabled_Lambda([this]() { return Session->CanEdit(); })
+		[SNew(SBox).IsEnabled_Lambda([WeakPanel]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return Self.IsValid() && Self->Session->CanEdit();
+			})
 			[AdvancedContent.IsValid() ? AdvancedContent.ToSharedRef() : SNullWidget::NullWidget]]];
 	Body->AddSlot().AutoHeight()
 	[SNew(SBorder).BorderImage(FAppStyle::GetBrush("WhiteBrush"))
 		.BorderBackgroundColor(FLinearColor(.08f, .08f, .08f)).Padding(10.f, 5.f)
-		.Visibility_Lambda([this]() { return Message.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
-		[SNew(STextBlock).Text_Lambda([this]() { return Message; }).AutoWrapText(true)]];
+		.Visibility_Lambda([WeakPanel]()
+		{
+			const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+			return !Self.IsValid() || Self->Message.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
+		})
+		[SNew(STextBlock).Text_Lambda([WeakPanel]()
+		{
+			const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+			return Self.IsValid() ? Self->Message : FText::GetEmpty();
+		}).AutoWrapText(true)]];
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -407,20 +452,37 @@ TSharedPtr<SWidget> SShotEditorAuthoringPanel::GetEditSubjectsForTesting() const
 TSharedRef<SWidget> SShotEditorAuthoringPanel::CreatePage()
 {
 	using namespace ComposableCameraSystem::ShotEditorStyle;
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	const auto Content = SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 4.f)
 		[SNew(STextBlock).Text(LOCTEXT("TemplateLibrary", "Template Library"))]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)
 		[SNew(SObjectPropertyEntryBox).Tag(FName(TEXT("ShotEditor.TemplateLibrary")))
 			.AllowedClass(UComposableCameraShotTemplateLibrary::StaticClass())
-			.ObjectPath_Lambda([this]() { return TemplateLibrary ? TemplateLibrary->GetPathName() : FString(); })
-			.OnObjectChanged_Lambda([this](const FAssetData& Asset) { SetTemplateLibrary(Cast<UComposableCameraShotTemplateLibrary>(Asset.GetAsset())); })]
+			.ObjectPath_Lambda([WeakPanel]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return Self.IsValid() && Self->TemplateLibrary ? Self->TemplateLibrary->GetPathName() : FString();
+			})
+			.OnObjectChanged_Lambda([WeakPanel](const FAssetData& Asset)
+			{
+				if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
+					Self->SetTemplateLibrary(Cast<UComposableCameraShotTemplateLibrary>(Asset.GetAsset()));
+			})]
 		+ SVerticalBox::Slot().AutoHeight()
 		[SAssignNew(TemplateCombo, SComboButton).Tag(FName(TEXT("ShotEditor.TemplateChoice")))
-			.IsEnabled_Lambda([this]() { return TemplateLibrary && !TemplateLibrary->Shots.IsEmpty() && !bTemplateRefreshPending
-				&& !Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive()); })
+			.IsEnabled_Lambda([WeakPanel]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return Self.IsValid() && Self->TemplateLibrary && !Self->TemplateLibrary->Shots.IsEmpty() && !Self->bTemplateRefreshPending
+					&& !Self->Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive());
+			})
 			.OnGetMenuContent(this, &SShotEditorAuthoringPanel::BuildTemplateMenu)
-			.ButtonContent()[SNew(STextBlock).Text_Lambda([this]() { return SelectedTemplateText; })]];
+			.ButtonContent()[SNew(STextBlock).Text_Lambda([WeakPanel]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return Self.IsValid() ? Self->SelectedTemplateText : FText::GetEmpty();
+			})]];
 	RebuildTemplates();
 	return SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight()
@@ -428,7 +490,11 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::CreatePage()
 		// Match the Camera Type group's eight-unit content inset and shared action style.
 		+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left).Padding(8.f, 8.f, 0.f, 0.f)
 		[Action(SNew(SButton).Tag(FName(TEXT("ShotEditor.Create.NewDraft"))).Text(LOCTEXT("NewDraft", "Create Empty Shot"))
-			.IsEnabled_Lambda([this]() { return !Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive()); })
+			.IsEnabled_Lambda([WeakPanel]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				return Self.IsValid() && !Self->Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive());
+			})
 			.ToolTipText(LOCTEXT("EmptyDraftTip", "Create an empty Shot with no Subjects, without using a template."))
 			.OnClicked(this, &SShotEditorAuthoringPanel::NewSequenceDraft))]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 16.f, 0.f, 0.f)
@@ -438,11 +504,23 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::CreatePage()
 				.AllowedClass(UComposableCameraTypeAsset::StaticClass())
 				.OnShouldFilterAsset(FOnShouldFilterAsset::CreateLambda([](const FAssetData& Asset)
 					{ return Asset.GetClass() && Asset.GetClass()->IsChildOf(UComposableCameraPatchTypeAsset::StaticClass()); }))
-				.ObjectPath_Lambda([this]() { return SelectedType ? SelectedType->GetPathName() : FString(); })
-				.OnObjectChanged_Lambda([this](const FAssetData& Asset) { SelectedType = Cast<UComposableCameraTypeAsset>(Asset.GetAsset()); })]
+				.ObjectPath_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->SelectedType ? Self->SelectedType->GetPathName() : FString();
+				})
+				.OnObjectChanged_Lambda([WeakPanel](const FAssetData& Asset)
+				{
+					if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
+						Self->SelectedType = Cast<UComposableCameraTypeAsset>(Asset.GetAsset());
+				})]
 			+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left)
 			[Action(SNew(SButton).Tag(FName(TEXT("ShotEditor.Create.TypeDraft"))).Text(LOCTEXT("CreateTypeDraft", "Create Draft"))
-				.IsEnabled_Lambda([this]() { return SelectedType && !Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive()); })
+				.IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->SelectedType && !Self->Session->IsEditing() && (!GEditor || !GEditor->IsTransactionActive());
+				})
 				.OnClicked(this, &SShotEditorAuthoringPanel::CreateTypeDraft))])];
 }
 
@@ -478,8 +556,13 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::GenericEditPage()
 {
 	SAssignNew(GenericSubjectRows, SVerticalBox);
 	SyncGenericSubjects();
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	return SNew(SWidgetSwitcher).Tag(FName(TEXT("ShotEditor.GenericEdit")))
-		.WidgetIndex_Lambda([this]() { return ActiveEditSection == EEditSection::Subjects ? 1 : 0; })
+		.WidgetIndex_Lambda([WeakPanel]()
+		{
+			const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+			return Self.IsValid() && Self->ActiveEditSection == EEditSection::Subjects ? 1 : 0;
+		})
 		+ SWidgetSwitcher::Slot()[InstanceContent ? InstanceContent.ToSharedRef() : SNullWidget::NullWidget]
 		+ SWidgetSwitcher::Slot()[ShotAuthoringPageScroll(GenericSubjectRows.ToSharedRef())];
 }
@@ -515,6 +598,7 @@ void SShotEditorAuthoringPanel::SyncGenericSubjects()
 	if (!Inputs.IsEmpty())
 		GenericSubjectRows->AddSlot().AutoHeight().Padding(0.f, 0.f, 0.f, 12.f)
 		[SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("ActorInputGuide", "Bind the Actor inputs exposed by this Camera Type. Level actors are referenced through Sequence bindings; the actors are not duplicated."))];
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	for (int32 Index = 0; Index < Inputs.Num(); ++Index)
 	{
 		const FName Input = Inputs[Index];
@@ -526,7 +610,10 @@ void SShotEditorAuthoringPanel::SyncGenericSubjects()
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(SShotEditorSubjectPicker).Session(Session).InputPath(Input)
 				.ActorClass(ActorClasses[Index]).RequiredInput(RequiredInputs[Index])
-				.OnError_Lambda([this](const FString& Reason) { SetMessage(Reason); })])]];
+				.OnError_Lambda([WeakPanel](const FString& Reason)
+				{
+					if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin()) Self->SetMessage(Reason);
+				})])]];
 	}
 }
 
@@ -619,7 +706,12 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::EditPage()
 
 	if (!MotionPanel) SAssignNew(MotionPanel, SShotEditorParameterPanel).Session(Session).NotifyHook(NotifyHook).Section(EShotEditorParameterSection::Motion).PersistViewState(bPersistViewState).ViewStateIni(ViewStateIni);
 
-	return SNew(SWidgetSwitcher).WidgetIndex_Lambda([this]() { return static_cast<int32>(ActiveEditSection); })
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
+	return SNew(SWidgetSwitcher).WidgetIndex_Lambda([WeakPanel]()
+		{
+			const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+			return Self.IsValid() ? static_cast<int32>(Self->ActiveEditSection) : 0;
+		})
 		+ SWidgetSwitcher::Slot()[ShotAuthoringPageScroll(FollowPanel.ToSharedRef(), &EditScrolls[0])]
 		+ SWidgetSwitcher::Slot()[ShotAuthoringPageScroll(LookAtPanel.ToSharedRef(), &EditScrolls[1])]
 		+ SWidgetSwitcher::Slot()[ShotAuthoringPageScroll(LensFocusPanel.ToSharedRef(), &EditScrolls[2])]
@@ -631,9 +723,13 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::Subjects()
 {
 	auto& Rows = EditSubjectRows;
 	Rows = SNew(SVerticalBox);
-	Rows->SetEnabled(TAttribute<bool>::CreateLambda([this]() { return Session->CanEdit(); }));
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
+	Rows->SetEnabled(TAttribute<bool>::CreateLambda([WeakPanel]()
+	{
+		const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+		return Self.IsValid() && Self->Session->CanEdit();
+	}));
 	const FString Prefix = TEXT("ShotEditor.Edit");
-	TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	const TSharedRef<SWidget> Actions = SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(8.f, 8.f))
 		+ SWrapBox::Slot()
 		[ComposableCameraSystem::ShotEditorStyle::Action(SNew(SButton).Tag(FName(*(Prefix + TEXT(".AddSubject"))))
@@ -720,7 +816,12 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::Subjects()
 		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 6.f)[Actions]
 		+ SVerticalBox::Slot().AutoHeight()
 		[SNew(STextBlock).Text(LOCTEXT("Pick", "Add a subject, then choose an actor or preview model.")).AutoWrapText(true)
-			.Visibility_Lambda([this]() { const auto* Shot = Session->GetShot(); return !Shot || Shot->Targets.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed; })]
+			.Visibility_Lambda([WeakPanel]()
+			{
+				const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+				const auto* Shot = Self.IsValid() ? Self->Session->GetShot() : nullptr;
+				return !Shot || Shot->Targets.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
+			})]
 		+ SVerticalBox::Slot().AutoHeight()[Rows.ToSharedRef()];
 }
 
@@ -755,7 +856,8 @@ void SShotEditorAuthoringPanel::SyncSubjects()
 TSharedRef<SWidget> SShotEditorAuthoringPanel::SubjectCard(int32 Index)
 {
 	const auto& Panels = EditSubjectPanels;
-	const auto ExpandableGroup = [this](const FText& Label, const FString& Path, TSharedRef<SWidget> Content,
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
+	const auto ExpandableGroup = [this, WeakPanel](const FText& Label, const FString& Path, TSharedRef<SWidget> Content,
 		bool bExpanded, bool bPrimary, TSharedPtr<SWidget> Header = nullptr) -> TSharedRef<SWidget>
 	{
 		ExpandedSubjectGroups.FindOrAdd(Path, bPersistViewState ? ComposableCameraSystem::ShotEditorLayout::ReadFold(Path, bExpanded, ViewStateIni) : bExpanded);
@@ -763,10 +865,13 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SubjectCard(int32 Index)
 			.BorderImage(bPrimary ? FComposableCameraEditorStyle::Get()->GetBrush(TEXT("DebugTooltip.Header")) : FCoreStyle::Get().GetBrush("ExpandableArea.Border"))
 			.BodyBorderImage(bPrimary ? FComposableCameraEditorStyle::Get()->GetBrush(TEXT("DebugTooltip.Background")) : FAppStyle::GetBrush("NoBorder"))
 			.HeaderPadding(bPrimary ? FMargin(0.f) : FMargin(4.f, 2.f))
-			.OnAreaExpansionChanged_Lambda([this, Path](bool bOpen)
+			.OnAreaExpansionChanged_Lambda([WeakPanel, Path](bool bOpen)
 			{
-				ExpandedSubjectGroups.Add(Path, bOpen);
-				if (bPersistViewState) ComposableCameraSystem::ShotEditorLayout::WriteFold(Path, bOpen, ViewStateIni);
+				if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
+				{
+					Self->ExpandedSubjectGroups.Add(Path, bOpen);
+					if (Self->bPersistViewState) ComposableCameraSystem::ShotEditorLayout::WriteFold(Path, bOpen, Self->ViewStateIni);
+				}
 			})
 			.HeaderContent()[Header ? Header.ToSharedRef() : bPrimary ? ComposableCameraSystem::ShotEditorStyle::GroupHeader(Label) : ComposableCameraSystem::ShotEditorStyle::SubsectionHeader(Label)]
 			.BodyContent()[Content];
@@ -775,7 +880,6 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SubjectCard(int32 Index)
 	};
 	const FText Label = ComposableCameraSystem::ShotSubjectLabels::ToText(Index);
 	const FString Prefix = FString::Printf(TEXT("ShotEditor.Edit.Targets[%d]"), Index);
-	TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	const TSharedRef<SWidget> Header = SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot().FillWidth(1.f)[ComposableCameraSystem::ShotEditorStyle::GroupHeader(Label)]
 		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.f, 0.f)
@@ -954,6 +1058,7 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::BonePicker(int32 Index)
 TSharedRef<SWidget> SShotEditorAuthoringPanel::SequenceActions()
 {
 	using namespace ComposableCameraSystem::ShotEditorStyle;
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	const auto Metric = [](const FText& Label, const FText& Tooltip, TSharedRef<SWidget> Value) -> TSharedRef<SWidget>
 	{
 		return SNew(SBorder).BorderImage(FAppStyle::GetBrush("Brushes.Panel"))
@@ -973,19 +1078,33 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SequenceActions()
 				+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
 				[SNew(STextBlock).Tag(FName(TEXT("ShotEditor.Destination")))
 					.Font(FCoreStyle::GetDefaultFontStyle("Bold", 11)).ColorAndOpacity(FStyleColors::ForegroundHeader).OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-					.Text_Lambda([this]() { const auto* Target = Session->GetSequence() ? Session->GetSequence() : Sequence.Get(); return Target ? FText::FromString(Target->GetName()) : LOCTEXT("NoSequenceDestination", "No Level Sequence"); })
-					.ToolTipText_Lambda([this]() { const auto* Target = Session->GetSequence() ? Session->GetSequence() : Sequence.Get(); return Target ? FText::FromString(Target->GetPathName()) : LOCTEXT("NoDestination", "Open a Level Sequence to insert a clip."); })]]
+					.Text_Lambda([WeakPanel]()
+					{
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						if (!Self.IsValid()) return LOCTEXT("NoSequenceDestination", "No Level Sequence");
+						const auto* Target = Self->Session->GetSequence() ? Self->Session->GetSequence() : Self->Sequence.Get();
+						return Target ? FText::FromString(Target->GetName()) : LOCTEXT("NoSequenceDestination", "No Level Sequence");
+					})
+					.ToolTipText_Lambda([WeakPanel]()
+					{
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						if (!Self.IsValid()) return LOCTEXT("NoDestination", "Open a Level Sequence to insert a clip.");
+						const auto* Target = Self->Session->GetSequence() ? Self->Session->GetSequence() : Self->Sequence.Get();
+						return Target ? FText::FromString(Target->GetPathName()) : LOCTEXT("NoDestination", "Open a Level Sequence to insert a clip.");
+					})]]
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().FillWidth(.55f).Padding(0.f, 0.f, 8.f, 0.f)
 				[Metric(LOCTEXT("ClipFrameRangeLabel", "Frame range"),
 					LOCTEXT("ClipFrameRangeTooltip", "Sequence display frames. Start included; end excluded. A draft gets its start when dropped on the timeline or added at the playhead."),
 					SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Regular", 12)).OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-					.Text_Lambda([this]()
+					.Text_Lambda([WeakPanel]()
 					{
-						const auto* Clip = GetBoundClip();
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						if (!Self.IsValid()) return LOCTEXT("SequenceMetricUnavailable", "-");
+						const auto* Clip = Self->GetBoundClip();
 						const auto* Scene = Clip ? Clip->GetTypedOuter<UMovieScene>() : nullptr;
-						if (!Scene) return Session->IsSequenceDraft() ? LOCTEXT("DraftRangeOnInsert", "On insert") : LOCTEXT("SequenceMetricUnavailable", "-");
+						if (!Scene) return Self->Session->IsSequenceDraft() ? LOCTEXT("DraftRangeOnInsert", "On insert") : LOCTEXT("SequenceMetricUnavailable", "-");
 						if (!Clip->HasStartFrame() || !Clip->HasEndFrame()) return LOCTEXT("ClipRangeUnbounded", "Unbounded");
 						const FFrameRate Tick = Scene->GetTickResolution(), Display = Scene->GetDisplayRate();
 						return FText::Format(LOCTEXT("ClipDisplayRangeValue", "{0} - {1}"),
@@ -996,12 +1115,14 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SequenceActions()
 				[Metric(LOCTEXT("ClipDurationLabel", "Duration"), LOCTEXT("ClipDurationTooltip", "Clip duration in seconds."),
 					SNew(STextBlock).Tag(FName(TEXT("ShotEditor.ClipDuration")))
 					.Font(FCoreStyle::GetDefaultFontStyle("Regular", 12)).OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-					.Text_Lambda([this]()
+					.Text_Lambda([WeakPanel]()
 					{
-						const auto* Clip = GetBoundClip();
-						if (!Session->IsSequenceDraft() && (Clip ? !Clip->HasStartFrame() || !Clip->HasEndFrame() : Session->GetShot() == nullptr))
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						if (!Self.IsValid()) return LOCTEXT("SequenceMetricUnavailable", "-");
+						const auto* Clip = Self->GetBoundClip();
+						if (!Self->Session->IsSequenceDraft() && (Clip ? !Clip->HasStartFrame() || !Clip->HasEndFrame() : Self->Session->GetShot() == nullptr))
 							return LOCTEXT("SequenceMetricUnavailable", "-");
-						return FText::Format(LOCTEXT("ClipDurationValue", "{0} s"), FText::AsNumber(GetClipDuration()));
+						return FText::Format(LOCTEXT("ClipDurationValue", "{0} s"), FText::AsNumber(Self->GetClipDuration()));
 					}))]]);
 	return SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(24.f, 16.f))
 		+ SWrapBox::Slot()[DestinationControls]
@@ -1009,59 +1130,102 @@ TSharedRef<SWidget> SShotEditorAuthoringPanel::SequenceActions()
 		[Section(LOCTEXT("ClipSection", "Clip"), SNew(SVerticalBox).Tag(FName(TEXT("ShotEditor.ClipActions")))
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(SVerticalBox).Tag(FName(TEXT("ShotEditor.CreateActions")))
-				.Visibility_Lambda([this]() { return Session->IsSequenceDraft() || !Session->GetInstanceValues() ? EVisibility::Visible : EVisibility::Collapsed; })
+				.Visibility_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && (Self->Session->IsSequenceDraft() || !Self->Session->GetInstanceValues()) ? EVisibility::Visible : EVisibility::Collapsed;
+				})
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 6.f)
 			[SubsectionHeader(LOCTEXT("ClipCreateActions", "Create"))]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)
-			[SNew(SBox).Visibility_Lambda([this]() { return Session->IsGenericInstance() ? EVisibility::Collapsed : EVisibility::Visible; })
+			[SNew(SBox).Visibility_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return !Self.IsValid() || Self->Session->IsGenericInstance() ? EVisibility::Collapsed : EVisibility::Visible;
+				})
 				[SequenceAction(LOCTEXT("NewDraft", "Create Empty Shot"), SNew(SButton).Tag(FName(TEXT("ShotEditor.NewDraft")))
 					.OnClicked(this, &SShotEditorAuthoringPanel::NewSequenceDraft))]]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)
 			[SNew(SVerticalBox).Tag(FName(TEXT("ShotEditor.DragRow")))
-				.Visibility_Lambda([this]() { return Session->IsSequenceDraft() ? EVisibility::Visible : EVisibility::Collapsed; })
-				.IsEnabled_Lambda([this]() { return Session->IsSequenceDraft() && Session->CanEdit() && !Session->IsEditing(); })
+				.Visibility_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session->IsSequenceDraft() ? EVisibility::Visible : EVisibility::Collapsed;
+				})
+				.IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session->IsSequenceDraft() && Self->Session->CanEdit() && !Self->Session->IsEditing();
+				})
 				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left)
 				[SNew(SShotEditorSequenceDragButton).Tag(FName(TEXT("ShotEditor.DragIntoSequence"))).Session(Session)
-					.Duration_Lambda([this]() { return static_cast<double>(GetClipDuration()); })
-					.OnError_Lambda([this](const FText& Error) { Message = Error; })]
+					.Duration_Lambda([WeakPanel]()
+					{
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						return Self.IsValid() ? static_cast<double>(Self->GetClipDuration()) : 5.0;
+					})
+					.OnError_Lambda([WeakPanel](const FText& Error)
+					{
+						if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin()) Self->Message = Error;
+					})]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
 				[SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("DragIntoSequenceHint",
 					"Or drag this button onto the timeline. The new Camera Cut replaces overlapping cuts."))]]]
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(SVerticalBox).Tag(FName(TEXT("ShotEditor.BoundActions")))
-				.Visibility_Lambda([this]() { return GetBoundClip() ? EVisibility::Visible : EVisibility::Collapsed; })
+				.Visibility_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->GetBoundClip() ? EVisibility::Visible : EVisibility::Collapsed;
+				})
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 6.f)
 			[SubsectionHeader(LOCTEXT("ClipExistingActions", "Navigate / Duplicate"))]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)
 			[SequenceAction(LOCTEXT("GoToClip", "Go to Clip"), SNew(SButton).Tag(FName(TEXT("ShotEditor.GoToClip")))
 				.ToolTipText(LOCTEXT("GoToClipTip", "Select this clip and frame its time range in Level Sequence."))
-				.IsEnabled_Lambda([this]() { return GetBoundClip() != nullptr && !Session->IsEditing(); })
+				.IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->GetBoundClip() != nullptr && !Self->Session->IsEditing();
+				})
 				.OnClicked(this, &SShotEditorAuthoringPanel::GoToClip))]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)
-			[SNew(SBox).Visibility_Lambda([this]() { return Session->GetInstanceTrack() ? EVisibility::Visible : EVisibility::Collapsed; })
+			[SNew(SBox).Visibility_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session->GetInstanceTrack() ? EVisibility::Visible : EVisibility::Collapsed;
+				})
 				[SequenceAction(LOCTEXT("SetCameraCut", "Set Camera Cut"), SNew(SButton).Tag(FName(TEXT("ShotEditor.SetCameraCut")))
-					.IsEnabled_Lambda([this]()
+					.IsEnabled_Lambda([WeakPanel]()
 					{
-						const auto Seq = Session->GetSequencer(); const auto* Owner = Session->GetInstanceTrack(); const auto* Clip = GetBoundClip(); FString Reason;
-						return !Session->IsEditing() && Seq && Owner && Clip && ComposableCameraSystem::CameraInstanceAuthoring::CanSetCameraCut(Seq.ToSharedRef(), *Owner, *Clip, Reason);
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						if (!Self.IsValid()) return false;
+						const auto Seq = Self->Session->GetSequencer(); const auto* Owner = Self->Session->GetInstanceTrack(); const auto* Clip = Self->GetBoundClip(); FString Reason;
+						return !Self->Session->IsEditing() && Seq && Owner && Clip && ComposableCameraSystem::CameraInstanceAuthoring::CanSetCameraCut(Seq.ToSharedRef(), *Owner, *Clip, Reason);
 					})
-					.ToolTipText_Lambda([this]()
+					.ToolTipText_Lambda([WeakPanel]()
 					{
-						const auto Seq = Session->GetSequencer(); const auto* Owner = Session->GetInstanceTrack(); const auto* Clip = GetBoundClip(); FString Reason;
-						if (Seq && Owner && Clip && !ComposableCameraSystem::CameraInstanceAuthoring::CanSetCameraCut(Seq.ToSharedRef(), *Owner, *Clip, Reason)) return FText::FromString(Reason);
+						const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+						if (Self.IsValid())
+						{
+							const auto Seq = Self->Session->GetSequencer(); const auto* Owner = Self->Session->GetInstanceTrack(); const auto* Clip = Self->GetBoundClip(); FString Reason;
+							if (Seq && Owner && Clip && !ComposableCameraSystem::CameraInstanceAuthoring::CanSetCameraCut(Seq.ToSharedRef(), *Owner, *Clip, Reason)) return FText::FromString(Reason);
+						}
 						return LOCTEXT("SetCameraCutTip", "Set this instance's camera over the frame range shown above. Replaces overlapping Cuts, preserves their outside ranges. One Undo; no new instance or playhead change.");
 					})
 					.OnClicked(this, &SShotEditorAuthoringPanel::SetCameraCut))]]
 			+ SVerticalBox::Slot().AutoHeight()
 			[SequenceAction(LOCTEXT("DuplicateAtPlayhead", "Duplicate At Playhead"), SNew(SButton).Tag(FName(TEXT("ShotEditor.DuplicateAtPlayhead")))
 				.ToolTipText(LOCTEXT("DuplicateAtPlayheadTip", "Duplicate this clip's configuration, Subjects and animation at the current playhead."))
-				.IsEnabled_Lambda([this]()
+				.IsEnabled_Lambda([WeakPanel]()
 				{
-					const auto* Clip = GetBoundClip();
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					if (!Self.IsValid()) return false;
+					const auto* Clip = Self->GetBoundClip();
 					const auto* Scene = Clip ? Clip->GetTypedOuter<UMovieScene>() : nullptr;
-					const auto Seq = Session->GetSequencer();
+					const auto Seq = Self->Session->GetSequencer();
 					return Clip && Clip->HasStartFrame() && Clip->HasEndFrame() && !Clip->IsLocked()
-						&& Scene && !Scene->IsReadOnly() && (!Seq || !Seq->IsReadOnly()) && !Session->IsEditing()
+						&& Scene && !Scene->IsReadOnly() && (!Seq || !Seq->IsReadOnly()) && !Self->Session->IsEditing()
 						&& GEditor && !GEditor->IsTransactionActive();
 				})
 				.OnClicked(this, &SShotEditorAuthoringPanel::DuplicateAtPlayhead))]])];
@@ -1095,27 +1259,65 @@ float SShotEditorAuthoringPanel::GetClipDuration() const
 
 TSharedRef<SWidget> SShotEditorAuthoringPanel::PresetActions()
 {
+	const TWeakPtr<SShotEditorAuthoringPanel> WeakPanel = SharedThis(this);
 	const TSharedRef<SWidget> ApplyControls = Section(LOCTEXT("ApplyPresetSection", "Apply / restore"), SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)
 			[SNew(STextBlock).Text(LOCTEXT("Preset", "Reusable shot preset"))]
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)
 			[SNew(SObjectPropertyEntryBox).Tag(FName(TEXT("ShotEditor.Preset"))).AllowedClass(UComposableCameraShotAsset::StaticClass())
-				.IsEnabled_Lambda([this]() { return Session->CanEdit(); })
-				.ObjectPath_Lambda([this]() { return Preset.ToSoftObjectPath().ToString(); })
+				.IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session->CanEdit();
+				})
+				.ObjectPath_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() ? Self->Preset.ToSoftObjectPath().ToString() : FString();
+				})
 				.ToolTipText(LOCTEXT("PresetTip", "Choosing a preset applies its composition to the current subjects."))
-				.OnObjectChanged_Lambda([this](const FAssetData& Asset) { Preset = Cast<UComposableCameraShotAsset>(Asset.GetAsset()); if (Preset.IsValid()) { FString Reason; Session->ApplyPreset(Preset.Get(), Reason); SetMessage(Reason); } })]
+				.OnObjectChanged_Lambda([WeakPanel](const FAssetData& Asset)
+				{
+					if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
+					{
+						Self->Preset = Cast<UComposableCameraShotAsset>(Asset.GetAsset());
+						if (Self->Preset.IsValid()) { FString Reason; Self->Session->ApplyPreset(Self->Preset.Get(), Reason); Self->SetMessage(Reason); }
+					}
+				})]
 			+ SVerticalBox::Slot().AutoHeight()
 			[ComposableCameraSystem::ShotEditorStyle::Action(SNew(SButton).Text(LOCTEXT("RestorePreset", "Restore Preset"))
-				.IsEnabled_Lambda([this]() { return Session->CanEdit() && !Preset.IsNull(); })
-				.OnClicked_Lambda([this]() { FString Reason; Session->ApplyPreset(Preset.LoadSynchronous(), Reason); SetMessage(Reason); return FReply::Handled(); }))]);
+				.IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session->CanEdit() && !Self->Preset.IsNull();
+				})
+				.OnClicked_Lambda([WeakPanel]()
+				{
+					if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
+					{
+						FString Reason; Self->Session->ApplyPreset(Self->Preset.LoadSynchronous(), Reason); Self->SetMessage(Reason);
+					}
+					return FReply::Handled();
+				}))]);
 	return SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(24.f, 16.f))
 		+ SWrapBox::Slot()[ApplyControls]
 		+ SWrapBox::Slot()
 		[Section(LOCTEXT("SavePresetSection", "Save composition"), SNew(SVerticalBox)
 			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f).HAlign(HAlign_Left)
 			[ComposableCameraSystem::ShotEditorStyle::Action(SNew(SButton).Text(LOCTEXT("SavePreset", "Save as Preset"))
-				.IsEnabled_Lambda([this]() { return Session->GetShot() != nullptr; })
-				.OnClicked_Lambda([this]() { if (auto* Saved = Session->SavePreset()) Preset = Saved; return FReply::Handled(); }))]
+				.IsEnabled_Lambda([WeakPanel]()
+				{
+					const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin();
+					return Self.IsValid() && Self->Session->GetShot() != nullptr;
+				})
+				.OnClicked_Lambda([WeakPanel]()
+				{
+					if (const TSharedPtr<SShotEditorAuthoringPanel> Self = WeakPanel.Pin())
+					{
+						if (auto* Saved = Self->Session->SavePreset()) Self->Preset = Saved;
+					}
+					return FReply::Handled();
+				}))]
 			+ SVerticalBox::Slot().AutoHeight()
 			[SNew(STextBlock).Text(LOCTEXT("PresetGuide", "Keep composition and preview meshes for reuse. Applying a preset preserves your current subjects.")).AutoWrapText(true)])];
 }

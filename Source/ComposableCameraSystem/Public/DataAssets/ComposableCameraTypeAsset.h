@@ -635,7 +635,8 @@ public:
 	void ApplyParameterInputs(
 		FComposableCameraRuntimeDataBlock& DataBlock,
 		const FComposableCameraParameterBlock& Parameters,
-		bool bApplyExposedVariables = true) const;
+		bool bApplyExposedVariables = true,
+		bool bApplyExposedParameters = true) const;
 
 private:
 	void ApplyParameterBlockInternal(
@@ -643,7 +644,8 @@ private:
 		const FComposableCameraParameterBlock& Parameters,
 		bool bInitializeVariables,
 		bool bWarnOnMissingRequired,
-		bool bApplyExposedVariables = true) const;
+		bool bApplyExposedVariables = true,
+		bool bApplyExposedParameters = true) const;
 public:
 
 	/** Apply delegate bindings from the parameter block to DataBlock::DelegateBindings and any legacy UObject nodes. */
@@ -742,6 +744,10 @@ public:
 	bool DeduplicateExposedNames();
 
 	// --- UObject Editor Interface ------------------------------------------
+	/** Returns true when this asset or its cached compiled layout references TargetStruct (recursively across SubGraph/MixingCamera assets when bIncludeNestedAssets is true). */
+	bool DoesAssetReferenceStruct(const UScriptStruct* TargetStruct, bool bIncludeNestedAssets = true) const;
+	/** Drop CachedCompiledLayout and bump EvaluationRevision when ChangedStruct is null or referenced by this asset/layout. */
+	void InvalidateCompiledLayoutForStructChange(const UScriptStruct* ChangedStruct = nullptr);
 	void RebuildCompiledVariableReads();
 	virtual void PreSave(FObjectPreSaveContext SaveContext) override;
 	virtual void PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent) override;
@@ -756,6 +762,10 @@ private:
 	TSharedRef<FComposableCameraCompiledLayout> CompileRuntimeLayoutInternal() const;
 #if WITH_EDITOR
 	uint64 ComputeAuthoringFingerprint() const;
+	bool DoesAssetReferenceStructInternal(
+		const UScriptStruct* TargetStruct,
+		TSet<const UComposableCameraTypeAsset*>& VisitedAssets,
+		bool bIncludeNestedAssets) const;
 #endif
 
 	uint32 EvaluationRevision = 1;
