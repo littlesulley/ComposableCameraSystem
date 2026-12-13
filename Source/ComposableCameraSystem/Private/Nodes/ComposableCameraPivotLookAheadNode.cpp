@@ -3,6 +3,7 @@
 #include "Nodes/ComposableCameraPivotLookAheadNode.h"
 
 #include "GameFramework/Actor.h"
+#include "Nodes/ComposableCameraPivotStateTransfer.h"
 #include "Utils/ComposableCameraActorInputSource.h"
 
 #if !UE_BUILD_SHIPPING
@@ -250,11 +251,34 @@ namespace
 		FVector SmoothedVelocity = FVector::ZeroVector;
 		FVector VelocitySmoothingVelocity = FVector::ZeroVector;
 		bool bHasLastPivotPosition = false;
+		TWeakObjectPtr<const AActor> LastVelocityActor;
+		TWeakObjectPtr<const AActor> TransferTarget;
 #if !UE_BUILD_SHIPPING
 		FVector LastOutputPivotPosition = FVector::ZeroVector;
 #endif
 
 	protected:
+		virtual FName GetStateTransferKey() const override
+		{
+			return GetNodeTemplate() ? GetNodeTemplate()->StateKey : NAME_None;
+		}
+
+		virtual void OnStageStateTransfer(const FComposableCameraNodeEvaluator& Source) override
+		{
+			const auto& Previous = static_cast<const FPivotLookAheadNodeEvaluator&>(Source);
+			TransferTarget = UE::ComposableCameras::Private::ResolvePivotTransferTarget(
+				Previous, Previous.LastVelocityActor.Get());
+			if (!TransferTarget.IsValid() || !Previous.bHasLastPivotPosition)
+			{
+				return;
+			}
+			LastPivotPosition = Previous.LastPivotPosition;
+			SmoothedVelocity = Previous.SmoothedVelocity;
+			VelocitySmoothingVelocity = Previous.VelocitySmoothingVelocity;
+			LastVelocityActor = Previous.LastVelocityActor;
+			bHasLastPivotPosition = true;
+		}
+
 		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
 		{
 			const auto* T = GetNodeTemplate();
@@ -270,6 +294,8 @@ namespace
 
 		virtual void OnInitialize() override
 		{
+			LastVelocityActor.Reset();
+			TransferTarget.Reset();
 			LastPivotPosition = FVector::ZeroVector;
 			SmoothedVelocity = FVector::ZeroVector;
 			VelocitySmoothingVelocity = FVector::ZeroVector;
@@ -277,12 +303,6 @@ namespace
 #if !UE_BUILD_SHIPPING
 			LastOutputPivotPosition = FVector::ZeroVector;
 #endif
-		}
-
-		virtual void OnFirstTick() override
-		{
-			LastPivotPosition = PivotPositionIn.Get(GetDataBlock());
-			bHasLastPivotPosition = true;
 		}
 
 		virtual void OnTick(float DeltaTime, const FComposableCameraPose&, FComposableCameraPose&) override
@@ -296,6 +316,20 @@ namespace
 				VelocityActorIn.Get(DB),
 				GetOwningPlayerCameraManager(),
 				GetEvaluationContextOwner());
+
+			// Check transferred history only once, when the target actor pins have real values.
+			if (!TransferTarget.IsExplicitlyNull())
+			{
+				if (!TransferTarget.IsValid() || LastVelocityActor.IsStale()
+					|| LastVelocityActor.Get() != EffectiveVelocityActor
+					|| TransferTarget.Get() != UE::ComposableCameras::Private::ResolvePivotTransferTarget(
+						*this, EffectiveVelocityActor))
+				{
+					OnInitialize();
+				}
+				TransferTarget.Reset();
+			}
+			LastVelocityActor = EffectiveVelocityActor;
 
 			if (IsValid(EffectiveVelocityActor))
 			{

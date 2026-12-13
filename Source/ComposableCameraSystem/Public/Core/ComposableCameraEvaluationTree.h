@@ -19,12 +19,12 @@ class FComposableCameraTransitionEvaluator;
 
 // Forward declaration: inner nodes hold TSharedPtr to tree nodes.
 struct FComposableCameraEvaluationTreeNode;
+struct FComposableCameraTransitionEventToken;
 
 /** One shared retirement token per camera instance, held by all of its evaluation leaves. */
 struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationCameraLifetime
 {
-	explicit FComposableCameraEvaluationCameraLifetime(UComposableCameraInstance* InCamera)
-		: Camera(InCamera) {}
+	explicit FComposableCameraEvaluationCameraLifetime(UComposableCameraInstance* InCamera);
 	~FComposableCameraEvaluationCameraLifetime();
 
 private:
@@ -34,8 +34,7 @@ private:
 /** Shared retirement token for an active transition across DAG snapshots. */
 struct COMPOSABLECAMERASYSTEM_API FComposableCameraEvaluationTransitionLifetime
 {
-	explicit FComposableCameraEvaluationTransitionLifetime(UComposableCameraTransitionBase* InTransition)
-		: Transition(InTransition) {}
+	explicit FComposableCameraEvaluationTransitionLifetime(UComposableCameraTransitionBase* InTransition);
 	~FComposableCameraEvaluationTransitionLifetime();
 
 private:
@@ -149,6 +148,9 @@ struct FComposableCameraEvaluationTreeInnerNodeWrapper
 {
 	/** Primary zero-UObject runtime transition evaluator. */
 	TSharedPtr<FComposableCameraTransitionEvaluator> TransitionEvaluator;
+
+	/** One start and one terminal notification across live, frozen and COW branches. */
+	TSharedPtr<FComposableCameraTransitionEventToken> EventToken;
 
 	/** Optional legacy fallback slot retained only for low-level tests that populate Inner.Transition directly. */
 	TObjectPtr<UComposableCameraTransitionBase> Transition { nullptr };

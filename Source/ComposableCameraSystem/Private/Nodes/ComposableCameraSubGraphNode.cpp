@@ -8,6 +8,7 @@
 #include "Core/ComposableCameraRuntimeDataBlock.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
 #include "Misc/ScopeExit.h"
+#include "Misc/StringBuilder.h"
 #include "Nodes/ComposableCameraMixingCameraNode.h"
 #include "UObject/LinkerLoad.h"
 
@@ -148,9 +149,9 @@ namespace
 		{
 			if (const UComposableCameraSubGraphNode* ChildSub = Cast<UComposableCameraSubGraphNode>(ChildNode))
 			{
-				if (ChildSub->SubGraphAsset)
+				for (int32 Branch = 0; Branch < ChildSub->GetBranchCount(); ++Branch)
 				{
-					if (!ValidateHierarchyRecursive(ChildSub->SubGraphAsset.Get(), Spine, OutErrorMessage))
+					if (!ValidateHierarchyRecursive(ChildSub->GetBranchAsset(Branch), Spine, OutErrorMessage))
 					{
 						Spine.Pop(EAllowShrinking::No);
 						return false;
@@ -183,8 +184,17 @@ namespace
 		bool bSyncResetSeed = false;
 	};
 
-	class FSubGraphNodeEvaluator : public TComposableCameraNodeEvaluator<UComposableCameraSubGraphNode>
+	// Each child owns its evaluator, transfer plan and pending structure refreshes.
+	class FSubGraphBranch
 	{
+		const TComposableCameraNodeEvaluator<UComposableCameraSubGraphNode>* Owner = nullptr;
+		int32 BranchIndex = 0;
+
+		FName ParentPinName(FName ChildName) const
+		{
+			return Owner->GetNodeTemplate()->GetProjectedPinName(BranchIndex, ChildName);
+		}
+
 		FComposableCameraEvaluator ChildEvaluator;
 		/** Static-source (DefaultValueOverride / ExposedInputPin) ops for persistent (!bResetEveryFrame) ExposedVariables: seeded once on init/reset. */
 		TArray<FSubGraphSlotTransferOp, TInlineAllocator<16>> InitInputTransferOps;
@@ -210,8 +220,8 @@ namespace
 			UScriptStruct* ExpectedStructType,
 			FComposableCameraParameterBlock& OutBlock) const
 		{
-			const FComposableCameraRuntimeDataBlock* ParentDB = GetDataBlock();
-			const int32 MyNodeIdx = GetRuntimeNodeIndex();
+			const FComposableCameraRuntimeDataBlock* ParentDB = Owner->GetDataBlock();
+			const int32 MyNodeIdx = Owner->GetRuntimeNodeIndex();
 			if (!ParentDB || MyNodeIdx < 0 || DestParamName.IsNone())
 			{
 				return false;
@@ -219,7 +229,7 @@ namespace
 
 			if (ExpectedPinType == EComposableCameraPinType::Delegate)
 			{
-				if (const FScriptDelegate* BoundDel = ParentDB->DelegateBindings.Find(FComposableCameraPinKey{ MyNodeIdx, DestParamName }))
+				if (const FScriptDelegate* BoundDel = ParentDB->DelegateBindings.Find(FComposableCameraPinKey{ MyNodeIdx, ParentPinName(DestParamName) }))
 				{
 					OutBlock.DelegateValues.Add(DestParamName, *BoundDel);
 					return true;
@@ -228,7 +238,7 @@ namespace
 			}
 
 			int32 ParentOffset = INDEX_NONE;
-			if (!ParentDB->ResolveEffectiveInputPinOffset(MyNodeIdx, DestParamName, ParentOffset) || ParentOffset < 0)
+			if (!ParentDB->ResolveEffectiveInputPinOffset(MyNodeIdx, ParentPinName(DestParamName), ParentOffset) || ParentOffset < 0)
 			{
 				return false;
 			}
@@ -332,11 +342,11 @@ namespace
 				return;
 			}
 
-			const UComposableCameraSubGraphNode* T = GetNodeTemplate();
-			const UComposableCameraTypeAsset* ChildAsset = T ? T->SubGraphAsset.Get() : nullptr;
-			const FComposableCameraRuntimeDataBlock* ParentDB = GetDataBlock();
+			const UComposableCameraSubGraphNode* T = Owner->GetNodeTemplate();
+			const UComposableCameraTypeAsset* ChildAsset = T ? T->GetBranchAsset(BranchIndex) : nullptr;
+			const FComposableCameraRuntimeDataBlock* ParentDB = Owner->GetDataBlock();
 			FComposableCameraRuntimeDataBlock* ChildDB = ChildEvaluator.OwnedRuntimeDataBlock.Get();
-			const int32 MyNodeIdx = GetRuntimeNodeIndex();
+			const int32 MyNodeIdx = Owner->GetRuntimeNodeIndex();
 			if (!ChildAsset || !ParentDB || !ChildDB || MyNodeIdx < 0)
 			{
 				return;
@@ -357,7 +367,7 @@ namespace
 				}
 
 				int32 ParentOffset = INDEX_NONE;
-				if (!ParentDB->ResolveEffectiveInputPinOffset(MyNodeIdx, Param.ParameterName, ParentOffset) || ParentOffset < 0)
+				if (!ParentDB->ResolveEffectiveInputPinOffset(MyNodeIdx, ParentPinName(Param.ParameterName), ParentOffset) || ParentOffset < 0)
 				{
 					continue;
 				}
@@ -396,7 +406,7 @@ namespace
 					continue;
 				}
 
-				const FComposableCameraPinKey PinKey{ MyNodeIdx, Var.VariableName };
+				const FComposableCameraPinKey PinKey{ MyNodeIdx, ParentPinName(Var.VariableName) };
 				int32 ParentInOffset = INDEX_NONE;
 				bool bDynamicSource = false;
 #if WITH_EDITOR
@@ -483,7 +493,7 @@ namespace
 
 		void ApplyTransferOpList(TConstArrayView<FSubGraphSlotTransferOp> Ops)
 		{
-			const FComposableCameraRuntimeDataBlock* ParentDB = GetDataBlock();
+			const FComposableCameraRuntimeDataBlock* ParentDB = Owner->GetDataBlock();
 			FComposableCameraRuntimeDataBlock* ChildDB = ChildEvaluator.OwnedRuntimeDataBlock.Get();
 			if (!ParentDB || !ChildDB)
 			{
@@ -515,7 +525,7 @@ namespace
 
 		void PullOutputsFromChild()
 		{
-			FComposableCameraRuntimeDataBlock* ParentDB = GetDataBlock();
+			FComposableCameraRuntimeDataBlock* ParentDB = Owner->GetDataBlock();
 			const FComposableCameraRuntimeDataBlock* ChildDB = ChildEvaluator.OwnedRuntimeDataBlock.Get();
 			if (!ParentDB || !ChildDB)
 			{
@@ -529,7 +539,7 @@ namespace
 
 		void SyncExternalEvaluatorContext()
 		{
-			if (const FComposableCameraEvaluator* ParentEval = GetOwningEvaluator())
+			if (const FComposableCameraEvaluator* ParentEval = Owner->GetOwningEvaluator())
 			{
 				ChildEvaluator.LensViewConfig = ParentEval->LensViewConfig;
 				ChildEvaluator.ExternalAmplitudeScale = ParentEval->ExternalAmplitudeScale;
@@ -540,7 +550,7 @@ namespace
 
 		void PropagateChildEvaluatorResultsToParent()
 		{
-			if (FComposableCameraEvaluator* ParentEval = GetOwningEvaluator())
+			if (FComposableCameraEvaluator* ParentEval = Owner->GetOwningEvaluator())
 			{
 				ParentEval->LensViewConfig = ChildEvaluator.LensViewConfig;
 				if (ChildEvaluator.bLastTickFramingFailed)
@@ -551,13 +561,13 @@ namespace
 		}
 
 	public:
-		FSubGraphNodeEvaluator()
+		void Attach(const TComposableCameraNodeEvaluator<UComposableCameraSubGraphNode>& InOwner, int32 Index)
 		{
-			SetEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects);
+			Owner = &InOwner;
+			BranchIndex = Index;
 		}
 
-	protected:
-		virtual void OnBindPins(const FComposableCameraNodePinBinder& /*Binder*/) override
+		void OnBindPins()
 		{
 			if (bChildValid)
 			{
@@ -565,10 +575,12 @@ namespace
 			}
 		}
 
-		virtual void OnInitialize() override
+		void OnInitialize()
 		{
-			ChildEvaluator.StopEvaluation();
+			OnEvaluationStopped();
+			if (Owner->IsTornDown()) return;
 			ChildEvaluator.TeardownNodes();
+			if (Owner->IsTornDown()) return;
 			InitInputTransferOps.Reset();
 			InputTransferOps.Reset();
 			OutputTransferOps.Reset();
@@ -578,15 +590,15 @@ namespace
 			ClearDeferredChildPostChanges();
 #endif
 
-			const UComposableCameraSubGraphNode* T = GetNodeTemplate();
-			UComposableCameraTypeAsset* ChildAsset = T ? T->SubGraphAsset.Get() : nullptr;
+			const UComposableCameraSubGraphNode* T = Owner->GetNodeTemplate();
+			UComposableCameraTypeAsset* ChildAsset = T ? T->GetBranchAsset(BranchIndex) : nullptr;
 			if (!ChildAsset)
 			{
 				return;
 			}
 
-			const UComposableCameraTypeAsset* ParentOwnerAsset = GetOwningEvaluator()
-				? GetOwningEvaluator()->SourceTypeAsset.Get()
+			const UComposableCameraTypeAsset* ParentOwnerAsset = Owner->GetOwningEvaluator()
+				? Owner->GetOwningEvaluator()->SourceTypeAsset.Get()
 				: T->GetTypedOuter<UComposableCameraTypeAsset>();
 
 			FText HierarchyError;
@@ -599,8 +611,8 @@ namespace
 			FComposableCameraParameterBlock InitialBlock;
 			BuildInitialParameterBlockFromUnwiredDefaults(*ChildAsset, InitialBlock);
 
-			UObject* ContextOwner = const_cast<UObject*>(GetEvaluationContextOwner());
-			ChildEvaluator.BindContext(GetOwningPlayerCameraManager(), ContextOwner);
+			UObject* ContextOwner = const_cast<UObject*>(Owner->GetEvaluationContextOwner());
+			ChildEvaluator.BindContext(Owner->GetOwningPlayerCameraManager(), ContextOwner);
 			SyncExternalEvaluatorContext();
 			ChildEvaluator.BuildFromTypeAsset(
 				ChildAsset,
@@ -611,11 +623,12 @@ namespace
 					RebuildTransferOps();
 					PushInitialInputsToChild();
 				});
+			if (Owner->IsTornDown() || !bChildValid) return;
 			ChildEvaluator.BeginPlayEvaluator();
-			PullOutputsFromChild();
+			if (!Owner->IsTornDown() && bChildValid) PullOutputsFromChild();
 		}
 
-		virtual void OnReset() override
+		void OnReset()
 		{
 #if WITH_EDITOR
 			bNeedsParentInitReseedAfterStructChange = false;
@@ -626,8 +639,8 @@ namespace
 				OnInitialize();
 				return;
 			}
-			const UComposableCameraSubGraphNode* T = GetNodeTemplate();
-			const UComposableCameraTypeAsset* ChildAsset = T ? T->SubGraphAsset.Get() : nullptr;
+			const UComposableCameraSubGraphNode* T = Owner->GetNodeTemplate();
+			const UComposableCameraTypeAsset* ChildAsset = T ? T->GetBranchAsset(BranchIndex) : nullptr;
 			if (!ChildAsset)
 			{
 				OnTeardown();
@@ -647,14 +660,16 @@ namespace
 					RebuildTransferOps();
 					PushInitialInputsToChild();
 				});
+			if (Owner->IsTornDown() || !bChildValid) return;
 			ChildEvaluator.BeginPlayEvaluator();
-			PullOutputsFromChild();
+			if (!Owner->IsTornDown() && bChildValid) PullOutputsFromChild();
 		}
 
-		virtual void OnTick(float DeltaTime, const FComposableCameraPose& CurrentPose, FComposableCameraPose& OutPose) override
+		void OnTick(float DeltaTime, const FComposableCameraPose& CurrentPose, FComposableCameraPose& OutPose)
 		{
 			if (!bChildValid)
 			{
+				OutPose = CurrentPose;
 				return;
 			}
 
@@ -662,22 +677,24 @@ namespace
 			PushInputsToChild();
 			ChildEvaluator.InvalidateTickCache();
 			ChildEvaluator.bLastTickFramingFailed = false;
-			OutPose = ChildEvaluator.TickWithInputPose(DeltaTime, CurrentPose);
+			const FComposableCameraPose& Result = ChildEvaluator.TickWithInputPose(DeltaTime, CurrentPose);
+			if (Owner->IsTornDown() || !bChildValid) return;
+			OutPose = Result;
 			PropagateChildEvaluatorResultsToParent();
 			PullOutputsFromChild();
 		}
 
-		virtual void OnEvaluationStopped() override
+		void OnEvaluationStopped()
 		{
-			if (bChildValid)
+			if (bChildValid && ChildEvaluator.IsEvaluationActive())
 			{
 				ChildEvaluator.StopEvaluation();
 			}
 		}
 
-		virtual void OnTeardown() override
+		void OnTeardown()
 		{
-			ChildEvaluator.StopEvaluation();
+			OnEvaluationStopped();
 			ChildEvaluator.TeardownNodes();
 			InitInputTransferOps.Reset();
 			InputTransferOps.Reset();
@@ -689,13 +706,13 @@ namespace
 #endif
 		}
 
-		virtual void OnAddReferencedObjects(FReferenceCollector& Collector) override
+		void OnAddReferencedObjects(FReferenceCollector& Collector)
 		{
 			ChildEvaluator.AddReferencedObjects(Collector);
 		}
 
 #if WITH_EDITOR
-		virtual bool OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct) override
+		bool OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct)
 		{
 			if (bChildValid)
 			{
@@ -712,14 +729,14 @@ namespace
 			return false;
 		}
 
-		virtual void OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct) override
+		void OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct)
 		{
 			if (!bChildValid)
 			{
 				return;
 			}
 
-			const FComposableCameraEvaluator* ParentEval = GetOwningEvaluator();
+			const FComposableCameraEvaluator* ParentEval = Owner->GetOwningEvaluator();
 			const bool bParentReady = !ParentEval || !ParentEval->bNeedsCompiledLayoutRefreshAfterStructChange;
 
 			if (bNeedsParentInitReseedAfterStructChange && !bParentReady)
@@ -740,8 +757,8 @@ namespace
 
 			if (bNeedsParentInitReseedAfterStructChange)
 			{
-				const UComposableCameraSubGraphNode* T = GetNodeTemplate();
-				if (const UComposableCameraTypeAsset* ChildAsset = T ? T->SubGraphAsset.Get() : nullptr)
+				const UComposableCameraSubGraphNode* T = Owner->GetNodeTemplate();
+				if (const UComposableCameraTypeAsset* ChildAsset = T ? T->GetBranchAsset(BranchIndex) : nullptr)
 				{
 					FComposableCameraParameterBlock RefreshedBlock;
 					BuildInitialParameterBlockFromUnwiredDefaults(*ChildAsset, RefreshedBlock);
@@ -780,9 +797,12 @@ namespace
 			}
 		}
 
-		virtual void OnLiveEditRefresh(FName PropertyName) override
+		void OnLiveEditRefresh(FName PropertyName)
 		{
-			if (PropertyName == GET_MEMBER_NAME_CHECKED(UComposableCameraSubGraphNode, SubGraphAsset))
+			const FName AssetProperty = BranchIndex == 0
+				? GET_MEMBER_NAME_CHECKED(UComposableCameraSubGraphNode, SubGraphAsset)
+				: GET_MEMBER_NAME_CHECKED(UComposableCameraConditionalSubGraphNode, FalseSubGraphAsset);
+			if (PropertyName == AssetProperty)
 			{
 				OnInitialize();
 			}
@@ -794,7 +814,7 @@ namespace
 #endif
 
 #if !UE_BUILD_SHIPPING
-		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool /*bViewerIsOutsideCamera*/) const override
+		void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool /*bViewerIsOutsideCamera*/) const
 		{
 			if (bChildValid)
 			{
@@ -803,9 +823,131 @@ namespace
 		}
 #endif
 	};
+
+	// A plain Sub-Graph keeps exactly one child. Conditional branches are prebuilt
+	// in the parent arena and never allocate or rebuild a child when switching.
+	template<int32 BranchCount>
+	class TSubGraphNodeEvaluator final : public TComposableCameraNodeEvaluator<UComposableCameraSubGraphNode>
+	{
+		FSubGraphBranch Branches[BranchCount];
+		TComposableCameraNodeInput<bool> Condition;
+		int32 ActiveBranch = INDEX_NONE;
+
+	public:
+		TSubGraphNodeEvaluator()
+		{
+			SetEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::NeedsAddReferencedObjects);
+			for (int32 Index = 0; Index < BranchCount; ++Index)
+			{
+				Branches[Index].Attach(*this, Index);
+			}
+		}
+
+	protected:
+		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
+		{
+			if constexpr (BranchCount == 2)
+			{
+				const auto* Node = CastChecked<UComposableCameraConditionalSubGraphNode>(GetNodeTemplate());
+				Binder.BindInput(TEXT("bCondition"), Condition, Node->bCondition);
+			}
+			for (FSubGraphBranch& Branch : Branches) Branch.OnBindPins();
+		}
+
+		virtual void OnInitialize() override
+		{
+			ActiveBranch = INDEX_NONE;
+			for (FSubGraphBranch& Branch : Branches)
+			{
+				Branch.OnInitialize();
+				if (IsTornDown()) return;
+			}
+		}
+
+		virtual void OnReset() override
+		{
+			ActiveBranch = INDEX_NONE;
+			for (FSubGraphBranch& Branch : Branches)
+			{
+				Branch.OnReset();
+				if (IsTornDown()) return;
+			}
+		}
+
+		virtual void OnTick(float DeltaTime, const FComposableCameraPose& CurrentPose, FComposableCameraPose& OutPose) override
+		{
+			int32 Next = 0;
+			if constexpr (BranchCount == 2)
+			{
+				Next = Condition.Get(GetDataBlock()) ? 0 : 1;
+			}
+			if (ActiveBranch != INDEX_NONE && ActiveBranch != Next)
+			{
+				OnEvaluationStopped();
+				if (IsTornDown()) return;
+			}
+			ActiveBranch = Next;
+			Branches[Next].OnTick(DeltaTime, CurrentPose, OutPose);
+		}
+
+		virtual void OnEvaluationStopped() override
+		{
+			if (ActiveBranch != INDEX_NONE)
+			{
+				const int32 Previous = ActiveBranch;
+				ActiveBranch = INDEX_NONE;
+				Branches[Previous].OnEvaluationStopped();
+			}
+		}
+
+		virtual void OnTeardown() override
+		{
+			ActiveBranch = INDEX_NONE;
+			for (FSubGraphBranch& Branch : Branches) Branch.OnTeardown();
+		}
+
+		virtual void OnAddReferencedObjects(FReferenceCollector& Collector) override
+		{
+			for (FSubGraphBranch& Branch : Branches) Branch.OnAddReferencedObjects(Collector);
+		}
+
+#if WITH_EDITOR
+		virtual bool OnUserDefinedStructPreChange(const UScriptStruct* ChangedStruct) override
+		{
+			bool bAffected = false;
+			for (FSubGraphBranch& Branch : Branches)
+			{
+				bAffected |= Branch.OnUserDefinedStructPreChange(ChangedStruct);
+			}
+			return bAffected;
+		}
+
+		virtual void OnUserDefinedStructPostChange(const UScriptStruct* ChangedStruct) override
+		{
+			for (FSubGraphBranch& Branch : Branches) Branch.OnUserDefinedStructPostChange(ChangedStruct);
+		}
+
+		virtual void OnLiveEditRefresh(FName PropertyName) override
+		{
+			for (FSubGraphBranch& Branch : Branches)
+			{
+				Branch.OnLiveEditRefresh(PropertyName);
+				if (IsTornDown()) return;
+			}
+		}
+#endif
+
+#if !UE_BUILD_SHIPPING
+		virtual void OnDrawDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override
+		{
+			if (ActiveBranch != INDEX_NONE) Branches[ActiveBranch].OnDrawDebug(Draw, bViewerIsOutsideCamera);
+		}
+#endif
+	};
 }
 
-COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraSubGraphNode, FSubGraphNodeEvaluator)
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraSubGraphNode, TSubGraphNodeEvaluator<1>)
+COMPOSABLECAMERASYSTEM_DEFINE_CAMERA_NODE_EVALUATOR(UComposableCameraConditionalSubGraphNode, TSubGraphNodeEvaluator<2>)
 
 UComposableCameraSubGraphNode::UComposableCameraSubGraphNode()
 {
@@ -841,10 +983,47 @@ void UComposableCameraSubGraphNode::OnTickNode_Implementation(
 	}
 }
 
+UComposableCameraTypeAsset* UComposableCameraSubGraphNode::GetBranchAsset(int32 Index) const
+{
+	return Index == 0 ? SubGraphAsset.Get() : nullptr;
+}
+
+UComposableCameraTypeAsset* UComposableCameraConditionalSubGraphNode::GetBranchAsset(int32 Index) const
+{
+	return Index == 1 ? FalseSubGraphAsset.Get() : Super::GetBranchAsset(Index);
+}
+
+FName UComposableCameraSubGraphNode::GetProjectedPinName(int32 BranchIndex, FName ChildName) const
+{
+	if (GetBranchCount() == 1 || ChildName.IsNone()) return ChildName;
+	TStringBuilder<NAME_SIZE + 32> Qualified;
+	Qualified << (BranchIndex == 0 ? TEXT("True_") : TEXT("False_")) << ChildName;
+	return Qualified.Len() < NAME_SIZE ? FName(Qualified.ToString()) : NAME_None;
+}
+
 void UComposableCameraSubGraphNode::GetPinDeclarations_Implementation(
 	TArray<FComposableCameraNodePinDeclaration>& OutPins) const
 {
-	const UComposableCameraTypeAsset* TargetAsset = SubGraphAsset.Get();
+	if (const auto* Conditional = Cast<UComposableCameraConditionalSubGraphNode>(this))
+	{
+		FComposableCameraNodePinDeclaration& Pin = OutPins.AddDefaulted_GetRef();
+		Pin.PinName = GET_MEMBER_NAME_CHECKED(UComposableCameraConditionalSubGraphNode, bCondition);
+		Pin.DisplayName = LOCTEXT("Condition", "Condition");
+		Pin.Direction = EComposableCameraPinDirection::Input;
+		Pin.PinType = EComposableCameraPinType::Bool;
+		Pin.bDefaultAsPin = true;
+		Pin.DefaultValueString = Conditional->bCondition ? TEXT("true") : TEXT("false");
+	}
+	for (int32 Index = 0; Index < GetBranchCount(); ++Index)
+	{
+		AppendBranchPins(Index, OutPins);
+	}
+}
+
+void UComposableCameraSubGraphNode::AppendBranchPins(
+	int32 BranchIndex, TArray<FComposableCameraNodePinDeclaration>& OutPins) const
+{
+	UComposableCameraTypeAsset* TargetAsset = GetBranchAsset(BranchIndex);
 	if (!TargetAsset)
 	{
 		return;
@@ -883,9 +1062,27 @@ void UComposableCameraSubGraphNode::GetPinDeclarations_Implementation(
 		}
 	};
 
-	EnsureSubGraphAssetPreloadedIfNeeded(SubGraphAsset.Get());
+	EnsureSubGraphAssetPreloadedIfNeeded(TargetAsset);
 
-	for (const FComposableCameraExposedParameter& Param : SubGraphAsset->ExposedParameters)
+	auto AddBranchInput = [this, BranchIndex, &OutPins](FComposableCameraNodePinDeclaration&& Input)
+	{
+		if (GetBranchCount() > 1)
+		{
+			Input.PinName = GetProjectedPinName(BranchIndex, Input.PinName);
+			// Validation reports invalid names. Keep a malformed asset inspectable in the graph.
+			if (Input.PinName.IsNone() || OutPins.ContainsByPredicate([&Input](const auto& Existing)
+				{ return Existing.PinName == Input.PinName; }))
+			{
+				return;
+			}
+			Input.DisplayName = FText::Format(
+				BranchIndex == 0 ? LOCTEXT("TrueBranchPin", "True - {0}") : LOCTEXT("FalseBranchPin", "False - {0}"),
+				Input.DisplayName);
+		}
+		OutPins.Add(MoveTemp(Input));
+	};
+
+	for (const FComposableCameraExposedParameter& Param : TargetAsset->ExposedParameters)
 	{
 		if (Param.ParameterName.IsNone())
 		{
@@ -901,16 +1098,16 @@ void UComposableCameraSubGraphNode::GetPinDeclarations_Implementation(
 		Pin.SignatureFunction = Param.SignatureFunction;
 		Pin.bRequired = Param.bRequired;
 		Pin.bDefaultAsPin = true;
-		Pin.DefaultValueString = SubGraphAsset->GetExposedParameterDefaultValue(Param);
+		Pin.DefaultValueString = TargetAsset->GetExposedParameterDefaultValue(Param);
 		if (Pin.DefaultValueString.IsEmpty())
 		{
 			Pin.DefaultValueString = SynthesizeFallbackDefaultString(Param.PinType, Param.StructType, Param.EnumType);
 		}
 		Pin.Tooltip = Param.Tooltip;
-		OutPins.Add(MoveTemp(Pin));
+		AddBranchInput(MoveTemp(Pin));
 	}
 
-	for (const FComposableCameraInternalVariable& Var : SubGraphAsset->ExposedVariables)
+	for (const FComposableCameraInternalVariable& Var : TargetAsset->ExposedVariables)
 	{
 		if (Var.VariableName.IsNone())
 		{
@@ -933,9 +1130,10 @@ void UComposableCameraSubGraphNode::GetPinDeclarations_Implementation(
 		InPin.bDefaultAsPin = true;
 		InPin.DefaultValueString = InitialStr;
 		InPin.Tooltip = Var.Tooltip;
-		OutPins.Add(InPin);
+		AddBranchInput(MoveTemp(InPin));
 
-		if (IsVariableWrittenBySubGraph(*SubGraphAsset, Var.VariableName, Var.VariableGuid))
+		// A branch may not run. Never expose stale outputs from the inactive child.
+		if (GetBranchCount() == 1 && IsVariableWrittenBySubGraph(*TargetAsset, Var.VariableName, Var.VariableGuid))
 		{
 			FComposableCameraNodePinDeclaration OutPin;
 			OutPin.PinName = Var.VariableName;
@@ -952,22 +1150,18 @@ void UComposableCameraSubGraphNode::GetPinDeclarations_Implementation(
 
 EComposableCameraNodeLevelSequenceCompatibility UComposableCameraSubGraphNode::GetLevelSequenceCompatibility_Implementation() const
 {
-	if (!SubGraphAsset)
+	for (int32 Index = 0; Index < GetBranchCount(); ++Index)
 	{
-		return EComposableCameraNodeLevelSequenceCompatibility::Compatible;
-	}
+		const UComposableCameraTypeAsset* Asset = GetBranchAsset(Index);
+		FText Error;
+		if (!Asset || !ValidateSubGraphHierarchy(GetTypedOuter<UComposableCameraTypeAsset>(), Asset, Error)) continue;
 
-	FText DummyErr;
-	if (!ValidateSubGraphHierarchy(GetTypedOuter<UComposableCameraTypeAsset>(), SubGraphAsset.Get(), DummyErr))
-	{
-		return EComposableCameraNodeLevelSequenceCompatibility::Compatible;
-	}
-
-	for (const UComposableCameraCameraNodeBase* Child : SubGraphAsset->NodeTemplates)
-	{
-		if (Child && Child->GetLevelSequenceCompatibility() == EComposableCameraNodeLevelSequenceCompatibility::RequiresPCM)
+		for (const UComposableCameraCameraNodeBase* Child : Asset->NodeTemplates)
 		{
-			return EComposableCameraNodeLevelSequenceCompatibility::RequiresPCM;
+			if (Child && Child->GetLevelSequenceCompatibility() == EComposableCameraNodeLevelSequenceCompatibility::RequiresPCM)
+			{
+				return EComposableCameraNodeLevelSequenceCompatibility::RequiresPCM;
+			}
 		}
 	}
 	return EComposableCameraNodeLevelSequenceCompatibility::Compatible;
@@ -975,32 +1169,19 @@ EComposableCameraNodeLevelSequenceCompatibility UComposableCameraSubGraphNode::G
 
 EComposableCameraNodePatchCompatibility UComposableCameraSubGraphNode::GetPatchCompatibility_Implementation() const
 {
-	if (!SubGraphAsset)
-	{
-		return EComposableCameraNodePatchCompatibility::Compatible;
-	}
-
-	FText DummyErr;
-	if (!ValidateSubGraphHierarchy(GetTypedOuter<UComposableCameraTypeAsset>(), SubGraphAsset.Get(), DummyErr))
-	{
-		return EComposableCameraNodePatchCompatibility::Compatible;
-	}
-
 	EComposableCameraNodePatchCompatibility Worst = EComposableCameraNodePatchCompatibility::Compatible;
-	for (const UComposableCameraCameraNodeBase* Child : SubGraphAsset->NodeTemplates)
+	for (int32 Index = 0; Index < GetBranchCount(); ++Index)
 	{
-		if (!Child)
+		const UComposableCameraTypeAsset* Asset = GetBranchAsset(Index);
+		FText Error;
+		if (!Asset || !ValidateSubGraphHierarchy(GetTypedOuter<UComposableCameraTypeAsset>(), Asset, Error)) continue;
+
+		for (const UComposableCameraCameraNodeBase* Child : Asset->NodeTemplates)
 		{
-			continue;
-		}
-		const EComposableCameraNodePatchCompatibility ChildCompat = Child->GetPatchCompatibility();
-		if (ChildCompat == EComposableCameraNodePatchCompatibility::Incompatible)
-		{
-			return EComposableCameraNodePatchCompatibility::Incompatible;
-		}
-		if (ChildCompat == EComposableCameraNodePatchCompatibility::CompatibleWithCaveat)
-		{
-			Worst = EComposableCameraNodePatchCompatibility::CompatibleWithCaveat;
+			if (!Child) continue;
+			const EComposableCameraNodePatchCompatibility ChildCompat = Child->GetPatchCompatibility();
+			if (ChildCompat == EComposableCameraNodePatchCompatibility::Incompatible) return ChildCompat;
+			if (ChildCompat == EComposableCameraNodePatchCompatibility::CompatibleWithCaveat) Worst = ChildCompat;
 		}
 	}
 	return Worst;

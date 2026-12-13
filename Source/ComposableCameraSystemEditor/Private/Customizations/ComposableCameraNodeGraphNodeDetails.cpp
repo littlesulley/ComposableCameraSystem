@@ -6,11 +6,13 @@
 #include "Editors/ComposableCameraNodeGraphNode.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
+#include "Nodes/ComposableCameraSubGraphNode.h"
 
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
 #include "DetailWidgetRow.h"
 #include "EdGraph/EdGraph.h"
+#include "EdGraph/EdGraphPin.h"
 #include "IDetailPropertyRow.h"
 #include "IPropertyUtilities.h"
 #include "PropertyEditorModule.h"
@@ -18,6 +20,7 @@
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
 #include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Layout/SBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
 
@@ -775,6 +778,12 @@ void FComposableCameraNodeGraphNodeDetails::CustomizeDetails(IDetailLayoutBuilde
 		if (!Row)
 		{
 			continue;
+		}
+
+		if (PropName == GET_MEMBER_NAME_CHECKED(UComposableCameraSubGraphNode, SubGraphAsset)
+			&& GraphNode->NodeTemplate->IsA<UComposableCameraConditionalSubGraphNode>())
+		{
+			Row->DisplayName(LOCTEXT("ConditionalTrueAsset", "True Sub-Graph"));
 		}
 
 		// Force a full detail rebuild when any NodeTemplate property

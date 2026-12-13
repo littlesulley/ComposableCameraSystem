@@ -235,6 +235,10 @@ int32 FComposableCameraNodePinBinder::ResolveValidatedOutputOffset(
 // FComposableCameraNodeEvaluator
 // ---------------------------------------------------------------------------
 
+// The editor's strong Live Edit pointer requires the complete node type.
+FComposableCameraNodeEvaluator::FComposableCameraNodeEvaluator() = default;
+FComposableCameraNodeEvaluator::~FComposableCameraNodeEvaluator() = default;
+
 void FComposableCameraNodeEvaluator::AssignIdentity(
 	const UComposableCameraCameraNodeBase* InTemplateNode,
 	FComposableCameraEvaluator* InOwningEvaluator,
@@ -271,6 +275,18 @@ void FComposableCameraNodeEvaluator::Reset()
 	bTornDown = false;
 	BindPins();
 	OnReset();
+}
+
+void FComposableCameraNodeEvaluator::StageStateTransfer(const FComposableCameraNodeEvaluator& Source)
+{
+	if (!bTornDown && !bHasHadFirstTick && !Source.bTornDown && Source.bHasHadFirstTick
+		&& !HasEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::IsLegacyUObjectWrapper)
+		&& !Source.HasEvaluatorFlags(EComposableCameraNodeEvaluatorFlags::IsLegacyUObjectWrapper)
+		&& GetNodeClass() && GetNodeClass() == Source.GetNodeClass()
+		&& !GetStateTransferKey().IsNone() && GetStateTransferKey() == Source.GetStateTransferKey())
+	{
+		OnStageStateTransfer(Source);
+	}
 }
 
 void FComposableCameraNodeEvaluator::Tick(

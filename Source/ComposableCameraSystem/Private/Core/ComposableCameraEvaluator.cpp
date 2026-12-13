@@ -2337,6 +2337,49 @@ FComposableCameraPose FComposableCameraEvaluator::TickEvaluatorInternal(
 	return CameraPose;
 }
 
+void FComposableCameraEvaluator::TransferNodeStatesFrom(const FComposableCameraEvaluator& Source)
+{
+	if (this == &Source || !SourceTypeAsset || !Source.SourceTypeAsset || !Source.IsEvaluationActive())
+	{
+		return;
+	}
+
+	// Activation only. Most cameras have no keys, so avoid building maps or allocating scratch.
+	auto FindUnique = [](const FComposableCameraEvaluator& Camera, FName Key) -> const FComposableCameraNodeEvaluator*
+	{
+		const FComposableCameraNodeEvaluator* Match = nullptr;
+		for (const FComposableCameraNodeEvaluator* Node : Camera.CameraNodeEvaluators)
+		{
+			if (Node && !Node->IsTornDown() && !Camera.IsCameraNodeMuted(Node->GetRuntimeNodeIndex())
+				&& Node->GetStateTransferKey() == Key)
+			{
+				if (Match)
+				{
+					return nullptr;
+				}
+				Match = Node;
+			}
+		}
+		return Match;
+	};
+
+	for (FComposableCameraNodeEvaluator* Node : CameraNodeEvaluators)
+	{
+		if (!Node || Node->IsTornDown() || IsCameraNodeMuted(Node->GetRuntimeNodeIndex()))
+		{
+			continue;
+		}
+		const FName Key = Node->GetStateTransferKey();
+		if (!Key.IsNone() && FindUnique(*this, Key) == Node)
+		{
+			if (const FComposableCameraNodeEvaluator* Previous = FindUnique(Source, Key))
+			{
+				Node->StageStateTransfer(*Previous);
+			}
+		}
+	}
+}
+
 void FComposableCameraEvaluator::StopEvaluation()
 {
 	bEvaluationActive = false;

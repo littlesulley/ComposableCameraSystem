@@ -11,6 +11,7 @@
 #include "ComposableCameraK2ParameterPins.h"
 #include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "DataAssets/ComposableCameraTypeAsset.h"
+#include "Patches/ComposableCameraPatchHandle.h"
 #include "Patches/ComposableCameraPatchTypes.h"
 #include "Utils/ComposableCameraBlueprintLibrary.h"
 
@@ -24,6 +25,7 @@ const FName UK2Node_AddWorldCameraPatch::PN_Falloff(TEXT("Falloff"));
 const FName UK2Node_AddWorldCameraPatch::PN_bOrientTowardsEpicenter(TEXT("bOrientTowardsEpicenter"));
 const FName UK2Node_AddWorldCameraPatch::PN_Params(TEXT("Params"));
 const FName UK2Node_AddWorldCameraPatch::PN_ReturnValue(TEXT("ReturnValue"));
+const FName UK2Node_AddWorldCameraPatch::PN_PatchHandles(TEXT("PatchHandles"));
 
 void UK2Node_AddWorldCameraPatch::AllocateDefaultPins()
 {
@@ -67,9 +69,32 @@ void UK2Node_AddWorldCameraPatch::AllocateDefaultPins()
 	}
 
 	CreatePin(EGPD_Output, UEdGraphSchema_K2::PC_Int, PN_ReturnValue);
+	EnsurePatchOutputs();
 
 	CreateDynamicParameterPins();
 	Super::AllocateDefaultPins();
+}
+
+void UK2Node_AddWorldCameraPatch::EnsurePatchOutputs()
+{
+	// Upgrade count-only nodes in place. Preserve the saved pin identity and its links.
+	UEdGraphPin* CountPin = FindPin(PN_ReturnValue, EGPD_Output);
+	if (!CountPin)
+	{
+		return;
+	}
+	CountPin->PinFriendlyName = LOCTEXT("AffectedPlayers", "Affected Players");
+	CountPin->PinToolTip = LOCTEXT("AffectedPlayersTooltip", "Number of local players that received this patch.").ToString();
+	if (!FindPin(PN_PatchHandles, EGPD_Output))
+	{
+		FEdGraphPinType HandleArray;
+		HandleArray.PinCategory = UEdGraphSchema_K2::PC_Object;
+		HandleArray.PinSubCategoryObject = UComposableCameraPatchHandle::StaticClass();
+		HandleArray.ContainerType = EPinContainerType::Array;
+		UEdGraphPin* Handles = CreatePin(EGPD_Output, HandleArray, PN_PatchHandles);
+		Handles->PinToolTip = LOCTEXT("PatchHandlesTooltip",
+			"One handle per affected player. Save this array for Expire World Camera Patch or pass one element to Expire Camera Patch.").ToString();
+	}
 }
 
 FText UK2Node_AddWorldCameraPatch::GetTooltipText() const
@@ -77,10 +102,10 @@ FText UK2Node_AddWorldCameraPatch::GetTooltipText() const
 	if (CachedPatchAsset)
 	{
 		return FText::Format(
-			LOCTEXT("TooltipWithAsset", "Trigger spatial distance-attenuated Camera Patch '{0}' across local players in range."),
+			LOCTEXT("TooltipWithAsset", "Play Camera Patch '{0}' for local cameras in range. Distance to Epicenter is sampled each frame. At or beyond Outer Radius, shake strength is zero. Save Patch Handles to stop it with Expire World Camera Patch."),
 			FText::FromString(CachedPatchAsset->GetName()));
 	}
-	return LOCTEXT("TooltipGeneric", "Trigger a radially distance-attenuated Camera Patch (spatial camera shake) across local players.");
+	return LOCTEXT("TooltipGeneric", "Play a world Camera Patch for local cameras in range. Distance to Epicenter is sampled each frame. At or beyond Outer Radius, shake strength is zero. Save Patch Handles to stop it with Expire World Camera Patch.");
 }
 
 FText UK2Node_AddWorldCameraPatch::GetNodeTitle(ENodeTitleType::Type TitleType) const
@@ -198,6 +223,7 @@ void UK2Node_AddWorldCameraPatch::GetFixedInputPinNames(TArray<FName, TInlineAll
 
 void UK2Node_AddWorldCameraPatch::OnPrePostLoadParameterSetup()
 {
+	EnsurePatchOutputs();
 	if (const UEdGraphPin* AssetPin = FindPin(PN_PatchAsset))
 	{
 		if (!AssetPin->LinkedTo.IsEmpty())
@@ -243,8 +269,12 @@ void UK2Node_AddWorldCameraPatch::ExpandNode(FKismetCompilerContext& CompilerCon
 
 	UK2Node_CallFunction* CallNode =
 		CompilerContext.SpawnIntermediateNode<UK2Node_CallFunction>(this, SourceGraph);
-	CallNode->SetFromFunction(UComposableCameraBlueprintLibrary::StaticClass()->FindFunctionByName(
-		GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, AddWorldCameraPatch)));
+	UEdGraphPin* HandlesPin = FindPin(PN_PatchHandles, EGPD_Output);
+	const bool bCollectHandles = HandlesPin && !HandlesPin->LinkedTo.IsEmpty();
+	const FName FunctionName = bCollectHandles
+		? GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, AddWorldCameraPatchAndGetHandles)
+		: GET_FUNCTION_NAME_CHECKED(UComposableCameraBlueprintLibrary, AddWorldCameraPatch);
+	CallNode->SetFromFunction(UComposableCameraBlueprintLibrary::StaticClass()->FindFunctionByName(FunctionName));
 	CallNode->AllocateDefaultPins();
 
 	ComposableCameraK2ParameterPins::ForwardWorldContextPin(CompilerContext, this, CallNode);
@@ -256,7 +286,11 @@ void UK2Node_AddWorldCameraPatch::ExpandNode(FKismetCompilerContext& CompilerCon
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_bOrientTowardsEpicenter), *CallNode->FindPinChecked(TEXT("bOrientTowardsEpicenter")));
 	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_Params), *CallNode->FindPinChecked(TEXT("Params")));
 	TempBlockVarPin->MakeLinkTo(CallNode->FindPinChecked(TEXT("Parameters")));
-	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ReturnValue), *CallNode->GetReturnValuePin());
+	CompilerContext.MovePinLinksToIntermediate(*FindPinChecked(PN_ReturnValue, EGPD_Output), *CallNode->GetReturnValuePin());
+	if (bCollectHandles)
+	{
+		CompilerContext.MovePinLinksToIntermediate(*HandlesPin, *CallNode->FindPinChecked(PN_PatchHandles, EGPD_Output));
+	}
 
 	FinalizeExpandedCallNode(CompilerContext, SourceGraph, CallNode, TempBlockVarPin, FirstSetterExec, LastSetterThen);
 }

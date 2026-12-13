@@ -4,20 +4,15 @@
 
 #if !UE_BUILD_SHIPPING
 
-#include "Core/ComposableCameraContextStack.h"
-#include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraInstance.h"
 #include "Core/ComposableCameraModifierManager.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraModifierDataAsset.h"
 #include "Debug/ComposableCameraLogCapture.h"
 #include "HAL/PlatformTime.h"
-#include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
-#include "Patches/ComposableCameraPatchManager.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "Misc/PackageName.h"
-#include "UObject/UObjectHash.h"
 #include "UObject/UnrealType.h"
 
 using namespace ComposableCameraModifier;
@@ -777,34 +772,7 @@ namespace ComposableCameraDebugPanelPrivate
 		if (bWantPatches)
 		{
 			TArray<FComposableCameraPatchSnapshot> PatchSnaps;
-			const UComposableCameraContextStack* Stack = PCM->GetContextStack();
-			const UComposableCameraDirector* ActiveDirector = Stack ? Stack->GetActiveDirector() : nullptr;
-			if (const UComposableCameraPatchManager* DirMgr = ActiveDirector ? ActiveDirector->GetPatchManager() : nullptr)
-			{
-				DirMgr->BuildDebugSnapshot(PatchSnaps);
-			}
-			if (const UComposableCameraPatchManager* GlobalMgr = PCM->GetGlobalPatchManager())
-			{
-				GlobalMgr->BuildDebugSnapshot(PatchSnaps);
-			}
-			if (UWorld* World = PCM->GetWorld())
-			{
-				TArray<UObject*> RawLSComponents;
-				GetObjectsOfClass(
-					UComposableCameraLevelSequenceComponent::StaticClass(),
-					RawLSComponents,
-					/*bIncludeDerivedClasses=*/true,
-					RF_ClassDefaultObject,
-					EInternalObjectFlags::Garbage);
-				for (UObject* Obj : RawLSComponents)
-				{
-					UComposableCameraLevelSequenceComponent* LSComp = Cast<UComposableCameraLevelSequenceComponent>(Obj);
-					if (IsValid(LSComp) && LSComp->GetWorld() == World)
-					{
-						LSComp->BuildSequencerPatchSnapshot(PatchSnaps);
-					}
-				}
-			}
+			PCM->BuildActivePatchDebugSnapshot(PatchSnaps);
 
 			for (const FComposableCameraPatchSnapshot& P : PatchSnaps)
 			{
@@ -819,12 +787,13 @@ namespace ComposableCameraDebugPanelPrivate
 				{
 					const FString CleanHost = SanitizeDebugDisplayValue(P.HostActorName);
 					Row.Identity = CleanHost.IsEmpty()
-						? FString::Printf(TEXT("%s [SEQ L%d]"), *P.AssetName, P.LayerIndex)
-						: FString::Printf(TEXT("%s [SEQ·%s L%d]"), *P.AssetName, *CleanHost, P.LayerIndex);
+						? FString::Printf(TEXT("[SEQ L%d] %s"), P.LayerIndex, *P.AssetName)
+						: FString::Printf(TEXT("[SEQ L%d] %s · %s"), P.LayerIndex, *P.AssetName, *CleanHost);
 				}
 				else
 				{
-					Row.Identity = FString::Printf(TEXT("%s [BP L%d]"), *P.AssetName, P.LayerIndex);
+					const TCHAR* Scope = P.Source == EComposableCameraPatchSource::Global ? TEXT("GLOBAL") : TEXT("CTX");
+					Row.Identity = FString::Printf(TEXT("[%s L%d] %s"), Scope, P.LayerIndex, *P.AssetName);
 				}
 				Row.RightValue = FString::Printf(TEXT("α %.2f"), P.Alpha);
 
@@ -850,7 +819,7 @@ namespace ComposableCameraDebugPanelPrivate
 				}
 
 				const FString ExpStr = FormatPatchExpirationChannels(P);
-				if (Total > 0.f || !ExpStr.IsEmpty())
+				if (Total > 0.f || !ExpStr.IsEmpty() || P.WorldAttenuation.IsSet())
 				{
 					Row.bHasDetailRow = true;
 					if (Total > 0.f)
@@ -863,6 +832,10 @@ namespace ComposableCameraDebugPanelPrivate
 						Row.DetailLeft = TEXT("↳ Expire");
 					}
 					Row.DetailRight = ExpStr.IsEmpty() ? FString() : FString::Printf(TEXT("Exp: %s"), *ExpStr);
+					if (P.WorldAttenuation.IsSet())
+					{
+						Row.DetailRight = FString::Printf(TEXT("Attn %.2f  %s"), P.WorldAttenuation.GetValue(), *Row.DetailRight);
+					}
 				}
 			}
 		}

@@ -96,6 +96,9 @@ public:
 	/** Execute one-shot BeginPlay compute chain. */
 	void BeginPlayEvaluator();
 
+	/** Seed supported nodes on a newly activated TypeAsset from another camera's last evaluation. */
+	void TransferNodeStatesFrom(const FComposableCameraEvaluator& Source);
+
 	/** Evaluate one frame (idempotent within the same GFrameCounter unless InvalidateTickCache() is called). */
 	[[nodiscard]] FComposableCameraPose TickEvaluator(float DeltaTime);
 

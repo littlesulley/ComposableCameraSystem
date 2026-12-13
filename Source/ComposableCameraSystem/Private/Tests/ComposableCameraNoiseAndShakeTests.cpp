@@ -376,6 +376,189 @@ bool FComposableCameraRequestPatchThisFrameTest::RunTest(const FString& /*Parame
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FComposableCameraMovingWorldPatchTest,
+	"ComposableCameraSystem.NoiseAndShake.MovingWorldPatchListener",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraMovingWorldPatchTest::RunTest(const FString&)
+{
+	FNoiseShakeTestWorldScope Scope;
+	auto* PCM = Scope.SpawnInitializedPCM(FVector(300, 0, 0));
+	UTEST_NOT_NULL("Camera manager", PCM);
+	auto* Manager = PCM->GetGlobalPatchManager();
+	UTEST_NOT_NULL("Global patch manager", Manager);
+	TStrongObjectPtr<UComposableCameraPatchTypeAsset> Asset(
+		BuildSingleKickPatchAsset(FVector(20, 0, 0), EComposableCameraKickExcitationMode::InstantDisplacement));
+	const int32 Started = UComposableCameraBlueprintLibrary::AddWorldCameraPatch(
+		Scope.World, Asset.Get(), FVector::ZeroVector, 100.f, 500.f, 1.f, true, {}, {});
+	UTEST_EQUAL("Trigger once at half strength", Started, 1);
+
+	// Freeze the spring at its initial displacement. Only the input camera pose moves.
+	const auto MeasureKick = [Manager](const FVector& Location)
+	{
+		FComposableCameraPose Pose;
+		Pose.Position = Location;
+		return Manager->Apply(0.f, Pose).Position - Location;
+	};
+	TestTrue(TEXT("Activation attenuation is applied once"), MeasureKick({300, 0, 0}).Equals({10, 0, 0}, 0.01));
+	TestTrue(TEXT("At the outer radius the contribution is zero"), MeasureKick({500, 0, 0}).IsNearlyZero());
+	TestTrue(TEXT("Running outside the radius silences the same patch"), MeasureKick({2000, 0, 0}).IsNearlyZero());
+	TestTrue(TEXT("Returning before expiration restores full strength and the current radial direction"),
+		MeasureKick({0, 50, 0}).Equals({0, 20, 0}, 0.01));
+	TestTrue(TEXT("Repeated moves do not compound attenuation"), MeasureKick({300, 0, 0}).Equals({10, 0, 0}, 0.01));
+	TestEqual(TEXT("An oversized inner radius cannot extend the outer cutoff"),
+		UComposableCameraBlueprintLibrary::ComputeWorldCameraPatchAttenuation({}, {150, 0, 0}, 200.f, 100.f, 1.f), 0.f);
+
+	FComposableCameraPose FarPose;
+	FarPose.Position = FVector(2000, 0, 0);
+	(void)Manager->Apply(1.1f, FarPose);
+	(void)Manager->Apply(0.25f, FarPose);
+	TestEqual(TEXT("Duration and exit still advance outside the radius"), Manager->GetActivePatchCount(), 0);
+	TestTrue(TEXT("Returning after expiration cannot replay the shake"), MeasureKick({0, 50, 0}).IsNearlyZero());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FComposableCameraWorldPatchExpirationTest,
+	"ComposableCameraSystem.NoiseAndShake.WorldPatchExpiration",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraWorldPatchExpirationTest::RunTest(const FString&)
+{
+	using FLibrary = UComposableCameraBlueprintLibrary;
+	using EPhase = EComposableCameraPatchPhase;
+	FNoiseShakeTestWorldScope Scope;
+	auto* First = Scope.SpawnInitializedPCM();
+	UTEST_NOT_NULL("First listener", First);
+	auto* SecondPC = Scope.World->SpawnActor<APlayerController>();
+	auto* Second = Scope.World->SpawnActor<AComposableCameraPlayerCameraManager>();
+	UTEST_NOT_NULL("Second controller", SecondPC);
+	UTEST_NOT_NULL("Second listener", Second);
+	SecondPC->PlayerCameraManager = Second;
+	Second->InitializeFor(SecondPC);
+	FMinimalViewInfo SecondView = Second->GetCameraCacheView();
+	SecondView.Location = FVector(300, 0, 0);
+	Second->FillCameraCache(SecondView);
+	auto* FirstManager = First->GetGlobalPatchManager();
+	auto* SecondManager = Second->GetGlobalPatchManager();
+	UTEST_NOT_NULL("First global manager", FirstManager);
+	UTEST_NOT_NULL("Second global manager", SecondManager);
+
+	TStrongObjectPtr<UComposableCameraPatchTypeAsset> Asset(
+		BuildSingleKickPatchAsset(FVector(20, 0, 0), EComposableCameraKickExcitationMode::InstantDisplacement));
+	Asset->DefaultExpirationType = static_cast<uint8>(EComposableCameraPatchExpirationType::Manual);
+	FComposableCameraPatchActivateParams Params;
+	const auto Emit = [&](TArray<UComposableCameraPatchHandle*>& Out, float OuterRadius)
+	{
+		return FLibrary::AddWorldCameraPatchAndGetHandles(Scope.World, Asset.Get(), FVector::ZeroVector,
+			100.f, OuterRadius, 1.f, false, Params, {}, Out);
+	};
+	TArray<UComposableCameraPatchHandle*> Both;
+	UTEST_EQUAL("Both nearby cameras receive the world patch", Emit(Both, 500.f), 2);
+	UTEST_EQUAL("One handle per listener", Both.Num(), 2);
+	UTEST_NOT_NULL("First returned handle", Both[0]);
+	UTEST_NOT_NULL("Second returned handle", Both[1]);
+	TestTrue(TEXT("Handles target distinct instances"), Both[0]->GetInstance() != Both[1]->GetInstance());
+
+	TArray<UComposableCameraPatchHandle*> Nearby;
+	UTEST_EQUAL("A second emission reaches only the closer player", Emit(Nearby, 200.f), 1);
+	UTEST_EQUAL("Only accepted listeners get handles", Nearby.Num(), 1);
+	UTEST_NOT_NULL("Nearby handle", Nearby[0]);
+	Params.bOverrideSingleInstancePolicy = true;
+	Params.SingleInstancePolicy = EComposableCameraPatchSingleInstancePolicy::IgnoreIfActive;
+	TArray<UComposableCameraPatchHandle*> Ignored = Both;
+	TestEqual(TEXT("Ignored listeners do not count"), Emit(Ignored, 500.f), 0);
+	TestTrue(TEXT("Reusing an output array clears stale handles on rejection"), Ignored.IsEmpty());
+	FLibrary::ExpireWorldCameraPatch(Ignored, 0.f);
+
+	FComposableCameraPose Far;
+	Far.Position = FVector(2000, 0, 0);
+	(void)FirstManager->Apply(0.f, {});
+	(void)SecondManager->Apply(0.f, Far);
+	FLibrary::ExpireWorldCameraPatch(Both);
+	for (auto* Handle : Both)
+	{
+		TestEqual(TEXT("Both listeners fade, even outside the radius"), Handle->GetPhase(), EPhase::Exiting);
+	}
+	TestEqual(TEXT("Separate emission of the same asset stays active"), Nearby[0]->GetPhase(), EPhase::Active);
+	(void)FirstManager->Apply(0.1f, {});
+	(void)SecondManager->Apply(0.1f, Far);
+	FLibrary::ExpireWorldCameraPatch(Both);
+	(void)FirstManager->Apply(0.11f, {});
+	(void)SecondManager->Apply(0.11f, {});
+	TestEqual(TEXT("Repeated expiry does not prolong the fade"), FirstManager->GetActivePatchCount(), 1);
+	TestEqual(TEXT("Returning cannot revive the stopped world patch"), SecondManager->GetActivePatchCount(), 0);
+	FLibrary::ExpireCameraPatch(Nearby[0], 0.f);
+	TestEqual(TEXT("One handle also works with Expire Camera Patch"), Nearby[0]->GetPhase(), EPhase::Expired);
+	(void)FirstManager->Apply(0.f, {});
+	TestEqual(TEXT("The closer player's last patch is swept"), FirstManager->GetActivePatchCount(), 0);
+
+	Params.SingleInstancePolicy = EComposableCameraPatchSingleInstancePolicy::RestartExisting;
+	UTEST_EQUAL("One world patch for direct reuse", Emit(Nearby, 200.f), 1);
+	UTEST_EQUAL("One handle for direct reuse", Nearby.Num(), 1);
+	auto* Direct = FirstManager->AddPatch(Asset.Get(), Params, {});
+	UTEST_NOT_NULL("Ordinary restart", Direct);
+	TestTrue(TEXT("Ordinary restart reused the instance"), Direct->GetInstance() == Nearby[0]->GetInstance());
+	Nearby.Add(nullptr);
+	Nearby.Append(Both);
+	FLibrary::ExpireWorldCameraPatch(Nearby, 0.f);
+	TestTrue(TEXT("Old spatial handles cannot end a replacement ordinary patch"), Direct->IsActive());
+	SecondPC->PlayerCameraManager = nullptr;
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FComposableCameraWorldPatchReuseTest,
+	"ComposableCameraSystem.NoiseAndShake.WorldPatchReuse",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraWorldPatchReuseTest::RunTest(const FString&)
+{
+	using EPolicy = EComposableCameraPatchSingleInstancePolicy;
+	FNoiseShakeTestWorldScope Scope;
+	auto* PCM = Scope.SpawnInitializedPCM(FVector(300, 0, 0));
+	UTEST_NOT_NULL("Camera manager", PCM);
+	auto* Manager = PCM->GetGlobalPatchManager();
+	UTEST_NOT_NULL("Global patch manager", Manager);
+	TStrongObjectPtr<UComposableCameraPatchTypeAsset> Asset(
+		BuildSingleKickPatchAsset(FVector(20, 0, 0), EComposableCameraKickExcitationMode::InstantDisplacement));
+	FComposableCameraPatchActivateParams Params;
+	Params.bOverrideSingleInstancePolicy = true;
+	Params.Scale = 3.f;
+	const auto Emit = [&](const FVector& Center)
+	{
+		return UComposableCameraBlueprintLibrary::AddWorldCameraPatch(
+			Scope.World, Asset.Get(), Center, 100.f, 500.f, 1.f, true, Params, {});
+	};
+	FComposableCameraPose Pose;
+	Pose.Position = FVector(300, 0, 0);
+	for (EPolicy Policy : { EPolicy::RestartExisting, EPolicy::RefreshAndMaxScale })
+	{
+		Params.SingleInstancePolicy = Policy;
+		TestEqual(TEXT("Initially out-of-range listeners are skipped"), Emit({3000, 0, 0}), 0);
+		TestEqual(TEXT("No dormant instance for an out-of-range listener"), Manager->GetActivePatchCount(), 0);
+		TestEqual(TEXT("Start the first world patch"), Emit(FVector::ZeroVector), 1);
+		Params.SingleInstancePolicy = EPolicy::IgnoreIfActive;
+		TestEqual(TEXT("Ignored spatial trigger leaves the existing center alone"), Emit({300, -50, 0}), 0);
+		TestTrue(TEXT("Half attenuation of scale three preserves a 1.5x kick"),
+			Manager->Apply(0.f, Pose).Position.Equals({330, 0, 0}, 0.01));
+		Params.SingleInstancePolicy = Policy;
+		TestEqual(TEXT("Accepted trigger replaces the spatial origin"), Emit({300, -50, 0}), 1);
+		TestTrue(TEXT("New center controls both falloff and direction"),
+			Manager->Apply(0.f, Pose).Position.Equals({300, 60, 0}, 0.01));
+		const auto* Direct = Manager->AddPatch(Asset.Get(), Params, {});
+		UTEST_NOT_NULL("Reuse as an ordinary global patch", Direct);
+		Pose.Position = FVector(2000, 0, 0);
+		TestTrue(TEXT("Ordinary patch inherits neither spatial cutoff nor orientation"),
+			Manager->Apply(0.f, Pose).Position.Equals({2060, 0, 0}, 0.01));
+		TestEqual(TEXT("Single-instance policy still uses one instance"), Manager->GetActivePatchCount(), 1);
+		Manager->DestroyAll();
+		Pose.Position = FVector(300, 0, 0);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FComposableCameraSpatialWorldPatchTest,
 	"ComposableCameraSystem.NoiseAndShake.SpatialWorldPatchAndSourceComponent",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)

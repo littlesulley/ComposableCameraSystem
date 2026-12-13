@@ -106,6 +106,13 @@ FText UComposableCameraNodeGraphNode::GetNodeTitle(ENodeTitleType::Type TitleTyp
 	{
 		if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(NodeTemplate))
 		{
+			if (const auto* Conditional = Cast<UComposableCameraConditionalSubGraphNode>(SubGraphNode))
+			{
+				const FText PassThrough = LOCTEXT("NoSubGraph", "Pass Through");
+				return FText::Format(LOCTEXT("ConditionalSubGraphTitle", "Conditional Sub-Graph\nTrue: {0}\nFalse: {1}"),
+					Conditional->SubGraphAsset ? FText::FromName(Conditional->SubGraphAsset->GetFName()) : PassThrough,
+					Conditional->FalseSubGraphAsset ? FText::FromName(Conditional->FalseSubGraphAsset->GetFName()) : PassThrough);
+			}
 			if (SubGraphNode->SubGraphAsset)
 			{
 				return FText::Format(

@@ -8,6 +8,7 @@
 #include "Types/SlateEnums.h"
 #include "UObject/WeakObjectPtr.h"
 
+enum class ECheckBoxState : uint8;
 class FPropertyEditorModule;
 class IDetailLayoutBuilder;
 class UComposableCameraNodeGraphNode;

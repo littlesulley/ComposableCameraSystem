@@ -148,10 +148,15 @@ public:
 	/** True after DestroyAll() tears down active patches until a new patch is added. */
 	bool WasDestroyedByTeardown() const { return bDestroyedByTeardown; }
 
-	/** Capture the current ActivePatches array as a value-type snapshot consumed by
+	/** Replace the output with the current ActivePatches as a value-type snapshot consumed by
 	 *  the debug HUD / dump commands. Walks ActivePatches in iteration order
 	 *  (sorted by LayerIndex asc, PushSequence asc. Same order Apply uses). */
 	void BuildDebugSnapshot(TArray<struct FComposableCameraPatchSnapshot>& OutPatches) const;
+
+#if !UE_BUILD_SHIPPING
+	/** Append one scope without clearing rows captured from other managers. */
+	void AppendDebugSnapshot(TArray<FComposableCameraPatchSnapshot>& OutPatches) const;
+#endif
 
 private:
 	/** Sorted by (LayerIndex ascending, PushSequence ascending). */

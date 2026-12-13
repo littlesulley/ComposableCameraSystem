@@ -83,6 +83,21 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FEvalTreeNodeTypeTest::RunTest(const FString& Parameters)
 {
+	// Keep the tree header first in this TU. Both tokens must work without requiring
+	// callers to include the concrete UObject definitions before the tree.
+	{
+		UComposableCameraInstance* Camera = NewObject<UComposableCameraInstance>();
+		TWeakObjectPtr<UComposableCameraInstance> WeakCamera(Camera);
+		TSharedPtr<FComposableCameraEvaluationCameraLifetime> Lifetime = Camera->AcquireEvaluationLifetime();
+		{
+			const FComposableCameraEvaluationTreeLeafNodeWrapper Leaf(Camera);
+			const FComposableCameraEvaluationTransitionLifetime EmptyTransition(nullptr);
+			Lifetime.Reset();
+			UTEST_TRUE("Leaf retains the shared retirement token", WeakCamera.IsValid());
+		}
+		UTEST_FALSE("Last leaf retires its camera", WeakCamera.IsValid());
+	}
+
 	// Leaf node.
 	{
 		FComposableCameraEvaluationTreeNode Node;
@@ -428,6 +443,65 @@ bool FCCSReviewUnavailableReferenceSourceTest::RunTest(const FString&)
 	TestTrue(TEXT("Retired camera inside live snapshot cannot contribute origin"),
 		LiveTree->Evaluate(0.016f).Position.Equals(TargetLocation));
 	TestTrue(TEXT("Dead snapshot pruned"), LiveTree->GetRootNode()->IsLeaf());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCCSReviewNestedRetiredTransitionSourceTest,
+	"ComposableCameraSystem.Review.NestedRetiredTransitionSource",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCCSReviewNestedRetiredTransitionSourceTest::RunTest(const FString&)
+{
+	ComposableCameraTest::FTestWorld TestWorld;
+	const FVector Destination(700, 150, 30);
+	for (const bool bSnapshot : { false, true })
+	{
+		auto* Director = TestWorld.CreateDirector();
+		auto* SourceTree = Director->GetEvaluationTree();
+		auto* Middle = TestWorld.SpawnCamera(FVector(150, 0, 0));
+		SourceTree->OnActivateNewCamera(TestWorld.SpawnCamera(FVector(50, 0, 0)), nullptr);
+		SourceTree->OnActivateNewCamera(Middle, TestWorld.CreateTransition());
+		auto* Tree = bSnapshot ? TestWorld.CreateTree() : SourceTree;
+		auto* Target = TestWorld.SpawnCamera(Destination);
+		if (bSnapshot)
+		{
+			Tree->OnActivateNewCameraWithReferenceSource(Target, TestWorld.CreateTransition(), Director);
+		}
+		else
+		{
+			Tree->OnActivateNewCamera(Target, TestWorld.CreateTransition());
+		}
+		Middle->Retire();
+		TestTrue(TEXT("An unavailable nested target never blends the default pose into C"),
+			Tree->Evaluate(0.016f).Position.Equals(Destination));
+		TestTrue(TEXT("Unusable source path is pruned"), Tree->GetRootNode()->IsLeaf());
+	}
+
+	// Losing A should collapse A -> B only. The outer transition can still use B.
+	auto* RecoverableTree = TestWorld.CreateTree();
+	auto* First = TestWorld.SpawnCamera(FVector(100, 0, 0));
+	const FVector SurvivingLocation(300, 50, 70);
+	RecoverableTree->OnActivateNewCamera(First, nullptr);
+	RecoverableTree->OnActivateNewCamera(TestWorld.SpawnCamera(SurvivingLocation), TestWorld.CreateTransition());
+	RecoverableTree->OnActivateNewCamera(TestWorld.SpawnCamera(Destination), TestWorld.CreateTransition());
+	First->Retire();
+	TestTrue(TEXT("Losing only the inner source preserves B to C"),
+		RecoverableTree->Evaluate(0.016f).Position.Equals((SurvivingLocation + Destination) * 0.5, 0.01));
+	UTEST_TRUE("Outer transition survives", RecoverableTree->GetRootNode()->IsInner());
+	const auto& RemainingSource = RecoverableTree->GetRootNode()->AsInner().LeftNode;
+	TestTrue(TEXT("Only the broken inner transition collapses"), RemainingSource && RemainingSource->IsLeaf());
+
+	// A frozen inner node owns a complete pose, independent of the underlying camera.
+	auto* FrozenTree = TestWorld.CreateTree();
+	FrozenTree->OnActivateNewCamera(TestWorld.SpawnCamera(FVector(100, 0, 0)), nullptr);
+	auto* Middle = TestWorld.SpawnCamera(FVector(300, 0, 0));
+	FrozenTree->OnActivateNewCamera(Middle, TestWorld.CreateTransition());
+	const FVector Captured = FrozenTree->Evaluate(0.016f).Position;
+	FrozenTree->OnActivateNewCamera(TestWorld.SpawnCamera(Destination), TestWorld.CreateTransition(), true);
+	Middle->Retire();
+	TestTrue(TEXT("Frozen inner pose is still a valid source"),
+		FrozenTree->Evaluate(0.016f).Position.Equals((Captured + Destination) * 0.5, 0.01));
 	return true;
 }
 

@@ -7,6 +7,7 @@
 #include "Modules/ModuleManager.h"
 #include "Templates/SharedPointer.h"
 #include "Templates/UniquePtr.h"
+#include "Toolkits/IToolkit.h"
 
 class ISequencer;
 class UMovieSceneSequence;

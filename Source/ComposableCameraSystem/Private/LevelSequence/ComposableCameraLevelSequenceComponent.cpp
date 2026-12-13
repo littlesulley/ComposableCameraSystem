@@ -328,9 +328,12 @@ namespace
 		{
 			if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(NodeTemplate))
 			{
-				if (DoesTypeAssetReferenceStruct(SubGraphNode->SubGraphAsset.Get(), Target, VisitedAssets))
+				for (int32 Branch = 0; Branch < SubGraphNode->GetBranchCount(); ++Branch)
 				{
-					return true;
+					if (DoesTypeAssetReferenceStruct(SubGraphNode->GetBranchAsset(Branch), Target, VisitedAssets))
+					{
+						return true;
+					}
 				}
 			}
 			else if (const UComposableCameraMixingCameraNode* MixNode = Cast<UComposableCameraMixingCameraNode>(NodeTemplate))

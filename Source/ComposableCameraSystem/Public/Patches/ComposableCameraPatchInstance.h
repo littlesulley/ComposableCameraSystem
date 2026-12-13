@@ -13,6 +13,17 @@ class UComposableCameraPatchTypeAsset;
 class UComposableCameraPatchConditionBase;
 struct FComposableCameraEvaluator;
 
+/** Per-listener state of one emission. Scale and the envelope stay independent of distance. */
+struct FComposableCameraWorldPatchState
+{
+	FVector Epicenter = FVector::ZeroVector;
+	float InnerRadius = 0.f;
+	float OuterRadius = 0.f;
+	float Falloff = 1.f;
+	bool bOrientTowardsEpicenter = false;
+	float Attenuation = 1.f;
+};
+
 /**
  * Runtime per-Patch state, owned by UComposableCameraPatchManager.
  *
@@ -103,9 +114,12 @@ public:
 	UPROPERTY()
 	float CurrentAlpha = 0.f;
 
-	/** Effective intensity multiplier (>= 0). Values in [0..1] attenuate blend weight; values > 1 boost Evaluator->ExternalAmplitudeScale. */
+	/** Base intensity before world attenuation. Values above one can boost procedural amplitude. */
 	UPROPERTY()
 	float Scale = 1.f;
+
+	/** Set only for an accepted world patch. No additional allocations in Apply. */
+	TOptional<FComposableCameraWorldPatchState> WorldPatch;
 
 	/** True when managed by RequestPatchThisFrame: automatically transitions to Exiting on the first Apply pass without a fresh poll. */
 	UPROPERTY()

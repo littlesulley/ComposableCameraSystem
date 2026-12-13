@@ -15,6 +15,7 @@
 class UComposableCameraCameraNodeBase;
 class UComposableCameraComputeNodeBase;
 class UComposableCameraTransitionBase;
+class UEdGraph;
 
 /**
  * Build status for camera type asset validation.
@@ -761,6 +762,8 @@ private:
 	FComposableCameraRuntimeDataBlock BuildRuntimeDataLayoutUncached() const;
 	TSharedRef<FComposableCameraCompiledLayout> CompileRuntimeLayoutInternal() const;
 #if WITH_EDITOR
+	EComposableCameraBuildStatus CollectBuildMessagesInternal(
+		TArray<FComposableCameraBuildMessage>& OutMessages, bool bIncludeConnectionWarnings) const;
 	uint64 ComputeAuthoringFingerprint() const;
 	bool DoesAssetReferenceStructInternal(
 		const UScriptStruct* TargetStruct,

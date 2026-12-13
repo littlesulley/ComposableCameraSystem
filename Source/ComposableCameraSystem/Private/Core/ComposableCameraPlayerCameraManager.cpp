@@ -24,6 +24,7 @@
 #include "Engine/Engine.h"
 #include "Engine/PostProcessUtils.h"
 #include "Engine/World.h"
+#include "Misc/ScopeExit.h"
 #include "Modifiers/ComposableCameraModifierBase.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
@@ -139,6 +140,7 @@ void AComposableCameraPlayerCameraManager::BeginPlay()
 
 void AComposableCameraPlayerCameraManager::InitializeFor(APlayerController* PlayerController)
 {
+	QueuedCameraEvents.Reserve(8);
 	const UComposableCameraProjectSettings* Settings = GetDefault<UComposableCameraProjectSettings>();
 	LoadedTransitionTable = Settings->TransitionTable.LoadSynchronous();
 	if (LoadedTransitionTable)
@@ -197,6 +199,8 @@ void AComposableCameraPlayerCameraManager::ReconcileCameraEvaluation()
 
 void AComposableCameraPlayerCameraManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	bCameraEventsClosed = true;
+	QueuedCameraEvents.Reset();
 	if (GlobalPatchManager)
 	{
 		GlobalPatchManager->DestroyAll();
@@ -933,6 +937,12 @@ void AComposableCameraPlayerCameraManager::DoUpdateCamera(float DeltaTime)
 {
 	SCOPE_CYCLE_COUNTER(STAT_CCS_PCM_DoUpdateCamera);
 	TRACE_CPUPROFILER_EVENT_SCOPE(CCS_PCM_DoUpdateCamera);
+	const bool bOutermostUpdate = !bInsideCameraUpdate;
+	TGuardValue<bool> UpdateGuard(bInsideCameraUpdate, true);
+	ON_SCOPE_EXIT
+	{
+		if (bOutermostUpdate) DispatchCameraEvents();
+	};
 #if UE_COMPOSABLE_CAMERA_TRACE
 	const uint64 RewindTraceFrameCycle = FPlatformTime::Cycles64();
 #endif

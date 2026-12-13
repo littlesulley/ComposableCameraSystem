@@ -436,8 +436,8 @@ struct COMPOSABLECAMERASYSTEM_API FComposableCameraNodeEvaluatorBuilder
 class COMPOSABLECAMERASYSTEM_API FComposableCameraNodeEvaluator
 {
 public:
-	FComposableCameraNodeEvaluator() = default;
-	virtual ~FComposableCameraNodeEvaluator() = default;
+	FComposableCameraNodeEvaluator();
+	virtual ~FComposableCameraNodeEvaluator();
 
 	FComposableCameraNodeEvaluator(const FComposableCameraNodeEvaluator&) = delete;
 	FComposableCameraNodeEvaluator& operator=(const FComposableCameraNodeEvaluator&) = delete;
@@ -459,6 +459,9 @@ public:
 	void StopEvaluation();
 	void Teardown();
 	bool IsTornDown() const { return bTornDown; }
+	/** Opt-in, cooked identity for transferring a node's motion history across camera activations. */
+	virtual FName GetStateTransferKey() const { return NAME_None; }
+	void StageStateTransfer(const FComposableCameraNodeEvaluator& Source);
 	void AddReferencedObjects(FReferenceCollector& Collector);
 	/** Report TemplateNode to GC and FArchiveReplaceObjectRef (keeps template alive and updated across BP reinstancing). */
 	void AddTemplateReference(FReferenceCollector& Collector);
@@ -554,6 +557,9 @@ protected:
 	virtual void OnInitialize() {}
 	virtual void OnRestoreBaseline() {}
 	virtual void OnReset() { OnInitialize(); }
+	/** Called before first Tick, after matching unique keys and exact native node classes.
+	 * Copy values only. The source can retire immediately or continue evaluating during a blend. */
+	virtual void OnStageStateTransfer(const FComposableCameraNodeEvaluator& Source) {}
 	virtual void OnFirstTick() {}
 	virtual void OnTick(float DeltaTime, const FComposableCameraPose& CurrentPose, FComposableCameraPose& OutPose) {}
 	virtual void OnPreTick(float DeltaTime, const FComposableCameraPose& CurrentPose, FComposableCameraPose& OutPose) {}

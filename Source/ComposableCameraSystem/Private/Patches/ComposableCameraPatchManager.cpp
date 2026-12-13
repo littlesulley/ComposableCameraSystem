@@ -17,6 +17,7 @@
 #include "Patches/ComposableCameraPatchHandle.h"
 #include "Patches/ComposableCameraPatchInstance.h"
 #include "Stats/Stats.h"
+#include "Utils/ComposableCameraBlueprintLibrary.h"
 
 // `stat CCS` numeric counters for the per-frame Patch hot path. Sit alongside
 // the existing PCM / Director / EvaluationTree counters in STATGROUP_CCS so a
@@ -389,6 +390,7 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 				Existing->ExitDuration = EffectiveExit;
 				Existing->EaseType = PatchAsset->DefaultEaseType;
 				Existing->Scale = EffectiveScale;
+				Existing->WorldPatch.Reset();
 				Existing->Phase = EComposableCameraPatchPhase::Entering;
 				Existing->ElapsedInPhase = 0.f;
 				Existing->ElapsedTimeActive = 0.f;
@@ -441,6 +443,7 @@ UComposableCameraPatchHandle* UComposableCameraPatchManager::AddPatch(
 				Existing->ExitDuration = EffectiveExit;
 				Existing->ElapsedTimeActive = 0.f;
 				Existing->Scale = FMath::Max(Existing->Scale, EffectiveScale);
+				Existing->WorldPatch.Reset();
 				if (Existing->Phase == EComposableCameraPatchPhase::Exiting)
 				{
 					ResumeEnteringFromPartialAlpha(Existing, EffectiveEnter);
@@ -732,7 +735,25 @@ FComposableCameraPose UComposableCameraPatchManager::Apply(
 		{
 			continue;
 		}
-		const float SafeScale = SanitizePatchScale(Instance->Scale);
+		float SafeScale = SanitizePatchScale(Instance->Scale);
+		if (Instance->WorldPatch.IsSet())
+		{
+			// All world patches sample the same unshaken listener position. Lower layers
+			// still feed Result to the evaluator but cannot push a listener across a radius.
+			FComposableCameraWorldPatchState& Spatial = Instance->WorldPatch.GetValue();
+			Spatial.Attenuation = UComposableCameraBlueprintLibrary::ComputeWorldCameraPatchAttenuation(
+				Spatial.Epicenter, InputPose.Position, Spatial.InnerRadius, Spatial.OuterRadius, Spatial.Falloff);
+			SafeScale *= Spatial.Attenuation;
+			if (Spatial.bOrientTowardsEpicenter && SafeScale > 0.f)
+			{
+				const FVector Direction = InputPose.Position - Spatial.Epicenter;
+				if (!Direction.IsNearlyZero(UE_KINDA_SMALL_NUMBER))
+				{
+					Evaluator->bHasExternalPlaySpaceOverride = true;
+					Evaluator->ExternalPlaySpaceRotation = Direction.Rotation();
+				}
+			}
+		}
 		if (SafeScale <= 0.f)
 		{
 			continue;
@@ -853,7 +874,20 @@ void UComposableCameraPatchManager::BuildDebugSnapshot(
 	TArray<FComposableCameraPatchSnapshot>& OutPatches) const
 {
 #if !UE_BUILD_SHIPPING
-	OutPatches.Reset(ActivePatches.Num());
+	OutPatches.Reset();
+	AppendDebugSnapshot(OutPatches);
+#else
+	(void)OutPatches;
+#endif
+}
+
+#if !UE_BUILD_SHIPPING
+void UComposableCameraPatchManager::AppendDebugSnapshot(TArray<FComposableCameraPatchSnapshot>& OutPatches) const
+{
+	const auto* Player = Cast<AComposableCameraPlayerCameraManager>(GetOuter());
+	const EComposableCameraPatchSource Source = Player && Player->GetGlobalPatchManager() == this
+		? EComposableCameraPatchSource::Global : EComposableCameraPatchSource::BlueprintLibrary;
+	OutPatches.Reserve(OutPatches.Num() + ActivePatches.Num());
 	for (const UComposableCameraPatchInstance* Instance : ActivePatches)
 	{
 		if (!Instance)
@@ -861,6 +895,7 @@ void UComposableCameraPatchManager::BuildDebugSnapshot(
 			continue;
 		}
 		FComposableCameraPatchSnapshot& Snap = OutPatches.AddDefaulted_GetRef();
+		Snap.Source = Source;
 		if (const UComposableCameraPatchTypeAsset* Asset = Instance->SourcePatchAsset.Get())
 		{
 			Snap.AssetName = Asset->GetName();
@@ -872,6 +907,10 @@ void UComposableCameraPatchManager::BuildDebugSnapshot(
 		Snap.LayerIndex            = Instance->LayerIndex;
 		Snap.Phase                 = static_cast<int8>(Instance->Phase);
 		Snap.Alpha                 = Instance->CurrentAlpha;
+		if (Instance->WorldPatch.IsSet())
+		{
+			Snap.WorldAttenuation = Instance->WorldPatch->Attenuation;
+		}
 		Snap.ElapsedInPhase        = Instance->ElapsedInPhase;
 		Snap.ElapsedTimeActive     = Instance->ElapsedTimeActive;
 		Snap.EnterDuration         = Instance->EnterDuration;
@@ -880,7 +919,5 @@ void UComposableCameraPatchManager::BuildDebugSnapshot(
 		Snap.ExpirationType        = Instance->ExpirationType;
 		Snap.bExpireOnCameraChange = Instance->bExpireOnCameraChange;
 	}
-#else
-	(void)OutPatches;
-#endif
 }
+#endif

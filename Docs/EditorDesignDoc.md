@@ -10,6 +10,7 @@ Runtime architecture lives in `DesignDoc.md`; implementation idioms and gotchas 
 ## 1. Module Scope & Boundaries
 
 - **`ComposableCameraSystemEditor` (`Editor`)**:
+  - Keep graph, styling, toolkit and Details headers independently includable. The runtime asset forward declares `UEdGraph` for the editor-only persisted graph. Editor includes provide the concrete types for pin access and widget construction.
   - `UComposableCameraTypeAsset` & `UComposableCameraPatchTypeAsset` visual graph editors (`UEdGraph` + `FAssetEditorToolkit`), custom `SGraphNode` / pin widgets, Live Edit, Runtime Debug/Previewer tabs.
   - Sequencer track editors (`InstanceTrack`, `InstanceParameterTrack`, `PatchTrack`) and Shot Editor nomad tab (`SShotEditorRoot`, `SShotEditorAuthoringPanel`, `SShotEditorViewport`).
   - Mesh Camera Layer authoring mode (`FComposableCameraMeshLayerEdMode`), preview mode (`FComposableCameraMeshLayerPreviewEdMode`), and toolkit.
@@ -65,17 +66,22 @@ Toolbar provides Build, PIE Debug Instance Picker, Live Editing (`FComposableCam
 - `UComposableCameraNodeGraph::UComposableCameraNodeGraph()` always initializes `Schema = UComposableCameraNodeGraphSchema::StaticClass()`.
 - **Schema Rules (`UComposableCameraNodeGraphSchema`)**:
   - Single outgoing exec chain from `Start -> Nodes -> Output` (and optional `ComputeStart -> ComputeNodes` activation chain).
+  - **Conditional Sub-Graph** in Composition keeps one exec input and output. Connect a Bool to Condition or set its default. The Details rows True Sub-Graph and False Sub-Graph select independent assets. An empty slot passes the pose through. Each child projects inputs with a `True_` or `False_` prefix. Branch-local variables have no outgoing pins. The title shows both choices. Double-click opens the first assigned child in true/false order. The context menu opens either child directly.
   - Strict data-pin compatibility: `Float` and `Double` never share a wire (disallow diagnostic directs authors to `Math: Float To Double` / `Math: Double To Float`); dragging off a typed data pin onto empty canvas filters palette candidates (`BuildCameraNodePaletteActions`, `BuildComputeNodePaletteActions`, `BuildVariablePaletteActions`) to direction-, chain-, and type-compatible nodes/variables and auto-wires the first compatible pin on spawn (`FComposableCameraNodeGraphSchemaAction_NewNode::PerformAction`); right-clicking a data pin offers `"Promote to Internal Variable"`, `"Promote to Exposed Variable"`, and `"Rename Exposed Parameter..."` (`PromotePinToVariable`, `RenameExposedPinParameter`); `FComposableCameraTypeAssetEditorToolkitCommands` binds standard UE `FGraphEditorCommands` layout shortcuts (`Q` `StraightenConnections`, `Shift+W/A/S/D` `AlignNodes*`, `DistributeNodes*`); `PC_Byte` enum pins require exact `UEnum*` match; `PC_Object` wires enforce covariant `SourceClass->IsChildOf(TargetClass)` (disallowing unsafe downcasts); struct pins require exact `UScriptStruct*` identity; `CanCreateConnection` traces across reroutes to reject self-loops, `VarGet -> VarSet` wires, and directed multi-node cycles while keeping `GetVariable -> Reroute -> ComputeNode` chain-agnostic.
   - **Node Mute / Bypass (`bIsMuted` & `D` Shortcut)**: Pressing `D` (`FComposableCameraTypeAssetEditorCommands::ToggleMuteNodes`) or selecting `"Mute / Bypass Node (D)"` / `"Unmute Node (D)"` from the node context menu toggles `UComposableCameraCameraNodeBase::bIsMuted` inside an `FScopedTransaction` without altering `NodeIndex`, `TemplateGuid`, `PinConnections`, or `ExposedParameters`. `SComposableCameraGraphNode` renders muted nodes dimmed with a top-right `MUTED` pill badge.
   - All context-menu and Details graph mutations wrap `FScopedTransaction` **outer** to `FComposableCameraDetailsRebuildScope` so coalesced `SyncToTypeAsset()` calls execute inside the open transaction.
   - `FComposableCameraTypeAssetEditorToolkit` implements `FEditorUndoClient` (`PostUndo` / `PostRedo`) to reconcile `NodeGraph <-> TypeAsset`, `Build Messages`, and Details after `FTransaction::Apply()` resolves all `UEdGraphPin` references.
 - **Sync & Build (`SyncToTypeAsset` -> `UComposableCameraTypeAsset::Build`)**:
+  - Changing either conditional asset reconciles its dynamic pins. The serialized node template carries both asset references and the condition default. The compiled layout fingerprint includes both revisions. Validate both branches even when a constant condition selects only one. Reject ambiguous or overlong projected names.
   - `SyncToTypeAsset()` compiles graph topology into cooked `NodeTemplates`, `PinConnections`, `FullExecChain`, `NodePinOverrides`, `VariableNodes`, and `ExposedParameters`.
-  - `Build()` bumps `EvaluationRevision`, rebuilds `CompiledVariableReads`, runs const `CollectBuildMessages` (shared with `IsDataValid` so validation never mutates revision or resets previews), and invalidates `CachedCompiledLayout`.
+  - `Build()` bumps `EvaluationRevision`, rebuilds `CompiledVariableReads`, runs const `CollectBuildMessages` and invalidates `CachedCompiledLayout`. The read-only collector also serves `IsDataValid`.
+  - Both Camera Type and Camera Patch editors retain disconnected camera and BeginPlay nodes and unwired pin warnings in Build Messages and on the corresponding nodes. During UE save validation, omit these warnings to avoid opening a second Message Log window. Required inputs without fallback values, invalid patch settings, and unrelated diagnostics still reach the validator. Explicit validation keeps all warnings.
 
 ---
 
 ## 5. Parameters, Internal Variables, & Customizations
+
+Pivot Damping and Pivot Look Ahead expose **State Key** as an optional authored name in Details. Use a distinct key per participating node and repeat that key on its counterpart in the other camera. The key survives cooking. Leaving it at None preserves the default fresh start.
 
 - **`FComposableCameraParameterTableRowCustomization`** (DataTable rows, `UComposableCameraMeshProfile`, per-layer `Layer.ParameterOverrides`, `FComposableCameraAutoDirectorRule::ParameterOverrides`, & `FComposableCameraShakeSourceConfig`):
   - Reads/writes `FComposableCameraExposedParameterValues::PropertyBag` (`FInstancedPropertyBag`) natively — zero `ExportText`/`ImportText` string round-trips for structs, lossless fallback to legacy `Values` string map on read, clearing migrated legacy keys on write, zero passive package dirtying on open, resolving both `TSoftObjectPtr` and hard `TObjectPtr` sibling asset handles safely, and exact `FObjectPropertyBase::PropertyClass` filtering on `SObjectPropertyEntryBox`.
@@ -95,10 +101,10 @@ Toolbar provides Build, PIE Debug Instance Picker, Live Editing (`FComposableCam
 - The `__CCS_Parameter_` prefix leaves 1,007 TCHARs for authored names. Graph rename and exposed variable edits enforce the limit. K2 preserves existing asset data, accepts representable numbered names and reports a compile error when a required or requested parameter cannot be represented.
 
 - `UK2Node_ComposableCameraParameterizedBase` unifies dynamic pin generation, signature reconciliation, and `ExpandNode` bytecode lowering for:
-  - `UK2Node_ActivateComposableCamera`
+  - `UK2Node_ActivateComposableCamera` returns a `UComposableCameraInstance`. Bind its Started, Completed or Interrupted transition delegate directly from that pin. The manager exposes the same three delegates for player-wide monitoring.
   - `UK2Node_ActivateComposableCameraFromDataTable`
   - `UK2Node_AddCameraPatch`
-  - `UK2Node_AddWorldCameraPatch`
+  - `UK2Node_AddWorldCameraPatch` keeps the integer `ReturnValue` pin as **Affected Players**. It adds **Patch Handles** as an array of `UComposableCameraPatchHandle` objects, one per accepted listener. Load and preload add the missing output to older nodes in place. Connect the array to `Expire World Camera Patch` or use one element with `Expire Camera Patch`. The compiler uses the original count-only call when the array is unwired.
   - `UK2Node_RequestCameraPatchThisFrame`
   - `UK2Node_AddCameraAction`
 - `ExpandNode` lowers dynamic parameter pins and collapses consumed dynamic split pins (`ComposableCameraK2ParameterPins::CollapseConsumedSplitPin`) **before** `Super::ExpandNode()` (preventing `UK2Node::ExpandSplitPins()` from pre-consuming dynamic `SubPins`), emits `SetParameterBlock*` calls only for wired, split-modified, or explicitly overridden pins (preserving DataTable row defaults for unwired `bRequired` pins), supports recursive `Split Struct Pin` sub-pin links and defaults (`TransferSplitPinToSetterValue`), lowers unwired unsplit custom `PC_Struct` dynamic pins via `SetParameterBlockStructFromString` (avoiding UE 5.6's `CustomStructureParam` wildcard Blueprint compiler failure), exports instanced `ActionTemplate` defaults on `UK2Node_AddCameraAction`, handles `PC_Byte` enum literals, and namespaces dynamic pins via `ComposableCameraK2ParameterPins::PinName`.
@@ -160,7 +166,7 @@ Nomad tab hosting multi-host Shot & Camera Instance authoring (`UComposableCamer
 1. `SyncToTypeAsset` / `HydrateFromTypeAsset` / `RebuildFromTypeAsset` preserve `TemplateGuid` identity and graph structure across save/load and Undo/Redo.
 2. Cooked runtime arrays on `UComposableCameraTypeAsset` are authoritative; `EditorGraph` is `#if WITH_EDITORONLY_DATA` with `Transient` `NodeTemplate` pointers.
 3. `UComposableCameraNodeGraph` initializes `Schema` in its C++ constructor.
-4. Build validation (`IsDataValid`) is strictly read-only (`CollectBuildMessages`) and never mutates `EvaluationRevision` or loads soft assets synchronously.
+4. Build validation (`IsDataValid`) is strictly read-only (`CollectBuildMessagesInternal`) and never mutates `EvaluationRevision` or loads soft assets synchronously.
 5. K2 dynamic pins match runtime exposed surfaces and never clobber unwired DataTable row values.
 6. Slate/Details/SGraphPin delegates and lambdas never capture raw `[this]` or raw `UEnum*`/`UScriptStruct*`/`UClass*`, are unbound on teardown, Sequencer drag ops store `FMovieSceneChannelHandle` (never raw `FMovieSceneChannel*`), non-owning `FStructOnScope` views clear synchronously on `PreGarbageCollect`/`OnObjectsReplaced`/teardown, and `EditWork` guards post-shutdown tasks via an atomic shutdown tombstone.
 7. Automation tests use narrow `#if WITH_DEV_AUTOMATION_TESTS` accessors or subclass test harnesses (`FTestable*`) instead of proliferating `friend class F*Test;` backdoors.

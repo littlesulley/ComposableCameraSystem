@@ -303,6 +303,8 @@ public:
 	/**
 	 * Trigger a radially distance-attenuated Camera Patch on all local ComposableCameraPlayerCameraManagers
 	 * within OuterRadius of Epicenter (expanded from UK2Node_AddWorldCameraPatch).
+	 * Each accepted listener samples distance to this fixed epicenter every frame. At or beyond
+	 * OuterRadius the effect is silent. Returning before expiration restores the current falloff.
 	 * Attaches to each affected player's GlobalPatchManager so world shakes survive context switches.
 	 *
 	 * @return Number of local players within range that received the Patch.
@@ -318,6 +320,20 @@ public:
 		bool bOrientTowardsEpicenter,
 		FComposableCameraPatchActivateParams Params,
 		FComposableCameraParameterBlock Parameters);
+
+	/** K2 expansion for callers that use the handles. Count-only calls skip collecting the array. */
+	UFUNCTION(BlueprintCallable, BlueprintInternalUseOnly, Category = "ComposableCameraSystem|Patch", meta = (WorldContext = "WorldContextObject"))
+	static int32 AddWorldCameraPatchAndGetHandles(
+		const UObject* WorldContextObject,
+		UComposableCameraPatchTypeAsset* PatchAsset,
+		FVector Epicenter,
+		float InnerRadius,
+		float OuterRadius,
+		float Falloff,
+		bool bOrientTowardsEpicenter,
+		FComposableCameraPatchActivateParams Params,
+		FComposableCameraParameterBlock Parameters,
+		TArray<UComposableCameraPatchHandle*>& PatchHandles);
 
 	/** C++ entry point identical to AddWorldCameraPatch that optionally collects spawned per-player Patch handles. */
 	static int32 AddWorldCameraPatchWithHandles(
@@ -337,11 +353,22 @@ public:
 	 * the normal envelope ramp; the actual removal happens at the end of the
 	 * next Apply pass.
 	 *
-	 * @param Handle               Handle returned from AddCameraPatch.
+	 * @param Handle               Handle from Add Camera Patch or one element of Add World Camera Patch's Patch Handles.
 	 * @param ExitDurationOverride < 0 -> use the Patch's authored ExitDuration. >= 0 replaces the per-Patch ExitDuration (pass 0 for an instant cut-off).
 	 */
 	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Patch")
 	static void ExpireCameraPatch(UComposableCameraPatchHandle* Handle, float ExitDurationOverride = -1.f);
+
+	/**
+	 * Stop the world patches in a saved Patch Handles array from Add World Camera Patch.
+	 * Each handle follows the instance on its original player, even outside the radius.
+	 * Empty, expired, ignored and non-world handles are safe to pass.
+	 *
+	 * @param PatchHandles         Save the array from Add World Camera Patch to stop those instances later.
+	 * @param ExitDurationOverride Negative uses each patch's exit duration. Zero stops immediately.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "ComposableCameraSystem|Patch", meta = (Keywords = "stop remove shake"))
+	static void ExpireWorldCameraPatch(const TArray<UComposableCameraPatchHandle*>& PatchHandles, float ExitDurationOverride = -1.f);
 
 	/**
 	 * Soft-expire every active Patch on the named context's Director. Each

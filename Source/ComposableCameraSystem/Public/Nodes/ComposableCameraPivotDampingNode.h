@@ -37,9 +37,11 @@ public:
 	virtual void DrawNodeDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override;
 #endif
 
-protected:
-	
-public:
+	/** Optional unique key shared by two cameras. Carries damping history only for the same wired
+	 * Receive Pivot Actor. Leave None to start at the new pivot. Both cameras must opt in. */
+	UPROPERTY(EditAnywhere, Category = "State Transfer", meta = (NoModifierOverride))
+	FName StateKey = NAME_None;
+
 	// The pivot position to damp. Almost always driven by an upstream pivot-producing
 	// node via wire (or a context parameter); kept as a UPROPERTY so the Details
 	// panel renders a native FVector widget and an authored default is available

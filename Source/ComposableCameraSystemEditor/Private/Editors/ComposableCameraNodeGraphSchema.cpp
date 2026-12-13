@@ -13,6 +13,7 @@
 #include "Editors/ComposableCameraRerouteGraphNode.h"
 #include "Editors/ComposableCameraVariableGraphNode.h"
 #include "EdGraphNode_Comment.h"
+#include "Editor.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
 #include "Nodes/ComposableCameraComputeNodeBase.h"
 #include "Nodes/ComposableCameraNodePinTypes.h"
@@ -1821,31 +1822,36 @@ void UComposableCameraNodeGraphSchema::BuildNodeContextMenuActions(UToolMenu* Me
 			FToolMenuSection& SubGraphSection = Menu->AddSection(
 				"ComposableCameraSubGraph",
 				LOCTEXT("SubGraphSectionLabel", "Sub-Graph"));
-			const TWeakObjectPtr<UComposableCameraTypeAsset> WeakSubAsset(SubGraphNode->SubGraphAsset.Get());
-
-			SubGraphSection.AddMenuEntry(
-				"OpenSubGraphAsset",
-				LOCTEXT("OpenSubGraphAsset", "Open Sub-Graph Asset"),
-				LOCTEXT("OpenSubGraphAssetTooltip", "Open the referenced Camera Type Asset in its visual graph editor."),
-				FSlateIcon(FAppStyle::GetAppStyleSetName(), "SystemWideCommands.FindInContentBrowser.Small"),
-				FUIAction(
-					FExecuteAction::CreateLambda([WeakSubAsset]()
-					{
-						if (UComposableCameraTypeAsset* SubAsset = WeakSubAsset.Get())
+			for (int32 Branch = 0; Branch < SubGraphNode->GetBranchCount(); ++Branch)
+			{
+				const TWeakObjectPtr<UComposableCameraTypeAsset> WeakSubAsset(SubGraphNode->GetBranchAsset(Branch));
+				const FText OpenLabel = SubGraphNode->GetBranchCount() == 1
+					? LOCTEXT("OpenSubGraphAsset", "Open Sub-Graph Asset")
+					: (Branch == 0 ? LOCTEXT("OpenTrueSubGraph", "Open True Sub-Graph") : LOCTEXT("OpenFalseSubGraph", "Open False Sub-Graph"));
+				SubGraphSection.AddMenuEntry(
+					Branch == 0 ? FName(TEXT("OpenSubGraphAsset")) : FName(TEXT("OpenFalseSubGraphAsset")),
+					OpenLabel,
+					LOCTEXT("OpenSubGraphAssetTooltip", "Open the referenced Camera Type Asset in its visual graph editor."),
+					FSlateIcon(FAppStyle::GetAppStyleSetName(), "SystemWideCommands.FindInContentBrowser.Small"),
+					FUIAction(
+						FExecuteAction::CreateLambda([WeakSubAsset]()
 						{
-							if (GEditor)
+							if (UComposableCameraTypeAsset* SubAsset = WeakSubAsset.Get())
 							{
-								if (UAssetEditorSubsystem* Subsys = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+								if (GEditor)
 								{
-									Subsys->OpenEditorForAsset(SubAsset);
+									if (UAssetEditorSubsystem* Subsys = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+									{
+										Subsys->OpenEditorForAsset(SubAsset);
+									}
 								}
 							}
-						}
-					}),
-					FCanExecuteAction::CreateLambda([WeakSubAsset]()
-					{
-						return WeakSubAsset.IsValid();
-					})));
+						}),
+						FCanExecuteAction::CreateLambda([WeakSubAsset]()
+						{
+							return WeakSubAsset.IsValid();
+						})));
+			}
 		}
 
 		if (!CameraNode->NodeTemplate ||

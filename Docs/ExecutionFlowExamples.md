@@ -14,23 +14,29 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
  -> PCM::ActivateNewCameraFromTypeAsset(TypeAsset, Transition, ContextName, Params)
  -> ContextStack::EnsureContext(ContextName)        // ensures exists AND at stack top
  -> Director::ActivateNewCameraFromTypeAsset(...)
-    1. Creates lightweight UComposableCameraInstance (owns FComposableCameraEvaluator; 0 SpawnActor)
+    1. Creates lightweight UComposableCameraInstance owning FComposableCameraEvaluator
     2. TypeAsset::InstantiateCompiledDataBlock(DataBlock, Params, &CompiledLayout)
        - Copies pre-baked SeedStorageWithVariables (zero string parsing)
        - Writes caller Params into exact-shape validated byte/struct/object slots
     3. Evaluator::BuildFromTypeAsset(...)
-       - Duplicates NodeTemplates & ComputeNodeTemplates outered to Instance
+       - Builds native evaluators in the arena from shared templates. Legacy nodes use instance-owned UObjects.
        - Applies Delegate bindings & node-template Modifiers (once, pre-init)
        - Runs ComputeFullExecChain once (if authored)
        - Runs InitializeNodes() once; collects WantsPreTick()/WantsPostTick() slices
-    4. EvaluationTree::ActivateNewCamera(Instance, Transition)
+    4. If preserving pose, transfer matching top-level pivot histories from the active source before replacing a leaf.
+    5. EvaluationTree::OnActivateNewCamera(Instance, Transition)
        - Wraps previous root + new Leaf in InnerTransition (or replaces root if instant)
  -> Next DoUpdateCamera(DeltaTime):
     - ContextStack::EvaluateInto(DeltaTime, OutPose) -> Director::EvaluateInto -> EvaluationTree::EvaluateInto (zero intermediate pose copies; preserves the engine ViewTarget on startup and after returning to an empty base)
     - Evaluator::Tick(DeltaTime): PerFrameVariableResetOps -> PreTickNodes -> CameraExecSteps (PinCopyOps -> TickNode -> SetVariable) -> PostTickNodes
     - Director PatchManager::Apply -> PCM Global PatchManager::Apply
     - PopulateCameraViewFromCameraPose -> FillCameraCache (copies FPostProcessSettings only when bLastDesiredViewHadPostProcess)
+    - Dispatch queued events at the end of the outermost PCM update
 ```
+
+For example, wire Receive Pivot Actor → Pivot Damping → Pivot Look Ahead in both Walk and Run. Give both damping nodes the key `Follow` and both prediction nodes the key `Predict`. Switching from Walk to Run copies history before Walk can retire. Run checks the target on its first tick. A different pawn starts fresh.
+
+For a local choice inside Run, wire a Bool to Conditional Sub-Graph. Assign an airborne asset on True and leave False empty. The first true tick runs the prebuilt child. Switching to false stops it and passes the input pose through. The next true tick resumes that same child.
 
 ---
 
@@ -40,7 +46,7 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
 1. Gameplay is active on stack [Base("Gameplay")].
 2. Push Cutscene (explicit ContextName or PushTemporaryCameraContext("Cutscene")):
    - ContextStack::EnsureContext / PushTemporaryContext captures Base Director's TreeRoot as SnapshotRoot (COW via CloneFrozenSubtree) + Base Director's SourcePatchManager.
-   - Cutscene Director installs InnerTransition(ReferenceLeaf(SnapshotRoot, SourcePatchManager), NewCutsceneLeaf); an empty root (even if frozen) or retired live source leaf cuts to TargetPose. Evaluation and pruning use the same test.
+   - Cutscene Director installs InnerTransition(ReferenceLeaf(SnapshotRoot, SourcePatchManager), NewCutsceneLeaf). An empty root or a retired destination inside the live snapshot cuts to TargetPose. For SnapshotRoot = (A -> B), retiring A still permits blending from B. A cached frozen pose remains usable. Event installation, evaluation and pruning share this check.
    - Both Gameplay's live cameras (+ live SourcePatchManager while unfrozen) and Cutscene evaluate during the blend (memoized by GFrameCounter).
    - Once blend finishes, CollapseFinishedTransitions prunes ReferenceLeaf without destroying Gameplay cameras.
    - Gameplay stays suspended underneath on the stack.
@@ -49,6 +55,8 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
    - Gameplay Director blends from ReferenceLeaf(CutsceneSnapshot) back to its preserved Gameplay camera.
    - When Cutscene blend completes, the last FComposableCameraEvaluationCameraLifetime ref drops -> Cutscene nodes run OnTeardown() deterministically outside GC.
 ```
+
+The push and pop blends have independent transition IDs. Bind the three transition delegates on the cutscene instance returned by activation. It receives the push as `Target` and the pop as `Source`. The PCM receives each event once with role `Manager`. A new blend installed by a listener waits for the next outer update even if the listener invokes another camera update immediately.
 
 ---
 
@@ -61,10 +69,15 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
    - Hold the evaluator through Initialize and BeginPlay. If DestroyAll runs here, discard this activation.
    - On RestartExisting, verify the same evaluator is still active after ResetState before BeginPlay.
    - Seeds DataBlock from compiled layout + params; starts FComposableCameraPatchEnvelope (BlendIn).
+   - For Add World Camera Patch, two accepted local players produce Affected Players = 2. Save Patch Handles to keep both handles for later. Ignored and out-of-range players have no entry.
 2. Each frame (after EvaluationTree::Evaluate):
    - Director::PatchManager::Apply(DeltaTime, InOutPose) -> PCM::GlobalPatchManager::Apply(DeltaTime, InOutPose).
-   - Active patches advance envelope, tick Evaluator against current pose, and blend by effective alpha.
+   - Active patches advance the envelope and check expiration. World patches sample distance from the incoming global camera pose before composing any global layer.
+   - With inner 100 cm, outer 500 cm and linear falloff, a listener at 300 cm receives half scale. At 500 cm the contribution stops. Returning to 100 cm before expiration restores full scale without a second trigger.
+   - The evaluator receives the running pose and blends by effective alpha when scale is positive. The panel separates envelope alpha from the distance factor.
 3. Expiration:
+   - Pass the saved array to Expire World Camera Patch, even after moving out of range. A negative Exit Duration Override uses each authored fade. Zero stops contribution immediately. To stop one listener, pass its handle to Expire Camera Patch.
+   - Apply sweeps the expired instances. Another AllowMultiple emission of the same asset stays active.
    - Expired instances are collected into a snapshotted list of weak refs BEFORE firing Blueprint callbacks.
    - Removing/adding patches inside a callback cannot corrupt iteration or touch a different instance via stale indices.
 ```
@@ -108,6 +121,7 @@ Blueprint K2Node_ActivateComposableCamera (or C++ PCM::ActivateNewCameraFromType
 3. Sync & Save:
    - SyncToTypeAsset() preserves template order by TemplateGuid, transparently traverses reroute chains into cooked
      PinConnections / FullExecChain / VariableNodes, then calls TypeAsset::Build().
+   - Build Messages and node badges include wiring warnings. UE save validation omits those warnings and still reports invalid inputs without defaults and other errors.
    - PreSave() ensures GUIDs & CompiledVariableReads; Cook strips EditorGraph and VariableNodes (#if WITH_EDITORONLY_DATA).
 ```
 

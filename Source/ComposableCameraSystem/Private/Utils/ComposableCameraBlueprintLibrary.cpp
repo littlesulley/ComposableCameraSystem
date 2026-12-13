@@ -620,16 +620,18 @@ float UComposableCameraBlueprintLibrary::ComputeWorldCameraPatchAttenuation(
 		return 0.f;
 	}
 
-	const double Dist = FVector::Dist(Epicenter, ListenerLocation);
-	if (Dist <= static_cast<double>(SafeInner))
-	{
-		return 1.f;
-	}
-	if (Dist >= static_cast<double>(SafeOuter) || SafeOuter <= SafeInner)
+	// The outer boundary wins even for equal or accidentally reversed radii.
+	const double DistSquared = FVector::DistSquared(Epicenter, ListenerLocation);
+	if (!FMath::IsFinite(DistSquared) || DistSquared >= FMath::Square(static_cast<double>(SafeOuter)))
 	{
 		return 0.f;
 	}
+	if (DistSquared <= FMath::Square(static_cast<double>(SafeInner)))
+	{
+		return 1.f;
+	}
 
+	const double Dist = FMath::Sqrt(DistSquared);
 	const float Normalized = static_cast<float>((static_cast<double>(SafeOuter) - Dist) / static_cast<double>(SafeOuter - SafeInner));
 	const float Clamped = FMath::Clamp(Normalized, 0.f, 1.f);
 	return (SafeFalloff <= 0.f) ? 1.f : FMath::Pow(Clamped, SafeFalloff);
@@ -657,6 +659,22 @@ int32 UComposableCameraBlueprintLibrary::AddWorldCameraPatch(
 		Params,
 		Parameters,
 		/*OutSpawnedHandles=*/nullptr);
+}
+
+int32 UComposableCameraBlueprintLibrary::AddWorldCameraPatchAndGetHandles(
+	const UObject* WorldContextObject,
+	UComposableCameraPatchTypeAsset* PatchAsset,
+	FVector Epicenter,
+	float InnerRadius,
+	float OuterRadius,
+	float Falloff,
+	bool bOrientTowardsEpicenter,
+	FComposableCameraPatchActivateParams Params,
+	FComposableCameraParameterBlock Parameters,
+	TArray<UComposableCameraPatchHandle*>& PatchHandles)
+{
+	return AddWorldCameraPatchWithHandles(WorldContextObject, PatchAsset, Epicenter,
+		InnerRadius, OuterRadius, Falloff, bOrientTowardsEpicenter, Params, Parameters, &PatchHandles);
 }
 
 int32 UComposableCameraBlueprintLibrary::AddWorldCameraPatchWithHandles(
@@ -719,7 +737,9 @@ int32 UComposableCameraBlueprintLibrary::AddWorldCameraPatchWithHandles(
 		}
 
 		FComposableCameraPatchActivateParams PlayerParams = Params;
-		PlayerParams.Scale = EffectiveScale;
+		// The initial sample gates admission. Apply samples again at the current view
+		// position, so keep the unattenuated scale for every accepted listener.
+		PlayerParams.Scale = BaseScale;
 		if (bOrientTowardsEpicenter)
 		{
 			const FVector FromEpicenter = CamLoc - Epicenter;
@@ -733,6 +753,13 @@ int32 UComposableCameraBlueprintLibrary::AddWorldCameraPatchWithHandles(
 		if (UComposableCameraPatchHandle* Handle = GlobalMgr->AddPatch(PatchAsset, PlayerParams, Parameters);
 			Handle && !Handle->WasRequestIgnored())
 		{
+			UComposableCameraPatchInstance* Instance = Handle->GetInstance();
+			if (!Instance)
+			{
+				continue;
+			}
+			Instance->WorldPatch = FComposableCameraWorldPatchState{
+				Epicenter, InnerRadius, OuterRadius, Falloff, bOrientTowardsEpicenter, Attenuation };
 			++AffectedCount;
 			if (OutSpawnedHandles)
 			{
@@ -763,6 +790,24 @@ void UComposableCameraBlueprintLibrary::ExpireCameraPatch(
 		return;
 	}
 	Manager->ExpirePatch(Handle, ExitDurationOverride);
+}
+
+void UComposableCameraBlueprintLibrary::ExpireWorldCameraPatch(
+	const TArray<UComposableCameraPatchHandle*>& PatchHandles, float ExitDurationOverride)
+{
+	for (UComposableCameraPatchHandle* Handle : PatchHandles)
+	{
+		if (!IsValid(Handle) || Handle->WasRequestIgnored())
+		{
+			continue;
+		}
+		// A restart by an ordinary global patch can reuse a formerly spatial instance.
+		const UComposableCameraPatchInstance* Instance = Handle->GetInstance();
+		if (Instance && Instance->WorldPatch.IsSet())
+		{
+			ExpireCameraPatch(Handle, ExitDurationOverride);
+		}
+	}
 }
 
 void UComposableCameraBlueprintLibrary::ExpireAllPatchesOnContext(

@@ -30,6 +30,7 @@
 #include "EdGraphNode_Comment.h"
 #include "EdGraphUtilities.h"
 #include "Editor.h"
+#include "Framework/Application/SlateApplication.h"
 #include "GraphEditorActions.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "SNodePanel.h"
@@ -1074,12 +1075,18 @@ void FComposableCameraTypeAssetEditorToolkit::OnGraphNodeDoubleClicked(UEdGraphN
 		{
 			if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(CameraNode->NodeTemplate))
 			{
-				if (SubGraphNode->SubGraphAsset && GEditor)
+				if (GEditor)
 				{
 					if (UAssetEditorSubsystem* AssetEditorSubsystem = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
 					{
-						AssetEditorSubsystem->OpenEditorForAsset(SubGraphNode->SubGraphAsset);
-						return;
+						for (int32 Branch = 0; Branch < SubGraphNode->GetBranchCount(); ++Branch)
+						{
+							if (UComposableCameraTypeAsset* Child = SubGraphNode->GetBranchAsset(Branch))
+							{
+								AssetEditorSubsystem->OpenEditorForAsset(Child);
+								return;
+							}
+						}
 					}
 				}
 			}
@@ -1287,7 +1294,8 @@ bool FComposableCameraTypeAssetEditorToolkit::ReconcileDetailsPropertyChange(
 	{
 		if (SelectedCameraNode->NodeTemplate
 			&& SelectedCameraNode->NodeTemplate->IsA<UComposableCameraSubGraphNode>()
-			&& MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraSubGraphNode, SubGraphAsset))
+			&& (MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraSubGraphNode, SubGraphAsset)
+				|| MemberName == GET_MEMBER_NAME_CHECKED(UComposableCameraConditionalSubGraphNode, FalseSubGraphAsset)))
 		{
 			{
 				FComposableCameraDetailsRebuildScope RebuildScope(NodeGraph);

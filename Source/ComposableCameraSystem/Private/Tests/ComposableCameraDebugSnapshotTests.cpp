@@ -16,11 +16,19 @@
 #include "Nodes/ComposableCameraPivotOffsetNode.h"
 
 #if !UE_BUILD_SHIPPING
+#include "Core/ComposableCameraContextStack.h"
+#include "Core/ComposableCameraDirector.h"
 #include "Core/ComposableCameraPlayerCameraManager.h"
 #include "DataAssets/ComposableCameraModifierDataAsset.h"
+#include "DataAssets/ComposableCameraPatchTypeAsset.h"
 #include "Debug/ComposableCameraDebugPanelInternal.h"
 #include "GameFramework/PlayerController.h"
+#include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "Modifiers/ComposableCameraModifierBase.h"
+#include "MovieScene/MovieSceneComposableCameraPatchSection.h"
+#include "Nodes/ComposableCameraWaveShakeNode.h"
+#include "Patches/ComposableCameraPatchManager.h"
+#include "Utils/ComposableCameraBlueprintLibrary.h"
 #include "Utils/ComposableCameraProjectSettings.h"
 #endif
 
@@ -166,6 +174,92 @@ bool FComposableCameraDebugPanelBlurKernelSafetyTest::RunTest(const FString& /*P
 		}
 	}
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FComposableCameraDebugPatchScopesTest,
+	"ComposableCameraSystem.Debug.Panel.ActivePatchScopes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FComposableCameraDebugPatchScopesTest::RunTest(const FString&)
+{
+	using namespace ComposableCameraDebugPanelPrivate;
+	using namespace ComposableCameraDebugSnapshotTests;
+	TGuardValue<TArray<FName>> ContextsGuard(GetMutableDefault<UComposableCameraProjectSettings>()->ContextNames,
+		TArray<FName>{ TEXT("PatchDebug") });
+	FDebugSnapshotTestWorld TestWorld;
+	auto* PC = TestWorld.World->SpawnActor<APlayerController>();
+	auto* PCM = TestWorld.World->SpawnActor<AComposableCameraPlayerCameraManager>();
+	UTEST_NOT_NULL("Player controller", PC);
+	UTEST_NOT_NULL("Camera manager", PCM);
+	PC->PlayerCameraManager = PCM;
+	PCM->InitializeFor(PC);
+	ON_SCOPE_EXIT { PC->PlayerCameraManager = nullptr; };
+	auto* Director = PCM->GetContextStack()->GetActiveDirector();
+	UTEST_NOT_NULL("Active director", Director);
+	auto* Local = Director->GetPatchManager();
+	auto* Global = PCM->GetGlobalPatchManager();
+	UTEST_NOT_NULL("Context patch manager", Local);
+	UTEST_NOT_NULL("Global patch manager", Global);
+	auto* Patch = NewObject<UComposableCameraPatchTypeAsset>();
+	Patch->NodeTemplates.Add(NewObject<UComposableCameraWaveShakeNode>(Patch));
+	Patch->DefaultLayerIndex = 3;
+	Patch->DefaultEnterDuration = 0.f;
+	const auto* LocalHandle = Local->AddPatch(Patch, {}, {});
+	UTEST_NOT_NULL("Start context patch", LocalHandle);
+	(void)Local->Apply(0.f, FComposableCameraPose{});
+
+	FOverlaysIslandSnapshot Panel;
+	BuildOverlaysIsland(PCM, true, false, Panel);
+	UTEST_EQUAL("Empty global manager preserves context patch", Panel.Patches.Num(), 1);
+	TestTrue(TEXT("Context name, layer and alpha reach the panel"),
+		Panel.Patches[0].Identity.Contains(Patch->GetName()) && Panel.Patches[0].Identity.Contains(TEXT("CTX L3"))
+		&& Panel.Patches[0].Progress == 1.f);
+
+	const FVector Epicenter = PCM->GetCameraLocation();
+	const int32 AffectedPlayers = UComposableCameraBlueprintLibrary::AddWorldCameraPatch(
+		TestWorld.World, Patch, Epicenter, 100.f, 500.f, 1.f, false, {}, {});
+	UTEST_EQUAL("Play the same asset globally", AffectedPlayers, 1);
+	FComposableCameraPose Outside;
+	Outside.Position = Epicenter + FVector(600, 0, 0);
+	(void)Global->Apply(0.f, Outside);
+	auto* Host = TestWorld.World->SpawnActor<AActor>();
+	UTEST_NOT_NULL("Sequence host", Host);
+	auto* Component = NewObject<UComposableCameraLevelSequenceComponent>(Host);
+	Host->AddInstanceComponent(Component);
+	Component->RegisterComponent();
+	auto* Section = NewObject<UMovieSceneComposableCameraPatchSection>();
+	Section->PatchAsset = Patch;
+	Component->SetSequencerPatchOverlay(Section, {}, 0.25f);
+	TArray<FComposableCameraPatchSnapshot> Rows;
+	PCM->BuildActivePatchDebugSnapshot(Rows);
+	PCM->BuildActivePatchDebugSnapshot(Rows);
+	UTEST_EQUAL("Repeated capture keeps one row per instance", Rows.Num(), 3);
+	TestTrue(TEXT("Dump snapshot preserves the three sources in order"),
+		Rows[0].Source == EComposableCameraPatchSource::BlueprintLibrary
+		&& Rows[1].Source == EComposableCameraPatchSource::Global
+		&& Rows[2].Source == EComposableCameraPatchSource::Sequencer);
+	BuildOverlaysIsland(PCM, true, false, Panel);
+	UTEST_EQUAL("Panel shows all three sources", Panel.Patches.Num(), 3);
+	TestTrue(TEXT("Global and Sequencer visible with their own labels and values"),
+		Panel.Patches[1].Identity.Contains(TEXT("GLOBAL L3")) && Panel.Patches[2].Identity.Contains(TEXT("SEQ L3"))
+		&& Panel.Patches[2].Progress == 0.25f);
+	TestTrue(TEXT("Panel distinguishes zero distance weight from an active envelope"),
+		Panel.Patches[1].Progress == 1.f && Panel.Patches[1].DetailRight.Contains(TEXT("Attn 0.00")));
+	BuildOverlaysIsland(PCM, false, false, Panel);
+	TestTrue(TEXT("Patch display toggle still works"), Panel.Patches.IsEmpty());
+	Local->BuildDebugSnapshot(Rows);
+	TestEqual(TEXT("Single manager snapshot still replaces output"), Rows.Num(), 1);
+	Global->BuildDebugSnapshot(Rows);
+	TestTrue(TEXT("Standalone global snapshot retains the correct source and distance factor"),
+		Rows.Num() == 1 && Rows[0].Source == EComposableCameraPatchSource::Global
+		&& Rows[0].WorldAttenuation.IsSet() && Rows[0].WorldAttenuation.GetValue() == 0.f);
+	Component->RemoveSequencerPatchOverlay(Section);
+	Local->DestroyAll();
+	Global->DestroyAll();
+	PCM->BuildActivePatchDebugSnapshot(Rows);
+	TestTrue(TEXT("Clearing all sources leaves no stale patches"), Rows.IsEmpty());
 	return true;
 }
 

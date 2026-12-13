@@ -128,6 +128,17 @@ public:
 		Velocity = WrappedIntermediateValueType{};
 	}
 
+	/** Keep this camera's tuning. Only matching integrators can interpret the same history. */
+	void CopyHistoryFrom(const TCameraInterpolatorState& Source)
+	{
+		if (Params.Kind == Source.Params.Kind)
+		{
+			bHasLastTarget = Source.bHasLastTarget;
+			LastTargetValue = Source.LastTargetValue;
+			Velocity = Source.Velocity;
+		}
+	}
+
 	/** Shift tracked target reference by Offset when wrapping periodic domains (e.g. Spline loop [0, 1)) without losing velocity continuity. */
 	void ShiftLastTarget(const ValueType& Offset)
 	{

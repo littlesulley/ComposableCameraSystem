@@ -418,6 +418,11 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraFromTypeA
 			TEXT("Director::ActivateNewCameraFromTypeAsset"))
 		: nullptr;
 
+	if (ActivationParams.bPreserveCameraPose && TypeAsset->bDefaultPreserveCameraPose
+		&& IsValid(RunningCamera) && !RunningCamera->IsRetired())
+	{
+		NewCamera->GetEvaluator().TransferNodeStatesFrom(RunningCamera->GetEvaluator());
+	}
 	EvaluationTree->OnActivateNewCamera(NewCamera, MoveTemp(TransitionEvaluator), ActivationParams.bFreezeSourceCamera);
 	RunningCamera = EvaluationTree->GetRunningCamera();
 	return IsValid(NewCamera) && !NewCamera->IsRetired() && RunningCamera == NewCamera ? NewCamera : nullptr;
@@ -479,6 +484,14 @@ UComposableCameraInstance* UComposableCameraDirector::ActivateNewCameraFromTypeA
 			TEXT("Director::ActivateNewCameraFromTypeAssetWithReferenceSource"))
 		: nullptr;
 
+	if (ActivationParams.bPreserveCameraPose && TypeAsset->bDefaultPreserveCameraPose && bSourceHasActiveCamera)
+	{
+		const UComposableCameraInstance* SourceCamera = SourceDirector->GetRunningCamera();
+		if (IsValid(SourceCamera) && !SourceCamera->IsRetired())
+		{
+			NewCamera->GetEvaluator().TransferNodeStatesFrom(SourceCamera->GetEvaluator());
+		}
+	}
 	EvaluationTree->OnActivateNewCameraWithReferenceSource(NewCamera, MoveTemp(TransitionEvaluator), SourceDirector, ActivationParams.bFreezeSourceCamera);
 	RunningCamera = EvaluationTree->GetRunningCamera();
 	return IsValid(NewCamera) && !NewCamera->IsRetired() && RunningCamera == NewCamera ? NewCamera : nullptr;

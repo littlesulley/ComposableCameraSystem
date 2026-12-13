@@ -7,6 +7,7 @@
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "ComposableCameraNamespaces.h"
 #include "Core/ComposableCameraParameterBlock.h"
+#include "Events/ComposableCameraEvents.h"
 // Always included -`GetPoseHistory` is part of the public surface even
 // in shipping builds (returns an empty array there). Keeps the Panel
 // cpp linkable without per-configuration #ifs around every call site.
@@ -40,6 +41,17 @@ public:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void InitializeFor(APlayerController* PlayerController) override;
+
+	/** Fired after the camera update that installs a blend. Cuts do not start a blend. */
+	UPROPERTY(BlueprintAssignable, Category = "ComposableCameraSystem|Events")
+	FComposableCameraTransitionEventDelegate OnTransitionStarted;
+
+	UPROPERTY(BlueprintAssignable, Category = "ComposableCameraSystem|Events")
+	FComposableCameraTransitionEventDelegate OnTransitionCompleted;
+
+	/** An unfinished blend lost its last path, or its source became unavailable. */
+	UPROPERTY(BlueprintAssignable, Category = "ComposableCameraSystem|Events")
+	FComposableCameraTransitionEventDelegate OnTransitionInterrupted;
 
 	void RegisterEvaluatorForEvaluation(const TWeakPtr<FComposableCameraEvaluator>& Evaluator);
 	virtual void SetViewTarget(AActor* NewViewTarget, FViewTargetTransitionParams TransitionParams = FViewTargetTransitionParams()) override;
@@ -198,6 +210,11 @@ public:
 	/** Global PCM-level PatchManager applied after ContextStack evaluation across all contexts. */
 	UComposableCameraPatchManager* GetGlobalPatchManager() const { return GlobalPatchManager; }
 
+#if !UE_BUILD_SHIPPING
+	/** Replace the output with active context, global and same-world Sequencer patches, in that order. */
+	void BuildActivePatchDebugSnapshot(TArray<struct FComposableCameraPatchSnapshot>& OutPatches) const;
+#endif
+
 	/**
 	 * Copy the per-frame pose history ring into `OutHistory`, oldest entry
 	 * first. The PCM captures one entry per `DoUpdateCamera` tick after
@@ -225,6 +242,17 @@ protected:
 	virtual void DoUpdateCamera(float DeltaTime) override;
 
 private:
+	friend struct FComposableCameraTransitionEventToken;
+	void DispatchCameraEvents();
+
+	// Reserve a terminal record at installation, even for transitions that outlive this update.
+	int32 OpenTransitionCount = 0;
+	int64 NextTransitionId = 0;
+	bool bInsideCameraUpdate = false;
+	bool bCameraEventsClosed = false;
+
+	TArray<FComposableCameraQueuedEvent> QueuedCameraEvents;
+
 	/** Safe accessor for the current active director.
 	 *  Returns nullptr if `ContextStack` itself is null (subobject creation
 	 *  failed, post-teardown reentry, etc.) so callers can branch on the

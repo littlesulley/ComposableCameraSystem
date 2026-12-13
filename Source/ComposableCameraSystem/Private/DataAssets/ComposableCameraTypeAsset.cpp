@@ -792,10 +792,13 @@ bool UComposableCameraTypeAsset::DoesAssetReferenceStructInternal(
 		{
 			if (const UComposableCameraSubGraphNode* SubNode = Cast<UComposableCameraSubGraphNode>(Node))
 			{
-				if (SubNode->SubGraphAsset
-					&& SubNode->SubGraphAsset->DoesAssetReferenceStructInternal(TargetStruct, VisitedAssets, true))
+				for (int32 Branch = 0; Branch < SubNode->GetBranchCount(); ++Branch)
 				{
-					return true;
+					const UComposableCameraTypeAsset* Child = SubNode->GetBranchAsset(Branch);
+					if (Child && Child->DoesAssetReferenceStructInternal(TargetStruct, VisitedAssets, true))
+					{
+						return true;
+					}
 				}
 			}
 			else if (const UComposableCameraMixingCameraNode* MixNode = Cast<UComposableCameraMixingCameraNode>(Node))
@@ -974,10 +977,13 @@ void UComposableCameraTypeAsset::PostLoad()
 			}
 			if (UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(Node))
 			{
-				if (UComposableCameraTypeAsset* ChildSubGraph = SubGraphNode->SubGraphAsset.Get();
-					ChildSubGraph && ChildSubGraph != this && !ActivePostLoadAssets.Contains(ChildSubGraph))
+				for (int32 Branch = 0; Branch < SubGraphNode->GetBranchCount(); ++Branch)
 				{
-					PreloadAndPostLoadDependency(ChildSubGraph);
+					UComposableCameraTypeAsset* Child = SubGraphNode->GetBranchAsset(Branch);
+					if (Child && Child != this && !ActivePostLoadAssets.Contains(Child))
+					{
+						PreloadAndPostLoadDependency(Child);
+					}
 				}
 			}
 		}

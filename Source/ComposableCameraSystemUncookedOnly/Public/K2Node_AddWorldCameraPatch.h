@@ -42,6 +42,7 @@ protected:
 
 private:
 	void OnPatchAssetChanged();
+	void EnsurePatchOutputs();
 
 	UPROPERTY()
 	TObjectPtr<UComposableCameraPatchTypeAsset> CachedPatchAsset;
@@ -55,4 +56,5 @@ public:
 	static const FName PN_bOrientTowardsEpicenter;
 	static const FName PN_Params;
 	static const FName PN_ReturnValue;
+	static const FName PN_PatchHandles;
 };

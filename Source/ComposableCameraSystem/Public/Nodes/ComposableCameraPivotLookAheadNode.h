@@ -37,7 +37,11 @@ public:
 	virtual void DrawNodeDebug(FComposableCameraDebugDrawSink& Draw, bool bViewerIsOutsideCamera) const override;
 #endif
 
-public:
+	/** Optional unique key shared by two cameras. Carries prediction history for the same wired
+	 * Receive Pivot Actor or standalone velocity actor. Leave None to start fresh. */
+	UPROPERTY(EditAnywhere, Category = "State Transfer", meta = (NoModifierOverride))
+	FName StateKey = NAME_None;
+
 	// Pivot position to project. Usually wired from ReceivePivotActor or another pivot-producing node.
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = InputParameters)
 	FVector PivotPosition { FVector::ZeroVector };

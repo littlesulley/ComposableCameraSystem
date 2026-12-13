@@ -6,6 +6,7 @@
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "ComposableCameraNamespaces.h"
 #include "Core/ComposableCameraEvaluator.h"
+#include "Events/ComposableCameraEvents.h"
 #include "UObject/Object.h"
 #include "ComposableCameraInstance.generated.h"
 
@@ -95,6 +96,21 @@ public:
 	/** Fired synchronously when this camera instance retires (replacing AActor::OnDestroyed). */
 	UPROPERTY(BlueprintAssignable, Category = "ComposableCameraSystem|Camera")
 	FOnComposableCameraInstanceRetired OnCameraRetired;
+
+	/** A blend involving this instance started. Role identifies the source or target. */
+	UPROPERTY(BlueprintAssignable, Transient, Category = "ComposableCameraSystem|Events")
+	FComposableCameraTransitionEventDelegate OnTransitionStarted;
+
+	/** The blend completed. The original camera may already have retired by delivery. */
+	UPROPERTY(BlueprintAssignable, Transient, Category = "ComposableCameraSystem|Events")
+	FComposableCameraTransitionEventDelegate OnTransitionCompleted;
+
+	/** A blend involving this instance lost its last active path before completion. */
+	UPROPERTY(BlueprintAssignable, Transient, Category = "ComposableCameraSystem|Events")
+	FComposableCameraTransitionEventDelegate OnTransitionInterrupted;
+
+	/** Reserve storage at blend installation for listeners still bound at retirement. */
+	TSharedRef<FComposableCameraRetiredTransitionListeners> AcquireTransitionListeners();
 
 	// --- Modifiers & Actions Forwarding ----------------------------------
 
@@ -190,5 +206,6 @@ public:
 private:
 	TSharedRef<FComposableCameraEvaluator> Evaluator;
 	TWeakPtr<FComposableCameraEvaluationCameraLifetime> EvaluationLifetime;
+	TWeakPtr<FComposableCameraRetiredTransitionListeners> PendingTransitionListeners;
 	bool bIsRetired = false;
 };

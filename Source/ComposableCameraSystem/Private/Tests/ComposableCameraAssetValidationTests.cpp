@@ -20,9 +20,13 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/DataValidation.h"
 #include "Modifiers/ComposableCameraModifierBase.h"
+#include "Nodes/ComposableCameraCameraOffsetNode.h"
 #include "Nodes/ComposableCameraCompositionFramingNode.h"
+#include "Nodes/ComposableCameraComputeDistanceToActorNode.h"
+#include "Nodes/ComposableCameraComputePositionBetweenActorsNode.h"
 #include "Nodes/ComposableCameraMathNodes.h"
 #include "Nodes/ComposableCameraRelativeFixedPoseNode.h"
+#include "Nodes/ComposableCameraWaveShakeNode.h"
 #include "Transitions/ComposableCameraLinearTransition.h"
 #include "UObject/Package.h"
 
@@ -59,6 +63,66 @@ bool FCCSAssetValidationReadOnlyTest::RunTest(const FString&)
 	Patch->DefaultExitDuration = -1.f;
 	FDataValidationContext DurationContext;
 	TestTrue(TEXT("Invalid Patch envelope is caught before activation"), Patch->IsDataValid(DurationContext) == EDataValidationResult::Invalid);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCCSUnwiredGraphSaveTest,
+	"ComposableCameraSystem.Validation.UnwiredGraphSave", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FCCSUnwiredGraphSaveTest::RunTest(const FString&)
+{
+	auto* Patch = NewObject<UComposableCameraPatchTypeAsset>();
+	for (UComposableCameraTypeAsset* Asset : { NewObject<UComposableCameraTypeAsset>(), static_cast<UComposableCameraTypeAsset*>(Patch) })
+	{
+		Asset->NodeTemplates = { NewObject<UComposableCameraWaveShakeNode>(Asset), NewObject<UComposableCameraWaveShakeNode>(Asset) };
+		Asset->ComputeNodeTemplates = { NewObject<UComposableCameraComputePositionBetweenActorsNode>(Asset),
+			NewObject<UComposableCameraComputePositionBetweenActorsNode>(Asset) };
+		FComposableCameraExecEntry Step;
+		Step.EntryType = EComposableCameraExecEntryType::CameraNode;
+		Step.CameraNodeIndex = 0;
+		Asset->FullExecChain.Add(Step);
+		Asset->ComputeFullExecChain.Add(Step);
+		Asset->Build(false);
+		const uint32 Revision = Asset->GetEvaluationRevision();
+		const int32 MessageCount = Asset->BuildMessages.Num();
+		TestTrue(TEXT("Unwired nodes remain build warnings"), Asset->BuildStatus == EComposableCameraBuildStatus::SuccessWithWarnings);
+		for (bool bCompute : { false, true })
+		{
+			TestTrue(TEXT("Each chain retains a clickable warning on its disconnected node"),
+				Asset->BuildMessages.ContainsByPredicate([bCompute](const FComposableCameraBuildMessage& Message)
+				{
+					return Message.Severity == 1 && Message.NodeIndex == 1 && Message.bIsComputeChain == bCompute && Message.PinName.IsNone();
+				}));
+		}
+
+		FDataValidationContext Save(false, EDataValidationUsecase::Save, {});
+		TestTrue(TEXT("Save accepts the draft"), Asset->IsDataValid(Save) == EDataValidationResult::Valid);
+		TestEqual(TEXT("Save does not reopen the Message Log for wiring warnings"), Save.GetNumWarnings(), 0u);
+		FDataValidationContext Manual(false, EDataValidationUsecase::Manual, {});
+		Asset->IsDataValid(Manual);
+		TestEqual(TEXT("Manual validation retains every warning"), Manual.GetNumWarnings(), static_cast<uint32>(MessageCount));
+		TestEqual(TEXT("Save preserves Build Messages"), Asset->BuildMessages.Num(), MessageCount);
+		TestEqual(TEXT("Validation remains read-only"), Asset->GetEvaluationRevision(), Revision);
+	}
+
+	Patch->DefaultExitDuration = -1.f;
+	FDataValidationContext InvalidSave(false, EDataValidationUsecase::Save, {});
+	TestTrue(TEXT("Patch errors still reach save validation"), Patch->IsDataValid(InvalidSave) == EDataValidationResult::Invalid);
+	TestTrue(TEXT("The invalid envelope is reported"), InvalidSave.GetNumErrors() > 0);
+	auto* PinAsset = NewObject<UComposableCameraTypeAsset>();
+	PinAsset->NodeTemplates.Add(NewObject<UComposableCameraCameraOffsetNode>(PinAsset));
+	PinAsset->Build(false);
+	TestTrue(TEXT("An unwired pivot with a default remains a Build warning"),
+		PinAsset->BuildStatus == EComposableCameraBuildStatus::SuccessWithWarnings);
+	FDataValidationContext PinSave(false, EDataValidationUsecase::Save, {});
+	PinAsset->IsDataValid(PinSave);
+	TestEqual(TEXT("Unwired inputs with a fallback are quiet on save"), PinSave.GetNumWarnings(), 0u);
+	PinAsset->ComputeNodeTemplates.Add(NewObject<UComposableCameraComputeDistanceToActorNode>(PinAsset));
+	FDataValidationContext RequiredSave(false, EDataValidationUsecase::Save, {});
+	TestTrue(TEXT("Missing required inputs without defaults still fail validation"),
+		PinAsset->IsDataValid(RequiredSave) == EDataValidationResult::Invalid && RequiredSave.GetNumErrors() > 0);
+	FDataValidationContext EmptySave(false, EDataValidationUsecase::Save, {});
+	NewObject<UComposableCameraTypeAsset>()->IsDataValid(EmptySave);
+	TestTrue(TEXT("Unrelated asset warnings survive save validation"), EmptySave.GetNumWarnings() > 0);
 	return true;
 }
 

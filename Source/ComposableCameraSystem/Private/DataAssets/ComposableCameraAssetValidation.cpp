@@ -3,6 +3,7 @@
 
 #if WITH_EDITOR
 #include "Actions/ComposableCameraActionBase.h"
+#include "AssetRegistry/AssetData.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "DataAssets/ComposableCameraActionTypeAsset.h"
 #include "DataAssets/ComposableCameraAutoDirectorDataAsset.h"
@@ -290,18 +291,38 @@ namespace ComposableCameraAssetValidation
 			}
 			else if (const auto* SubGraph = Cast<UComposableCameraSubGraphNode>(Asset.NodeTemplates[Index]))
 			{
-				if (!SubGraph->SubGraphAsset)
+				if (!SubGraph->SubGraphAsset && SubGraph->GetBranchCount() == 1)
 				{
 					Add(1, Index, false, TEXT("SubGraphAsset"),
 						LOCTEXT("SubGraphUnassigned", "Sub-Graph node has no SubGraphAsset assigned and will act as a pass-through."));
 				}
-				else
+				for (int32 Branch = 0; Branch < SubGraph->GetBranchCount(); ++Branch)
 				{
+					const UComposableCameraTypeAsset* Child = SubGraph->GetBranchAsset(Branch);
+					if (!Child) continue;
+					const FName AssetProperty = Branch == 0
+						? GET_MEMBER_NAME_CHECKED(UComposableCameraSubGraphNode, SubGraphAsset)
+						: GET_MEMBER_NAME_CHECKED(UComposableCameraConditionalSubGraphNode, FalseSubGraphAsset);
 					FText CycleError;
-					if (!UComposableCameraSubGraphNode::ValidateSubGraphHierarchy(&Asset, SubGraph->SubGraphAsset.Get(), CycleError))
+					if (!UComposableCameraSubGraphNode::ValidateSubGraphHierarchy(&Asset, Child, CycleError))
 					{
-						Add(2, Index, false, TEXT("SubGraphAsset"), CycleError);
+						Add(2, Index, false, AssetProperty, CycleError);
 					}
+					if (SubGraph->GetBranchCount() == 1) continue;
+					TSet<FName> Names;
+					auto CheckInput = [&](FName Name)
+					{
+						if (Name.IsNone()) return;
+						if (SubGraph->GetProjectedPinName(Branch, Name).IsNone() || Names.Contains(Name))
+						{
+							Add(2, Index, false, AssetProperty, FText::Format(
+								LOCTEXT("InvalidBranchInput", "Conditional sub-graph input '{0}' is duplicated or too long for its branch prefix."),
+								FText::FromName(Name)));
+						}
+						Names.Add(Name);
+					};
+					for (const auto& Param : Child->ExposedParameters) CheckInput(Param.ParameterName);
+					for (const auto& Var : Child->ExposedVariables) CheckInput(Var.VariableName);
 				}
 			}
 		}

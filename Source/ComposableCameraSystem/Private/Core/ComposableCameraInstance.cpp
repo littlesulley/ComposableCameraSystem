@@ -75,6 +75,17 @@ TSharedPtr<FComposableCameraEvaluationCameraLifetime> UComposableCameraInstance:
 	return Lifetime;
 }
 
+TSharedRef<FComposableCameraRetiredTransitionListeners> UComposableCameraInstance::AcquireTransitionListeners()
+{
+	if (auto Existing = PendingTransitionListeners.Pin())
+	{
+		return Existing.ToSharedRef();
+	}
+	auto Listeners = MakeShared<FComposableCameraRetiredTransitionListeners>();
+	PendingTransitionListeners = Listeners;
+	return Listeners;
+}
+
 void UComposableCameraInstance::Retire()
 {
 	if (bIsRetired)
@@ -89,6 +100,14 @@ void UComposableCameraInstance::Retire()
 		Evaluator->TeardownNodes();
 		Evaluator->ClearActionBindings();
 		OnCameraRetired.Broadcast(this);
+		// The final leaf often releases the outgoing camera before the PCM dispatches
+		// completion. Preserve only the bindings, including any made after activation.
+		if (auto Listeners = PendingTransitionListeners.Pin())
+		{
+			Listeners->OnTransitionStarted = MoveTemp(OnTransitionStarted);
+			Listeners->OnTransitionCompleted = MoveTemp(OnTransitionCompleted);
+			Listeners->OnTransitionInterrupted = MoveTemp(OnTransitionInterrupted);
+		}
 		MarkAsGarbage();
 	}
 }

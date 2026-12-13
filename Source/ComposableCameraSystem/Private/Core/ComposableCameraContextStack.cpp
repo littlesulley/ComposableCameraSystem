@@ -11,6 +11,7 @@
 #include "DataAssets/ComposableCameraTransitionDataAsset.h"
 #include "Transitions/ComposableCameraTransitionBase.h"
 #include "Transitions/ComposableCameraTransitionEvaluator.h"
+#include "UObject/Package.h"
 #include "Utils/ComposableCameraProjectSettings.h"
 
 UComposableCameraContextStack::UComposableCameraContextStack(const FObjectInitializer& ObjectInitializer)
@@ -478,6 +479,18 @@ UComposableCameraDirector* UComposableCameraContextStack::GetDirectorForContext(
 		return Entries[Index].Director;
 	}
 	return nullptr;
+}
+
+FName UComposableCameraContextStack::GetContextNameForDirector(const UComposableCameraDirector* Director) const
+{
+	for (const FComposableCameraContextEntry& Entry : Entries)
+	{
+		if (Director && Entry.Director.Get() == Director)
+		{
+			return Entry.ContextName;
+		}
+	}
+	return NAME_None;
 }
 
 UComposableCameraInstance* UComposableCameraContextStack::GetRunningCamera() const

@@ -32,6 +32,12 @@
 #include "Transitions/ComposableCameraViewTargetTransition.h"
 #include "Utils/ComposableCameraDebugFormatUtils.h"
 
+#if !UE_BUILD_SHIPPING
+#include "Debug/ComposableCameraDebugPanelData.h"
+#include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
+#include "Patches/ComposableCameraPatchManager.h"
+#include "UObject/UObjectHash.h"
+#endif
 
 #if UE_COMPOSABLE_CAMERA_TRACE
 #include "Debug/ComposableCameraDebugDrawSink.h"
@@ -596,6 +602,38 @@ void AComposableCameraPlayerCameraManager::BuildModifierDebugString(FDisplayDebu
 	DisplayDebugManager.DrawString(EffectiveModifiersString.ToString());
 #endif // !UE_BUILD_SHIPPING
 }
+
+#if !UE_BUILD_SHIPPING
+void AComposableCameraPlayerCameraManager::BuildActivePatchDebugSnapshot(
+	TArray<FComposableCameraPatchSnapshot>& OutPatches) const
+{
+	OutPatches.Reset();
+	const UComposableCameraDirector* Director = GetActiveDirectorSafe();
+	if (const UComposableCameraPatchManager* Manager = Director ? Director->GetPatchManager() : nullptr)
+	{
+		Manager->AppendDebugSnapshot(OutPatches);
+	}
+	if (GlobalPatchManager)
+	{
+		GlobalPatchManager->AppendDebugSnapshot(OutPatches);
+	}
+
+	if (const UWorld* World = GetWorld())
+	{
+		TArray<UObject*> Components;
+		GetObjectsOfClass(UComposableCameraLevelSequenceComponent::StaticClass(), Components,
+			/*bIncludeDerivedClasses=*/true, RF_ClassDefaultObject, EInternalObjectFlags::Garbage);
+		for (UObject* Object : Components)
+		{
+			const auto* Component = Cast<UComposableCameraLevelSequenceComponent>(Object);
+			if (IsValid(Component) && Component->GetWorld() == World)
+			{
+				Component->BuildSequencerPatchSnapshot(OutPatches);
+			}
+		}
+	}
+}
+#endif
 
 void AComposableCameraPlayerCameraManager::GetPoseHistory(TArray<FComposableCameraPoseHistoryEntry>& OutHistory) const
 {

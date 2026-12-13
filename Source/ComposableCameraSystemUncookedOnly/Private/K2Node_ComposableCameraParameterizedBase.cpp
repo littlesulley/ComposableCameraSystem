@@ -399,8 +399,10 @@ namespace
 			{
 				if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(Node))
 				{
-					if (UComposableCameraTypeAsset* ChildAsset = SubGraphNode->SubGraphAsset.Get())
+					for (int32 Branch = 0; Branch < SubGraphNode->GetBranchCount(); ++Branch)
 					{
+						UComposableCameraTypeAsset* ChildAsset = SubGraphNode->GetBranchAsset(Branch);
+						if (!ChildAsset) continue;
 						if (ActiveStack.Contains(ChildAsset))
 						{
 							// Propagate the cycle AND the ancestor's non-native status up the whole
@@ -577,25 +579,31 @@ namespace
 		// ConditionalPostLoad and GetExposedParameterDefaultValue -> ProcessEvent).
 		if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(Node))
 		{
-			const UComposableCameraTypeAsset* ChildAsset = SubGraphNode->SubGraphAsset.Get();
-			if (!ChildAsset)
+			if (const auto* Conditional = Cast<UComposableCameraConditionalSubGraphNode>(SubGraphNode);
+				Conditional && Param.TargetPinName == GET_MEMBER_NAME_CHECKED(UComposableCameraConditionalSubGraphNode, bCondition))
 			{
-				return false;
+				OutDefault = Conditional->bCondition ? TEXT("true") : TEXT("false");
+				return true;
 			}
-			for (const FComposableCameraExposedParameter& ChildParam : ChildAsset->ExposedParameters)
+			for (int32 Branch = 0; Branch < SubGraphNode->GetBranchCount(); ++Branch)
 			{
-				if (ChildParam.ParameterName == Param.TargetPinName)
+				const UComposableCameraTypeAsset* ChildAsset = SubGraphNode->GetBranchAsset(Branch);
+				if (!ChildAsset) continue;
+				for (const FComposableCameraExposedParameter& ChildParam : ChildAsset->ExposedParameters)
 				{
-					return ResolveExposedParameterDefaultNoProcessEvent(
-						ChildAsset, ChildParam, Visited, OutDefault, bOutReachedUnresolvedNonNative);
+					if (SubGraphNode->GetProjectedPinName(Branch, ChildParam.ParameterName) == Param.TargetPinName)
+					{
+						return ResolveExposedParameterDefaultNoProcessEvent(
+							ChildAsset, ChildParam, Visited, OutDefault, bOutReachedUnresolvedNonNative);
+					}
 				}
-			}
-			for (const FComposableCameraInternalVariable& ChildVar : ChildAsset->ExposedVariables)
-			{
-				if (ChildVar.VariableName == Param.TargetPinName)
+				for (const FComposableCameraInternalVariable& ChildVar : ChildAsset->ExposedVariables)
 				{
-					OutDefault = ChildVar.GetInitialValueAsString();
-					return true;
+					if (SubGraphNode->GetProjectedPinName(Branch, ChildVar.VariableName) == Param.TargetPinName)
+					{
+						OutDefault = ChildVar.GetInitialValueAsString();
+						return true;
+					}
 				}
 			}
 			return false;
@@ -986,8 +994,10 @@ void UK2Node_ComposableCameraParameterizedBase::PreloadRequiredAssets()
 			{
 				if (const UComposableCameraSubGraphNode* SubGraphNode = Cast<UComposableCameraSubGraphNode>(Node))
 				{
-					if (UComposableCameraTypeAsset* ChildAsset = SubGraphNode->SubGraphAsset.Get())
+					for (int32 Branch = 0; Branch < SubGraphNode->GetBranchCount(); ++Branch)
 					{
+						UComposableCameraTypeAsset* ChildAsset = SubGraphNode->GetBranchAsset(Branch);
+						if (!ChildAsset) continue;
 						EnsureSourceAssetPreloaded(ChildAsset);
 						SelfRef(ChildAsset, SelfRef);
 					}

@@ -47,8 +47,40 @@ public:
 		const UComposableCameraTypeAsset* CandidateSubGraph,
 		FText& OutErrorMessage);
 
+	/** Ordered child slots. Slot 0 is the ordinary or true branch. Null means pass-through. */
+	virtual int32 GetBranchCount() const { return 1; }
+	virtual UComposableCameraTypeAsset* GetBranchAsset(int32 Index) const;
+	FName GetProjectedPinName(int32 BranchIndex, FName ChildName) const;
+
+private:
+	void AppendBranchPins(int32 BranchIndex, TArray<FComposableCameraNodePinDeclaration>& OutPins) const;
+
 public:
 	/** Reusable Camera Type Asset (or Patch Type Asset) executed inline by this node. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "SubGraph", meta = (NoPinExposure))
 	TObjectPtr<UComposableCameraTypeAsset> SubGraphAsset = nullptr;
+};
+
+/**
+ * Runs SubGraphAsset when Condition is true and FalseSubGraphAsset otherwise.
+ * Both graphs initialize up front. Only the selected branch ticks. Each retains its own state.
+ * Empty branches pass through the input pose. Child variables remain local to each branch.
+ */
+UCLASS(NotBlueprintable, ClassGroup = ComposableCameraSystem,
+	meta = (DisplayName = "Conditional Sub-Graph", ToolTip = "Choose a sub-graph by condition. Leave either asset empty to pass the pose through."))
+class COMPOSABLECAMERASYSTEM_API UComposableCameraConditionalSubGraphNode : public UComposableCameraSubGraphNode
+{
+	GENERATED_BODY()
+
+public:
+	COMPOSABLECAMERASYSTEM_DECLARE_CAMERA_NODE_EVALUATOR()
+
+	virtual int32 GetBranchCount() const override { return 2; }
+	virtual UComposableCameraTypeAsset* GetBranchAsset(int32 Index) const override;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SubGraph")
+	bool bCondition = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "SubGraph", meta = (NoPinExposure, DisplayName = "False Sub-Graph"))
+	TObjectPtr<UComposableCameraTypeAsset> FalseSubGraphAsset = nullptr;
 };

@@ -4,6 +4,7 @@
 
 #include "Kismet/KismetMathLibrary.h"
 #include "Math/ComposableCameraMath.h"
+#include "Nodes/ComposableCameraPivotStateTransfer.h"
 
 #if !UE_BUILD_SHIPPING
 #include "Debug/ComposableCameraDebugDrawSink.h"
@@ -336,8 +337,39 @@ namespace
 		float RemainingLandingCatchupTime = 0.f;
 		bool bWasGroundedLastTick = true;
 		bool bHasLastLocalCameraRotation = false;
+		TWeakObjectPtr<const AActor> TransferTarget;
+		bool bLastMaintainCameraSpace = false;
+		bool bLastUseAirborneZDamping = false;
 
 	protected:
+		virtual FName GetStateTransferKey() const override
+		{
+			return GetNodeTemplate() ? GetNodeTemplate()->StateKey : NAME_None;
+		}
+
+		virtual void OnStageStateTransfer(const FComposableCameraNodeEvaluator& Source) override
+		{
+			const auto& Previous = static_cast<const FPivotDampingNodeEvaluator&>(Source);
+			TransferTarget = UE::ComposableCameras::Private::ResolvePivotTransferTarget(Previous);
+			if (!TransferTarget.IsValid() || !Previous.bHasLastLocalCameraRotation)
+			{
+				return;
+			}
+			LastPivotPosition = Previous.LastPivotPosition;
+			LastLocalCameraRotation = Previous.LastLocalCameraRotation;
+			RemainingLandingCatchupTime = Previous.RemainingLandingCatchupTime;
+			bWasGroundedLastTick = Previous.bWasGroundedLastTick;
+			bHasLastLocalCameraRotation = true;
+			bLastMaintainCameraSpace = Previous.bLastMaintainCameraSpace;
+			bLastUseAirborneZDamping = Previous.bLastUseAirborneZDamping;
+			UpwardInterp.State.CopyHistoryFrom(Previous.UpwardInterp.State);
+			DownwardInterp.State.CopyHistoryFrom(Previous.DownwardInterp.State);
+			LeftwardInterp.State.CopyHistoryFrom(Previous.LeftwardInterp.State);
+			RightwardInterp.State.CopyHistoryFrom(Previous.RightwardInterp.State);
+			ForwardInterp.State.CopyHistoryFrom(Previous.ForwardInterp.State);
+			BackwardInterp.State.CopyHistoryFrom(Previous.BackwardInterp.State);
+		}
+
 		virtual void OnBindPins(const FComposableCameraNodePinBinder& Binder) override
 		{
 			const auto* T = GetNodeTemplate();
@@ -361,6 +393,7 @@ namespace
 
 		virtual void OnInitialize() override
 		{
+			TransferTarget.Reset();
 			UpwardInterp.ResetState();
 			DownwardInterp.ResetState();
 			LeftwardInterp.ResetState();
@@ -377,6 +410,19 @@ namespace
 		virtual void OnFirstTick() override
 		{
 			FComposableCameraRuntimeDataBlock* DB = GetDataBlock();
+			if (bHasLastLocalCameraRotation)
+			{
+				if (TransferTarget.IsValid()
+					&& TransferTarget.Get() == UE::ComposableCameras::Private::ResolvePivotTransferTarget(*this)
+					&& bLastMaintainCameraSpace == bMaintainCameraSpacePivotIn.Get(DB)
+					&& bLastUseAirborneZDamping == bUseAirborneZDampingIn.Get(DB))
+				{
+					TransferTarget.Reset();
+					return;
+				}
+				// A changed target or space invalidates spring velocities as well as the pivot.
+				OnInitialize();
+			}
 			LastPivotPosition = PivotPositionIn.Get(DB);
 			bWasGroundedLastTick = bGroundedIn.Get(DB);
 			RemainingLandingCatchupTime = 0.f;
@@ -389,7 +435,9 @@ namespace
 			const FVector Pivot = PivotPositionIn.Get(DB);
 			const FRotator FullNodeCameraRotation = OutCameraPose.Rotation;
 
-			if (bMaintainCameraSpacePivotIn.Get(DB) && bHasLastLocalCameraRotation)
+			bLastMaintainCameraSpace = bMaintainCameraSpacePivotIn.Get(DB);
+			bLastUseAirborneZDamping = bUseAirborneZDampingIn.Get(DB);
+			if (bLastMaintainCameraSpace && bHasLastLocalCameraRotation)
 			{
 				const FVector FakeCameraSpacePivotDirection = UKismetMathLibrary::LessLess_VectorRotator(
 					Pivot - LastPivotPosition, LastLocalCameraRotation);
@@ -426,7 +474,7 @@ namespace
 				CameraSpaceDampedPivotDirection.Y = LeftwardInterp.DampDelta(DB, CameraSpacePivotDirection.Y, DeltaTime);
 			}
 
-			if (bUseAirborneZDampingIn.Get(DB))
+			if (bLastUseAirborneZDamping)
 			{
 				const bool bGrounded = bGroundedIn.Get(DB);
 				if (!bGrounded)

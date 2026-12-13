@@ -34,12 +34,9 @@
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformApplicationMisc.h"
-#include "LevelSequence/ComposableCameraLevelSequenceComponent.h"
 #include "Misc/StringBuilder.h"
 #include "Nodes/ComposableCameraCameraNodeBase.h"
-#include "Patches/ComposableCameraPatchManager.h"
 #include "Patches/ComposableCameraPatchTypes.h"
-#include "UObject/UObjectIterator.h"
 #include "Utils/ComposableCameraDebugFormatUtils.h"
 
 namespace
@@ -157,12 +154,17 @@ namespace
 			{
 				Timing = FString::Printf(TEXT("active %.2fs"), P.ElapsedTimeActive);
 			}
+			if (P.WorldAttenuation.IsSet())
+			{
+				Timing.Appendf(TEXT(" | attn=%.2f"), P.WorldAttenuation.GetValue());
+			}
 
 			B.Appendf(
 				TEXT("%s  [layer=%d] %s%-24s | %s | a=%.2f | %s | exp=%s%s%s\n"),
 				*Indent,
 				P.LayerIndex,
-				P.Source == EComposableCameraPatchSource::Sequencer ? TEXT("[Seq] ") : TEXT(""),
+				P.Source == EComposableCameraPatchSource::Sequencer ? TEXT("[Seq] ") :
+					P.Source == EComposableCameraPatchSource::Global ? TEXT("[Global] ") : TEXT("[Ctx] "),
 				*P.AssetName,
 				PhaseShortName(P.Phase),
 				P.Alpha,
@@ -433,33 +435,6 @@ namespace
 		}
 	}
 
-	static void GatherAllWorldPatches(const AComposableCameraPlayerCameraManager* PCM, TArray<FComposableCameraPatchSnapshot>& OutPatches)
-	{
-		if (!PCM) { return; }
-		const UComposableCameraContextStack* Stack = PCM->GetContextStack();
-		UComposableCameraDirector* Director = Stack ? Stack->GetActiveDirector() : nullptr;
-		if (const UComposableCameraPatchManager* Manager = Director ? Director->GetPatchManager() : nullptr)
-		{
-			Manager->BuildDebugSnapshot(OutPatches);
-		}
-		if (const UComposableCameraPatchManager* GlobalManager = PCM->GetGlobalPatchManager())
-		{
-			GlobalManager->BuildDebugSnapshot(OutPatches);
-		}
-		if (UWorld* CmdWorld = PCM->GetWorld())
-		{
-			for (TObjectIterator<UComposableCameraLevelSequenceComponent> It; It; ++It)
-			{
-				UComposableCameraLevelSequenceComponent* LSComp = *It;
-				if (!LSComp || !IsValid(LSComp) || LSComp->GetWorld() != CmdWorld)
-				{
-					continue;
-				}
-				LSComp->BuildSequencerPatchSnapshot(OutPatches);
-			}
-		}
-	}
-
 	static void AppendModifiersAndActionsDump(FStringBuilderBase& B, const AComposableCameraPlayerCameraManager* PCM)
 	{
 		if (!PCM) { return; }
@@ -546,11 +521,7 @@ namespace
 	}
 
 	// `CCS.Dump.Patches`
-	//   No args. Dumps active patches from BOTH paths into one merged list:
-	//   - BP path  : active context's PatchManager (one row per BP-driven patch).
-	//   - Sequencer: every UComposableCameraLevelSequenceComponent's overlay map
-	//                (one row per Sequencer-driven section overlay, marked [Seq]
-	//                in the dump output).
+	//   Same active context, global, and Sequencer rows as the viewport panel.
 	static void CmdDumpPatches(const TArray<FString>& /*Args*/, UWorld* World)
 	{
 		AComposableCameraPlayerCameraManager* PCM = ResolveDumpCommandPCM(World);
@@ -558,7 +529,7 @@ namespace
 			TEXT("CCS.Dump.Patches: no CCS PCM found.")); return; }
 
 		TArray<FComposableCameraPatchSnapshot> Patches;
-		GatherAllWorldPatches(PCM, Patches);
+		PCM->BuildActivePatchDebugSnapshot(Patches);
 
 		TStringBuilder<2048> B;
 		AppendPatchesDump(B, Patches, /*IndentSpaces=*/0);
@@ -601,7 +572,7 @@ namespace
 		}
 
 		TArray<FComposableCameraPatchSnapshot> AllPatches;
-		GatherAllWorldPatches(PCM, AllPatches);
+		PCM->BuildActivePatchDebugSnapshot(AllPatches);
 		B.Append(TEXT("--- All Active Patches (Context + Global + Sequencer) ---\n"));
 		AppendPatchesDump(B, AllPatches, /*IndentSpaces=*/0);
 		B.AppendChar(TEXT('\n'));
@@ -701,7 +672,7 @@ namespace
 
 	static FAutoConsoleCommandWithWorldAndArgs GCmdDumpPatches(
 		TEXT("CCS.Dump.Patches"),
-		TEXT("Print the active context's PatchManager state (one row per active Camera Patch with layer / phase / alpha / timing / expiration channels) to LogComposableCameraSystem at Display and copy to clipboard. No arguments."),
+		TEXT("Print active context, global and Sequencer patches with layer / phase / alpha / timing / expiration channels to LogComposableCameraSystem and copy to clipboard. No arguments."),
 		FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&CmdDumpPatches));
 
 	static FAutoConsoleCommandWithWorldAndArgs GCmdDumpAll(

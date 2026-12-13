@@ -33,6 +33,7 @@ public:
 	TSharedPtr<FUICommandInfo> FindInGraph;
 };
 struct FComposableCameraDebugSnapshot;
+struct FToolMenuCustomWidgetContext;
 enum class ERuntimePreviewerStatus : uint8;
 
 /**

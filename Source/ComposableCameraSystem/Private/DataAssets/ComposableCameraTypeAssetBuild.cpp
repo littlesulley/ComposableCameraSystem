@@ -30,6 +30,12 @@ void UComposableCameraTypeAsset::Build(bool bLogResult)
 EComposableCameraBuildStatus UComposableCameraTypeAsset::CollectBuildMessages(
 	TArray<FComposableCameraBuildMessage>& OutMessages) const
 {
+	return CollectBuildMessagesInternal(OutMessages, /*bIncludeConnectionWarnings=*/true);
+}
+
+EComposableCameraBuildStatus UComposableCameraTypeAsset::CollectBuildMessagesInternal(
+	TArray<FComposableCameraBuildMessage>& OutMessages, bool bIncludeConnectionWarnings) const
+{
 	OutMessages.Reset();
 	EComposableCameraBuildStatus Status = EComposableCameraBuildStatus::Success;
 
@@ -411,6 +417,10 @@ EComposableCameraBuildStatus UComposableCameraTypeAsset::CollectBuildMessages(
 						OutMessages.Add(Msg);
 						Status = EComposableCameraBuildStatus::Failed;
 					}
+					else if (!bIncludeConnectionWarnings)
+					{
+						continue;
+					}
 					else if (Pin.bRequired && (bHasDefaultValue || bHasPropertyDefault))
 					{
 						// Required pin with a static fallback (declaration
@@ -554,6 +564,10 @@ EComposableCameraBuildStatus UComposableCameraTypeAsset::CollectBuildMessages(
 						OutMessages.Add(Msg);
 						Status = EComposableCameraBuildStatus::Failed;
 					}
+					else if (!bIncludeConnectionWarnings)
+					{
+						continue;
+					}
 					else if (Pin.bRequired && (bHasDefaultValue || bHasPropertyDefault))
 					{
 						FComposableCameraBuildMessage Msg;
@@ -615,7 +629,7 @@ EComposableCameraBuildStatus UComposableCameraTypeAsset::CollectBuildMessages(
 	// exists) -- a Patch or asset with zero exec wires is handled by the
 	// "Camera type has no nodes." / "no exec chain reachable" message above
 	// and at the runtime fallback, both of which already cover the edge case.
-	if (FullExecChain.Num() > 0)
+	if (bIncludeConnectionWarnings && FullExecChain.Num() > 0)
 	{
 		TSet<int32> ReachableCameraNodeIndices;
 		for (const FComposableCameraExecEntry& Entry : FullExecChain)
@@ -657,7 +671,7 @@ EComposableCameraBuildStatus UComposableCameraTypeAsset::CollectBuildMessages(
 	// nullptr-and-skip treatment in ConstructCameraFromTypeAsset's compute
 	// duplication loop, so authoring an orphan compute node should produce the
 	// same actionable warning rather than a quiet "ExecuteBeginPlay never ran".
-	if (ComputeFullExecChain.Num() > 0)
+	if (bIncludeConnectionWarnings && ComputeFullExecChain.Num() > 0)
 	{
 		TSet<int32> ReachableComputeNodeIndices;
 		for (const FComposableCameraExecEntry& Entry : ComputeFullExecChain)
@@ -722,7 +736,10 @@ EDataValidationResult UComposableCameraTypeAsset::IsDataValid(FDataValidationCon
 {
 	const EDataValidationResult ParentResult = Super::IsDataValid(Context);
 	TArray<FComposableCameraBuildMessage> Messages;
-	const EComposableCameraBuildStatus Status = CollectBuildMessages(Messages);
+	// The graph already shows wiring warnings in Build Messages and on the nodes.
+	// Forwarding them to UE's on-save validator opens a second Message Log window.
+	const bool bIncludeConnectionWarnings = Context.GetValidationUsecase() != EDataValidationUsecase::Save;
+	const EComposableCameraBuildStatus Status = CollectBuildMessagesInternal(Messages, bIncludeConnectionWarnings);
 	for (const FComposableCameraBuildMessage& Message : Messages)
 	{
 		if (Message.Severity >= 2) Context.AddError(Message.Message);

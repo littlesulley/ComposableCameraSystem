@@ -150,6 +150,9 @@ public:
 	/** Get the Director for a specific context by name. Returns nullptr if not on the stack. */
 	UComposableCameraDirector* GetDirectorForContext(FName ContextName) const;
 
+	/** Resolve a specific director even when its context is below a modal. */
+	FName GetContextNameForDirector(const UComposableCameraDirector* Director) const;
+
 	/** Get the active context's running camera. Returns nullptr if the stack is empty. */
 	UComposableCameraInstance* GetRunningCamera() const;
 

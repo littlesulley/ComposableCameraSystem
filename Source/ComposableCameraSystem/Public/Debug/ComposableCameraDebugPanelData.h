@@ -129,14 +129,13 @@ enum class EComposableCameraPatchSource : uint8
 	 *  bound to an `AComposableCameraLevelSequenceActor` via `TargetActorBinding`.
 	 *  Lives on the LS Component's overlay map; uses stateless envelope. */
 	Sequencer,
+	/** Owned by the player's global PatchManager, including world shakes. */
+	Global,
 };
 
 /** One active Camera Patch surfaced for the Debug Panel / dump commands.
- *  Produced by either `UComposableCameraPatchManager::BuildDebugSnapshot`
- *  (BP path, one snapshot per active director) or `UComposableCameraLevelSequenceComponent::BuildSequencerPatchSnapshot`
- *  (Sequencer path, one snapshot per LS Component overlay). The two are merged
- *  into a single list in `BuildPatchesLines`; `Source` distinguishes them in
- *  the row label. */
+ *  The PCM collects the active director, global manager and same-world Sequencer
+ *  overlays into one list. Each instance keeps its own row and source label. */
 struct FComposableCameraPatchSnapshot
 {
 	/** Patch asset display name; "(missing)" if the weak ptr resolved null. */
@@ -151,8 +150,11 @@ struct FComposableCameraPatchSnapshot
 	 *  envelope is stateless and alpha alone carries phase semantics. */
 	int8 Phase = 0;
 
-	/** Current effect alpha. Drives BlendBy(InputPose, Evaluated, alpha). */
+	/** Envelope before scale and spatial attenuation. */
 	float Alpha = 0.f;
+
+	/** Latest distance factor for a world patch, including zero while out of range. */
+	TOptional<float> WorldAttenuation;
 
 	/** Time spent in the current Phase (resets on every transition). 0 for
 	 *  Sequencer-source entries (no stateful phase tracking). */
@@ -179,9 +181,7 @@ struct FComposableCameraPatchSnapshot
 	 *  Sequencer-source entries. */
 	bool bExpireOnCameraChange = false;
 
-	/** Where this entry came from. Drives the Debug Panel row's source-tag
-	 *  prefix ("[BP]" vs "[Seq]") so designers can tell which path is producing
-	 *  each visible patch. */
+	/** Identifies the owning scope even when several scopes play the same asset. */
 	EComposableCameraPatchSource Source = EComposableCameraPatchSource::BlueprintLibrary;
 
 	/** For Sequencer-source entries, the bound LS Actor's display name - empty for BP-source entries. Lets the panel show "[Seq] Asset on Actor"

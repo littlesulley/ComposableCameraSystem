@@ -1329,12 +1329,20 @@ uint64 UComposableCameraTypeAsset::ComputeAuthoringFingerprint() const
 		{
 			Mix(GetTypeHash(FTD->Value));
 		}
-		else if (const auto* Sub = ExactCast<UComposableCameraSubGraphNode>(Node))
+		else if (const auto* Sub = Cast<UComposableCameraSubGraphNode>(Node))
 		{
-			Mix(reinterpret_cast<UPTRINT>(Sub->SubGraphAsset.Get()));
-			if (Sub->SubGraphAsset && Sub->SubGraphAsset != this)
+			if (const auto* Conditional = Cast<UComposableCameraConditionalSubGraphNode>(Sub))
 			{
-				Mix(static_cast<uint64>(Sub->SubGraphAsset->GetEvaluationRevision()));
+				Mix(Conditional->bCondition ? 1ULL : 0ULL);
+			}
+			for (int32 Branch = 0; Branch < Sub->GetBranchCount(); ++Branch)
+			{
+				const UComposableCameraTypeAsset* Child = Sub->GetBranchAsset(Branch);
+				Mix(reinterpret_cast<UPTRINT>(Child));
+				if (Child && Child != this)
+				{
+					Mix(static_cast<uint64>(Child->GetEvaluationRevision()));
+				}
 			}
 		}
 		else if (const auto* DTF = ExactCast<UComposableCameraDoubleToFloatNode>(Node))
