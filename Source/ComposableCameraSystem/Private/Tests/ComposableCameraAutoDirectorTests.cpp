@@ -21,7 +21,7 @@
 #include "UObject/StrongObjectPtr.h"
 #include "Utils/ComposableCameraProjectSettings.h"
 
-#if WITH_DEV_AUTOMATION_TESTS
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 namespace ComposableCameraAutoDirectorTestsPrivate
 {
@@ -612,4 +612,4 @@ bool FCCSAutoDirectorConditionSafetyTest::RunTest(const FString&)
 	return true;
 }
 
-#endif // WITH_DEV_AUTOMATION_TESTS
+#endif // WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR

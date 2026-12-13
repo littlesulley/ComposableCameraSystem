@@ -94,7 +94,7 @@ Assume hot: PCM `DoUpdateCamera`, `ContextStack::Evaluate`, `Director::Evaluate`
 - Snapshot mutable callback lists using weak pointers before invoking Blueprint callbacks.
 - Wrap all runtime debug HUD/overlay TUs, Slate viewport debug overlays (`FComposableCameraDebugPanel`), and `UDebugDrawService` hooks in `#if !UE_BUILD_SHIPPING`.
 - Guard `Property->HasMetaData(...)` in runtime code with `#if WITH_METADATA`.
-- Guard test `.cpp` files with `#if WITH_DEV_AUTOMATION_TESTS`.
+- Guard test `.cpp` files with `#if WITH_DEV_AUTOMATION_TESTS`. Game Development can enable tests with `WITH_EDITOR=0`. For files containing only editor tests that use editor APIs, use `#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR`. `EditorContext` filters execution only. Build Game Development alongside Editor and Shipping.
 
 ---
 
@@ -224,4 +224,4 @@ Assume hot: PCM `DoUpdateCamera`, `ContextStack::Evaluate`, `Director::Evaluate`
 ## 7. Verification Baseline
 
 - Full `ComposableCameraSystem` automation suite (`-RenderOffScreen`): **661 tests** across Runtime (`Private/Tests/`) and Editor (`ComposableCameraSystemEditor/Private/Tests/`), with `ON_SCOPE_EXIT` world/delegate teardown guards across all transient `UWorld` tests.
-- Targets verified: `UE5_6Editor Win64 Development`, `UE5_6Editor Win64 DebugGame`, and `UE5_6 Win64 Shipping`.
+- Targets verified: `UE5_6Editor Win64 Development`, `UE5_6Editor Win64 DebugGame`, `UE5_6 Win64 Development`, and `UE5_6 Win64 Shipping`.

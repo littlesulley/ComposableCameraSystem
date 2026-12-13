@@ -1,6 +1,6 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
-#if WITH_DEV_AUTOMATION_TESTS
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "Cameras/ComposableCameraCameraBase.h"
 #include "CineCameraComponent.h"
@@ -3181,4 +3181,4 @@ bool FComposableCameraCycle5InstanceTrackPreservesNonActorObjectAcrossSuppressio
 	return true;
 }
 
-#endif // WITH_DEV_AUTOMATION_TESTS
+#endif // WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR

@@ -1,6 +1,6 @@
 // Copyright 2026 Sulley. All Rights Reserved.
 
-#if WITH_DEV_AUTOMATION_TESTS
+#if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "Core/ComposableCameraParameterBlock.h"
 #include "DataAssets/ComposableCameraMeshProfile.h"
